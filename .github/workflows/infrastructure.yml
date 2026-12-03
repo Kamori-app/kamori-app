@@ -32,7 +32,7 @@ jobs:
         with:
           go-version-file: infra/go.mod
           cache-dependency-path: infra/go.sum
-      - uses: pulumi/actions@96c7761824268174e0d2a4e8c7d75671eebd24a7 # v7.1.0
+      - uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
         if: inputs.command != 'repair-egress'
         with:
           command: ${{ inputs.command }}
@@ -55,7 +55,7 @@ jobs:
           PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
       - name: Install Pulumi CLI for restricted host recovery
         if: inputs.command == 'repair-egress'
-        uses: pulumi/actions@96c7761824268174e0d2a4e8c7d75671eebd24a7 # v7.1.0
+        uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
         with:
           pulumi-version: 3.259.0
       - name: Configure hosts or repair egress

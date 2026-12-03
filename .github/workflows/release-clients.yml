@@ -184,7 +184,7 @@ jobs:
           tar --zstd -cf kamori-flatpak-repository.tar.zst flatpak-repo
       - name: Attach Flatpak artifacts
         if: matrix.platform == 'linux'
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
@@ -257,7 +257,7 @@ jobs:
             --key-pass="pass:$KAMORI_ANDROID_KEY_PASSWORD" \
             --overwrite
       - name: Attach Android artifacts
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
@@ -341,7 +341,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
           test -n "$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
       - name: Attach signed iOS IPA
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
