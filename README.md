@@ -22,7 +22,9 @@ Do not treat an unsigned development build as a supported backup service.
 - Mobile does not run a localhost DAV server.
 - The cloud stores signed encrypted operations and snapshots; DAV is not the
   server data model.
-- The server cannot decrypt user PIM content.
+- A server that follows the protocol cannot decrypt user PIM content. Protection
+  from a malicious server is
+  [not complete yet](docs/whitepapers/security-and-privacy.md#current-limitation-who-keys-are-encrypted-for).
 
 ## Repository layout
 

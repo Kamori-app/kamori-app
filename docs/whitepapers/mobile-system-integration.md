@@ -88,8 +88,9 @@ separate accounts configured in those system apps.
 
 On iOS, Kamori does not yet choose where the system calendar is created. If
 iCloud calendars are active, the Kamori calendar is currently created in iCloud,
-and Apple stores the copied events. Leave calendar integration off if you do not
-want this.
+and Apple stores the copied events. Contact copies go to the phone's default
+contacts account, which can also be iCloud. Leave calendar and contacts
+integration off if you do not want this.
 
 For the strongest isolation, use the Kamori app without system projection.
 

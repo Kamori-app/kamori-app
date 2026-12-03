@@ -37,14 +37,15 @@ those are managed separately in the session list.
 
 Every approved device has its own signing and encryption keys. Its signature
 lets other clients reject operations that were not admitted from an authorized
-writer. Removing a device prevents future writes and future key delivery; it
-cannot erase plaintext that the device already saw.
+writer, as long as the server reports the correct device keys. Removing a device
+prevents future writes and future key delivery; it cannot erase plaintext that
+the device already saw.
 
-After a successful sign-in, a short-lived enrollment grant is bound to one
-exact device request. It cannot be reused to substitute different device keys.
-The new device obtains current space keys only by decrypting account-recovery
-packages locally; a server that follows the protocol never turns authentication
-into plaintext-key access.
+After a successful sign-in, a short-lived enrollment grant is bound to one exact
+device request. The server enforces that it cannot be reused to substitute
+different device keys. The new device obtains current space keys only by
+decrypting account-recovery packages locally; a server that follows the protocol
+never turns authentication into plaintext-key access.
 
 The web vault encrypts keys and offline content in IndexedDB; account lookup
 keys are pseudonymous hashes rather than usernames. Local browser unlock is
@@ -119,8 +120,9 @@ optional adapters deliberately cross that boundary:
 
 On iOS, Kamori does not yet choose where the system calendar is created. If
 iCloud calendars are active, the Kamori calendar is currently created in iCloud,
-and Apple stores the copied events. Leave calendar integration off if you do not
-want this.
+and Apple stores the copied events. Contact copies go to the phone's default
+contacts account, which can also be iCloud. Leave calendar and contacts
+integration off if you do not want this.
 
 Those external applications or system stores may create plaintext indexes,
 backups, notifications, or cloud copies under their own policies. Leave the
