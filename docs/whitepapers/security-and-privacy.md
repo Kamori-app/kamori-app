@@ -8,8 +8,10 @@ Status: MVP user contract
 
 Kamori encrypts calendar events, tasks, contacts, and attachments on your
 device before they are uploaded. The hosted service stores ciphertext and the
-signed operation envelopes needed to synchronize it. It does not receive the
-content keys required to read that material.
+signed operation envelopes needed to synchronize it. A server that follows the
+protocol does not receive the content keys required to read that material.
+Protection from a malicious server is not complete yet; see
+[the current limitation](#current-limitation-who-keys-are-encrypted-for).
 
 This is end-to-end encryption, not anonymity. The service must still know that
 an account exists, which opaque spaces and devices belong to it, when encrypted
@@ -41,8 +43,8 @@ cannot erase plaintext that the device already saw.
 After a successful sign-in, a short-lived enrollment grant is bound to one
 exact device request. It cannot be reused to substitute different device keys.
 The new device obtains current space keys only by decrypting account-recovery
-packages locally; the service never turns authentication into plaintext-key
-access.
+packages locally; a server that follows the protocol never turns authentication
+into plaintext-key access.
 
 The web vault encrypts keys and offline content in IndexedDB; account lookup
 keys are pseudonymous hashes rather than usernames. Local browser unlock is
@@ -53,6 +55,22 @@ mobile caches use SQLCipher, with the database key protected by the operating
 system. These controls reduce exposure from copied application files, but they
 cannot protect an unlocked device that is already controlled by malware or an
 attacker.
+
+## Current limitation: who keys are encrypted for
+
+Clients encrypt space keys for your other devices and for members using public
+keys supplied by the Kamori server. When a browser approves a desktop sign-in,
+it encrypts the account master key for a key that also comes from the server.
+Clients cannot yet check on their own that these keys belong to the devices and
+people you expect.
+
+Someone who only copies the server's database or stored files still gets
+ciphertext. A malicious or taken-over server could do more: name its own key as
+a recipient and read the data that key unlocks. Clients also cannot yet prove
+that the server has shown them the complete history.
+
+A new protocol that closes this gap is planned. Until it ships, do not rely on
+Kamori to protect content from an attacker who controls the server.
 
 ## Recovery is your responsibility
 
@@ -99,6 +117,11 @@ optional adapters deliberately cross that boundary:
 - Android/iOS system projection writes selected decrypted copies to the
   operating system's Calendar or Contacts database after explicit permission.
 
+On iOS, Kamori does not yet choose where the system calendar is created. If
+iCloud calendars are active, the Kamori calendar is currently created in iCloud,
+and Apple stores the copied events. Leave calendar integration off if you do not
+want this.
+
 Those external applications or system stores may create plaintext indexes,
 backups, notifications, or cloud copies under their own policies. Leave the
 adapter disabled for the strongest isolation. Mobile never runs a localhost
@@ -118,6 +141,7 @@ service to control a bandwidth bill.
 
 ## What Kamori does not claim
 
+- no protection yet from a malicious or compromised Kamori server;
 - no anonymity or traffic-analysis resistance;
 - no protection from a compromised, unlocked endpoint;
 - no retroactive erasure from former members;
