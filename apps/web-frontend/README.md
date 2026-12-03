@@ -335,7 +335,7 @@ Release checklist:
 
 ### Production frontend runtime
 
-The web and admin images build with Bun 1.4.3 and run on Node 24 LTS using
+The web and admin images build with Bun 1.4.5 and run on Node 24 LTS using
 [`scripts/frontend-server.mjs`](../../scripts/frontend-server.mjs). SvelteKit 3
 configuration lives in each application's Vite plugin. The launcher preserves
 runtime `ORIGIN` overrides used by production and acceptance: use an absolute
