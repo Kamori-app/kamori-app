@@ -59,8 +59,8 @@ impl JwtManager {
     pub fn new(config: &Config) -> Result<Self> {
         let secret = config.jwt_secret.as_bytes();
         Ok(Self {
-            encoding: EncodingKey::from_secret(secret),
-            decoding: DecodingKey::from_secret(secret),
+            encoding: EncodingKey::from_secret(secret)?,
+            decoding: DecodingKey::from_secret(secret)?,
             issuer: config.jwt_issuer.clone(),
             audience: config.jwt_audience.clone(),
         })
@@ -109,6 +109,13 @@ impl JwtManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jwt_manager_rejects_empty_secret() {
+        let mut cfg = Config::load().expect("config");
+        cfg.jwt_secret = String::new();
+        assert!(JwtManager::new(&cfg).is_err());
+    }
 
     #[test]
     fn jwt_roundtrip() {

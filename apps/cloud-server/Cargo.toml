@@ -22,7 +22,7 @@ tower-http = { version = "0.7", features = ["trace", "cors"] }
 axum-extra = { version = "0.12", features = ["typed-header"] }
 serde_urlencoded = "0.7"
 
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "macros", "migrate", "chrono", "time", "uuid", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "macros", "migrate", "time", "uuid", "json"] }
 dotenvy = "0.15"
 uuid = { version = "1.24", features = ["v4", "serde"] }
 time = { version = "0.3", features = ["macros", "serde"] }
@@ -41,7 +41,7 @@ sha2_opaque = { package = "sha2", version = "0.10.9" }
 chacha20poly1305 = "0.11"
 hex = "0.4"
 url = "2.5.8"
-jsonwebtoken = { version = "11.0", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 redis = { version = "1.6", features = ["tokio-comp"] }
 async-trait = "0.1"
 object_store = { version = "0.14.1", default-features = false, features = ["aws"] }

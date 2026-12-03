@@ -8,6 +8,10 @@ updates:
     groups:
       javascript:
         patterns: ["*"]
+    ignore:
+      # SvelteKit and svelte-check still need the TypeScript 6 compiler API.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /

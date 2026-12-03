@@ -3,21 +3,21 @@
 
 export function assign_pim_branch_graph(default_projection_resource_id: string, nodes: any): any;
 
-export function decrypt_group_key_from_peer(encrypted: any, recipient_private_key: Uint8Array): Uint8Array;
+export function decrypt_group_key_from_peer(encrypted: any, recipient_private_key: Uint8Array | number[]): Uint8Array;
 
-export function decrypt_payload(encrypted: any, key: Uint8Array, aad: Uint8Array): Uint8Array;
+export function decrypt_payload(encrypted: any, key: Uint8Array | number[], aad: Uint8Array | number[]): Uint8Array;
 
-export function decrypt_vault_bytes(master_key: Uint8Array, encrypted: Uint8Array): Uint8Array;
+export function decrypt_vault_bytes(master_key: Uint8Array | number[], encrypted: Uint8Array | number[]): Uint8Array;
 
-export function derive_account_recovery_keypair(master_key: Uint8Array): any;
+export function derive_account_recovery_keypair(master_key: Uint8Array | number[]): any;
 
-export function encrypt_account_master_key_for_device(master_key: Uint8Array, peer_public_key: Uint8Array, flow_id: string): Uint8Array;
+export function encrypt_account_master_key_for_device(master_key: Uint8Array | number[], peer_public_key: Uint8Array | number[], flow_id: string): Uint8Array;
 
-export function encrypt_group_key_for_peer(cmk: Uint8Array, peer_public_key: Uint8Array): any;
+export function encrypt_group_key_for_peer(cmk: Uint8Array | number[], peer_public_key: Uint8Array | number[]): any;
 
-export function encrypt_payload(algorithm: any, key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): any;
+export function encrypt_payload(algorithm: any, key: Uint8Array | number[], nonce: Uint8Array | number[], plaintext: Uint8Array | number[], aad: Uint8Array | number[]): any;
 
-export function encrypt_vault_bytes(master_key: Uint8Array, plaintext: Uint8Array): Uint8Array;
+export function encrypt_vault_bytes(master_key: Uint8Array | number[], plaintext: Uint8Array | number[]): Uint8Array;
 
 export function generate_qr_svg(payload: string): string;
 
@@ -28,32 +28,32 @@ export function generate_x25519_keypair(): any;
 /**
  * Encodes the 256-bit account master key as a checksummed 24-word BIP-39 kit.
  */
-export function master_key_to_recovery_phrase(master_key: Uint8Array): string;
+export function master_key_to_recovery_phrase(master_key: Uint8Array | number[]): string;
 
 export function materialize_pim_operation(operation: any, existing_projection?: string | null): string;
 
-export function opaque_signin_finish(flow_id: string, password: Uint8Array, opaque_server_message: Uint8Array): any;
+export function opaque_signin_finish(flow_id: string, password: Uint8Array | number[], opaque_server_message: Uint8Array | number[]): any;
 
-export function opaque_signin_start(password: Uint8Array): any;
+export function opaque_signin_start(password: Uint8Array | number[]): any;
 
-export function opaque_signup_finish(flow_id: string, password: Uint8Array, opaque_server_message: Uint8Array): any;
+export function opaque_signup_finish(flow_id: string, password: Uint8Array | number[], opaque_server_message: Uint8Array | number[]): any;
 
-export function opaque_signup_start(password: Uint8Array): any;
+export function opaque_signup_start(password: Uint8Array | number[]): any;
 
-export function open_operation_envelope(envelope: any, space_key: Uint8Array): Uint8Array;
+export function open_operation_envelope(envelope: any, space_key: Uint8Array | number[]): Uint8Array;
 
 /**
  * Validates a 24-word BIP-39 kit and restores its exact account master key.
  */
 export function recovery_phrase_to_master_key(phrase: string): Uint8Array;
 
-export function seal_operation_envelope(space_id: string, stream_id: string, client_op_id: string, author_device_id: string, key_epoch: number, envelope_kind: string, plaintext: Uint8Array, space_key: Uint8Array, signing_private_key: Uint8Array): any;
+export function seal_operation_envelope(space_id: string, stream_id: string, client_op_id: string, author_device_id: string, key_epoch: number, envelope_kind: string, plaintext: Uint8Array | number[], space_key: Uint8Array | number[], signing_private_key: Uint8Array | number[]): any;
 
-export function unwrap_account_master_key(export_key: Uint8Array, encrypted: Uint8Array): Uint8Array;
+export function unwrap_account_master_key(export_key: Uint8Array | number[], encrypted: Uint8Array | number[]): Uint8Array;
 
-export function verify_operation_envelope(envelope: any, signing_public_key: Uint8Array): void;
+export function verify_operation_envelope(envelope: any, signing_public_key: Uint8Array | number[]): void;
 
-export function wrap_account_master_key(export_key: Uint8Array, master_key: Uint8Array): Uint8Array;
+export function wrap_account_master_key(export_key: Uint8Array | number[], master_key: Uint8Array | number[]): Uint8Array;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -85,11 +85,11 @@ export interface InitOutput {
     readonly wrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

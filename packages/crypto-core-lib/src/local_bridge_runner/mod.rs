@@ -6,6 +6,7 @@ mod cloud;
 mod dav;
 #[cfg(test)]
 mod durability_tests;
+pub(crate) mod sqlite;
 mod types;
 
 pub use types::{

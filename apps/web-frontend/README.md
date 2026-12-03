@@ -268,17 +268,17 @@ Default dev URL:
 The web app uses generated bindings from `packages/crypto-core-lib` with `feature = "wasm"`.
 
 Use the Rust version in `rust-toolchain.toml` and the exact `wasm-bindgen`
-version in `Cargo.lock` (currently 1.99.0 and 0.2.127):
+version in `Cargo.lock` (currently 1.100.0 and 0.2.130):
 
 ```bash
-rustup target add wasm32-unknown-unknown --toolchain 1.99.0
-cargo +1.99.0 install wasm-bindgen-cli --version 0.2.127 --locked
+rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+cargo +1.100.0 install wasm-bindgen-cli --version 0.2.130 --locked
 ```
 
 From the repository root, with the selected toolchain first in `PATH`:
 
 ```bash
-export PATH="$(rustup which --toolchain 1.99.0 rustc | xargs dirname):$PATH"
+export PATH="$(rustup which --toolchain 1.100.0 rustc | xargs dirname):$PATH"
 CARGO_TARGET_DIR=/tmp/kamori-wasm-target bun run wasm:build
 bun run wasm:check
 ```
@@ -335,7 +335,7 @@ Release checklist:
 
 ### Production frontend runtime
 
-The web and admin images build with Bun 1.4.3 and run on Node 24 LTS using
+The web and admin images build with Bun 1.4.5 and run on Node 24 LTS using
 [`scripts/frontend-server.mjs`](../../scripts/frontend-server.mjs). SvelteKit 3
 configuration lives in each application's Vite plugin. The launcher preserves
 runtime `ORIGIN` overrides used by production and acceptance: use an absolute

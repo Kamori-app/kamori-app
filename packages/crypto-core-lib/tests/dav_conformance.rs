@@ -1,4 +1,7 @@
 #![cfg(all(feature = "local-bridge", feature = "http-reqwest"))]
+// An external test cannot reach the crate-private `open_connection`. Every direct
+// open here happens after the bridge has already opened its database.
+#![allow(clippy::disallowed_methods)]
 
 use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
 use crypto_core_lib::pim::{PimOperationV1, PimResourceKind, PimValue};

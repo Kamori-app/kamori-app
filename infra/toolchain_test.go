@@ -111,9 +111,23 @@ func TestInfrastructureWorkflowUsesReviewedPulumiAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read infrastructure workflow: %v", err)
 	}
-	const reviewedAction = "pulumi/actions@8e5e406f4007fca908480587cb9893c07090f58d # v7.0.0"
+	const reviewedAction = "pulumi/actions@96c7761824268174e0d2a4e8c7d75671eebd24a7 # v7.1.0"
 	if count := strings.Count(string(workflow), reviewedAction); count != 2 {
 		t.Fatalf("infrastructure workflow contains %d reviewed Pulumi action pins, want two", count)
+	}
+}
+
+func TestWorkflowsDoNotUseCompilerCache(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"ci.yml", "release-clients.yml"} {
+		workflow, err := os.ReadFile("../.github/workflows/" + name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if strings.Contains(strings.ToLower(string(workflow)), "sccache") {
+			t.Fatalf("%s uses sccache: GitHub cache limits made sccache miss every Rust compilation", name)
+		}
 	}
 }
 

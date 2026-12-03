@@ -1,3 +1,4 @@
+use super::sqlite::open_connection;
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::{DavResourceKind, LocalResource, UpsertOutcome};
@@ -79,7 +80,7 @@ impl LocalCache {
 
     /// Opens a SQLite connection configured for local bridge workload.
     fn connect(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.db_path)
+        let conn = open_connection(&self.db_path)
             .with_context(|| format!("open sqlite db at {}", self.db_path.display()))?;
         if let Some(key) = self.db_key.as_deref() {
             conn.pragma_update(None, "key", key)
@@ -104,7 +105,7 @@ impl LocalCache {
 
     /// Verifies whether DB is still readable as plaintext SQLite without any key.
     fn can_open_as_plaintext_sqlite(&self) -> bool {
-        Connection::open(&self.db_path)
+        open_connection(&self.db_path)
             .and_then(|conn| {
                 conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
             })
@@ -1999,7 +2000,7 @@ mod tests {
         let db_path = temp_db_path("operation_scope_migration");
         let operation_id = Uuid::new_v4();
         let stream_id = Uuid::new_v4();
-        let conn = Connection::open(&db_path).expect("open legacy cache");
+        let conn = open_connection(&db_path).expect("open legacy cache");
         conn.execute_batch(
             r#"
             CREATE TABLE operation_states (
@@ -2045,7 +2046,7 @@ mod tests {
         let first = test_envelope(Uuid::new_v4(), client_op_id);
         let second = test_envelope(Uuid::new_v4(), client_op_id);
         let encoded = rmp_serde::to_vec_named(&first).expect("encode legacy envelope");
-        let conn = Connection::open(&db_path).expect("open legacy cache");
+        let conn = open_connection(&db_path).expect("open legacy cache");
         conn.execute_batch(
             r#"
             CREATE TABLE operation_outbox (
