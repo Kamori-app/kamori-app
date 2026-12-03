@@ -1,5 +1,5 @@
-#[cfg(feature = "local-bridge")]
 use super::sqlite::open_connection;
+#[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::{DavResourceKind, LocalResource, UpsertOutcome};
 use anyhow::{Context, Result};
