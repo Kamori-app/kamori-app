@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "rusqlite::Connection::open", reason = "use local_bridge_runner::sqlite::open_connection; SQLCipher must finish initialising first" },
+  { path = "rusqlite::Connection::open_with_flags", reason = "use local_bridge_runner::sqlite::open_connection; SQLCipher must finish initialising first" },
+]

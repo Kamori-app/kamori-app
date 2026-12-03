@@ -49,7 +49,7 @@ async fn crash_child() {
         .unwrap();
         assert_eq!(store.begin_with_fallback("T0", ATTEMPT).unwrap(), ATTEMPT);
         // Keep the SQLCipher database open across the following committed writes.
-        let connection = rusqlite::Connection::open(&path).unwrap();
+        let connection = sqlite::open_connection(&path).unwrap();
         connection.pragma_update(None, "key", KEY).unwrap();
         connection
             .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
@@ -267,7 +267,7 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
         "one upload, device directory and two cursor pages"
     );
     assert_ne!(&std::fs::read(&path).unwrap()[..16], b"SQLite format 3\0");
-    let plaintext = rusqlite::Connection::open(&path).unwrap();
+    let plaintext = sqlite::open_connection(&path).unwrap();
     assert!(
         plaintext
             .query_row("SELECT count(*) FROM sqlite_master", [], |row| row

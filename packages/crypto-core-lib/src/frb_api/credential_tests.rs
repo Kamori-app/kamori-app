@@ -334,7 +334,7 @@ async fn native_pending_attempt_survives_import_failure_and_direct_transport_ret
 }
 
 fn encrypted_cache(path: &str) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open(path).unwrap();
+    let conn = crate::local_bridge_runner::sqlite::open_connection(path).unwrap();
     conn.pragma_update(None, "key", hex::encode([7; 32]))
         .unwrap();
     conn
