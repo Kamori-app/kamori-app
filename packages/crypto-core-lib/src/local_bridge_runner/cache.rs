@@ -4,7 +4,7 @@ use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::types::{CacheKey, CacheOpenError};
-use super::{DavResourceKind, LocalResource};
+use super::{DavResourceKind, LocalResource, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params,
@@ -208,6 +208,13 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             stream_id TEXT NOT NULL,
             covers_through_seq INTEGER NOT NULL,
             PRIMARY KEY (collection_id, stream_id)
+        );
+
+        -- The highest position that a space's cursor was raised to over a part of
+        -- the log this device never pulled.
+        CREATE TABLE IF NOT EXISTS skipped_log (
+            space_id TEXT PRIMARY KEY,
+            through_seq INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS quarantined_operations (
@@ -755,6 +762,7 @@ impl LocalCache {
         self.read(|conn| load_last_seq(conn, scope))
     }
 
+    #[cfg(test)]
     pub(crate) fn advance_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
         self.write(|tx| advance_last_seq(tx, scope, seq))
     }
@@ -795,10 +803,17 @@ impl LocalCache {
         })
     }
 
-    /// The state of every item as the server knows it. Branches are found and named
-    /// without the unsent edits, so the names are those on the other devices.
-    pub(crate) fn list_confirmed_items(&self, collection_id: &str) -> Result<Vec<ConfirmedItem>> {
+    /// The state of every item as the server knows it, without the items this device
+    /// knows only in part. Branches are found and named without the unsent edits, so
+    /// the names are those on the other devices.
+    pub(crate) fn list_confirmed_items(
+        &self,
+        space_id: Uuid,
+        through_space_seq: u64,
+    ) -> Result<Vec<ConfirmedItem>> {
+        let collection_id = &space_id.to_string();
         self.read(|conn| {
+            let incomplete = incomplete_streams(conn, space_id, through_space_seq)?;
             let mut statement = conn.prepare(
                 r#"
                 SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
@@ -814,6 +829,9 @@ impl LocalCache {
             while let Some(row) = rows.next()? {
                 let node = map_branch_node(row)?;
                 let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
+                if incomplete.contains(&stream_id) {
+                    continue;
+                }
                 let (name, nodes) = streams.entry(stream_id).or_default();
                 *name = row.get(4)?;
                 nodes.push(node);
@@ -921,32 +939,16 @@ impl LocalCache {
         })
     }
 
+    /// The items that a key rotation has to report instead of sending a snapshot.
     pub(crate) fn quarantined_stream_ids(
         &self,
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<Uuid>> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-            "SELECT envelope FROM quarantined_operations WHERE space_id = ?1 AND space_seq <= ?2",
-        )?;
-            let envelopes = statement.query_map(
-                params![
-                    space_id.to_string(),
-                    i64::try_from(through_space_seq).unwrap_or(i64::MAX)
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )?;
-            let mut streams = HashSet::new();
-            for encoded in envelopes {
-                let envelope: OperationEnvelopeV1 =
-                    rmp_serde::from_slice(&encoded?).context("decode quarantined envelope")?;
-                streams.insert(envelope.stream_id);
-            }
-            let mut streams = streams.into_iter().collect::<Vec<_>>();
-            streams.sort_unstable();
-            Ok(streams)
-        })
+        let incomplete = self.read(|conn| incomplete_streams(conn, space_id, through_space_seq))?;
+        let mut streams = Vec::from_iter(incomplete);
+        streams.sort_unstable();
+        Ok(streams)
     }
 
     #[cfg(test)]
@@ -1012,6 +1014,85 @@ pub(super) fn advance_last_seq(conn: &Connection, scope: &str, seq: u64) -> Resu
     Ok(())
 }
 
+/// Raises the cursor of a space without pulling the log in between, and remembers
+/// how far. A device that has already pulled that far skips nothing.
+pub(super) fn skip_log(conn: &Connection, space_id: Uuid, through_seq: u64) -> Result<()> {
+    let scope = sync_scope(space_id);
+    if through_seq <= load_last_seq(conn, &scope)? {
+        return Ok(());
+    }
+    conn.execute(
+        r#"
+        INSERT INTO skipped_log (space_id, through_seq) VALUES (?1, ?2)
+        ON CONFLICT(space_id) DO UPDATE SET through_seq = excluded.through_seq
+        "#,
+        params![
+            space_id.to_string(),
+            i64::try_from(through_seq).unwrap_or(i64::MAX)
+        ],
+    )?;
+    advance_last_seq(conn, &scope, through_seq)
+}
+
+/// Where the last skipped part of a space's log ends, if there was one.
+pub(super) fn load_skipped_through(conn: &Connection, space_id: Uuid) -> Result<Option<u64>> {
+    let through: Option<i64> = conn
+        .query_row(
+            "SELECT through_seq FROM skipped_log WHERE space_id = ?1",
+            [space_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(through.map(|through| through.max(0) as u64))
+}
+
+/// The streams whose state at `through_space_seq` this device knows only in part:
+/// something in quarantine, or a skipped part of the log, is newer than the last
+/// snapshot. Sent as the full state, they would erase versions on other devices.
+fn incomplete_streams(
+    conn: &Connection,
+    space_id: Uuid,
+    through_space_seq: u64,
+) -> Result<HashSet<Uuid>> {
+    let collection_id = space_id.to_string();
+    let mut streams = HashSet::new();
+    let mut statement = conn.prepare(
+        "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND space_seq <= ?2",
+    )?;
+    let mut rows = statement.query(params![
+        collection_id,
+        i64::try_from(through_space_seq).unwrap_or(i64::MAX)
+    ])?;
+    while let Some(row) = rows.next()? {
+        let envelope: OperationEnvelopeV1 = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(0)?)
+            .context("decode quarantined envelope")?;
+        let space_seq = row.get::<_, i64>(1)?.max(0) as u64;
+        if !is_covered(conn, &collection_id, envelope.stream_id, space_seq)? {
+            streams.insert(envelope.stream_id);
+        }
+    }
+    if let Some(skipped_through) = load_skipped_through(conn, space_id)? {
+        let mut statement = conn.prepare(
+            r#"
+            SELECT DISTINCT state.stream_id FROM operation_states state
+            LEFT JOIN stream_checkpoints checkpoint
+              ON checkpoint.collection_id = state.collection_id
+             AND checkpoint.stream_id = state.stream_id
+            WHERE state.collection_id = ?1 AND state.space_seq BETWEEN 1 AND ?2
+              AND COALESCE(checkpoint.covers_through_seq, 0) < ?2
+            "#,
+        )?;
+        let through = i64::try_from(skipped_through).unwrap_or(i64::MAX);
+        let skipped = statement.query_map(params![collection_id, through], |row| {
+            uuid_column(0, &row.get::<_, String>(0)?)
+        })?;
+        for stream_id in skipped {
+            streams.insert(stream_id?);
+        }
+    }
+    Ok(streams)
+}
+
 /// Persists an authenticated but unusable envelope so one poisoned entry
 /// cannot permanently block the space cursor. The local database is
 /// encrypted in production and no decrypted payload is retained here.
@@ -1052,19 +1133,22 @@ pub(super) fn quarantine_operation(
 pub(super) fn quarantined_operations(
     conn: &Connection,
     space_id: Uuid,
-    reason_code: &str,
-) -> Result<Vec<(OperationEnvelopeV1, u64)>> {
+) -> Result<Vec<(OperationEnvelopeV1, u64, String)>> {
     let mut statement = conn.prepare(
-        "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND reason_code = ?2 ORDER BY space_seq, client_op_id",
+        "SELECT envelope, space_seq, reason_code FROM quarantined_operations WHERE space_id = ?1 ORDER BY space_seq, client_op_id",
     )?;
-    let rows = statement.query_map(params![space_id.to_string(), reason_code], |row| {
-        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    let rows = statement.query_map([space_id.to_string()], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get(2)?,
+        ))
     })?;
     let mut operations = Vec::new();
     for row in rows {
-        let (encoded, space_seq) = row?;
+        let (encoded, space_seq, reason_code) = row?;
         match rmp_serde::from_slice(&encoded) {
-            Ok(envelope) => operations.push((envelope, space_seq.max(0) as u64)),
+            Ok(envelope) => operations.push((envelope, space_seq.max(0) as u64, reason_code)),
             // It stays quarantined. Failing here would stop the whole space.
             Err(error) => tracing::warn!(%space_id, %error, "skipped an unreadable quarantine row"),
         }
@@ -1146,6 +1230,26 @@ pub(super) fn load_operation_state(
     .map_err(Into::into)
 }
 
+/// Any version of a stream that has contents.
+#[cfg(feature = "local-bridge")]
+pub(super) fn load_live_version(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+) -> Result<Option<CachedOperationState>> {
+    let operation_id: Option<String> = conn
+        .query_row(
+            "SELECT client_op_id FROM operation_states WHERE collection_id = ?1 AND stream_id = ?2 AND deleted = 0 AND payload IS NOT NULL LIMIT 1",
+            params![collection_id, stream_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(operation_id) = operation_id else {
+        return Ok(None);
+    };
+    load_operation_state(conn, collection_id, uuid_column(0, &operation_id)?)
+}
+
 pub(super) fn store_resource_head(
     conn: &Connection,
     collection_id: &str,
@@ -1197,6 +1301,17 @@ pub(super) fn load_checkpoint(
         )
         .optional()?;
     Ok(covered.map(|covered| covered.max(0) as u64))
+}
+
+/// Whether the newest snapshot of a stream contains what happened at `space_seq`.
+pub(super) fn is_covered(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    space_seq: u64,
+) -> Result<bool> {
+    let covered = load_checkpoint(conn, collection_id, stream_id)?;
+    Ok(covered.is_some_and(|covered| space_seq <= covered))
 }
 
 pub(super) fn store_checkpoint(
@@ -2666,24 +2781,19 @@ mod tests {
                 .as_deref(),
             Some("invalid_operation")
         );
-        assert!(
-            cache
-                .read(|conn| quarantined_operations(conn, space_id, "unresolved_pim_graph"))
-                .expect("filter quarantine")
-                .is_empty()
-        );
         let pending = cache
-            .read(|conn| quarantined_operations(conn, space_id, "invalid_operation"))
+            .read(|conn| quarantined_operations(conn, space_id))
             .expect("list quarantine");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0.client_op_id, client_op_id);
         assert_eq!(pending[0].1, 7);
+        assert_eq!(pending[0].2, "invalid_operation");
         cache
             .write(|tx| remove_quarantined_operation(tx, space_id, client_op_id))
             .expect("remove quarantine");
         assert!(
             cache
-                .read(|conn| quarantined_operations(conn, space_id, "invalid_operation"))
+                .read(|conn| quarantined_operations(conn, space_id))
                 .expect("list removed quarantine")
                 .is_empty()
         );

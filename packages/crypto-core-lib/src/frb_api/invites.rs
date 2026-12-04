@@ -240,17 +240,10 @@ pub(super) async fn mobile_create_invite_code_impl(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let snapshot_streams = snapshots
-        .iter()
-        .map(|snapshot| snapshot.stream_id)
-        .collect::<std::collections::HashSet<_>>();
     let quarantined_streams = runner
         .quarantined_stream_ids(space_id, base_space_seq)
         .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|stream_id| !snapshot_streams.contains(stream_id))
-        .collect();
+        .map_err(|error| error.to_string())?;
     let metadata = secret_vault::decrypt(&collection_key, &space.encrypted_metadata)
         .map_err(|error| format!("failed to decrypt space metadata: {error}"))?;
     let rotation_id = Uuid::new_v4();

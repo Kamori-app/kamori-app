@@ -965,8 +965,21 @@ fn apply_page_with_epochs(
     newest_epoch: u32,
     page: &CloudOperationsPage,
 ) -> Result<apply::PageOutcome> {
-    let keys = (1..=newest_epoch).map(|epoch| (epoch, [9; 32])).collect();
-    let directory = HashMap::from([(Uuid::from_u128(45), author_key())]);
+    apply_page_with_keys(runner, 1..=newest_epoch, page)
+}
+
+fn apply_page_with_keys(
+    runner: &LocalBridgeRunner,
+    epochs: impl IntoIterator<Item = u32>,
+    page: &CloudOperationsPage,
+) -> Result<apply::PageOutcome> {
+    let keys = epochs.into_iter().map(|epoch| (epoch, [9; 32])).collect();
+    // The second key belongs to the runners themselves.
+    let own_key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    let directory = HashMap::from([
+        (Uuid::from_u128(45), author_key()),
+        (Uuid::from_u128(44), own_key.to_vec()),
+    ]);
     runner
         .state
         .cache
@@ -1970,6 +1983,274 @@ async fn rotation_accepts_a_task_with_a_deleted_branch() {
     let branches = rotation_branches(&runner).await;
     assert_eq!(branches[0].1, PimResourceKind::Task);
     assert!(branches[0].2.iter().all(|(_, _, deleted)| *deleted));
+    remove_cache(runner, path);
+}
+
+/// What this device would send in a rotation to `key_epoch`: its snapshots as they
+/// appear in the log, and the items it reports as quarantined.
+async fn rotate(
+    runner: &LocalBridgeRunner,
+    key_epoch: u32,
+) -> (Vec<CloudStoredOperation>, Vec<Uuid>) {
+    let base = runner.space_cursor(SPACE).await.unwrap();
+    let snapshots = runner
+        .build_rotation_snapshots(SPACE, key_epoch, [9; 32], base)
+        .await
+        .unwrap();
+    let quarantined = runner.quarantined_stream_ids(SPACE, base).await.unwrap();
+    let log = (base + 1..).zip(snapshots);
+    let log = log.map(|(space_seq, envelope)| stored(space_seq, envelope));
+    (log.collect(), quarantined)
+}
+
+fn streams(snapshots: &[CloudStoredOperation]) -> Vec<Uuid> {
+    let mut streams = snapshots
+        .iter()
+        .map(|snapshot| snapshot.envelope.stream_id)
+        .collect::<Vec<_>>();
+    streams.sort();
+    streams
+}
+
+/// An edit of [`ITEM`] that this version of the app cannot decode.
+fn undecodable_edit(space_seq: u64, operation_id: Uuid) -> CloudStoredOperation {
+    let kind = EnvelopeKind::Operation;
+    stored(
+        space_seq,
+        remote_envelope(ITEM, operation_id, 1, kind, b"from a newer app"),
+    )
+}
+
+#[tokio::test]
+async fn item_with_a_quarantined_edit_is_not_sent_as_a_snapshot() {
+    let (rotating, rotating_path) = offline_runner().await;
+    let (other, other_path) = offline_runner().await;
+    let start = vec![remote_edit(1, 1, H, None, Some("Old")), edit(2, A, None)];
+    receive(&rotating, start.clone());
+    receive(&other, start);
+    apply_page(&rotating, &page(vec![undecodable_edit(3, R)])).unwrap();
+    assert_eq!(quarantine_size(&rotating), 1);
+    receive(&other, vec![remote_edit(3, 1, R, Some(H), Some("New"))]);
+
+    let (snapshots, quarantined) = rotate(&rotating, 2).await;
+    receive(&other, snapshots.clone());
+    let visible = visible_titles(&other).await;
+    assert!(
+        visible.contains(&(item_name(), "New".into())),
+        "{visible:?}"
+    );
+    assert_eq!(streams(&snapshots), [A]);
+    assert_eq!(quarantined, [ITEM]);
+    // The device that rotated keeps what it had.
+    let visible = visible_titles(&rotating).await;
+    assert!(
+        visible.contains(&(item_name(), "Old".into())),
+        "{visible:?}"
+    );
+    remove_cache(rotating, rotating_path);
+    remove_cache(other, other_path);
+}
+
+/// An earlier rotation left the item out, so nothing replaced the skipped edit.
+#[tokio::test]
+async fn item_changed_in_a_skipped_part_of_the_log_is_not_sent_as_a_snapshot() {
+    let (rotating, rotating_path) = offline_runner().await;
+    let (other, other_path) = offline_runner().await;
+    receive(&rotating, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    receive(
+        &other,
+        vec![
+            remote_edit(1, 1, H, None, Some("Old")),
+            remote_edit(3, 1, R, Some(H), Some("New")),
+        ],
+    );
+    rotating
+        .register_collection_key_epoch_from(SPACE.to_string(), 2, [9; 32], 5)
+        .await
+        .unwrap();
+    // Made after the skipped part, so this device knows all of it.
+    let later = edit_in_epoch(2, 6, A, None);
+    receive(&rotating, vec![later.clone()]);
+    receive(&other, vec![later]);
+
+    let (snapshots, quarantined) = rotate(&rotating, 3).await;
+    receive(&other, snapshots.clone());
+    let visible = visible_titles(&other).await;
+    assert!(
+        visible.contains(&(item_name(), "New".into())),
+        "{visible:?}"
+    );
+    assert_eq!(streams(&snapshots), [A]);
+    assert_eq!(quarantined, [ITEM]);
+
+    // A snapshot that covers the skipped part makes the item complete.
+    receive(
+        &rotating,
+        vec![snapshot(9, 3, 8, &[(item_name(), R, Some("New"))])],
+    );
+    let (snapshots, quarantined) = rotate(&rotating, 4).await;
+    assert_eq!(streams(&snapshots), [A, ITEM]);
+    assert!(quarantined.is_empty());
+    remove_cache(rotating, rotating_path);
+    remove_cache(other, other_path);
+}
+
+/// The boundary of every rotation is registered, also by devices that are up to date.
+#[tokio::test]
+async fn registering_a_position_already_pulled_skips_nothing() {
+    let (runner, path) = offline_runner().await;
+    receive(
+        &runner,
+        vec![remote_edit(1, 1, H, None, Some("Old")), edit(5, A, None)],
+    );
+    for boundary in [3, 5] {
+        runner
+            .register_collection_key_epoch_from(SPACE.to_string(), 2, [9; 32], boundary)
+            .await
+            .unwrap();
+    }
+    let (snapshots, quarantined) = rotate(&runner, 3).await;
+    assert_eq!(streams(&snapshots), [A, ITEM]);
+    assert!(quarantined.is_empty());
+    remove_cache(runner, path);
+}
+
+/// The edit that another device continued was accepted in the skipped part. What else
+/// happened to the item there is unknown.
+#[tokio::test]
+async fn edit_confirmed_by_its_child_keeps_the_item_incomplete() {
+    let (runner, path) = offline_runner().await;
+    local_edit(&runner, 1, E, None, Some("Accepted"));
+    runner
+        .register_collection_key_epoch_from(SPACE.to_string(), 2, [9; 32], 5)
+        .await
+        .unwrap();
+    receive(&runner, vec![remote_edit(6, 2, R, Some(E), Some("Next"))]);
+    assert!(queued_ids(&runner).is_empty());
+    let (snapshots, quarantined) = rotate(&runner, 3).await;
+    assert!(snapshots.is_empty());
+    assert_eq!(quarantined, [ITEM]);
+    remove_cache(runner, path);
+}
+
+/// A phone has only the current key, so it cannot open the covered operation again.
+#[tokio::test]
+async fn covered_operation_leaves_the_quarantine_without_its_key() {
+    let unresolved = remote_edit(3, 1, F, Some(E), Some("Covered"));
+    for (reason, operation) in [
+        ("unresolved_pim_graph", unresolved),
+        ("invalid_operation", undecodable_edit(3, F)),
+    ] {
+        let (runner, path) = offline_runner().await;
+        receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+        apply_page(&runner, &page(vec![operation])).unwrap();
+        let stored_reason = runner.state.cache.quarantined_reason(SPACE, F).unwrap();
+        assert_eq!(stored_reason.as_deref(), Some(reason));
+        let (snapshots, quarantined) = rotate(&runner, 2).await;
+        assert_eq!((snapshots.len(), quarantined), (0, vec![ITEM]), "{reason}");
+
+        let checkpoint = snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))]);
+        apply_page_with_keys(&runner, [2], &page(vec![checkpoint])).unwrap();
+        assert_eq!(quarantine_size(&runner), 0, "{reason}");
+        let (snapshots, quarantined) = rotate(&runner, 3).await;
+        assert_eq!(streams(&snapshots), [ITEM], "{reason}");
+        assert!(quarantined.is_empty(), "{reason}");
+        remove_cache(runner, path);
+    }
+}
+
+/// Each device confirms its own edit first and gets the other one from the log.
+#[tokio::test]
+async fn devices_agree_after_competing_edits_of_a_snapshot() {
+    for (first, second) in [(E, F), (F, E)] {
+        let checkpoint = snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))]);
+        let log = vec![
+            remote_edit(6, 2, first, Some(R), Some("First")),
+            remote_edit(7, 2, second, Some(R), Some("Second")),
+        ];
+        let history = remote_edit(1, 1, H, None, Some("Old"));
+        let (a, a_path) = offline_runner().await;
+        let (b, b_path) = offline_runner().await;
+        let (fresh, fresh_path) = offline_runner().await;
+        for runner in [&a, &b] {
+            receive(runner, vec![history.clone(), checkpoint.clone()]);
+        }
+        local_edit(&a, 2, first, Some(R), Some("First"));
+        local_edit(&b, 2, second, Some(R), Some("Second"));
+        confirm(&a, first, 6);
+        confirm(&b, second, 7);
+        receive(&a, log.clone());
+        receive(&b, log.clone());
+        receive(&fresh, [vec![checkpoint], log].concat());
+
+        let mut states = Vec::new();
+        for runner in [&a, &b, &fresh] {
+            assert!(queued_ids(runner).is_empty());
+            let branches = runner.list_materialized_pim_branches(SPACE).await.unwrap();
+            let shown = branches
+                .into_iter()
+                .map(|branch| {
+                    (
+                        branch.projection_resource_id,
+                        branch.head_operation_id,
+                        branch.payload.is_some(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            states.push((
+                visible_titles(runner).await,
+                shown,
+                rotation_branches(runner).await,
+            ));
+        }
+        let (low, high) = (E.min(F), E.max(F));
+        assert_eq!(
+            states[0].1,
+            [(conflict_name(high), high, true), (item_name(), low, true)]
+        );
+        assert_eq!(states[0], states[1]);
+        assert_eq!(states[0], states[2]);
+        remove_cache(a, a_path);
+        remove_cache(b, b_path);
+        remove_cache(fresh, fresh_path);
+    }
+}
+
+/// The snapshot left the main branch deleted and a conflict copy alive. An event with
+/// the old name would mix two kinds in one item, which no key rotation accepts.
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn dav_client_cannot_change_the_kind_of_a_partly_deleted_item() {
+    let (runner, path) = offline_runner().await;
+    let branches = [
+        (item_name(), H, None),
+        (conflict_name(R), R, Some("Live task")),
+    ];
+    receive(&runner, vec![snapshot(5, 2, 4, &branches)]);
+    let before = all_rows(&runner);
+    let put = |payload: String| {
+        runner.state.put_resource_and_push(DavPutRequest {
+            kind: DavResourceKind::Calendar,
+            collection_id: SPACE.to_string(),
+            resource_id: item_name(),
+            payload,
+            updated_at_ms: 1,
+            if_match: None,
+            require_absence: true,
+        })
+    };
+    let event = todo_payload("Event").replace("VTODO", "VEVENT").replace(
+        "SUMMARY",
+        "DTSTART:20260824T120000Z\r\nDTEND:20260824T130000Z\r\nSUMMARY",
+    );
+    let error = put(event).await.expect_err("event in a task item");
+    assert_eq!(error.to_string(), "DAV resource kind cannot change");
+    assert!(all_rows(&runner) == before);
+
+    put(todo_payload("Task again")).await.unwrap();
+    let recreated = queued_ids(&runner)[0];
+    confirm(&runner, recreated, 6);
+    assert_eq!(rotation_branches(&runner).await[0].1, PimResourceKind::Task);
     remove_cache(runner, path);
 }
 

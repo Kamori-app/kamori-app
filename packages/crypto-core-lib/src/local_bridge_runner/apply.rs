@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 use super::{
     cache::{
-        CachedOperationState, advance_last_seq, confirmed_versions, load_checkpoint, load_last_seq,
-        load_operation_state, quarantine_operation, quarantined_operations, queue_operation,
-        reconcile_pim_stream, remove_quarantined_operation, rename_item, store_checkpoint,
-        upsert_operation_state,
+        CachedOperationState, advance_last_seq, confirmed_versions, is_covered, load_last_seq,
+        load_operation_state, load_skipped_through, quarantine_operation, quarantined_operations,
+        queue_operation, reconcile_pim_stream, remove_quarantined_operation, rename_item,
+        store_checkpoint, upsert_operation_state,
     },
     cloud::CloudOperationsPage,
     dav_kind, dav_resource_id, default_resource_id, operation_resource_id, outbox, sync_scope,
@@ -213,6 +213,9 @@ fn open_envelope(
 /// Applies quarantined operations whose missing parent has arrived since. The parent
 /// belongs to the same item, so the other items are left alone. One operation may be
 /// the parent of another, so it goes on while any of them succeeds.
+///
+/// What a snapshot covers is settled whatever was wrong with it. Opening it first
+/// would fail on a device that has only the current key.
 fn retry_unresolved(
     tx: &mut Transaction<'_>,
     space_id: Uuid,
@@ -224,8 +227,16 @@ fn retry_unresolved(
         return Ok(0);
     }
     let mut waiting = Vec::new();
-    for (envelope, space_seq) in quarantined_operations(tx, space_id, UNRESOLVED_PIM_GRAPH)? {
+    let collection_id = space_id.to_string();
+    for (envelope, space_seq, reason_code) in quarantined_operations(tx, space_id)? {
         if !changed_items.contains(&envelope.stream_id) {
+            continue;
+        }
+        if is_covered(tx, &collection_id, envelope.stream_id, space_seq)? {
+            remove_quarantined_operation(tx, space_id, envelope.client_op_id)?;
+            continue;
+        }
+        if reason_code != UNRESOLVED_PIM_GRAPH {
             continue;
         }
         #[cfg(test)]
@@ -293,9 +304,7 @@ pub(super) fn apply_operation(
         outbox::confirm(tx, space_id, known.client_op_id, space_seq)?;
         return reconcile(tx, &known);
     }
-    if load_checkpoint(tx, &collection_id, envelope.stream_id)?
-        .is_some_and(|covered| space_seq <= covered)
-    {
+    if is_covered(tx, &collection_id, envelope.stream_id, space_seq)? {
         return Ok(());
     }
     let (resource_kind, resource_id, dependencies) = match &operation {
@@ -322,12 +331,21 @@ pub(super) fn apply_operation(
         "PIM operation dependency is missing"
     );
     // Nobody else can build on an edit that the server does not have. Its own
-    // position was in a part of the log that this device skipped.
+    // position was in a part of the log that this device skipped. The end of that
+    // part is the closest known one, and marks the item as known only in part. If a
+    // snapshot covers it, the edit would be removed and the new one lose its parent.
     for unsent in dependency_states
         .iter()
         .filter(|state| state.space_seq == 0)
     {
-        outbox::confirm(tx, space_id, unsent.client_op_id, space_seq)?;
+        let mut position = space_seq;
+        if let Some(skipped) = load_skipped_through(tx, space_id)?
+            && skipped < space_seq
+            && !is_covered(tx, &collection_id, envelope.stream_id, skipped)?
+        {
+            position = skipped;
+        }
+        outbox::confirm(tx, space_id, unsent.client_op_id, position)?;
     }
     let parent_operation_id = dependencies.first().copied();
     let base_state = dependency_states.first();
@@ -380,7 +398,7 @@ pub(super) fn apply_snapshot(
     );
     let collection_id = space_id.to_string();
     let stream_id = envelope.stream_id;
-    if load_checkpoint(tx, &collection_id, stream_id)?.is_some_and(|newest| covered <= newest) {
+    if is_covered(tx, &collection_id, stream_id, covered)? {
         return Ok(());
     }
     let kind = dav_kind(snapshot.resource_kind);

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     cache::{
-        CachedOperationState, acknowledge_operation, delete_resource, load_checkpoint,
+        CachedOperationState, acknowledge_operation, delete_resource, is_covered,
         load_operation_state, reconcile_pim_stream, stream_names,
     },
     now_unix_ms,
@@ -192,8 +192,7 @@ pub(super) fn confirm(
     ) else {
         return Ok(());
     };
-    let covered = load_checkpoint(tx, &collection_id, version.stream_id)?
-        .is_some_and(|covered| space_seq <= covered);
+    let covered = is_covered(tx, &collection_id, version.stream_id, space_seq)?;
     if covered && version.seed_projection_resource_id.is_none() {
         // The snapshot's key is newer than the one of an edit it covers. A later edit
         // with a key between the two would be refused by the server anyway.

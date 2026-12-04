@@ -347,9 +347,10 @@ impl LocalBridgeRunner {
             .or_default()
             .insert(key_epoch, key);
         let cache = self.state.cache.clone();
-        let scope = sync_scope(space_id);
-        tokio::task::spawn_blocking(move || cache.advance_last_seq(&scope, sync_start_seq))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            cache.write(|tx| cache::skip_log(tx, space_id, sync_start_seq))
+        })
+        .await??;
         Ok(())
     }
 
@@ -481,6 +482,8 @@ impl LocalBridgeRunner {
         self.state.load_last_seq(&sync_scope(space_id)).await
     }
 
+    /// The streams that this device knows only in part up to `through_space_seq`. A
+    /// key rotation reports them instead of sending a snapshot.
     pub async fn quarantined_stream_ids(
         &self,
         space_id: Uuid,
@@ -578,7 +581,8 @@ impl LocalBridgeRunner {
             .await
     }
 
-    /// Creates one signed encrypted current-state snapshot per active stream.
+    /// Creates one signed encrypted current-state snapshot per active stream. Those
+    /// in [`Self::quarantined_stream_ids`] get none.
     pub async fn build_rotation_snapshots(
         &self,
         space_id: Uuid,
@@ -834,9 +838,10 @@ impl LocalBridgeState {
         identity: &LocalDeviceIdentity,
     ) -> Result<Vec<OperationEnvelopeV1>> {
         let cache = self.cache.clone();
-        let collection_id = space_id.to_string();
-        let items = tokio::task::spawn_blocking(move || cache.list_confirmed_items(&collection_id))
-            .await??;
+        let items = tokio::task::spawn_blocking(move || {
+            cache.list_confirmed_items(space_id, covers_through_space_seq)
+        })
+        .await??;
         let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
         items
             .into_iter()
@@ -1327,7 +1332,7 @@ impl LocalBridgeState {
 }
 
 /// Resolve the selected projection branch and validate its ancestry before queueing.
-/// The kind is unknown if a snapshot left only the deletion of an item.
+/// The kind is unknown if a snapshot left only deletions of an item.
 #[cfg(feature = "local-bridge")]
 fn validated_dav_head(
     conn: &Connection,
@@ -1367,6 +1372,13 @@ fn validated_dav_head(
                 .transpose()?;
         }
         parent = state.parent_operation_id;
+    }
+    if resource_kind.is_none() {
+        // All branches of an item have one kind, or no snapshot of it can be made.
+        resource_kind = cache::load_live_version(conn, collection_id, head.stream_id)?
+            .and_then(|state| state.payload)
+            .map(|payload| pim_kind(kind, &payload))
+            .transpose()?;
     }
     Ok(Some((head, resource_kind)))
 }
