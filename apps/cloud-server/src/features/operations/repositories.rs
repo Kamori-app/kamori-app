@@ -377,6 +377,23 @@ pub(crate) async fn lock_read_access(
     user_id: Uuid,
     space_id: Uuid,
 ) -> anyhow::Result<Result<i64, SpaceRefusal>> {
+    // Space before member, as in invite redemption and maintenance; the order
+    // of a join's FOR SHARE list does not decide it. The plain read first keeps
+    // an outsider from locking anything.
+    let is_listed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM security_space_members WHERE space_id = $1 AND user_id = $2)",
+    )
+    .bind(space_id)
+    .bind(user_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if !is_listed {
+        return Ok(Err(SpaceRefusal::NoAccess));
+    }
+    sqlx::query("SELECT id FROM security_spaces WHERE id = $1 FOR SHARE")
+        .bind(space_id)
+        .execute(&mut **transaction)
+        .await?;
     let row = sqlx::query(
         r#"
         SELECT sm.history_start_seq, sm.status AS member_status, s.status AS space_status
@@ -384,7 +401,7 @@ pub(crate) async fn lock_read_access(
         JOIN security_spaces s ON s.id = sm.space_id
         WHERE sm.space_id = $1
           AND sm.user_id = $2
-        FOR SHARE OF sm, s
+        FOR SHARE OF sm
         "#,
     )
     .bind(space_id)

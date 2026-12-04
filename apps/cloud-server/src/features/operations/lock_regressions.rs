@@ -1107,6 +1107,51 @@ async fn final_admitted_invite_space_ownership_cannot_escape_account_deletion() 
     drop_admission_database(&admin, pool, &schema).await;
 }
 
+// Invite redemption locks the space FOR UPDATE and then rewrites the revoked
+// member row. A former member's read must therefore not hold that row while
+// it waits for the space.
+#[tokio::test]
+async fn former_member_read_waits_for_the_space_without_holding_the_member_row() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let space = envelope.space_id;
+    let (former, _, _) = other_user(&pool, [31; 32]).await;
+    join(&pool, space, former, "editor", "revoked").await;
+    let label = format!("former-read-{former}");
+    let reader_pool = named_pool(&label).await;
+
+    let mut redeem = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM security_spaces WHERE id=$1 FOR UPDATE")
+        .bind(space)
+        .execute(&mut *redeem)
+        .await
+        .unwrap();
+    let reader = tokio::spawn(async move {
+        list_operations(&reader_pool, former, space, 0, 10, 1 << 20).await
+    });
+    waiting(&pool, &label).await;
+    let rejoin = sqlx::query(
+        "UPDATE security_space_members SET status='active', revoked_at=NULL WHERE space_id=$1 AND user_id=$2",
+    )
+    .bind(space)
+    .bind(former)
+    .execute(&mut *redeem)
+    .await;
+    if rejoin.is_ok() {
+        redeem.commit().await.unwrap();
+    }
+    let read = reader.await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(former)
+        .execute(&pool)
+        .await
+        .unwrap();
+    remove_fixture(&pool, workspace, owner).await;
+    rejoin.expect("redeeming must not deadlock with a former member's read");
+    assert!(read.expect("the read must not fail").is_ok());
+}
+
 mod readiness_contention {
     use super::*;
     include!("readiness_contention.rs");
