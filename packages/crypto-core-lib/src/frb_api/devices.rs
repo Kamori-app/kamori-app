@@ -13,7 +13,7 @@ use super::{
         MOBILE_REFRESH_TOKEN, MOBILE_RUNNER, MOBILE_SYNC_STARTS,
     },
     transport::{
-        delete_msgpack_with_auth_refresh, encode_msgpack, get_msgpack_with_auth_refresh,
+        delete_msgpack_with_auth_refresh, encode_msgpack, get_msgpack_with_auth_refresh, ui_error,
         post_msgpack_with_auth_refresh,
     },
     types::{
@@ -142,7 +142,7 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 &current_access_token,
                 refresh_token.as_deref(),
             )
-            .await?;
+            .await.map_err(ui_error)?;
         if let Some((new_access_token, _)) = rotated {
             current_access_token = new_access_token;
         }
@@ -156,7 +156,7 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             &current_access_token,
             refresh_token.as_deref(),
         )
-        .await?;
+        .await.map_err(ui_error)?;
     if let Some((new_access_token, _)) = rotated {
         current_access_token = new_access_token;
     }
@@ -169,7 +169,7 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             &current_access_token,
             refresh_token.as_deref(),
         )
-        .await?;
+        .await.map_err(ui_error)?;
     if let Some((new_access_token, _)) = rotated {
         current_access_token = new_access_token;
     }
@@ -224,7 +224,7 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                     &current_access_token,
                     refresh_token.as_deref(),
                 )
-                .await?;
+                .await.map_err(ui_error)?;
             if let Some((new_access_token, _)) = rotated {
                 current_access_token = new_access_token;
             }
@@ -242,7 +242,7 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 &current_access_token,
                 refresh_token.as_deref(),
             )
-            .await?;
+            .await.map_err(ui_error)?;
         if let Some((new_access_token, _)) = rotated {
             current_access_token = new_access_token;
         }
@@ -358,7 +358,7 @@ pub(super) async fn mobile_create_collection_impl(
             &config.access_token,
             refresh_token.as_deref(),
         )
-        .await?;
+        .await.map_err(ui_error)?;
     super::bridge::install_collection_key(space_id.to_string(), 1, 0, key).await?;
     Ok(MobileCollection {
         collection_id: space_id.to_string(),
@@ -390,7 +390,7 @@ pub(super) async fn mobile_move_collection_to_trash_impl(
             &config.access_token,
             refresh_token.as_deref(),
         )
-        .await?;
+        .await.map_err(ui_error)?;
     if !response.changed {
         return Err("security space was not moved to trash".to_string());
     }

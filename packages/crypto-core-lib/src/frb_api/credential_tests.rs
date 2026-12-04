@@ -101,7 +101,9 @@ impl Server {
                 }
                 let refresh = line.contains("/auth/refresh");
                 let authorized = (refresh && !fail_refresh) || line.contains("/auth/signin/") || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
-                let payload = if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
+                // The real server answers a 401 with a Kamori error body.
+                let payload = if !authorized { serde_json::json!({"code":"unauthenticated", "message":"m", "request_id":"r"}) }
+                    else if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
                     else if let Some((_, payload)) = responses.iter().find(|(part, _)| line.contains(part)) { payload.clone() }
                     else if line.contains("/devices") { serde_json::json!({"devices":[]}) }
                     else if line.contains("/operations") { serde_json::json!({"operations":[], "next_cursor":0}) }

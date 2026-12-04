@@ -1156,7 +1156,8 @@ mod tests {
                 if authorized_current_epoch {
                     requests.push((
                         format!("/spaces/{space_id}/recovery-key-package"),
-                        Vec::new(),
+                        // What the server answers: PutRecoveryKeyPackageResponse.
+                        rmp_serde::to_vec_named(&serde_json::json!({"stored": true})).unwrap(),
                     ));
                 }
                 for (path, response) in requests {
@@ -1219,7 +1220,12 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
-            respond(&mut stream, "401 Unauthorized", &[]);
+            // The real server's 401 carries a Kamori error body.
+            let unauthenticated = rmp_serde::to_vec_named(
+                &serde_json::json!({"code": "unauthenticated", "message": "m", "request_id": "r"}),
+            )
+            .unwrap();
+            respond(&mut stream, "401 Unauthorized", &unauthenticated);
             let (mut stream, _) = listener.accept().unwrap();
             let (headers, body) = read_request(&mut stream);
             assert!(headers.starts_with("POST /auth/refresh "));
@@ -1470,6 +1476,31 @@ mod tests {
         .await
         .unwrap();
         drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn runner_reports_a_portal_answer_as_a_temporary_cloud_error() {
+        use crypto_core_lib::local_bridge_runner::CloudError;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            respond(&mut stream, "200 OK", b"<html>sign in to the wifi</html>");
+        });
+        let path = std::env::temp_dir().join(format!("kamori-portal-{}.sqlite3", Uuid::new_v4()));
+        let runner = LocalBridgeRunner::new(
+            LocalBridgeConfig::new(&path, &base, "access").with_sqlite_key([7; 32]),
+        )
+        .unwrap();
+        let error = runner.cloud_get_msgpack("/spaces").await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CloudError>(),
+            Some(CloudError::Unavailable)
+        ));
+        server.join().unwrap();
+        drop(runner);
         let _ = std::fs::remove_file(path);
     }
 }

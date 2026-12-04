@@ -56,17 +56,14 @@ pub(crate) fn classify_transport_error(error: &reqwest::Error) -> CloudError {
 }
 
 /// Passes a successful response through and turns any other into a typed error.
-/// A refusal code counts only if the body decodes as a Kamori error; a status
-/// alone never makes one.
+/// A refusal code, or a 401, counts only if the body decodes as a Kamori error;
+/// a status alone never makes one, so a proxy's 401 is a temporary failure.
 pub(crate) async fn check_response(
     mut response: reqwest::Response,
 ) -> Result<reqwest::Response, CloudError> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
-    }
-    if status == StatusCode::UNAUTHORIZED {
-        return Err(CloudError::SessionEnded);
     }
     if !status.is_client_error() {
         return Err(CloudError::Unavailable);
@@ -84,6 +81,9 @@ pub(crate) async fn check_response(
     let Ok(error) = rmp_serde::from_slice::<ServerErrorBody>(&body) else {
         return Err(CloudError::Unavailable);
     };
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(CloudError::SessionEnded);
+    }
     if status == StatusCode::TOO_MANY_REQUESTS && error.code == "rate_limited" {
         return Err(CloudError::RateLimited);
     }
@@ -93,14 +93,19 @@ pub(crate) async fn check_response(
     })
 }
 
-fn with_operation(error: CloudError, operation: &str) -> anyhow::Error {
+pub(crate) fn with_operation(error: CloudError, operation: &str) -> anyhow::Error {
     let text = format!("{operation}: {error}");
     anyhow::Error::from(error).context(text)
 }
 
-fn request_failure(error: reqwest::Error, what: &str) -> anyhow::Error {
-    let text = format!("{what}: request failed: {error}");
-    anyhow::Error::from(classify_transport_error(&error)).context(text)
+/// The text shown to people names no URL; the cause stays in the chain, without
+/// its URL, for diagnostics. `downcast_ref::<CloudError>()` finds the context.
+pub(crate) fn request_failure(error: reqwest::Error, what: &str) -> anyhow::Error {
+    let kind = classify_transport_error(&error);
+    let text = format!("{what}: {kind}");
+    anyhow::Error::new(error.without_url())
+        .context(kind)
+        .context(text)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,7 +279,7 @@ impl CloudSyncClient {
                 "authenticated MessagePack GET",
             )
             .await?;
-        read_body(response).await
+        read_answer(response).await
     }
 
     pub(crate) async fn post_msgpack(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
@@ -293,7 +298,7 @@ impl CloudSyncClient {
                 "authenticated MessagePack POST",
             )
             .await?;
-        read_body(response).await
+        read_answer(response).await
     }
 
     async fn send_with_access_retry<F>(
@@ -309,10 +314,10 @@ impl CloudSyncClient {
             .send()
             .await
             .map_err(|error| request_failure(error, operation))?;
-        if response.status() != StatusCode::UNAUTHORIZED {
-            return check_response(response)
-                .await
-                .map_err(|error| with_operation(error, operation));
+        match check_response(response).await {
+            Ok(response) => return Ok(response),
+            Err(CloudError::SessionEnded) => {}
+            Err(error) => return Err(with_operation(error, operation)),
         }
         self.try_refresh_tokens(&access_token)
             .await
@@ -508,9 +513,21 @@ async fn read_body(response: reqwest::Response) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+/// Every answer of the server is a MessagePack map. Callers of the raw methods
+/// decode it later or ignore it, so a portal's page must be refused here.
+async fn read_answer(response: reqwest::Response) -> Result<Vec<u8>> {
+    let bytes = read_body(response).await?;
+    type Answer = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+    rmp_serde::from_slice::<Answer>(&bytes).map_err(|error| {
+        anyhow::Error::from(CloudError::Unavailable)
+            .context(format!("the answer is not a MessagePack map: {error}"))
+    })?;
+    Ok(bytes)
+}
+
 /// A success status whose body is not what Kamori sends (a captive portal's page,
 /// for one) is not an answer from the server, so it is a temporary failure.
-async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let bytes = read_body(response).await?;
     let mut deserializer = rmp_serde::Deserializer::new(bytes.as_slice()).with_human_readable();
     T::deserialize(&mut deserializer).map_err(|error| {
@@ -1183,6 +1200,71 @@ mod error_tests {
             assert_eq!(body["refresh_token"], "T0");
             assert_eq!(body["rotation_request_id"], Uuid::from_u128(1).to_string());
         }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_ok_body_is_not_an_answer() {
+        let foreign = [
+            Reply::new(200, "text/html", b"<html>login</html>".to_vec()),
+            Reply::new(200, "application/msgpack", Vec::new()),
+            Reply::new(204, "application/msgpack", Vec::new()),
+        ];
+        for reply in foreign {
+            let (status, kind, body) = (reply.status, reply.content_type, reply.body.clone());
+            let server = Server::start(move |_| Reply::new(status, kind, body.clone()));
+            let client = plain_client(&server.endpoint);
+            let get = client.get_msgpack("/spaces").await.unwrap_err();
+            let post = client.post_msgpack("/devices", vec![1]).await.unwrap_err();
+            for error in [get, post] {
+                assert!(
+                    matches!(cloud_error(&error), CloudError::Unavailable),
+                    "{status}: {error:?}"
+                );
+            }
+        }
+        // What the endpoints in use really send keeps working.
+        let server = Server::start(|_| Reply::msgpack(200, &serde_json::json!({"spaces": []})));
+        let client = plain_client(&server.endpoint);
+        client.get_msgpack("/spaces").await.unwrap();
+        client.post_msgpack("/devices", vec![1]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_with_a_foreign_body_is_temporary() {
+        let rotations = Arc::new(AtomicUsize::new(0));
+        let counted = rotations.clone();
+        let server =
+            Server::start(|_| Reply::new(401, "text/html", b"<html>login</html>".to_vec()));
+        let client = client_with(
+            &server.endpoint,
+            cloud_http_client_builder(),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let error = client.get_msgpack("/spaces").await.unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(server.count("/auth/refresh"), 0);
+        assert_eq!(rotations.load(Ordering::SeqCst), 0);
+
+        let server = Server::start(|request| match request.path.as_str() {
+            "/auth/refresh" => Reply::new(401, "text/html", b"<html>login</html>".to_vec()),
+            _ => Reply::kamori_error(401, "unauthenticated"),
+        });
+        let error = plain_client(&server.endpoint)
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(server.count("/auth/refresh"), 1);
     }
 
     #[tokio::test]

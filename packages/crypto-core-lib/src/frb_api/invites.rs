@@ -9,7 +9,9 @@ use super::{
         MOBILE_ACCOUNT_MASTER_KEY, MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS,
         MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN,
     },
-    transport::{encode_msgpack, get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh},
+    transport::{
+        encode_msgpack, get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh, ui_error,
+    },
     types::{
         MobileCreateInviteCodeRequest, MobileCreateInviteCodeResponse, MobileDeviceKeyPackage,
         MobileIssuedInviteCode, MobileListSpaceDevicesResponse, MobileListSpaceMembersResponse,
@@ -333,7 +335,7 @@ pub(super) async fn mobile_redeem_invite_code_impl(
             &config.access_token,
             refresh_token.as_deref(),
         )
-        .await?;
+        .await.map_err(ui_error)?;
 
     let collection_key = unwrap_collection_key_with_invite_code(
         &redeemed.encrypted_key_package,
@@ -424,7 +426,7 @@ where
         &config.access_token,
         refresh_token.as_deref(),
     )
-    .await?;
+    .await.map_err(ui_error)?;
     Ok(response)
 }
 
@@ -445,6 +447,6 @@ where
         &config.access_token,
         refresh_token.as_deref(),
     )
-    .await?;
+    .await.map_err(ui_error)?;
     Ok(response)
 }
