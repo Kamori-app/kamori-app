@@ -12,9 +12,30 @@ use std::{
 };
 use uuid::Uuid;
 
+/// JSON cannot hold MessagePack bytes; of such bodies only the key epoch of an
+/// appended envelope is kept.
+fn parse_body(bytes: &[u8]) -> serde_json::Value {
+    #[derive(serde::Deserialize)]
+    struct Append {
+        envelope: Envelope,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        key_epoch: u32,
+    }
+    rmp_serde::from_slice(bytes).unwrap_or_else(|_| {
+        rmp_serde::from_slice::<Append>(bytes).map_or(
+            serde_json::Value::Null,
+            |body| serde_json::json!({"key_epoch": body.envelope.key_epoch}),
+        )
+    })
+}
+
 struct Server {
     endpoint: String,
     requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    /// Request line and bearer token (lower case) of every authenticated request.
+    bearers: Arc<Mutex<Vec<(String, String)>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -23,11 +44,21 @@ impl Server {
         Self::with_refresh_failure(false)
     }
     fn with_refresh_failure(fail_refresh: bool) -> Self {
+        Self::with_responses(fail_refresh, Vec::new())
+    }
+    /// `responses` replaces the default payload for request lines with that text.
+    fn with_responses(
+        fail_refresh: bool,
+        responses: Vec<(&'static str, serde_json::Value)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
+        let bearers = Arc::new(Mutex::new(Vec::new()));
+        let captured_bearers = bearers.clone();
+        let responses = Arc::new(responses);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::spawn(move || {
@@ -45,6 +76,8 @@ impl Server {
                 // The worker uses blocking Read; normalize the accepted socket.
                 stream.set_nonblocking(false).unwrap();
                 let captured = captured.clone();
+                let captured_bearers = captured_bearers.clone();
+                let responses = responses.clone();
                 workers.push(std::thread::spawn(move || {
                 stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut bytes = Vec::new();
@@ -61,11 +94,15 @@ impl Server {
                 while bytes.len() < end + length { let n=stream.read(&mut buf).unwrap(); assert!(n>0); bytes.extend_from_slice(&buf[..n]); }
                 let headers = String::from_utf8_lossy(&bytes[..end]);
                 let line = headers.lines().next().unwrap().to_string();
-                let body = if length == 0 { serde_json::Value::Null } else { rmp_serde::from_slice(&bytes[end..end+length]).unwrap() };
+                let body = if length == 0 { serde_json::Value::Null } else { parse_body(&bytes[end..end+length]) };
                 captured.lock().unwrap().push((line.clone(), body));
+                if let Some(token) = headers.lines().find_map(|s| s.to_ascii_lowercase().strip_prefix("authorization: bearer ").map(str::to_string)) {
+                    captured_bearers.lock().unwrap().push((line.clone(), token));
+                }
                 let refresh = line.contains("/auth/refresh");
                 let authorized = (refresh && !fail_refresh) || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
                 let payload = if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
+                    else if let Some((_, payload)) = responses.iter().find(|(part, _)| line.contains(part)) { payload.clone() }
                     else if line.contains("/devices") { serde_json::json!({"devices":[]}) }
                     else if line.contains("/operations") { serde_json::json!({"operations":[], "next_cursor":0}) }
                     else if line.contains("recovery-key-packages") { serde_json::json!({"packages":[]}) }
@@ -82,6 +119,7 @@ impl Server {
         Self {
             endpoint,
             requests,
+            bearers,
             stop,
             thread: Some(thread),
         }
@@ -633,4 +671,414 @@ async fn native_configure_rejects_a_relative_cache_path() {
     assert!(error.contains("absolute"), "{error}");
     assert!(!std::path::Path::new(&relative).parent().unwrap().exists());
     drop(lease);
+}
+
+async fn live_runner() -> LocalBridgeRunner {
+    state::MOBILE_RUNNER.lock().await.clone().unwrap()
+}
+
+fn refreshes(server: &Server) -> Vec<serde_json::Value> {
+    server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.contains("/auth/refresh"))
+        .map(|(_, body)| body.clone())
+        .collect()
+}
+
+/// The exported pair must be the one the runner would send, with the attempt id
+/// that is already stored for it.
+async fn assert_exported_credentials(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+    path: &str,
+    token: &str,
+) -> String {
+    assert_eq!(
+        mobile_export_refresh_token(lease.clone())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(token)
+    );
+    assert_eq!(
+        live_runner().await.current_refresh_token().await.as_deref(),
+        Some(token)
+    );
+    let exported = mobile_export_refresh_rotation_request_id(lease.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = RefreshCredentialStore::open(path, [7; 32], &server.endpoint, token, "alice")
+        .unwrap()
+        .begin(token)
+        .unwrap();
+    assert_eq!(exported, stored.to_string());
+    exported
+}
+
+fn task(space_id: &str, title: &str) -> MobilePimDraft {
+    MobilePimDraft {
+        space_id: space_id.into(),
+        resource_kind: "task".into(),
+        title: title.into(),
+        resource_id: None,
+        projection_id: None,
+        head_operation_id: None,
+        completed: false,
+        completed_at: None,
+        notes: None,
+        starts_at: None,
+        ends_at: None,
+        due_at: None,
+        priority: 0,
+        location: None,
+        recurrence_rule: None,
+        reminder_minutes: None,
+        categories: Vec::new(),
+        name_prefix: String::new(),
+        given_name: String::new(),
+        middle_name: String::new(),
+        family_name: String::new(),
+        name_suffix: String::new(),
+        emails: Vec::new(),
+        phones: Vec::new(),
+        addresses: Vec::new(),
+        organization: None,
+        job_title: None,
+        birthday: None,
+        url: None,
+        favorite: false,
+    }
+}
+
+async fn finish(lease: crate::frb_generated::RustOpaque<MobileSessionLease>, path: &str) {
+    state::MOBILE_RUNNER.lock().await.take();
+    drop(lease);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Imports `T0`, configures without a device and returns the imported attempt id.
+async fn restore(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+    path: &str,
+) -> Uuid {
+    let imported = Uuid::new_v4();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), imported.to_string())
+        .await
+        .unwrap();
+    configure(lease.clone(), server, path).await.unwrap();
+    imported
+}
+
+async fn provision(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+) -> MobileProvisionResult {
+    mobile_provision_device_and_spaces(
+        lease.clone(),
+        server.endpoint.clone(),
+        "A0".into(),
+        [9; 32],
+        "android".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn native_operations_reuse_one_runner() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = Uuid::new_v4().to_string();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.clone(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    let runner = live_runner().await;
+
+    mobile_sync_now(lease.clone()).await.unwrap();
+    assert!(live_runner().await.same_instance(&runner), "after sync");
+    mobile_upsert_pim_item(lease.clone(), task(&space, "Buy milk"))
+        .await
+        .unwrap();
+    assert!(live_runner().await.same_instance(&runner), "after upsert");
+    let items = mobile_list_pim_items(lease.clone()).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(live_runner().await.same_instance(&runner), "after list");
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_rotation_during_sync_updates_credentials_without_a_new_runner() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let imported = restore(&lease, &server, &path).await;
+    mobile_register_collection_key(lease.clone(), Uuid::new_v4().to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    let runner = live_runner().await;
+
+    mobile_sync_now(lease.clone()).await.unwrap();
+    assert!(live_runner().await.same_instance(&runner));
+    let next = assert_exported_credentials(&lease, &server, &path, "T1").await;
+    assert_ne!(next, imported.to_string());
+    let config = state::MOBILE_BRIDGE_RUNTIME.lock().await.last_config.clone();
+    assert_eq!(config.unwrap().access_token, "A1");
+    assert_eq!(refreshes(&server).len(), 1);
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_direct_rotation_reaches_the_runner() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let imported = restore(&lease, &server, &path).await;
+    let runner = live_runner().await;
+
+    // Provisioning uses the direct transport: 401 on A0, then T0 is replaced.
+    assert_eq!(provision(&lease, &server).await.access_token, "A1");
+    let sent = refreshes(&server);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["rotation_request_id"], imported.to_string());
+    assert!(live_runner().await.same_instance(&runner));
+    let next = assert_exported_credentials(&lease, &server, &path, "T1").await;
+    assert_ne!(next, imported.to_string());
+
+    mobile_register_collection_key(lease.clone(), Uuid::new_v4().to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    server.bearers.lock().unwrap().clear();
+    mobile_sync_now(lease.clone()).await.unwrap();
+    let bearers = server.bearers.lock().unwrap().clone();
+    assert!(!bearers.is_empty());
+    assert!(bearers.iter().all(|(_, token)| token == "a1"), "{bearers:?}");
+    assert_eq!(refreshes(&server).len(), 1);
+    assert!(live_runner().await.same_instance(&runner));
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_space_and_device_changes_reach_the_live_runner() {
+    let lease = session().await;
+    let server = Server::with_responses(
+        false,
+        vec![
+            (
+                "POST /spaces ",
+                serde_json::json!({"space": {
+                    "space_id": Uuid::new_v4(), "workspace_id": Uuid::new_v4(), "role": "owner",
+                    "key_epoch": 1, "history_start_seq": 0, "current_state_start_seq": 0,
+                    "encrypted_metadata": [], "device_key_packages": [], "created_at_unix_ms": 0,
+                }}),
+            ),
+            ("DELETE /spaces/", serde_json::json!({"changed": true})),
+        ],
+    );
+    let path = path();
+    restore(&lease, &server, &path).await;
+    let dropped = Uuid::new_v4().to_string();
+    mobile_register_collection_key(lease.clone(), dropped.clone(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    let runner = live_runner().await;
+
+    // The server no longer lists the space, and the device is created here.
+    provision(&lease, &server).await;
+    let kept = mobile_create_collection(lease.clone(), "Kept".into())
+        .await
+        .unwrap()
+        .collection_id;
+    let trashed = mobile_create_collection(lease.clone(), "Trashed".into())
+        .await
+        .unwrap()
+        .collection_id;
+    mobile_upsert_pim_item(lease.clone(), task(&trashed, "Signed by the new device"))
+        .await
+        .unwrap();
+    mobile_move_collection_to_trash(lease.clone(), trashed.clone())
+        .await
+        .unwrap();
+
+    server.requests.lock().unwrap().clear();
+    mobile_sync_now(lease.clone()).await.unwrap();
+    let lines: Vec<_> = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(line, _)| line.clone())
+        .collect();
+    assert!(lines.iter().any(|line| line.contains(&kept)), "{lines:?}");
+    for gone in [&dropped, &trashed] {
+        assert!(!lines.iter().any(|line| line.contains(gone)), "{lines:?}");
+    }
+    assert!(live_runner().await.same_instance(&runner));
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
+    let lease = session().await;
+    let space = Uuid::new_v4();
+    let key = [8; 32];
+    let metadata = crate::secret_vault::encrypt(&key, b"metadata").unwrap();
+    let server = Server::with_responses(
+        false,
+        vec![
+            (
+                "GET /spaces ",
+                serde_json::json!({"spaces": [{
+                    "space_id": space, "workspace_id": Uuid::new_v4(), "role": "owner",
+                    "key_epoch": 1, "history_start_seq": 0, "current_state_start_seq": 0,
+                    "encrypted_metadata": metadata, "device_key_packages": [],
+                    "created_at_unix_ms": 0,
+                }]}),
+            ),
+            ("/members", serde_json::json!({"members": []})),
+            (
+                "/rotate-key",
+                serde_json::json!({"rotated": true, "key_epoch": 2}),
+            ),
+            ("POST /invite-codes", serde_json::json!({"id": Uuid::new_v4()})),
+        ],
+    );
+    let path = path();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A0".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, key)
+        .await
+        .unwrap();
+    let runner = live_runner().await;
+
+    let issued = mobile_create_invite_code(lease.clone(), space.to_string(), key, 60)
+        .await
+        .unwrap();
+    assert_eq!(issued.key_epoch, 2);
+    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "After the invite"))
+        .await
+        .unwrap();
+    let sealed: Vec<_> = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /operations"))
+        .map(|(_, body)| body["key_epoch"].clone())
+        .collect();
+    assert_eq!(sealed, [2]);
+    assert!(live_runner().await.same_instance(&runner));
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_failed_invite_keeps_the_pair_rotated_by_its_sync() {
+    let lease = session().await;
+    // T0 is replaced while the sync runs, then the sync itself fails.
+    let server = Server::with_responses(false, vec![("GET /operations", serde_json::json!({}))]);
+    let path = path();
+    let space = Uuid::new_v4().to_string();
+    restore(&lease, &server, &path).await;
+    mobile_register_collection_key(lease.clone(), space.clone(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+
+    let failed = mobile_create_invite_code(lease.clone(), space, [8; 32], 60).await;
+    assert!(failed.is_err());
+    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_direct_transport_repeats_the_rotation_the_runner_just_made() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+    let runner = live_runner().await;
+
+    // The runner is past T0, while the direct transport has not heard of it yet.
+    runner.cloud_get_msgpack("/spaces").await.unwrap();
+    transport::refresh_mobile_tokens(&server.endpoint, "T0")
+        .await
+        .unwrap();
+    let sent = refreshes(&server);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "the same token with the same attempt id");
+    assert!(live_runner().await.same_instance(&runner));
+    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_rotation_finishing_after_signout_does_not_restore_the_token() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+    mobile_clear_refresh_token(lease.clone()).await.unwrap();
+
+    state::persist_mobile_rotated_credentials("T0", "A1", "T1")
+        .await
+        .unwrap();
+    assert_eq!(mobile_export_refresh_token(lease.clone()).await.unwrap(), None);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_concurrent_callers_build_one_runner() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+    // Registering a key makes the build wait, which lets the other caller in.
+    mobile_register_collection_key(lease.clone(), Uuid::new_v4().to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    state::MOBILE_RUNNER.lock().await.take();
+    let (first, second) = tokio::join!(bridge::mobile_runner(), bridge::mobile_runner());
+    assert!(first.unwrap().same_instance(&second.unwrap()));
+    finish(lease, &path).await;
 }

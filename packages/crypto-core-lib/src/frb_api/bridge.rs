@@ -19,8 +19,17 @@ use super::{
 };
 
 pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
-    if let Some(runner) = MOBILE_RUNNER.lock().await.clone() {
-        return Ok(runner);
+    ensure_runner(&mut *MOBILE_RUNNER.lock().await).await
+}
+
+/// Returns the live runner or builds it from the statics. The caller keeps
+/// `MOBILE_RUNNER` locked meanwhile: two runners would rotate the same single-use
+/// token independently.
+pub(super) async fn ensure_runner(
+    live: &mut Option<LocalBridgeRunner>,
+) -> Result<LocalBridgeRunner, String> {
+    if let Some(runner) = live {
+        return Ok(runner.clone());
     }
     let mut config = MOBILE_BRIDGE_RUNTIME
         .lock()
@@ -91,20 +100,17 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
             .await
             .map_err(|error| error.to_string())?;
     }
-    *MOBILE_RUNNER.lock().await = Some(runner.clone());
+    *live = Some(runner.clone());
     Ok(runner)
 }
 
-async fn persist_runner_refresh_token(runner: &LocalBridgeRunner) -> Result<(), String> {
-    if let Some(config) = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.as_mut() {
-        config.access_token = runner.current_access_token().await;
+/// Runs after every operation that may have rotated the token, also after a failed
+/// one. A session that ended meanwhile has no live runner and keeps its state.
+pub(super) async fn persist_runner_refresh_token() -> Result<(), String> {
+    match MOBILE_RUNNER.lock().await.as_ref() {
+        Some(runner) => super::state::copy_runner_credentials(runner).await,
+        None => Ok(()),
     }
-    let refresh = runner.current_refresh_token().await;
-    super::state::set_mobile_refresh_token(refresh).await;
-    // Reconcile the next attempt into both durable storage and direct FRB globals.
-    MOBILE_RUNNER.lock().await.take();
-    mobile_runner().await?;
-    Ok(())
 }
 
 pub(super) async fn mobile_configure_sync_impl(
@@ -137,6 +143,7 @@ pub(super) async fn mobile_configure_sync_impl(
         std::fs::create_dir_all(folder)
             .map_err(|error| format!("create sqlite cache folder: {error}"))?;
     }
+    let mut live = MOBILE_RUNNER.lock().await;
     if fresh_session {
         let refresh = MOBILE_REFRESH_TOKEN
             .lock()
@@ -162,11 +169,11 @@ pub(super) async fn mobile_configure_sync_impl(
         sqlite_key,
     });
     drop(runtime);
-    MOBILE_RUNNER.lock().await.take();
+    live.take();
     if let Some(device) = device {
         *MOBILE_DEVICE_SECRETS.lock().await = Some(device);
     }
-    mobile_runner().await.map(|_| ())
+    ensure_runner(&mut live).await.map(|_| ())
 }
 
 pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
@@ -176,7 +183,7 @@ pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
     }
     let runner = mobile_runner().await?;
     let result = runner.sync_once().await.map_err(|error| error.to_string());
-    persist_runner_refresh_token(&runner).await?;
+    persist_runner_refresh_token().await?;
     result
 }
 
@@ -603,7 +610,7 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             .await,
         _ => unreachable!("paired branch fields were validated"),
     };
-    persist_runner_refresh_token(&runner).await?;
+    persist_runner_refresh_token().await?;
     let head_operation_id = result.map_err(|error| error.to_string())?;
     runner
         .list_materialized_pim_branches(space_id)
@@ -640,7 +647,7 @@ pub(super) async fn mobile_delete_pim_item_impl(
             kind,
         )
         .await;
-    persist_runner_refresh_token(&runner).await?;
+    persist_runner_refresh_token().await?;
     result.map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -655,6 +662,16 @@ pub(super) async fn mobile_register_collection_key_impl(
     if key_epoch == 0 {
         return Err("key_epoch must be positive".to_string());
     }
+    install_collection_key(collection_id, key_epoch, sync_start_seq, cmk).await
+}
+
+/// Remembers a space key for later runners and gives it to the live one.
+pub(super) async fn install_collection_key(
+    collection_id: String,
+    key_epoch: u32,
+    sync_start_seq: u64,
+    cmk: [u8; 32],
+) -> Result<(), String> {
     MOBILE_COLLECTION_KEYS
         .lock()
         .await
@@ -677,13 +694,18 @@ pub(super) async fn mobile_unregister_collection_key_impl(
     collection_id: String,
 ) -> Result<(), String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
-    MOBILE_COLLECTION_KEYS.lock().await.remove(&collection_id);
-    MOBILE_SYNC_STARTS.lock().await.remove(&collection_id);
+    forget_collection_key(&collection_id).await;
+    Ok(())
+}
+
+/// Opposite of [`install_collection_key`].
+pub(super) async fn forget_collection_key(collection_id: &str) {
+    MOBILE_COLLECTION_KEYS.lock().await.remove(collection_id);
+    MOBILE_SYNC_STARTS.lock().await.remove(collection_id);
     let runner = { MOBILE_RUNNER.lock().await.clone() };
     if let Some(runner) = runner {
-        let _ = runner.unregister_collection_key(&collection_id).await;
+        let _ = runner.unregister_collection_key(collection_id).await;
     }
-    Ok(())
 }
 
 #[cfg(test)]

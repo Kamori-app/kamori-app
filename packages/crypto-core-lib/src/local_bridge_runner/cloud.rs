@@ -226,16 +226,13 @@ impl CloudSyncClient {
 
     async fn try_refresh_tokens(&self) -> Result<bool> {
         let _guard = self.refresh_lock.lock().await;
-        let Some(refresh_token) = self.tokens.read().await.refresh_token.clone() else {
+        let Some((refresh_token, rotation_request_id)) = self
+            .begin_current_rotation()
+            .await
+            .context("persist refresh rotation attempt before request")?
+        else {
             return Ok(false);
         };
-        // Both cache calls wait for the shared connection, so they run off the
-        // async workers.
-        let attempt_source = self.rotation_attempt_source.clone();
-        let token = refresh_token.clone();
-        let rotation_request_id = tokio::task::spawn_blocking(move || attempt_source(&token))
-            .await?
-            .context("persist refresh rotation attempt before request")?;
         let body = encode_msgpack(&CloudRefreshRequest {
             refresh_token: Some(refresh_token.clone()),
             rotation_request_id,
@@ -256,20 +253,72 @@ impl CloudSyncClient {
         let Some(new_refresh_token) = payload.refresh_token else {
             return Err(anyhow!("body refresh transport returned no refresh token"));
         };
-        // The caller may be cancelled here. The blocking task still finishes, so
-        // memory never keeps a token the cache has already replaced: sending the
-        // old one again would look like token theft to the server.
+        self.replace_tokens(refresh_token, payload.access_token, new_refresh_token)
+            .await
+            .context("persist rotated credentials before request retry")?;
+        Ok(true)
+    }
+
+    /// Takes over a rotation another transport made with the same attempt id. A
+    /// pair this client already has, or has moved past, changes nothing.
+    pub(crate) async fn adopt_rotated_tokens(
+        &self,
+        previous: String,
+        access: String,
+        refresh: String,
+    ) -> Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        self.replace_tokens(previous, access, refresh).await
+    }
+
+    /// Stores the pair that replaced `previous` and switches to it, if `previous`
+    /// is still the current token. The caller holds `refresh_lock`.
+    async fn replace_tokens(
+        &self,
+        previous: String,
+        access: String,
+        refresh: String,
+    ) -> Result<()> {
+        // The caller may be cancelled here. Once the blocking task has started it
+        // finishes, so memory never keeps a token the cache has already replaced:
+        // sending the old one again would look like token theft to the server.
         let mut tokens = self.tokens.clone().write_owned().await;
+        if tokens.refresh_token.as_ref() != Some(&previous) {
+            return Ok(());
+        }
         let sink = self.rotation_sink.clone();
         tokio::task::spawn_blocking(move || {
-            sink(&refresh_token, &payload.access_token, &new_refresh_token)?;
-            tokens.access_token = payload.access_token;
-            tokens.refresh_token = Some(new_refresh_token);
-            anyhow::Ok(())
+            sink(&previous, &access, &refresh)?;
+            tokens.access_token = access;
+            tokens.refresh_token = Some(refresh);
+            Ok(())
         })
         .await?
-        .context("persist rotated credentials before request retry")?;
-        Ok(true)
+    }
+
+    /// Returns the stored attempt id of `refresh`, creating it if needed. Fails for
+    /// a token that is not the current one: it may already have been replaced, and
+    /// its new id would overwrite the attempt of its successor.
+    pub(crate) async fn begin_rotation(&self, refresh: &str) -> Result<Uuid> {
+        match self.begin_current_rotation().await? {
+            Some((current, request_id)) if current == refresh => Ok(request_id),
+            _ => Err(anyhow!("refresh credential is not the current one")),
+        }
+    }
+
+    /// The blocking task keeps the read guard, so the token cannot be replaced
+    /// before its attempt is stored, even if the caller is cancelled.
+    async fn begin_current_rotation(&self) -> Result<Option<(String, Uuid)>> {
+        let tokens = self.tokens.clone().read_owned().await;
+        let attempt_source = self.rotation_attempt_source.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(refresh) = tokens.refresh_token.clone() else {
+                return Ok(None);
+            };
+            let request_id = attempt_source(&refresh)?;
+            Ok(Some((refresh, request_id)))
+        })
+        .await?
     }
 }
 
@@ -409,5 +458,64 @@ mod rotation_tests {
         assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
         assert_eq!(client.current_access_token().await, "A1");
         server.join().unwrap();
+    }
+
+    type Commits = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    fn recording_client() -> (CloudSyncClient, Commits) {
+        let commits = Commits::default();
+        let recorded = commits.clone();
+        let client = CloudSyncClient::new(
+            "http://127.0.0.1:9".into(),
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |previous: &str, access: &str, refresh: &str| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((previous.into(), access.into(), refresh.into()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+        (client, commits)
+    }
+
+    #[tokio::test]
+    async fn adopting_a_known_or_older_pair_changes_nothing() {
+        let (client, commits) = recording_client();
+        let adopt = |previous: &str, access: &str, refresh: &str| {
+            client.adopt_rotated_tokens(previous.into(), access.into(), refresh.into())
+        };
+        adopt("T0", "A1", "T1").await.unwrap();
+        adopt("T0", "A1-repeated", "T1").await.unwrap();
+        assert_eq!(client.current_access_token().await, "A1");
+        adopt("T1", "A2", "T2").await.unwrap();
+        adopt("T0", "A1", "T1").await.unwrap();
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T2"));
+        assert_eq!(client.current_access_token().await, "A2");
+        assert_eq!(
+            *commits.lock().unwrap(),
+            [
+                ("T0".into(), "A1".into(), "T1".into()),
+                ("T1".into(), "A2".into(), "T2".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_gets_no_new_attempt() {
+        let (client, _) = recording_client();
+        assert_eq!(
+            client.begin_rotation("T0").await.unwrap(),
+            Uuid::from_u128(1)
+        );
+        client
+            .adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into())
+            .await
+            .unwrap();
+        assert!(client.begin_rotation("T0").await.is_err());
+        assert!(client.begin_rotation("T1").await.is_ok());
     }
 }

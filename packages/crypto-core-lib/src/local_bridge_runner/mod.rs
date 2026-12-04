@@ -212,7 +212,7 @@ impl LocalBridgeRunner {
                     rotation_attempt_source,
                     rotation_sink,
                 )?,
-                device_identity,
+                device_identity: RwLock::new(device_identity),
                 outbox_flush_lock: Mutex::new(()),
                 sync_cycle_lock: Mutex::new(()),
                 #[cfg(feature = "local-bridge")]
@@ -223,6 +223,11 @@ impl LocalBridgeRunner {
             #[cfg(feature = "local-bridge")]
             lifecycle: Arc::new(Mutex::new(ServerLifecycle::default())),
         })
+    }
+
+    #[cfg(all(test, feature = "frb"))]
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
 
     #[cfg(feature = "local-bridge")]
@@ -394,8 +399,34 @@ impl LocalBridgeRunner {
         tokio::task::spawn_blocking(move || cache.clear_runtime_credentials()).await?
     }
 
-    /// Persists a rotation performed by another authenticated transport which
-    /// shares this encrypted runtime cache.
+    /// Takes over a rotation another transport made with this runner's attempt id:
+    /// stores the pair and continues with it. A pair the runner already has, or has
+    /// moved past, changes nothing.
+    pub async fn adopt_rotated_credentials(
+        &self,
+        previous: String,
+        access: String,
+        refresh: String,
+    ) -> Result<()> {
+        self.state
+            .cloud
+            .adopt_rotated_tokens(previous, access, refresh)
+            .await
+    }
+
+    /// Returns the stored attempt id for rotating `refresh`, which must be the
+    /// runner's current token.
+    pub async fn begin_refresh_rotation(&self, refresh: &str) -> Result<Uuid> {
+        self.state.cloud.begin_rotation(refresh).await
+    }
+
+    /// Replaces the identity that signs operations created from now on.
+    pub async fn set_device_identity(&self, identity: LocalDeviceIdentity) {
+        *self.state.device_identity.write().await = Some(identity);
+    }
+
+    /// Writes a rotated pair to the cache only; this runner keeps its tokens. A
+    /// runner that goes on working needs [`Self::adopt_rotated_credentials`].
     pub async fn persist_rotated_credentials(
         &self,
         previous_refresh_token: String,
@@ -534,7 +565,9 @@ impl LocalBridgeRunner {
         let identity = self
             .state
             .device_identity
-            .as_ref()
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| anyhow!("approved device identity is required for snapshots"))?;
         anyhow::ensure!(
             self.state
@@ -550,7 +583,7 @@ impl LocalBridgeRunner {
                 new_key_epoch,
                 new_space_key,
                 covers_through_space_seq,
-                identity,
+                &identity,
             )
             .await
     }
@@ -618,7 +651,7 @@ pub(crate) struct LocalBridgeState {
     cache: LocalCache,
     collection_keys: RwLock<HashMap<Uuid, BTreeMap<u32, [u8; 32]>>>,
     cloud: CloudSyncClient,
-    device_identity: Option<LocalDeviceIdentity>,
+    device_identity: RwLock<Option<LocalDeviceIdentity>>,
     outbox_flush_lock: Mutex<()>,
     sync_cycle_lock: Mutex<()>,
     #[cfg(feature = "local-bridge")]
@@ -863,7 +896,9 @@ impl LocalBridgeState {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let identity = self
             .device_identity
-            .as_ref()
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| anyhow!("this device has not been approved for encrypted writes"))?;
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
@@ -962,7 +997,9 @@ impl LocalBridgeState {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let identity = self
             .device_identity
-            .as_ref()
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| anyhow!("this device has not been approved for encrypted writes"))?;
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
@@ -1050,7 +1087,9 @@ impl LocalBridgeState {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let identity = self
             .device_identity
-            .as_ref()
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
         let author_device_id = identity.device_id;
         let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
@@ -1195,7 +1234,9 @@ impl LocalBridgeState {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let identity = self
             .device_identity
-            .as_ref()
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
         let author_device_id = identity.device_id;
         let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
