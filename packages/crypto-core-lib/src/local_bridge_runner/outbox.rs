@@ -335,10 +335,15 @@ pub(super) fn hold_unlisted(
     listed: &std::collections::BTreeSet<Uuid>,
     author: Uuid,
 ) -> Result<()> {
+    // The spaces first, so that nothing is decoded for a listed one.
+    let spaces = tx
+        .prepare("SELECT DISTINCT space_id FROM operation_outbox")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut statement = tx.prepare(
         r#"
-        SELECT queued.space_id, queued.client_op_id, queued.envelope FROM operation_outbox queued
-        WHERE NOT EXISTS (
+        SELECT queued.client_op_id, queued.envelope FROM operation_outbox queued
+        WHERE queued.space_id = ?1 AND NOT EXISTS (
             SELECT 1 FROM outbox_holds held
             WHERE held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
         ) AND NOT EXISTS (
@@ -352,22 +357,23 @@ pub(super) fn hold_unlisted(
         ORDER BY queued.queue_order
         "#,
     )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (space_id, operation_id, encoded) in rows {
-        let space_id = uuid_column(0, &space_id)?;
-        let envelope: OperationEnvelopeV1 =
-            rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
-        if envelope.author_device_id == author && !listed.contains(&space_id) {
-            let root = uuid_column(1, &operation_id)?;
-            hold(tx, space_id, root, HoldState::Blocked, "forbidden", 0)?;
+    for space in spaces {
+        let space_id = uuid_column(0, &space)?;
+        if listed.contains(&space_id) {
+            continue;
+        }
+        let roots = statement
+            .query_map(params![space], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (operation_id, encoded) in roots {
+            let envelope: OperationEnvelopeV1 =
+                rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
+            if envelope.author_device_id == author {
+                let root = uuid_column(1, &operation_id)?;
+                hold(tx, space_id, root, HoldState::Blocked, "forbidden", 0)?;
+            }
         }
     }
     Ok(())
@@ -515,9 +521,20 @@ pub(super) fn discard(
     )?;
     anyhow::ensure!(blocked, "the edit is not blocked and was not discarded");
 
+    let chain = queued_chain(tx, space_id, operation_id)?;
+    if author.is_some() {
+        // The edits made from this one may be somebody else's work.
+        for id in &chain {
+            anyhow::ensure!(
+                is_confirmed(tx, &collection_id, *id)?
+                    || queued_author(tx, space_id, *id)? == author,
+                "the chain holds an edit of another account and was not discarded"
+            );
+        }
+    }
     let mut discarded = Vec::new();
     let mut item = None;
-    for id in queued_chain(tx, space_id, operation_id)? {
+    for id in chain {
         if !is_confirmed(tx, &collection_id, id)? {
             discarded.push(id);
         }

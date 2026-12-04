@@ -1138,30 +1138,75 @@ pub(super) fn space_statuses(
         .iter()
         .map(|space_id| (*space_id, unknown(*space_id)))
         .collect::<BTreeMap<_, _>>();
-    // Edits of other accounts on this phone are not ours to count.
+    // Waiting edits of a registered space are counted in SQL, without a look at them.
+    // Everything that could show somebody else's edit is decoded: the held ones, and
+    // every edit of a space without a key. The cache is shared by the accounts of the
+    // phone, and only this device's edits are ours to count there.
+    let mut statement = conn.prepare(
+        r#"
+        SELECT queued.space_id, count(*) FROM operation_outbox queued
+        WHERE NOT EXISTS (
+            SELECT 1 FROM outbox_holds held
+            WHERE held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        )
+        GROUP BY queued.space_id
+        "#,
+    )?;
+    let mut rows = statement.query([])?;
+    let mut unlisted = Vec::new();
+    while let Some(row) = rows.next()? {
+        let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        match statuses.get_mut(&space_id) {
+            Some(status) if registered.contains(&space_id) => status.pending = row.get(1)?,
+            _ => unlisted.push(space_id),
+        }
+    }
+    let count = |status: &mut SpaceStatus, state: Option<HoldState>| match state {
+        None => status.pending += 1,
+        Some(HoldState::Blocked) => status.blocked += 1,
+        Some(HoldState::WaitingForKeys) => status.waiting_for_keys += 1,
+    };
+    let own = |encoded: Vec<u8>| -> Result<bool> {
+        let envelope: OperationEnvelopeV1 =
+            rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
+        Ok(Some(envelope.author_device_id) == author)
+    };
     let mut statement = conn.prepare(
         r#"
         SELECT queued.space_id, held.state, queued.envelope
         FROM operation_outbox queued
-        LEFT JOIN outbox_holds held
+        JOIN outbox_holds held
           ON held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
         "#,
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let envelope: OperationEnvelopeV1 = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(2)?)
-            .context("decode operation outbox item")?;
-        if Some(envelope.author_device_id) != author {
-            continue;
-        }
         let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
-        let status = statuses
-            .entry(space_id)
-            .or_insert_with(|| unknown(space_id));
-        match row.get::<_, Option<HoldState>>(1)? {
-            None => status.pending += 1,
-            Some(HoldState::Blocked) => status.blocked += 1,
-            Some(HoldState::WaitingForKeys) => status.waiting_for_keys += 1,
+        if own(row.get(2)?)? {
+            let status = statuses
+                .entry(space_id)
+                .or_insert_with(|| unknown(space_id));
+            count(status, row.get(1)?);
+        }
+    }
+    let mut statement = conn.prepare(
+        r#"
+        SELECT queued.envelope FROM operation_outbox queued
+        WHERE queued.space_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM outbox_holds held
+            WHERE held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        )
+        "#,
+    )?;
+    for space_id in unlisted {
+        let mut rows = statement.query(params![space_id.to_string()])?;
+        while let Some(row) = rows.next()? {
+            if own(row.get(0)?)? {
+                let status = statuses
+                    .entry(space_id)
+                    .or_insert_with(|| unknown(space_id));
+                count(status, None);
+            }
         }
     }
     let mut statement =

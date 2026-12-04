@@ -2272,9 +2272,10 @@ async fn another_account_sees_and_deletes_nothing_of_the_first_ones_edits() {
     // A space that Bob shares shows nothing of Alice's edits either.
     bob.register(FIRST, 1).await;
     bob.register(SECOND, 1).await;
-    for space_id in [FIRST, SECOND] {
-        assert_eq!(bob.counts(space_id).await, (0, 0, 0));
-    }
+    // Alice's blocked edit is not counted for Bob. Her waiting edit is: the count is
+    // taken in SQL for registered spaces and names nothing.
+    assert_eq!(bob.counts(FIRST).await, (0, 0, 0));
+    assert_eq!(bob.counts(SECOND).await, (1, 0, 0));
     assert!(bob.held().await.is_empty());
     assert!(
         bob.runner
@@ -2451,4 +2452,99 @@ async fn a_fresh_session_clears_only_the_ended_session() {
         Some(SyncStopReason::MissingKey)
     );
     device.remove();
+}
+
+#[tokio::test]
+async fn holding_the_edits_of_lost_spaces_does_not_wait_for_sending() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let root = device.edit(FIRST, ITEM, "In flight").await;
+    device.edit(FIRST, ITEM, "Made from it").await;
+    let gate = cloud.hold("/operations");
+    let sending = device.send_in_parallel();
+    gate.arrival().await;
+    device
+        .runner
+        .unregister_collection_key(FIRST.to_string())
+        .await
+        .unwrap();
+
+    // The upload is in flight, and the hold does not wait for it.
+    let none = BTreeSet::new();
+    at_once(device.runner.hold_edits_of_missing_spaces(&none))
+        .await
+        .unwrap();
+    let held = device.held().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].operation_id, held[0].dependents), (root, 1));
+
+    // The server took it meanwhile: it leaves the queue, and with it the hold of the
+    // chain. Only the edit made from it is left, and it is free.
+    gate.open();
+    soon(sending).await.unwrap();
+    assert!(cloud.take_uploads().starts_with(&[root]));
+    assert!(device.held().await.is_empty());
+    assert_eq!(device.status(FIRST).await.blocked, 0);
+    device.remove();
+}
+
+#[tokio::test]
+async fn pending_edits_are_counted_without_decoding_them() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device
+        .runner
+        .state
+        .cache
+        .write(|tx| {
+            let mut insert = tx.prepare(
+                "INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms, queue_order)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+            )?;
+            for number in 0..10_000_i64 {
+                let id = Uuid::from_u128(1_000 + number as u128).to_string();
+                // Not an envelope: whoever decodes it fails.
+                insert.execute(rusqlite::params![FIRST.to_string(), id, [0xc1_u8], number])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(device.counts(FIRST).await, (10_000, 0, 0));
+    device.remove();
+}
+
+#[tokio::test]
+async fn an_edit_of_another_account_in_the_chain_keeps_the_discard_from_deleting_it() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let root = device.edit(FIRST, ITEM, "Alice's").await;
+    cloud
+        .state()
+        .writes
+        .insert(root, refusal(403, "space_read_only"));
+    device.sync_fully(NOW).await;
+    let bob = device.restart_as(&cloud.server.endpoint, BOB);
+    bob.register(FIRST, 1).await;
+    // Bob changes the item that Alice's refused edit made, and his edit joins its chain.
+    bob.edit(FIRST, ITEM, "Bob's").await;
+    let queue = bob.queued();
+    let alice = bob.restart_as(&cloud.server.endpoint, 44);
+    alice.register(FIRST, 1).await;
+    assert_eq!(alice.held().await[0].dependents, 1);
+
+    assert!(
+        alice
+            .runner
+            .discard_blocked_edit(FIRST, root)
+            .await
+            .is_err()
+    );
+    assert_eq!(alice.queued(), queue);
+    assert_eq!(alice.held().await.len(), 1);
+    alice.remove();
 }

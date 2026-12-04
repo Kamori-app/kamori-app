@@ -148,7 +148,11 @@ impl LocalBridgeRunner {
             return Ok(());
         };
         let listed = listed.clone();
-        let _sending = self.state.outbox_flush_lock.lock().await;
+        // No `outbox_flush_lock`: a pass keeps it for the whole queue, and the caller
+        // holds the session. One write transaction is enough. `hold` does nothing for an
+        // edit that has left the queue, `confirm` removes the hold of an edit that the
+        // server took meanwhile together with the holds of its chain, and a refusal that
+        // comes later overwrites the hold.
         self.state
             .write_cache(move |tx| outbox::hold_unlisted(tx, &listed, author))
             .await

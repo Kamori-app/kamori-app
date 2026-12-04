@@ -356,7 +356,6 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
         std::mem::replace(&mut *MOBILE_COLLECTION_KEYS.lock().await, runtime_keys.clone());
     *MOBILE_SYNC_STARTS.lock().await = sync_starts.clone();
     *MOBILE_DEVICE_SECRETS.lock().await = Some(device.clone());
-    *super::state::MOBILE_LISTED_SPACES.lock().await = Some(listed_spaces.clone());
     *MOBILE_ACCOUNT_MASTER_KEY.lock().await = Some(account_master_key);
     if let Some(runner) = live.as_ref() {
         runner
@@ -376,10 +375,15 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 .map_err(|error| error.to_string())?;
         }
         // After the keys of the lost spaces are gone: what they have not sent is held.
-        runner
+        // Not worth failing the update for: it holds again at the next one. Nothing of
+        // the edits or of the error is logged.
+        if runner
             .hold_edits_of_missing_spaces(&listed_spaces)
             .await
-            .map_err(|error| error.to_string())?;
+            .is_err()
+        {
+            tracing::warn!("could not hold the edits of the spaces that left the list");
+        }
     }
     drop(live);
 

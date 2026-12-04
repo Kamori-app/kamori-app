@@ -142,7 +142,6 @@ async fn session() -> crate::frb_generated::RustOpaque<MobileSessionLease> {
     state::MOBILE_BRIDGE_RUNTIME.lock().await.last_config = None;
     state::MOBILE_COLLECTION_KEYS.lock().await.clear();
     state::MOBILE_DEVICE_SECRETS.lock().await.take();
-    *state::MOBILE_LISTED_SPACES.lock().await = None;
     state::set_mobile_refresh_token(None).await;
     lease
 }
@@ -1052,70 +1051,98 @@ async fn native_statuses_are_read_from_the_cache_without_a_network() {
 }
 
 /// An edit made offline in a space that the server no longer lists is held by the
-/// provisioning, whether a runner is live at that moment or built later.
+/// provisioning. Without a live runner nothing is held: the next provisioning does it.
 #[tokio::test]
 async fn native_provisioning_holds_the_edits_of_a_space_that_left_the_list() {
-    for live in [true, false] {
-        let lease = session().await;
-        let server = Server::new();
-        let path = path();
-        let space = Uuid::new_v4();
-        let device = mobile_generate_device_secrets();
-        mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
-            .await
-            .unwrap();
-        mobile_configure_sync(
-            lease.clone(),
-            server.endpoint.clone(),
-            path.clone(),
-            "A1".into(),
-            [7; 32],
-            Some(device.clone()),
-            "alice".into(),
-            false,
-        )
-        .await
-        .unwrap();
-        mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, [8; 32])
-            .await
-            .unwrap();
-        mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "Offline"))
-            .await
-            .unwrap();
-        if !live {
-            state::MOBILE_RUNNER.lock().await.take();
-        }
-        // The server lists no space.
-        mobile_provision_device_and_spaces(
-            lease.clone(),
-            server.endpoint.clone(),
-            "A1".into(),
-            [9; 32],
-            "android".into(),
-            None,
-            Some(device),
-        )
-        .await
-        .unwrap();
+    let (lease, server, path, space, device) = provisioned_offline_edit().await;
+    provision_without_spaces(&lease, &server, device).await.unwrap();
 
-        let held = mobile_held_edits(lease.clone()).await.unwrap();
-        let [edit] = held.as_slice() else {
-            panic!("live={live}: one held edit expected: {held:?}");
-        };
-        assert_eq!((edit.state.as_str(), edit.reason_code.as_str()), ("blocked", "forbidden"));
-        let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
-        assert_eq!((statuses[0].available, statuses[0].blocked), (false, 1));
-        // A second list changes nothing, and the edit can be deleted.
-        let again = mobile_held_edits(lease.clone()).await.unwrap();
-        assert_eq!(again.len(), 1);
-        assert_eq!(
-            mobile_discard_blocked_edit(lease.clone(), space.to_string(), edit.operation_id.clone())
-                .await
-                .unwrap(),
-            1
-        );
-        finish(lease, &path).await;
-    }
+    let held = mobile_held_edits(lease.clone()).await.unwrap();
+    let [edit] = held.as_slice() else {
+        panic!("one held edit expected: {held:?}");
+    };
+    assert_eq!((edit.state.as_str(), edit.reason_code.as_str()), ("blocked", "forbidden"));
+    let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+    assert_eq!((statuses[0].available, statuses[0].blocked), (false, 1));
+    // A second list changes nothing, and the edit can be deleted.
+    let again = mobile_held_edits(lease.clone()).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        mobile_discard_blocked_edit(lease.clone(), space.to_string(), edit.operation_id.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    finish(lease, &path).await;
+}
+
+/// One row that cannot be read must not keep every update of the account from ending.
+#[tokio::test]
+async fn native_provisioning_survives_an_edit_it_cannot_decode() {
+    let (lease, server, path, _space, device) = provisioned_offline_edit().await;
+    encrypted_cache(&path)
+        .execute(
+            "INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms, queue_order)
+             VALUES (?1, ?2, X'c1', 0, 1000000)",
+            [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    provision_without_spaces(&lease, &server, device).await.unwrap();
+    finish(lease, &path).await;
+}
+
+async fn provisioned_offline_edit() -> (
+    crate::frb_generated::RustOpaque<MobileSessionLease>,
+    Server,
+    String,
+    Uuid,
+    MobileDeviceSecrets,
+) {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = Uuid::new_v4();
+    let device = mobile_generate_device_secrets();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(device.clone()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "Offline"))
+        .await
+        .unwrap();
+    (lease, server, path, space, device)
+}
+
+/// The server lists no space.
+async fn provision_without_spaces(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+    device: MobileDeviceSecrets,
+) -> Result<MobileProvisionResult, String> {
+    mobile_provision_device_and_spaces(
+        lease.clone(),
+        server.endpoint.clone(),
+        "A1".into(),
+        [9; 32],
+        "android".into(),
+        None,
+        Some(device),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -2496,6 +2523,12 @@ mod sending_tests {
                 }),
             );
         }
+        if request.path == "/spaces" {
+            return Reply::msgpack(200, &serde_json::json!({"spaces": []}));
+        }
+        if request.path == "/spaces/recovery-key-packages" {
+            return Reply::msgpack(200, &serde_json::json!({"packages": []}));
+        }
         Reply::msgpack(
             200,
             &serde_json::json!({"devices": [], "operations": [], "next_cursor": 0}),
@@ -2664,6 +2697,33 @@ mod sending_tests {
         let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
         assert_eq!((statuses[0].blocked, statuses[0].pending), (0, 0));
         assert!(mobile_list_pim_items(lease.clone()).await.unwrap().is_empty());
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    /// The update of the spaces holds the session and the runner. It must not wait for a
+    /// pass that waits for the server.
+    #[tokio::test]
+    async fn native_provisioning_does_not_wait_for_sending() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "In flight").await;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        let device = state::MOBILE_DEVICE_SECRETS.lock().await.clone().unwrap();
+        let provisioning = mobile_provision_device_and_spaces(
+            lease.clone(),
+            cloud.server.endpoint.clone(),
+            "A0".into(),
+            [9; 32],
+            "android".into(),
+            None,
+            Some(device),
+        );
+        at_once(provisioning).await.unwrap();
+        // The server took the edit meanwhile, and the hold went with it.
+        gate.open();
+        soon(sending).await.unwrap().unwrap();
+        assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
         assert_eq!(cloud.count("operation_outbox"), 0);
         finish(lease, &cloud.path).await;
     }

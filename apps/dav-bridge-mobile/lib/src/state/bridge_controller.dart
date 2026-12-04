@@ -329,6 +329,9 @@ class BridgeController extends Notifier<BridgeState> {
         clearAccessToken: true,
         clearUsername: true,
         collections: const <CollectionEntry>[],
+        // Read before the failure, and the next person must not start with them.
+        spaceStatuses: const <SpaceStatus>[],
+        heldEdits: const <HeldEdit>[],
         cacheUnreadable: cacheUnreadable ? true : null,
         error: message,
         clearError: message.isEmpty,

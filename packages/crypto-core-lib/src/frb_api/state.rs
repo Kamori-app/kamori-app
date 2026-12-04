@@ -20,10 +20,6 @@ pub(super) static MOBILE_RUNNER: Lazy<Mutex<Option<LocalBridgeRunner>>> =
 pub(super) static MOBILE_RUNTIME_LEASE: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 pub(super) static MOBILE_COLLECTION_KEYS: Lazy<Mutex<MobileCollectionKeys>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-/// The spaces of the server's last list. A runner that is built later holds the edits of
-/// every other space from it, as one that was live when the list came.
-pub(super) static MOBILE_LISTED_SPACES: Lazy<Mutex<Option<std::collections::BTreeSet<Uuid>>>> =
-    Lazy::new(|| Mutex::new(None));
 pub(super) static MOBILE_SYNC_STARTS: Lazy<Mutex<HashMap<String, u64>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 pub(super) static MOBILE_REFRESH_TOKEN: Lazy<Mutex<Option<String>>> =

@@ -574,6 +574,12 @@ class _FakeSyncRuntimeStorage implements SyncRuntimeStorage {
   }
 }
 
+class _FailingRuntimeStorage extends _FakeSyncRuntimeStorage {
+  @override
+  Future<void> write(MobileSyncRuntimeSnapshot value) async =>
+      throw StateError('storage is full');
+}
+
 class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
   List<int>? stored;
 
@@ -1994,6 +2000,26 @@ void main() {
 
         expect(state().isAuthenticated, isTrue);
         expect(state().error, isNull);
+      });
+
+      test('statuses and edits are forgotten after a failed sign-in', () async {
+        final failing = _FakeRustBridgeApi()
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()];
+        final broken = createContainer(
+          bridge: failing,
+          syncRuntimeStorage: _FailingRuntimeStorage(),
+        );
+        addTearDown(broken.dispose);
+        await broken
+            .read(bridgeControllerProvider.notifier)
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        final result = broken.read(bridgeControllerProvider);
+        expect(result.isAuthenticated, isFalse);
+        expect(failing.statusReads, greaterThan(0));
+        expect(result.spaceStatuses, isEmpty);
+        expect(result.heldEdits, isEmpty);
       });
 
       test('statuses and edits are forgotten after sign-out', () async {

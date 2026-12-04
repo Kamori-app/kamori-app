@@ -9,8 +9,7 @@ use crate::{
 
 use super::{
     state::{
-        MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS, MOBILE_DEVICE_SECRETS, MOBILE_LISTED_SPACES,
-        MOBILE_REFRESH_TOKEN,
+        MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS, MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN,
         MOBILE_RUNNER, MOBILE_RUNTIME_LEASE, MOBILE_SYNC_STARTS,
     },
     types::{
@@ -108,12 +107,6 @@ pub(super) async fn ensure_runner(
             .unwrap_or(0);
         runner
             .register_collection_key_epoch_from(collection_id, key_epoch, cmk, sync_start_seq)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    if let Some(listed) = MOBILE_LISTED_SPACES.lock().await.clone() {
-        runner
-            .hold_edits_of_missing_spaces(&listed)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -859,13 +852,6 @@ pub(super) async fn install_collection_key(
         .lock()
         .await
         .insert(collection_id.clone(), sync_start_seq);
-    // A space that was created or redeemed since the list is as good as listed.
-    if let (Some(listed), Ok(space_id)) = (
-        MOBILE_LISTED_SPACES.lock().await.as_mut(),
-        uuid::Uuid::parse_str(&collection_id),
-    ) {
-        listed.insert(space_id);
-    }
     let runner = { MOBILE_RUNNER.lock().await.clone() };
     if let Some(runner) = runner {
         runner
