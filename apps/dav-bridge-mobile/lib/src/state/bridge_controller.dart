@@ -53,6 +53,15 @@ final cancelPeriodicSyncProvider = Provider<Future<void> Function()>((ref) {
 /// Injectable clock provider to make time-dependent code deterministic in tests.
 final nowProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 
+enum PimSaveResult {
+  saved,
+  failed,
+
+  /// The event got a new start, but its stored end cannot be read and the draft has
+  /// none. Nothing was written.
+  eventEndRequired,
+}
+
 /// Root state provider for bridge UI/state actions.
 final bridgeControllerProvider =
     NotifierProvider<BridgeController, BridgeState>(BridgeController.new);
@@ -147,13 +156,17 @@ class BridgeController extends Notifier<BridgeState> {
         await _scheduleBackgroundSync();
       }
     } catch (error) {
+      final cacheUnreadable = _isCacheUnreadable(error);
       state = state.copyWith(
         isAuthenticated: false,
         clearAccessToken: true,
         clearUsername: true,
         collections: const <CollectionEntry>[],
         pimItems: const <PimItem>[],
+        cacheUnreadable: cacheUnreadable ? true : null,
         error: 'Failed to restore secure session: $error',
+        // The sign-in screen has its own message for an unreadable cache.
+        clearError: cacheUnreadable,
       );
     }
   }
@@ -195,6 +208,11 @@ class BridgeController extends Notifier<BridgeState> {
     required String password,
     String? totpCode,
   }) async {
+    // Without a local cache the sign-in cannot finish. It would only use up a
+    // one-time code, open a session to revoke and replace the stored token.
+    if (state.cacheUnreadable) {
+      return;
+    }
     if (username.trim().isEmpty || password.isEmpty) {
       state = state.copyWith(error: 'Username and password are required.');
       return;
@@ -236,15 +254,55 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       final rollbackWarning =
           login?.accessToken == null ? null : await _rollbackIncompleteLogin();
+      final cacheUnreadable = _isCacheUnreadable(error);
+      // The sign-in screen has its own message for an unreadable cache. A session
+      // that could not be revoked must still be reported.
+      final message = [
+        if (!cacheUnreadable) 'Login failed: $error',
+        if (rollbackWarning != null) rollbackWarning,
+      ].join('. ');
       state = state.copyWith(
         isBusy: false,
         isAuthenticated: false,
         clearAccessToken: true,
         clearUsername: true,
         collections: const <CollectionEntry>[],
-        error: rollbackWarning == null
-            ? 'Login failed: $error'
-            : 'Login failed: $error. $rollbackWarning',
+        cacheUnreadable: cacheUnreadable ? true : null,
+        error: message,
+        clearError: message.isEmpty,
+      );
+    }
+  }
+
+  /// FRB delivers Rust errors as text, and `mobile_runner()` puts its own words
+  /// before the marker.
+  static bool _isCacheUnreadable(Object error) =>
+      '$error'.contains('cache_unreadable:');
+
+  /// Deletes the local cache that the stored key cannot open. Edits that were not
+  /// sent are lost: only the confirmation on the sign-in screen may call this.
+  Future<void> resetLocalCache() =>
+      _withSession(() => _resetLocalCacheUnlocked());
+
+  Future<void> _resetLocalCacheUnlocked() async {
+    if (!state.cacheUnreadable) {
+      return;
+    }
+    state = state.copyWith(isBusy: true, clearError: true);
+    try {
+      final key = await _localCacheKeyStorage.read();
+      if (key == null) {
+        throw StateError('The local cache key is missing.');
+      }
+      await _rustBridge.resetUnreadableCache(
+        sqlitePath: state.sqlitePath,
+        sqliteKey: key,
+      );
+      state = state.copyWith(isBusy: false, cacheUnreadable: false);
+    } catch (error) {
+      state = state.copyWith(
+        isBusy: false,
+        error: 'Failed to reset local data: $error',
       );
     }
   }
@@ -343,15 +401,15 @@ class BridgeController extends Notifier<BridgeState> {
     state = state.copyWith(clearError: true);
   }
 
-  Future<bool> savePimItem(PimDraft draft) =>
+  Future<PimSaveResult> savePimItem(PimDraft draft) =>
       _withSession(() => _savePimItemUnlocked(draft));
 
-  Future<bool> _savePimItemUnlocked(PimDraft draft) async {
+  Future<PimSaveResult> _savePimItemUnlocked(PimDraft draft) async {
     if (!_canWriteSpace(draft.spaceId)) {
       state = state.copyWith(
         error: 'This space is read-only. Ask an owner for editor access.',
       );
-      return false;
+      return PimSaveResult.failed;
     }
     state = state.copyWith(isBusy: true, clearError: true);
     try {
@@ -368,11 +426,16 @@ class BridgeController extends Notifier<BridgeState> {
       items.sort((left, right) => left.title.compareTo(right.title));
       state = state.copyWith(isBusy: false, pimItems: items);
       await _projectSystemCopies(items);
-      return true;
+      return PimSaveResult.saved;
     } catch (error) {
+      // The editor has its own message for this one.
+      if ('$error'.contains('event_end_required:')) {
+        state = state.copyWith(isBusy: false);
+        return PimSaveResult.eventEndRequired;
+      }
       state =
           state.copyWith(isBusy: false, error: 'Failed to save item: $error');
-      return false;
+      return PimSaveResult.failed;
     }
   }
 

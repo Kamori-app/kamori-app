@@ -464,8 +464,8 @@ class _CorpusController extends BridgeController {
   @override
   Future<void> loadPimItems() async {}
   @override
-  Future<bool> savePimItem(PimDraft draft) async {
+  Future<PimSaveResult> savePimItem(PimDraft draft) async {
     saved = draft;
-    return true;
+    return PimSaveResult.saved;
   }
 }

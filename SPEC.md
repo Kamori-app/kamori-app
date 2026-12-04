@@ -160,6 +160,9 @@ without changing this envelope or tying durable history to MLS messages.
 - Mobile persists its SQLCipher cache, runtime hydration data, and durable
   outbox at `.kamori/mobile-cache.sqlite3`; background sync reconstructs that
   state before work.
+  On the phone the path is relative to Application Support (iOS) or the app's
+  internal files folder (Android), resolved at every launch; the cache is
+  excluded from device backups and transfers.
 - Desktop uses `.kamori/local-cache.sqlite3`, protected by a key held in the
   operating-system credential store.
 

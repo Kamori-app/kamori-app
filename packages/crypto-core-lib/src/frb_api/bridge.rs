@@ -19,8 +19,17 @@ use super::{
 };
 
 pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
-    if let Some(runner) = MOBILE_RUNNER.lock().await.clone() {
-        return Ok(runner);
+    ensure_runner(&mut *MOBILE_RUNNER.lock().await).await
+}
+
+/// Returns the live runner or builds it from the statics. The caller keeps
+/// `MOBILE_RUNNER` locked meanwhile: two runners would rotate the same single-use
+/// token independently.
+pub(super) async fn ensure_runner(
+    live: &mut Option<LocalBridgeRunner>,
+) -> Result<LocalBridgeRunner, String> {
+    if let Some(runner) = live {
+        return Ok(runner.clone());
     }
     let mut config = MOBILE_BRIDGE_RUNTIME
         .lock()
@@ -32,7 +41,7 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
     if let Some(imported) = refresh_token.clone() {
         let store = crate::local_bridge_runner::RefreshCredentialStore::open(
             config.sqlite_path.clone(),
-            hex::encode(config.sqlite_key),
+            config.sqlite_key,
             &config.cloud_base_url,
             &imported,
             &config.username,
@@ -65,7 +74,7 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
         config.cloud_base_url,
         config.access_token,
     )
-    .with_sqlite_key(hex::encode(config.sqlite_key));
+    .with_sqlite_key(config.sqlite_key);
     if let Some(refresh_token) = refresh_token {
         local_config = local_config.with_refresh_token(refresh_token);
     }
@@ -91,20 +100,27 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
             .await
             .map_err(|error| error.to_string())?;
     }
-    *MOBILE_RUNNER.lock().await = Some(runner.clone());
+    *live = Some(runner.clone());
     Ok(runner)
 }
 
-async fn persist_runner_refresh_token(runner: &LocalBridgeRunner) -> Result<(), String> {
-    if let Some(config) = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.as_mut() {
-        config.access_token = runner.current_access_token().await;
+/// Runs after every operation that may have rotated the token, also after a failed
+/// one. A session that ended meanwhile has no live runner and keeps its state.
+pub(super) async fn persist_runner_refresh_token() -> Result<(), String> {
+    match MOBILE_RUNNER.lock().await.as_ref() {
+        Some(runner) => super::state::copy_runner_credentials(runner).await,
+        None => Ok(()),
     }
-    let refresh = runner.current_refresh_token().await;
-    super::state::set_mobile_refresh_token(refresh).await;
-    // Reconcile the next attempt into both durable storage and direct FRB globals.
-    MOBILE_RUNNER.lock().await.take();
-    mobile_runner().await?;
-    Ok(())
+}
+
+/// A relative path would resolve against the process working directory, which is
+/// not writable on phones; the Dart side resolves it under the app data folder.
+fn absolute_cache_path(sqlite_path: &str) -> Result<&std::path::Path, String> {
+    let path = std::path::Path::new(sqlite_path);
+    if !path.is_absolute() {
+        return Err("sqlite cache path must be absolute".to_string());
+    }
+    Ok(path)
 }
 
 pub(super) async fn mobile_configure_sync_impl(
@@ -126,6 +142,13 @@ pub(super) async fn mobile_configure_sync_impl(
     {
         return Err("sync configuration fields must not be empty".to_string());
     }
+    let cache_file = absolute_cache_path(&sqlite_path)?;
+    // iOS AppDelegate may already have created the folder; create_dir_all tolerates that.
+    if let Some(folder) = cache_file.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("create sqlite cache folder: {error}"))?;
+    }
+    let mut live = MOBILE_RUNNER.lock().await;
     if fresh_session {
         let refresh = MOBILE_REFRESH_TOKEN
             .lock()
@@ -134,7 +157,7 @@ pub(super) async fn mobile_configure_sync_impl(
             .ok_or_else(|| "fresh sign-in refresh credential is required".to_string())?;
         crate::local_bridge_runner::RefreshCredentialStore::start_session(
             sqlite_path.clone(),
-            hex::encode(sqlite_key),
+            sqlite_key,
             &cloud_base_url,
             &username,
             &access_token,
@@ -151,11 +174,31 @@ pub(super) async fn mobile_configure_sync_impl(
         sqlite_key,
     });
     drop(runtime);
-    MOBILE_RUNNER.lock().await.take();
+    live.take();
     if let Some(device) = device {
         *MOBILE_DEVICE_SECRETS.lock().await = Some(device);
     }
-    mobile_runner().await.map(|_| ())
+    ensure_runner(&mut live).await.map(|_| ())
+}
+
+pub(super) async fn mobile_reset_unreadable_cache_impl(
+    sqlite_path: String,
+    sqlite_key: [u8; 32],
+) -> Result<(), String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
+    // Locked until the reset ends, so that nobody rebuilds the runner meanwhile. The
+    // configuration and the credentials stay: after a refusal the next call rebuilds it.
+    let mut live = MOBILE_RUNNER.lock().await;
+    let runner = live.take();
+    tokio::task::spawn_blocking(move || {
+        // Our own runner would make the file count as in use.
+        drop(runner);
+        crate::local_bridge_runner::reset_unreadable_cache(&cache_file, sqlite_key)
+    })
+    .await
+    .map_err(|error| format!("reset the local cache: {error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
@@ -165,7 +208,7 @@ pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
     }
     let runner = mobile_runner().await?;
     let result = runner.sync_once().await.map_err(|error| error.to_string());
-    persist_runner_refresh_token(&runner).await?;
+    persist_runner_refresh_token().await?;
     result
 }
 
@@ -527,7 +570,7 @@ pub(super) async fn mobile_upsert_pim_item_impl(
         return Err("title must contain 1 to 500 characters".to_string());
     }
     let runner = mobile_runner().await?;
-    let existing_fields = if let Some(projection_id) = draft.projection_id.as_deref() {
+    let existing = if let Some(projection_id) = draft.projection_id.as_deref() {
         runner
             .list_materialized_pim_branches(space_id)
             .await
@@ -535,7 +578,11 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             .into_iter()
             .find(|branch| branch.projection_resource_id == projection_id)
             .and_then(|branch| branch.payload)
-            .map(|payload| crate::pim::projection_fields(&payload, kind))
+            .map(|payload| {
+                let fields = crate::pim::projection_fields(&payload, kind)?;
+                let has_end = crate::pim::projection_property(&payload, kind, "DTEND")?.is_some();
+                anyhow::Ok((fields, has_end))
+            })
             .transpose()
             .map_err(|error| error.to_string())?
     } else {
@@ -567,7 +614,7 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             ),
         );
     }
-    if let Some(existing_fields) = existing_fields.as_ref() {
+    if let Some((existing_fields, has_end)) = existing.as_ref() {
         fields.retain(|name, value| {
             name == "dtstamp"
                 || match existing_fields.get(name) {
@@ -575,6 +622,18 @@ pub(super) async fn mobile_upsert_pim_item_impl(
                     None => !matches!(value, PimValue::Null),
                 }
         });
+        // The end line is there but cannot be read, so the editor did not show it. It
+        // belongs to the old start: neither keep it with a new one nor drop it silently.
+        if kind == PimResourceKind::CalendarEvent
+            && *has_end
+            && !existing_fields.contains_key("ends_at")
+            && fields.contains_key("starts_at")
+            && draft.ends_at.is_none()
+        {
+            return Err(
+                "event_end_required: the stored end cannot be read, choose a new one".to_string(),
+            );
+        }
     }
     let result = match (draft.projection_id.as_ref(), expected_head) {
         (Some(projection_id), Some(expected_head)) => runner
@@ -592,7 +651,7 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             .await,
         _ => unreachable!("paired branch fields were validated"),
     };
-    persist_runner_refresh_token(&runner).await?;
+    persist_runner_refresh_token().await?;
     let head_operation_id = result.map_err(|error| error.to_string())?;
     runner
         .list_materialized_pim_branches(space_id)
@@ -629,7 +688,7 @@ pub(super) async fn mobile_delete_pim_item_impl(
             kind,
         )
         .await;
-    persist_runner_refresh_token(&runner).await?;
+    persist_runner_refresh_token().await?;
     result.map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -644,6 +703,16 @@ pub(super) async fn mobile_register_collection_key_impl(
     if key_epoch == 0 {
         return Err("key_epoch must be positive".to_string());
     }
+    install_collection_key(collection_id, key_epoch, sync_start_seq, cmk).await
+}
+
+/// Remembers a space key for later runners and gives it to the live one.
+pub(super) async fn install_collection_key(
+    collection_id: String,
+    key_epoch: u32,
+    sync_start_seq: u64,
+    cmk: [u8; 32],
+) -> Result<(), String> {
     MOBILE_COLLECTION_KEYS
         .lock()
         .await
@@ -666,13 +735,18 @@ pub(super) async fn mobile_unregister_collection_key_impl(
     collection_id: String,
 ) -> Result<(), String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
-    MOBILE_COLLECTION_KEYS.lock().await.remove(&collection_id);
-    MOBILE_SYNC_STARTS.lock().await.remove(&collection_id);
+    forget_collection_key(&collection_id).await;
+    Ok(())
+}
+
+/// Opposite of [`install_collection_key`].
+pub(super) async fn forget_collection_key(collection_id: &str) {
+    MOBILE_COLLECTION_KEYS.lock().await.remove(collection_id);
+    MOBILE_SYNC_STARTS.lock().await.remove(collection_id);
     let runner = { MOBILE_RUNNER.lock().await.clone() };
     if let Some(runner) = runner {
-        let _ = runner.unregister_collection_key(&collection_id).await;
+        let _ = runner.unregister_collection_key(collection_id).await;
     }
-    Ok(())
 }
 
 #[cfg(test)]

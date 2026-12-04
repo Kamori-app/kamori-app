@@ -250,6 +250,8 @@ abstract class SyncRuntimeStorage {
 }
 
 abstract class LocalCacheKeyStorage {
+  /// Returns the stored key without creating one.
+  Future<List<int>?> read();
   Future<List<int>> readOrCreate();
 }
 
@@ -266,18 +268,27 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
   final FlutterSecureStorage _storage;
 
   @override
-  Future<List<int>> readOrCreate() async {
+  Future<List<int>?> read() async {
     final encoded = await _storage.read(
       key: _storageKey,
       aOptions: _androidOptions,
       iOptions: _iosOptions,
     );
-    if (encoded != null && encoded.isNotEmpty) {
-      final key = base64Url.decode(encoded);
-      if (key.length != 32) {
-        throw const FormatException('invalid local cache key length');
-      }
-      return key;
+    if (encoded == null || encoded.isEmpty) {
+      return null;
+    }
+    final key = base64Url.decode(encoded);
+    if (key.length != 32) {
+      throw const FormatException('invalid local cache key length');
+    }
+    return key;
+  }
+
+  @override
+  Future<List<int>> readOrCreate() async {
+    final stored = await read();
+    if (stored != null) {
+      return stored;
     }
 
     final random = Random.secure();
