@@ -594,47 +594,6 @@ impl LocalCache {
         })
     }
 
-    /// Applies an operation already ordered and authorized by the cloud log.
-    /// Local wall-clock values are intentionally ignored because they are not
-    /// comparable with server sequence cursors.
-    pub(crate) fn upsert_authoritative(&self, resource: &LocalResource) -> Result<UpsertOutcome> {
-        self.write(|transaction| {
-            let table = resource.kind.table_name();
-            let payload_col = resource.kind.payload_column();
-            let exists_sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM {table} WHERE collection_id = ?1 AND resource_id = ?2)"
-            );
-            let exists: bool = transaction.query_row(
-                &exists_sql,
-                params![resource.collection_id, resource.resource_id],
-                |row| row.get(0),
-            )?;
-            let sql = format!(
-                "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(collection_id, resource_id) DO UPDATE SET \
-                 {payload_col} = excluded.{payload_col}, etag = excluded.etag, \
-                 updated_at_ms = excluded.updated_at_ms"
-            );
-            transaction.execute(
-                &sql,
-                params![
-                    resource.collection_id,
-                    resource.resource_id,
-                    resource.payload,
-                    resource.etag,
-                    resource.updated_at_ms
-                ],
-            )?;
-            record_dav_change(transaction, resource, false)?;
-            Ok(if exists {
-                UpsertOutcome::Updated
-            } else {
-                UpsertOutcome::Inserted
-        })
-        })
-    }
-
     /// Returns all resources for the specified collection/kind.
     pub(crate) fn list_resources(
         &self,
@@ -669,32 +628,14 @@ impl LocalCache {
     }
 
     /// Returns a single resource row for the specified key.
+    #[cfg(any(test, feature = "local-bridge"))]
     pub(crate) fn get_resource(
         &self,
         kind: DavResourceKind,
         collection_id: &str,
         resource_id: &str,
     ) -> Result<Option<LocalResource>> {
-        self.read(|conn| {
-            let table = kind.table_name();
-            let payload_col = kind.payload_column();
-            let query = format!(
-                "SELECT {payload_col}, etag, updated_at_ms FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
-            );
-            let row = conn
-                .query_row(&query, params![collection_id, resource_id], |row| {
-                    Ok(LocalResource {
-                        kind,
-                        collection_id: collection_id.to_string(),
-                        resource_id: resource_id.to_string(),
-                        payload: row.get(0)?,
-                        etag: row.get(1)?,
-                        updated_at_ms: row.get(2)?,
-                    })
-                })
-                .optional()?;
-            Ok(row)
-        })
+        self.read(|conn| get_resource(conn, kind, collection_id, resource_id))
     }
 
     /// Reads `sync_cursors.last_seq_id` for a workspace scope.
@@ -766,80 +707,13 @@ impl LocalCache {
         })
     }
 
-    pub(crate) fn load_resource_head(
-        &self,
-        collection_id: &str,
-        resource_id: &str,
-    ) -> Result<Option<Uuid>> {
-        self.read(|conn| {
-            let value: Option<String> = conn
-                .query_row(
-                    "SELECT client_op_id FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
-                    params![collection_id, resource_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            value
-                .map(|value| Uuid::parse_str(&value).context("invalid cached operation head"))
-                .transpose()
-        })
-    }
-
+    #[cfg(any(test, feature = "local-bridge"))]
     pub(crate) fn load_operation_state(
         &self,
         collection_id: &str,
         client_op_id: Uuid,
     ) -> Result<Option<CachedOperationState>> {
-        self.read(|conn| {
-            conn.query_row(
-                r#"
-            SELECT client_op_id, collection_id, stream_id, logical_resource_id,
-                   materialized_resource_id, resource_kind, payload, deleted, space_seq,
-                   parent_operation_id, seed_projection_resource_id
-            FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2
-            "#,
-                params![collection_id, client_op_id.to_string()],
-                map_operation_state,
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
-    pub(crate) fn store_operation_state(&self, state: &CachedOperationState) -> Result<()> {
-        self.write(|tx| {
-            upsert_operation_state(tx, state)?;
-            Ok(())
-        })
-    }
-
-    /// Commits an operation and its materialized resource head together.
-    ///
-    /// Replay treats a cached operation as already applied. The matching head must
-    /// therefore become visible in the same SQLite transaction, including after a
-    /// process crash between local materialization and cloud acknowledgement.
-    pub(crate) fn store_operation_state_and_head(
-        &self,
-        state: &CachedOperationState,
-        resource_id: &str,
-    ) -> Result<()> {
-        self.write(|transaction| {
-            upsert_operation_state(transaction, state)?;
-            transaction.execute(
-                r#"
-            INSERT INTO resource_heads (collection_id, resource_id, client_op_id)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(collection_id, resource_id) DO UPDATE SET
-                client_op_id = excluded.client_op_id
-            "#,
-                params![
-                    state.collection_id,
-                    resource_id,
-                    state.client_op_id.to_string()
-                ],
-            )?;
-            Ok(())
-        })
+        self.read(|conn| load_operation_state(conn, collection_id, client_op_id))
     }
 
     pub(crate) fn acknowledge_operation(
@@ -848,17 +722,7 @@ impl LocalCache {
         client_op_id: Uuid,
         space_seq: u64,
     ) -> Result<()> {
-        self.write(|tx| {
-            tx.execute(
-            "UPDATE operation_states SET space_seq = MAX(space_seq, ?3) WHERE collection_id = ?1 AND client_op_id = ?2",
-            params![
-                collection_id,
-                client_op_id.to_string(),
-                i64::try_from(space_seq).unwrap_or(i64::MAX)
-            ],
-        )?;
-        Ok(())
-        })
+        self.write(|tx| acknowledge_operation(tx, collection_id, client_op_id, space_seq))
     }
 
     pub(crate) fn list_materialized_head_states(
@@ -885,183 +749,6 @@ impl LocalCache {
                 .query_map(params![collection_id], map_operation_state)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into)
-        })
-    }
-
-    /// Preflight the complete stream before a DAV write persists its envelope/state.
-    #[cfg(feature = "local-bridge")]
-    pub(crate) fn validate_pim_stream(
-        &self,
-        collection_id: &str,
-        stream_id: Uuid,
-        default_projection_resource_id: &str,
-    ) -> Result<()> {
-        self.read(|conn| {
-            load_validated_pim_stream(
-                conn,
-                collection_id,
-                stream_id,
-                default_projection_resource_id,
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Rebuilds one stream's projection rows from its complete known version
-    /// graph in a single transaction. Arrival order cannot influence branch
-    /// identity or which branch inherits the canonical DAV resource name.
-    pub(crate) fn reconcile_pim_stream(
-        &self,
-        collection_id: &str,
-        stream_id: Uuid,
-        default_projection_resource_id: &str,
-        kind: DavResourceKind,
-    ) -> Result<()> {
-        self.write(|transaction| {
-            let (states, assignments) = load_validated_pim_stream(
-                transaction,
-                collection_id,
-                stream_id,
-                default_projection_resource_id,
-            )?;
-            let assignment_by_id = assignments
-                .iter()
-                .map(|assignment| (assignment.operation_id, assignment))
-                .collect::<std::collections::HashMap<_, _>>();
-
-            let previous_projection_ids = states
-                .iter()
-                .map(|state| state.materialized_resource_id.clone())
-                .collect::<std::collections::HashSet<_>>();
-            let desired_projection_ids = assignments
-                .iter()
-                .filter(|assignment| assignment.head)
-                .map(|assignment| assignment.projection_resource_id.clone())
-                .collect::<std::collections::HashSet<_>>();
-            let table = kind.table_name();
-            for projection_id in previous_projection_ids.difference(&desired_projection_ids) {
-                let deleted = transaction.execute(
-                    &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
-                    params![collection_id, projection_id],
-                )?;
-                transaction.execute(
-                    "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
-                    params![collection_id, projection_id],
-                )?;
-                if deleted > 0 {
-                    transaction.execute(
-                        "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
-                        params![kind.route_prefix(), collection_id, projection_id],
-                    )?;
-                }
-            }
-
-            for state in &states {
-                let assignment = assignment_by_id
-                    .get(&state.client_op_id)
-                    .ok_or_else(|| anyhow::anyhow!("missing PIM branch assignment"))?;
-                transaction.execute(
-                    "UPDATE operation_states SET materialized_resource_id = ?3 WHERE collection_id = ?1 AND client_op_id = ?2",
-                    params![
-                        collection_id,
-                        state.client_op_id.to_string(),
-                        assignment.projection_resource_id,
-                    ],
-                )?;
-                if !assignment.head {
-                    continue;
-                }
-                transaction.execute(
-                    r#"
-                    INSERT INTO resource_heads (collection_id, resource_id, client_op_id)
-                    VALUES (?1, ?2, ?3)
-                    ON CONFLICT(collection_id, resource_id) DO UPDATE SET
-                        client_op_id = excluded.client_op_id
-                    "#,
-                    params![
-                        collection_id,
-                        assignment.projection_resource_id,
-                        state.client_op_id.to_string(),
-                    ],
-                )?;
-                let Some(payload) = state.payload.as_deref().filter(|_| !state.deleted) else {
-                    let deleted = transaction.execute(
-                        &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
-                        params![collection_id, assignment.projection_resource_id],
-                    )?;
-                    if deleted > 0 {
-                        transaction.execute(
-                            "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
-                            params![kind.route_prefix(), collection_id, assignment.projection_resource_id],
-                        )?;
-                    }
-                    continue;
-                };
-                let payload_column = kind.payload_column();
-                let etag = hex::encode(Sha256::digest(payload.as_bytes()));
-                let existing: Option<(String, String)> = transaction
-                    .query_row(
-                        &format!(
-                            "SELECT {payload_column}, etag FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
-                        ),
-                        params![collection_id, assignment.projection_resource_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                if existing
-                    .as_ref()
-                    .is_some_and(|(existing_payload, existing_etag)| {
-                        existing_payload == payload && existing_etag == &etag
-                    })
-                {
-                    continue;
-                }
-                transaction.execute(
-                    &format!(
-                        "INSERT INTO {table} (collection_id, resource_id, {payload_column}, etag, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(collection_id, resource_id) DO UPDATE SET
-                           {payload_column} = excluded.{payload_column},
-                           etag = excluded.etag,
-                           updated_at_ms = excluded.updated_at_ms"
-                    ),
-                    params![
-                        collection_id,
-                        assignment.projection_resource_id,
-                        payload,
-                        etag,
-                        i64::try_from(state.space_seq).unwrap_or(i64::MAX),
-                    ],
-                )?;
-                transaction.execute(
-                    "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, 0)",
-                    params![kind.route_prefix(), collection_id, assignment.projection_resource_id, etag],
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    pub(crate) fn delete_resource(
-        &self,
-        kind: DavResourceKind,
-        collection_id: &str,
-        resource_id: &str,
-    ) -> Result<bool> {
-        self.write(|transaction| {
-            let deleted = transaction.execute(
-                &format!(
-                    "DELETE FROM {} WHERE collection_id = ?1 AND resource_id = ?2",
-                    kind.table_name()
-                ),
-                params![collection_id, resource_id],
-            )?;
-            if deleted == 1 {
-                transaction.execute(
-                    "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
-                    params![kind.route_prefix(), collection_id, resource_id],
-                )?;
-            }
-            Ok(deleted == 1)
         })
     }
 
@@ -1112,39 +799,6 @@ impl LocalCache {
                 changes.push(row?);
             }
             Ok(changes)
-        })
-    }
-
-    pub(crate) fn queue_operation(
-        &self,
-        envelope: &OperationEnvelopeV1,
-        created_at_ms: i64,
-    ) -> Result<()> {
-        let encoded = rmp_serde::to_vec_named(envelope).context("encode operation outbox item")?;
-        self.write(|transaction| {
-            let queue_order: i64 = transaction.query_row(
-                "SELECT COALESCE(MAX(queue_order), 0) + 1 FROM operation_outbox",
-                [],
-                |row| row.get(0),
-            )?;
-            transaction.execute(
-                r#"
-            INSERT INTO operation_outbox (
-                space_id, client_op_id, envelope, created_at_ms, queue_order
-            ) VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(space_id, client_op_id) DO UPDATE SET
-                envelope = excluded.envelope,
-                created_at_ms = excluded.created_at_ms
-            "#,
-                params![
-                    envelope.space_id.to_string(),
-                    envelope.client_op_id.to_string(),
-                    encoded,
-                    created_at_ms,
-                    queue_order
-                ],
-            )?;
-            Ok(())
         })
     }
 
@@ -1289,8 +943,330 @@ impl LocalCache {
     }
 }
 
+// Building blocks for transactions that span several tables. They never open a
+// transaction of their own.
+
+pub(super) fn get_resource(
+    conn: &Connection,
+    kind: DavResourceKind,
+    collection_id: &str,
+    resource_id: &str,
+) -> Result<Option<LocalResource>> {
+    let table = kind.table_name();
+    let payload_col = kind.payload_column();
+    let query = format!(
+        "SELECT {payload_col}, etag, updated_at_ms FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
+    );
+    let row = conn
+        .query_row(&query, params![collection_id, resource_id], |row| {
+            Ok(LocalResource {
+                kind,
+                collection_id: collection_id.to_string(),
+                resource_id: resource_id.to_string(),
+                payload: row.get(0)?,
+                etag: row.get(1)?,
+                updated_at_ms: row.get(2)?,
+            })
+        })
+        .optional()?;
+    Ok(row)
+}
+
+/// Applies an operation already ordered and authorized by the cloud log.
+/// Local wall-clock values are intentionally ignored because they are not
+/// comparable with server sequence cursors.
+pub(super) fn upsert_authoritative(
+    conn: &Connection,
+    resource: &LocalResource,
+) -> Result<UpsertOutcome> {
+    let table = resource.kind.table_name();
+    let payload_col = resource.kind.payload_column();
+    let exists_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM {table} WHERE collection_id = ?1 AND resource_id = ?2)"
+    );
+    let exists: bool = conn.query_row(
+        &exists_sql,
+        params![resource.collection_id, resource.resource_id],
+        |row| row.get(0),
+    )?;
+    let sql = format!(
+        "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(collection_id, resource_id) DO UPDATE SET \
+             {payload_col} = excluded.{payload_col}, etag = excluded.etag, \
+             updated_at_ms = excluded.updated_at_ms"
+    );
+    conn.execute(
+        &sql,
+        params![
+            resource.collection_id,
+            resource.resource_id,
+            resource.payload,
+            resource.etag,
+            resource.updated_at_ms
+        ],
+    )?;
+    record_dav_change(conn, resource, false)?;
+    Ok(if exists {
+        UpsertOutcome::Updated
+    } else {
+        UpsertOutcome::Inserted
+    })
+}
+
+pub(super) fn load_resource_head(
+    conn: &Connection,
+    collection_id: &str,
+    resource_id: &str,
+) -> Result<Option<Uuid>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT client_op_id FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
+            params![collection_id, resource_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(|value| Uuid::parse_str(&value).context("invalid cached operation head"))
+        .transpose()
+}
+
+pub(super) fn load_operation_state(
+    conn: &Connection,
+    collection_id: &str,
+    client_op_id: Uuid,
+) -> Result<Option<CachedOperationState>> {
+    conn.query_row(
+        r#"
+        SELECT client_op_id, collection_id, stream_id, logical_resource_id,
+               materialized_resource_id, resource_kind, payload, deleted, space_seq,
+               parent_operation_id, seed_projection_resource_id
+        FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2
+        "#,
+        params![collection_id, client_op_id.to_string()],
+        map_operation_state,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(super) fn store_resource_head(
+    conn: &Connection,
+    collection_id: &str,
+    resource_id: &str,
+    client_op_id: Uuid,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO resource_heads (collection_id, resource_id, client_op_id)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(collection_id, resource_id) DO UPDATE SET
+            client_op_id = excluded.client_op_id
+        "#,
+        params![collection_id, resource_id, client_op_id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Records the server position of an operation. A stored position never goes down.
+pub(super) fn acknowledge_operation(
+    conn: &Connection,
+    collection_id: &str,
+    client_op_id: Uuid,
+    space_seq: u64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE operation_states SET space_seq = MAX(space_seq, ?3) WHERE collection_id = ?1 AND client_op_id = ?2",
+        params![
+            collection_id,
+            client_op_id.to_string(),
+            i64::try_from(space_seq).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(())
+}
+
+/// Rebuilds one stream's projection rows from its complete known version
+/// graph. Arrival order cannot influence branch identity or which branch
+/// inherits the canonical DAV resource name. The caller's transaction keeps the
+/// rows and the graph they were built from together.
+pub(super) fn reconcile_pim_stream(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    default_projection_resource_id: &str,
+    kind: DavResourceKind,
+) -> Result<()> {
+    let (states, assignments) = load_validated_pim_stream(
+        conn,
+        collection_id,
+        stream_id,
+        default_projection_resource_id,
+    )?;
+    let assignment_by_id = assignments
+        .iter()
+        .map(|assignment| (assignment.operation_id, assignment))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    let previous_projection_ids = states
+        .iter()
+        .map(|state| state.materialized_resource_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let desired_projection_ids = assignments
+        .iter()
+        .filter(|assignment| assignment.head)
+        .map(|assignment| assignment.projection_resource_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let table = kind.table_name();
+    for projection_id in previous_projection_ids.difference(&desired_projection_ids) {
+        let deleted = conn.execute(
+            &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
+            params![collection_id, projection_id],
+        )?;
+        conn.execute(
+            "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
+            params![collection_id, projection_id],
+        )?;
+        if deleted > 0 {
+            conn.execute(
+                "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
+                params![kind.route_prefix(), collection_id, projection_id],
+            )?;
+        }
+    }
+
+    for state in &states {
+        let assignment = assignment_by_id
+            .get(&state.client_op_id)
+            .ok_or_else(|| anyhow::anyhow!("missing PIM branch assignment"))?;
+        conn.execute(
+            "UPDATE operation_states SET materialized_resource_id = ?3 WHERE collection_id = ?1 AND client_op_id = ?2",
+            params![
+                collection_id,
+                state.client_op_id.to_string(),
+                assignment.projection_resource_id,
+            ],
+        )?;
+        if !assignment.head {
+            continue;
+        }
+        store_resource_head(
+            conn,
+            collection_id,
+            &assignment.projection_resource_id,
+            state.client_op_id,
+        )?;
+        let Some(payload) = state.payload.as_deref().filter(|_| !state.deleted) else {
+            let deleted = conn.execute(
+                &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
+                params![collection_id, assignment.projection_resource_id],
+            )?;
+            if deleted > 0 {
+                conn.execute(
+                    "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
+                    params![kind.route_prefix(), collection_id, assignment.projection_resource_id],
+                )?;
+            }
+            continue;
+        };
+        let payload_column = kind.payload_column();
+        let etag = hex::encode(Sha256::digest(payload.as_bytes()));
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                &format!(
+                    "SELECT {payload_column}, etag FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
+                ),
+                params![collection_id, assignment.projection_resource_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if existing
+            .as_ref()
+            .is_some_and(|(existing_payload, existing_etag)| {
+                existing_payload == payload && existing_etag == &etag
+            })
+        {
+            continue;
+        }
+        conn.execute(
+            &format!(
+                "INSERT INTO {table} (collection_id, resource_id, {payload_column}, etag, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(collection_id, resource_id) DO UPDATE SET
+                   {payload_column} = excluded.{payload_column},
+                   etag = excluded.etag,
+                   updated_at_ms = excluded.updated_at_ms"
+            ),
+            params![
+                collection_id,
+                assignment.projection_resource_id,
+                payload,
+                etag,
+                i64::try_from(state.space_seq).unwrap_or(i64::MAX),
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, 0)",
+            params![kind.route_prefix(), collection_id, assignment.projection_resource_id, etag],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_resource(
+    conn: &Connection,
+    kind: DavResourceKind,
+    collection_id: &str,
+    resource_id: &str,
+) -> Result<bool> {
+    let deleted = conn.execute(
+        &format!(
+            "DELETE FROM {} WHERE collection_id = ?1 AND resource_id = ?2",
+            kind.table_name()
+        ),
+        params![collection_id, resource_id],
+    )?;
+    if deleted == 1 {
+        conn.execute(
+            "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
+            params![kind.route_prefix(), collection_id, resource_id],
+        )?;
+    }
+    Ok(deleted == 1)
+}
+
+pub(super) fn queue_operation(
+    conn: &Connection,
+    envelope: &OperationEnvelopeV1,
+    created_at_ms: i64,
+) -> Result<()> {
+    let encoded = rmp_serde::to_vec_named(envelope).context("encode operation outbox item")?;
+    let queue_order: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(queue_order), 0) + 1 FROM operation_outbox",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        r#"
+        INSERT INTO operation_outbox (
+            space_id, client_op_id, envelope, created_at_ms, queue_order
+        ) VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(space_id, client_op_id) DO UPDATE SET
+            envelope = excluded.envelope,
+            created_at_ms = excluded.created_at_ms
+        "#,
+        params![
+            envelope.space_id.to_string(),
+            envelope.client_op_id.to_string(),
+            encoded,
+            created_at_ms,
+            queue_order
+        ],
+    )?;
+    Ok(())
+}
+
 /// Read and validate exactly the complete graph used to rebuild a stream.
-fn load_validated_pim_stream(
+pub(super) fn load_validated_pim_stream(
     conn: &Connection,
     collection_id: &str,
     stream_id: Uuid,
@@ -1325,7 +1301,10 @@ fn load_validated_pim_stream(
     Ok((states, assignments))
 }
 
-fn upsert_operation_state(conn: &Connection, state: &CachedOperationState) -> Result<()> {
+pub(super) fn upsert_operation_state(
+    conn: &Connection,
+    state: &CachedOperationState,
+) -> Result<()> {
     conn.execute(
         r#"
         INSERT INTO operation_states (
@@ -1411,12 +1390,8 @@ fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperat
     })
 }
 
-fn record_dav_change(
-    transaction: &rusqlite::Transaction<'_>,
-    resource: &LocalResource,
-    deleted: bool,
-) -> Result<()> {
-    transaction.execute(
+fn record_dav_change(conn: &Connection, resource: &LocalResource, deleted: bool) -> Result<()> {
+    conn.execute(
         "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             resource.kind.route_prefix(),
@@ -2060,7 +2035,9 @@ mod tests {
             ..local
         };
         assert_eq!(
-            cache.upsert_authoritative(&remote).expect("remote upsert"),
+            cache
+                .write(|tx| upsert_authoritative(tx, &remote))
+                .expect("remote upsert"),
             UpsertOutcome::Updated
         );
         assert_eq!(
@@ -2124,33 +2101,43 @@ mod tests {
         let cache = LocalCache::new(db_path.clone(), None).expect("cache");
         let client_op_id = Uuid::new_v4();
         cache
-            .store_operation_state(&CachedOperationState {
-                client_op_id,
-                space_seq: 0,
-                collection_id: "space".to_string(),
-                stream_id: Uuid::new_v4(),
-                logical_resource_id: "task.ics".to_string(),
-                materialized_resource_id: "task.ics".to_string(),
-                kind: DavResourceKind::Calendar,
-                payload: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string()),
-                deleted: false,
-                parent_operation_id: None,
-                seed_projection_resource_id: None,
+            .write(|tx| {
+                upsert_operation_state(
+                    tx,
+                    &CachedOperationState {
+                        client_op_id,
+                        space_seq: 0,
+                        collection_id: "space".to_string(),
+                        stream_id: Uuid::new_v4(),
+                        logical_resource_id: "task.ics".to_string(),
+                        materialized_resource_id: "task.ics".to_string(),
+                        kind: DavResourceKind::Calendar,
+                        payload: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string()),
+                        deleted: false,
+                        parent_operation_id: None,
+                        seed_projection_resource_id: None,
+                    },
+                )
             })
             .expect("store local operation");
         cache
-            .store_operation_state(&CachedOperationState {
-                client_op_id,
-                space_seq: 9,
-                collection_id: "other-space".to_string(),
-                stream_id: Uuid::new_v4(),
-                logical_resource_id: "other.ics".to_string(),
-                materialized_resource_id: "other.ics".to_string(),
-                kind: DavResourceKind::Calendar,
-                payload: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string()),
-                deleted: false,
-                parent_operation_id: None,
-                seed_projection_resource_id: None,
+            .write(|tx| {
+                upsert_operation_state(
+                    tx,
+                    &CachedOperationState {
+                        client_op_id,
+                        space_seq: 9,
+                        collection_id: "other-space".to_string(),
+                        stream_id: Uuid::new_v4(),
+                        logical_resource_id: "other.ics".to_string(),
+                        materialized_resource_id: "other.ics".to_string(),
+                        kind: DavResourceKind::Calendar,
+                        payload: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string()),
+                        deleted: false,
+                        parent_operation_id: None,
+                        seed_projection_resource_id: None,
+                    },
+                )
             })
             .expect("store same operation id in another space");
 
@@ -2179,55 +2166,17 @@ mod tests {
     }
 
     #[test]
-    fn operation_state_and_resource_head_are_committed_together() {
-        let db_path = temp_db_path("operation_state_and_head");
-        let cache = LocalCache::new(db_path.clone(), None).expect("cache");
-        let client_op_id = Uuid::new_v4();
-        let state = CachedOperationState {
-            client_op_id,
-            space_seq: 3,
-            collection_id: "space".to_string(),
-            stream_id: Uuid::new_v4(),
-            logical_resource_id: "task.ics".to_string(),
-            materialized_resource_id: "task.ics".to_string(),
-            kind: DavResourceKind::Calendar,
-            payload: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string()),
-            deleted: false,
-            parent_operation_id: None,
-            seed_projection_resource_id: None,
-        };
-
-        cache
-            .store_operation_state_and_head(&state, "task.ics")
-            .expect("commit state and head");
-
-        assert_eq!(
-            cache
-                .load_operation_state("space", client_op_id)
-                .expect("load operation")
-                .expect("operation exists")
-                .space_seq,
-            3
-        );
-        assert_eq!(
-            cache
-                .load_resource_head("space", "task.ics")
-                .expect("load resource head"),
-            Some(client_op_id)
-        );
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
     fn outbox_is_scoped_per_space() {
         let db_path = temp_db_path("outbox_scope");
         let cache = LocalCache::new(db_path.clone(), None).expect("cache");
         let client_op_id = Uuid::new_v4();
         let first = test_envelope(Uuid::new_v4(), client_op_id);
         let second = test_envelope(Uuid::new_v4(), client_op_id);
-        cache.queue_operation(&first, 1).expect("queue first space");
         cache
-            .queue_operation(&second, 2)
+            .write(|tx| queue_operation(tx, &first, 1))
+            .expect("queue first space");
+        cache
+            .write(|tx| queue_operation(tx, &second, 2))
             .expect("queue same id in another space");
         let queued = cache.list_queued_operations().expect("list scoped outbox");
         assert_eq!(queued.len(), 2);
@@ -2254,8 +2203,12 @@ mod tests {
         let first = test_envelope(space_id, Uuid::new_v4());
         let second = test_envelope(space_id, Uuid::new_v4());
 
-        cache.queue_operation(&first, 7).expect("queue parent");
-        cache.queue_operation(&second, 7).expect("queue child");
+        cache
+            .write(|tx| queue_operation(tx, &first, 7))
+            .expect("queue parent");
+        cache
+            .write(|tx| queue_operation(tx, &second, 7))
+            .expect("queue child");
 
         let queued = cache.list_queued_operations().expect("list outbox");
         assert_eq!(queued.len(), 2);
@@ -2320,38 +2273,49 @@ mod tests {
         let payload =
             format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{stream_id}\r\nFN:Alice\r\nEND:VCARD\r\n");
         cache
-            .store_operation_state(&CachedOperationState {
-                client_op_id: operation_id,
-                space_seq: 1,
-                collection_id: "space".to_string(),
-                stream_id,
-                logical_resource_id: format!("{stream_id}.vcf"),
-                materialized_resource_id: format!("{stream_id}.vcf"),
-                kind: DavResourceKind::Contact,
-                payload: Some(payload),
-                deleted: false,
-                parent_operation_id: None,
-                seed_projection_resource_id: None,
+            .write(|tx| {
+                upsert_operation_state(
+                    tx,
+                    &CachedOperationState {
+                        client_op_id: operation_id,
+                        space_seq: 1,
+                        collection_id: "space".to_string(),
+                        stream_id,
+                        logical_resource_id: format!("{stream_id}.vcf"),
+                        materialized_resource_id: format!("{stream_id}.vcf"),
+                        kind: DavResourceKind::Contact,
+                        payload: Some(payload),
+                        deleted: false,
+                        parent_operation_id: None,
+                        seed_projection_resource_id: None,
+                    },
+                )
             })
             .expect("store state");
         cache
-            .reconcile_pim_stream(
-                "space",
-                stream_id,
-                &format!("{stream_id}.vcf"),
-                DavResourceKind::Contact,
-            )
+            .write(|tx| {
+                reconcile_pim_stream(
+                    tx,
+                    "space",
+                    stream_id,
+                    &format!("{stream_id}.vcf"),
+                    DavResourceKind::Contact,
+                )
+            })
             .expect("first reconcile");
         let first_revision = cache
             .latest_dav_revision(DavResourceKind::Contact, "space")
             .expect("first revision");
         cache
-            .reconcile_pim_stream(
-                "space",
-                stream_id,
-                &format!("{stream_id}.vcf"),
-                DavResourceKind::Contact,
-            )
+            .write(|tx| {
+                reconcile_pim_stream(
+                    tx,
+                    "space",
+                    stream_id,
+                    &format!("{stream_id}.vcf"),
+                    DavResourceKind::Contact,
+                )
+            })
             .expect("second reconcile");
         assert_eq!(
             cache
@@ -2387,7 +2351,7 @@ mod tests {
             .expect("first revision");
         cache.upsert_lww(&updated).expect("update");
         cache
-            .delete_resource(DavResourceKind::Calendar, "space", "meeting.ics")
+            .write(|tx| delete_resource(tx, DavResourceKind::Calendar, "space", "meeting.ics"))
             .expect("delete");
 
         let changes = cache
