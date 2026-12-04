@@ -49,8 +49,9 @@ impl HoldState {
     }
 }
 
-/// The oldest edit that is not held. Its ancestors are older, and it would be held
-/// with any of them, so they have all left the queue.
+/// The oldest edit that is not held and whose parent has left the queue. The parent
+/// is checked by itself, because holds of one chain can be released separately and
+/// other devices cannot apply an edit without its parent.
 pub(super) fn next_sendable(
     conn: &Connection,
     space_id: Uuid,
@@ -58,13 +59,20 @@ pub(super) fn next_sendable(
     let encoded: Option<Vec<u8>> = conn
         .query_row(
             r#"
-            SELECT envelope FROM operation_outbox queued
-            WHERE space_id = ?1 AND NOT EXISTS (
+            SELECT queued.envelope FROM operation_outbox queued
+            WHERE queued.space_id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM outbox_holds held
                 WHERE held.space_id = queued.space_id
                   AND held.client_op_id = queued.client_op_id
+            ) AND NOT EXISTS (
+                SELECT 1 FROM operation_states state
+                JOIN operation_outbox parent
+                  ON parent.space_id = state.collection_id
+                 AND parent.client_op_id = state.parent_operation_id
+                WHERE state.collection_id = queued.space_id
+                  AND state.client_op_id = queued.client_op_id
             )
-            ORDER BY queue_order LIMIT 1
+            ORDER BY queued.queue_order LIMIT 1
             "#,
             [space_id.to_string()],
             |row| row.get(0),
@@ -546,6 +554,27 @@ mod tests {
             test.holds(),
             [A, B, C].map(|id| held(id, A, "waiting_for_keys", "stale_key_epoch"))
         );
+        test.remove();
+    }
+
+    #[test]
+    fn an_edit_is_never_sent_before_its_queued_parent() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(ITEM, C, Some(B), Some("c"));
+        test.block(A);
+        // B and C now belong to another root, so they can be freed without A.
+        test.hold(B, HoldState::WaitingForKeys, "stale_key_epoch");
+        test.write(|tx| release_reason(tx, SPACE, "stale_key_epoch"));
+        assert_eq!(test.holds(), [held(A, A, "blocked", "space_read_only")]);
+        assert_eq!(test.next(), None);
+
+        test.edit(OTHER_ITEM, D, None, Some("d"));
+        assert_eq!(test.next(), Some(D));
+
+        test.write(|tx| confirm(tx, SPACE, A, 5));
+        assert_eq!(test.next(), Some(B));
         test.remove();
     }
 
