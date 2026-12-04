@@ -752,6 +752,37 @@ async fn native_reset_lets_the_next_sign_in_create_a_new_cache() {
 }
 
 #[tokio::test]
+async fn native_damaged_cache_is_reported_and_can_be_reset() {
+    let path = path();
+    let server = Server::new();
+    let lease = session().await;
+    configure_with_key(&lease, &server, &path, [1; 32], true)
+        .await
+        .unwrap();
+    drop(lease);
+    let lease = session().await;
+    // The key still fits the first page, but the rest of the file is gone.
+    let damaged = std::fs::read(&path).unwrap()[..4096].to_vec();
+    std::fs::write(&path, &damaged).unwrap();
+    for fresh_session in [true, false] {
+        let error = configure_with_key(&lease, &server, &path, [1; 32], fresh_session)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cache_unreadable:"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    }
+
+    mobile_reset_unreadable_cache(lease.clone(), path.clone(), [1; 32])
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&path).exists());
+    configure_with_key(&lease, &server, &path, [1; 32], true)
+        .await
+        .unwrap();
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
 async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
     let path = path();
     let server = Server::new();

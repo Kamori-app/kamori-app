@@ -70,14 +70,15 @@ impl DavResourceKind {
 /// Raw SQLCipher key. A ready key skips the passphrase derivation on every open.
 pub type CacheKey = [u8; 32];
 
-/// The cache file exists but cannot be read with the supplied key.
+/// The cache file exists but cannot be opened: the supplied key is wrong or the file
+/// is damaged. SQLCipher cannot always tell the two apart.
 ///
 /// FRB turns errors into strings with `to_string()`, which prints only the
 /// outermost anyhow layer. Keep this the root and outermost error on the whole
 /// path from opening the cache to the FRB return, or clients lose the marker.
 #[derive(Debug, thiserror::Error)]
 pub enum CacheOpenError {
-    #[error("cache_unreadable: the local cache cannot be opened with the stored key")]
+    #[error("cache_unreadable: the local cache is damaged or does not match the stored key")]
     Unreadable,
 }
 

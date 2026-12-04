@@ -50,9 +50,10 @@ fn normalize_sync_scope(scope: &str) -> &str {
 /// not checkpointed when the connection closes, so a file that cannot be opened
 /// stays byte-for-byte unchanged.
 ///
-/// Only SQLite's "not a database" answer means unreadable; missing folders, I/O
-/// errors, permissions or a busy file keep their own text. The returned error is
-/// not wrapped in context: callers must not hide `CacheOpenError` behind it.
+/// Only SQLite's "not a database" (wrong key or damaged first page) and "malformed"
+/// (damage further on) answers mean unreadable; missing folders, I/O errors,
+/// permissions or a busy file keep their own text. The returned error is not
+/// wrapped in context: callers must not hide `CacheOpenError` behind it.
 pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
     let conn =
         open_connection(path).with_context(|| format!("open sqlite db at {}", path.display()))?;
@@ -83,7 +84,10 @@ pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connecti
             Ok(conn)
         }
         Err(rusqlite::Error::SqliteFailure(failure, _))
-            if failure.code == rusqlite::ErrorCode::NotADatabase =>
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            ) =>
         {
             Err(CacheOpenError::Unreadable.into())
         }
@@ -226,11 +230,12 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Deletes a cache file that `key` cannot open, so that the next open creates a new one.
+/// Deletes a cache file that cannot be opened with `key`, because the key is wrong or
+/// the file is damaged, so that the next open creates a new one.
 ///
 /// The file may hold edits that were never sent: call this only after the user
-/// confirmed it. Every answer other than "this key does not open the file" is an
-/// error and deletes nothing. A missing file is a success.
+/// confirmed it. Every answer other than [`CacheOpenError::Unreadable`] is an error
+/// and deletes nothing. A missing file is a success.
 pub fn reset_unreadable_cache(path: &Path, key: CacheKey) -> Result<()> {
     // Held to the end: nobody in this process can open the file between the check
     // of the key and the deletion.
@@ -249,7 +254,8 @@ pub fn reset_unreadable_cache(path: &Path, key: CacheKey) -> Result<()> {
             .is_none_or(|inner| inner.strong_count() == 0),
         "the local cache is in use and was not deleted"
     );
-    match open_keyed(&path, Some(&key)) {
+    // The same steps as a normal open: some damage is met only by the schema setup.
+    match open_cache(&path, Some(&key)) {
         Ok(_) => anyhow::bail!("the local cache can be opened and was not deleted"),
         Err(error) if matches!(error.downcast_ref(), Some(CacheOpenError::Unreadable)) => {}
         Err(error) => return Err(error),
@@ -272,8 +278,24 @@ pub fn reset_unreadable_cache(path: &Path, key: CacheKey) -> Result<()> {
 }
 
 /// Opens a cache file for use: key, durability settings and schema.
+///
+/// The setup reads pages that the proof of the key did not need. Damage found there
+/// makes the file just as unreadable, and the schema transaction is rolled back.
 fn open_cache(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
     let mut conn = open_keyed(path, key)?;
+    prepare_connection(&mut conn).map_err(|error| {
+        match error
+            .downcast_ref()
+            .and_then(rusqlite::Error::sqlite_error_code)
+        {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt) => CacheOpenError::Unreadable.into(),
+            _ => error,
+        }
+    })?;
+    Ok(conn)
+}
+
+fn prepare_connection(conn: &mut Connection) -> Result<()> {
     // Other processes are not covered by our mutex and may hold the file briefly.
     conn.busy_timeout(Duration::from_secs(5))?;
     // Apple systems flush the drive's own cache only with `fullfsync`.
@@ -285,8 +307,7 @@ fn open_cache(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
         PRAGMA foreign_keys = ON;
         "#,
     )?;
-    init_schema(&mut conn)?;
-    Ok(conn)
+    init_schema(conn)
 }
 
 /// SQLite cache access layer for decrypted DAV resources.
@@ -2131,6 +2152,113 @@ mod tests {
         assert!(db_path.exists());
         drop(other);
         remove_cache(&db_path);
+    }
+
+    /// SQLCipher's default, which the cache does not change.
+    const PAGE_SIZE: usize = 4096;
+    /// Queries that name a page of a new cache, by when an open needs that page.
+    const READ_WITH_THE_SCHEMA: &str =
+        "SELECT max(pageno) FROM dbstat WHERE name = 'sqlite_schema' AND pagetype = 'leaf'";
+    const READ_BY_THE_SCHEMA_SETUP: &str =
+        "SELECT rootpage FROM sqlite_master WHERE name = 'sync_cursors'";
+
+    /// Flips one byte inside a page. The page number comes from a cache of its own,
+    /// because opening `path` to ask would already merge its WAL.
+    fn damage_page(path: &Path, page_query: &str) {
+        let reference = temp_db_path("page_numbers");
+        let cache = LocalCache::new(reference.clone(), Some([1; 32])).expect("reference");
+        let page: u32 = cache
+            .read(|conn| Ok(conn.query_row(page_query, [], |row| row.get(0))?))
+            .unwrap();
+        drop(cache);
+        remove_cache(&reference);
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[(page as usize - 1) * PAGE_SIZE + PAGE_SIZE / 2] ^= 0xff;
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn assert_reset_starts_over(path: &Path) {
+        reset_unreadable_cache(path, [1; 32]).expect("reset");
+        assert!(!path.exists());
+        assert!(sidecars(path).iter().all(|file| !file.exists()));
+        let cache = LocalCache::new(path.to_path_buf(), Some([1; 32])).expect("new cache");
+        assert!(
+            cache
+                .list_resources(DavResourceKind::Contact, "personal")
+                .unwrap()
+                .is_empty()
+        );
+        drop(cache);
+        remove_cache(path);
+    }
+
+    #[test]
+    fn damaged_cache_is_unreadable_unchanged_and_can_be_reset() {
+        let damages: [(&str, fn(&Path)); 3] = [
+            ("first page", |path| damage_page(path, "SELECT 1")),
+            ("schema page", |path| {
+                damage_page(path, READ_WITH_THE_SCHEMA)
+            }),
+            ("truncated", |path| {
+                let bytes = std::fs::read(path).unwrap();
+                std::fs::write(path, &bytes[..PAGE_SIZE]).unwrap();
+            }),
+        ];
+        for (name, damage) in damages {
+            let path = cache_with_leftover_wal("damaged", [1; 32], false);
+            let wal = PathBuf::from(format!("{}-wal", path.display()));
+            damage(&path);
+            let main_before = std::fs::read(&path).unwrap();
+            let wal_before = std::fs::read(&wal).unwrap();
+
+            let error = LocalCache::new(path.clone(), Some([1; 32]))
+                .err()
+                .unwrap_or_else(|| panic!("{name}: a damaged file must fail"));
+            assert_unreadable(&error);
+            assert_eq!(std::fs::read(&path).unwrap(), main_before, "{name}");
+            assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "{name}");
+            assert_reset_starts_over(&path);
+        }
+    }
+
+    #[test]
+    fn damage_found_by_the_schema_setup_is_unreadable_and_can_be_reset() {
+        let path = temp_db_path("damaged_setup");
+        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("cache");
+        // Gives the setup something to write before it meets the damaged page.
+        cache
+            .write(|tx| Ok(tx.execute_batch("DROP TABLE refresh_rotation_attempt")?))
+            .unwrap();
+        drop(cache);
+        damage_page(&path, READ_BY_THE_SCHEMA_SETUP);
+        let before = std::fs::read(&path).unwrap();
+
+        let error = LocalCache::new(path.clone(), Some([1; 32]))
+            .err()
+            .expect("a damaged file must fail");
+        assert_unreadable(&error);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "not rolled back");
+        assert_reset_starts_over(&path);
+    }
+
+    #[test]
+    fn reset_refuses_a_busy_damaged_cache() {
+        let path = temp_db_path("damaged_busy");
+        drop(LocalCache::new(path.clone(), Some([1; 32])).expect("cache"));
+        damage_page(&path, READ_BY_THE_SCHEMA_SETUP);
+        let before = std::fs::read(&path).unwrap();
+        // Not opened through the registry, like a connection of another process.
+        let other = open_keyed(&path, Some(&[1; 32])).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let error = reset_unreadable_cache(&path, [1; 32]).expect_err("busy file");
+        let code = error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        assert_eq!(code, Some(rusqlite::ErrorCode::DatabaseBusy), "{error:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(other);
+        assert_reset_starts_over(&path);
     }
 
     #[test]
