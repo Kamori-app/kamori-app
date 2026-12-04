@@ -1228,6 +1228,30 @@ async fn native_import_rebuilds_a_runner_the_cache_has_moved_past() {
 }
 
 #[tokio::test]
+async fn native_import_rejects_a_token_the_cache_replaced_twice() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+    let store =
+        RefreshCredentialStore::open(&path, [7; 32], &server.endpoint, "T0", "alice").unwrap();
+    store.commit("T0", "A1", "T1").unwrap();
+    store.commit("T1", "A2", "T2").unwrap();
+
+    // The live runner still has T0, which must not be sent again.
+    let error = import(&lease, "T0").await.unwrap_err();
+    assert!(error.contains("Fresh sign-in required"), "{error}");
+    assert!(state::MOBILE_RUNNER.lock().await.is_none());
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        store.recover("T2").unwrap(),
+        Some(("A2".into(), "T2".into()))
+    );
+    drop(store);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
 async fn native_imports_between_operations_keep_one_runner() {
     let lease = session().await;
     let server = Server::new();

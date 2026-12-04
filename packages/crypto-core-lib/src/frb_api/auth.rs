@@ -26,15 +26,18 @@ async fn execute_mobile_opaque_login_round(
     totp_code: Option<String>,
 ) -> Result<MobileLoginResult, String> {
     let http = mobile_http_client()?;
-    // Cloned in its own statement: locked inside the `if let`, the guard would live
-    // through the request and deadlock with `finish_mobile_login`.
-    let pending = MOBILE_PENDING_TOTP_LOGIN.lock().await.clone();
-    if let Some(code) = totp_code
+    let code = totp_code
         .as_deref()
         .map(str::trim)
-        .filter(|code| !code.is_empty())
-        && let Some(pending) = pending
-    {
+        .filter(|code| !code.is_empty());
+    // Cloned in its own statement: locked inside the `if let`, the guard would live
+    // through the request and deadlock with `finish_mobile_login`. It holds the
+    // export key, so it is copied only when there is a code to use it with.
+    let pending = match code {
+        Some(_) => MOBILE_PENDING_TOTP_LOGIN.lock().await.clone(),
+        None => None,
+    };
+    if let (Some(code), Some(pending)) = (code, pending) {
         if pending.username != username {
             return Err("pending TOTP continuation belongs to another account".to_string());
         }

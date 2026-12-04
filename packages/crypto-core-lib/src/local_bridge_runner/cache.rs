@@ -446,6 +446,16 @@ impl LocalCache {
         }
     }
 
+    pub(crate) fn has_runtime_credentials(&self) -> Result<bool> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_credentials WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// Durably commits a rotated credential pair before the protected request
     /// is retried. The cache is SQLCipher-protected whenever auth persistence is
     /// enabled by desktop/mobile clients.

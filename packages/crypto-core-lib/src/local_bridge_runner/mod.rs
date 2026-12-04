@@ -422,18 +422,23 @@ impl LocalBridgeRunner {
 
     /// Tells whether `refresh` is the runner's current token or, by the same rule as
     /// [`RefreshCredentialStore::recover`], its direct predecessor. False if the
-    /// cache has moved past this runner.
+    /// cache holds any other pair than the runner's: the runner's token has been
+    /// replaced then, and sending it again would look like token theft.
     pub async fn continues_from(&self, refresh: &str) -> Result<bool> {
         let Some(current) = self.current_refresh_token().await else {
             return Ok(false);
         };
         let cache = self.state.cache.clone();
         let supplied = refresh.to_string();
-        let stored =
-            tokio::task::spawn_blocking(move || cache.recover_rotated_credentials(Some(&supplied)))
-                .await??;
-        // Nothing is stored before the first rotation of a session.
-        Ok(stored.map_or(refresh == current, |(_, token)| token == current))
+        tokio::task::spawn_blocking(move || {
+            if let Some((_, stored)) = cache.recover_rotated_credentials(Some(&supplied))? {
+                return Ok(stored == current);
+            }
+            // Either nothing is stored, as before the first rotation of a session,
+            // or the stored pair does not follow from this token.
+            Ok(supplied == current && !cache.has_runtime_credentials()?)
+        })
+        .await?
     }
 
     /// Replaces the identity that signs operations created from now on.
