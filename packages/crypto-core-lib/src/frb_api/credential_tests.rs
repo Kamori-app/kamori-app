@@ -589,3 +589,48 @@ async fn readiness_slow_http_retains_disposed_owner_and_bounds_queued_engines() 
         "READINESS native samples=1 timeout_ms={http_ms} foreground_wait_ms={foreground_ms} background_wait_ms={background_ms} order=foreground,background leaked_permits=0"
     );
 }
+
+#[tokio::test]
+async fn native_configure_creates_the_cache_folder() {
+    let lease = session().await;
+    let folder = std::env::temp_dir().join(format!("mobile-folder-{}", Uuid::new_v4()));
+    let file = folder.join(".kamori").join("mobile-cache.sqlite3");
+    assert!(!folder.exists());
+    mobile_configure_sync(
+        lease.clone(),
+        "http://127.0.0.1:9".into(),
+        file.to_str().unwrap().into(),
+        "A0".into(),
+        [7; 32],
+        None,
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(file.exists());
+    state::MOBILE_RUNNER.lock().await.take();
+    drop(lease);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn native_configure_rejects_a_relative_cache_path() {
+    let lease = session().await;
+    let relative = format!("relative-{}/.kamori/mobile-cache.sqlite3", Uuid::new_v4());
+    let error = mobile_configure_sync(
+        lease.clone(),
+        "http://127.0.0.1:9".into(),
+        relative.clone(),
+        "A0".into(),
+        [7; 32],
+        None,
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("absolute"), "{error}");
+    assert!(!std::path::Path::new(&relative).parent().unwrap().exists());
+    drop(lease);
+}

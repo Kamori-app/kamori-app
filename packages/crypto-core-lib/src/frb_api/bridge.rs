@@ -126,6 +126,17 @@ pub(super) async fn mobile_configure_sync_impl(
     {
         return Err("sync configuration fields must not be empty".to_string());
     }
+    // A relative path would resolve against the process working directory, which is
+    // not writable on phones; the Dart side resolves it under the app data folder.
+    let cache_file = std::path::Path::new(&sqlite_path);
+    if !cache_file.is_absolute() {
+        return Err("sqlite cache path must be absolute".to_string());
+    }
+    // iOS AppDelegate may already have created the folder; create_dir_all tolerates that.
+    if let Some(folder) = cache_file.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("create sqlite cache folder: {error}"))?;
+    }
     if fresh_session {
         let refresh = MOBILE_REFRESH_TOKEN
             .lock()
