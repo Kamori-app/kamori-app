@@ -1,5 +1,6 @@
 //! Process-crash coverage, not a claim of physical power-loss durability.
 use super::*;
+use cloud::{CloudOperationsPage, CloudStoredOperation};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -589,15 +590,21 @@ async fn concurrent_local_edits_form_one_chain() {
     remove_cache(runner, path);
 }
 
-fn remote_envelope(kind: EnvelopeKind, plaintext: &[u8]) -> OperationEnvelopeV1 {
+fn remote_envelope(
+    stream_id: Uuid,
+    client_op_id: Uuid,
+    key_epoch: u32,
+    envelope_kind: EnvelopeKind,
+    plaintext: &[u8],
+) -> OperationEnvelopeV1 {
     OperationEnvelopeV1::seal_xchacha(
         OperationSealContext {
             space_id: SPACE,
-            stream_id: RESOURCE,
-            client_op_id: Uuid::new_v4(),
+            stream_id,
+            client_op_id,
             author_device_id: Uuid::from_u128(45),
-            key_epoch: 1,
-            envelope_kind: kind,
+            key_epoch,
+            envelope_kind,
         },
         plaintext,
         &[9; 32],
@@ -606,19 +613,29 @@ fn remote_envelope(kind: EnvelopeKind, plaintext: &[u8]) -> OperationEnvelopeV1 
     .unwrap()
 }
 
-fn remote_upsert(title: &str) -> (OperationEnvelopeV1, PimOperationV1) {
-    let operation = PimOperationV1::Upsert(PimUpsertV1 {
+fn task_upsert(stream_id: Uuid, parent: Option<Uuid>, title: &str) -> PimOperationV1 {
+    PimOperationV1::Upsert(PimUpsertV1 {
         schema_version: CURRENT_PIM_SCHEMA_VERSION,
         resource_kind: PimResourceKind::Task,
-        resource_id: RESOURCE,
-        dependencies: Vec::new(),
+        resource_id: stream_id,
+        dependencies: Vec::from_iter(parent),
         fields: BTreeMap::from([
             ("title".into(), PimValue::Text(title.into())),
             ("dtstamp".into(), PimValue::Text("20260823T120000Z".into())),
         ]),
         raw_projection: Vec::new(),
-    });
-    let envelope = remote_envelope(EnvelopeKind::Operation, &operation.encode().unwrap());
+    })
+}
+
+fn remote_upsert(title: &str) -> (OperationEnvelopeV1, PimOperationV1) {
+    let operation = task_upsert(RESOURCE, None, title);
+    let envelope = remote_envelope(
+        RESOURCE,
+        Uuid::new_v4(),
+        1,
+        EnvelopeKind::Operation,
+        &operation.encode().unwrap(),
+    );
     (envelope, operation)
 }
 
@@ -633,8 +650,8 @@ async fn interrupted_remote_operation_leaves_nothing_behind() {
         interrupt_writes_to(&runner, table);
         let error = runner
             .state
-            .apply_pim_operation(SPACE, 5, &envelope, operation.clone())
-            .await
+            .cache
+            .write(|tx| apply::apply_operation(tx, SPACE, 5, &envelope, operation.clone()))
             .expect_err(table);
         assert_rows_unchanged(&runner, &Vec::new(), table);
         assert_interrupted(&error, table);
@@ -642,16 +659,16 @@ async fn interrupted_remote_operation_leaves_nothing_behind() {
         resume_writes(&runner);
         runner
             .state
-            .apply_pim_operation(SPACE, 5, &envelope, operation.clone())
-            .await
+            .cache
+            .write(|tx| apply::apply_operation(tx, SPACE, 5, &envelope, operation.clone()))
             .unwrap();
         assert_eq!(visible_payloads(&runner).await.len(), 1, "{table}");
         remove_cache(runner, path);
     }
 }
 
-#[tokio::test]
-async fn interrupted_snapshot_leaves_nothing_behind() {
+/// A checkpoint of [`RESOURCE`] with a head this device has never seen.
+fn remote_snapshot() -> (OperationEnvelopeV1, PimSnapshotV2) {
     let projection = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{RESOURCE}\r\nDTSTAMP:20260823T120000Z\r\nSUMMARY:Snapshot\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
     );
@@ -662,12 +679,24 @@ async fn interrupted_snapshot_leaves_nothing_behind() {
         resource_id: RESOURCE,
         branches: vec![PimSnapshotBranchV2 {
             projection_resource_id: format!("{RESOURCE}.ics"),
-            head_operation_id: Uuid::from_u128(46),
+            head_operation_id: Uuid::from_u128(u128::MAX),
             deleted: false,
             materialized_projection: projection.into_bytes(),
         }],
     };
-    let envelope = remote_envelope(EnvelopeKind::Snapshot, &snapshot.encode().unwrap());
+    let envelope = remote_envelope(
+        RESOURCE,
+        Uuid::new_v4(),
+        1,
+        EnvelopeKind::Snapshot,
+        &snapshot.encode().unwrap(),
+    );
+    (envelope, snapshot)
+}
+
+#[tokio::test]
+async fn interrupted_snapshot_leaves_nothing_behind() {
+    let (envelope, snapshot) = remote_snapshot();
     for table in WRITTEN_TABLES {
         if table == "operation_outbox" {
             continue;
@@ -676,8 +705,8 @@ async fn interrupted_snapshot_leaves_nothing_behind() {
         interrupt_writes_to(&runner, table);
         let error = runner
             .state
-            .apply_pim_snapshot(SPACE, 5, &envelope, snapshot.clone())
-            .await
+            .cache
+            .write(|tx| apply::apply_snapshot(tx, SPACE, 5, &envelope, snapshot.clone()))
             .expect_err(table);
         assert_rows_unchanged(&runner, &Vec::new(), table);
         assert_interrupted(&error, table);
@@ -685,8 +714,8 @@ async fn interrupted_snapshot_leaves_nothing_behind() {
         resume_writes(&runner);
         runner
             .state
-            .apply_pim_snapshot(SPACE, 5, &envelope, snapshot.clone())
-            .await
+            .cache
+            .write(|tx| apply::apply_snapshot(tx, SPACE, 5, &envelope, snapshot.clone()))
             .unwrap();
         assert_eq!(visible_payloads(&runner).await.len(), 1, "{table}");
         remove_cache(runner, path);
@@ -699,8 +728,8 @@ async fn redelivered_operation_restores_a_missing_projection() {
     let (envelope, operation) = remote_upsert("Redelivered");
     runner
         .state
-        .apply_pim_operation(SPACE, 5, &envelope, operation.clone())
-        .await
+        .cache
+        .write(|tx| apply::apply_operation(tx, SPACE, 5, &envelope, operation.clone()))
         .unwrap();
     let complete = visible_payloads(&runner).await;
     assert_eq!(complete.len(), 1);
@@ -714,8 +743,8 @@ async fn redelivered_operation_restores_a_missing_projection() {
     // An older position must not replace the stored one.
     runner
         .state
-        .apply_pim_operation(SPACE, 3, &envelope, operation)
-        .await
+        .cache
+        .write(|tx| apply::apply_operation(tx, SPACE, 3, &envelope, operation))
         .unwrap();
     assert_eq!(visible_payloads(&runner).await, complete);
     let branches = runner.list_materialized_pim_branches(SPACE).await.unwrap();
@@ -728,5 +757,510 @@ async fn redelivered_operation_restores_a_missing_projection() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.space_seq, 5);
+    remove_cache(runner, path);
+}
+
+/// Streams used by the page tests.
+const A: Uuid = Uuid::from_u128(0xa);
+const B: Uuid = Uuid::from_u128(0xb);
+const C: Uuid = Uuid::from_u128(0xc);
+
+fn operation_id(space_seq: u64) -> Uuid {
+    Uuid::from_u128(0x1000 + u128::from(space_seq))
+}
+
+fn stored(space_seq: u64, envelope: OperationEnvelopeV1) -> CloudStoredOperation {
+    CloudStoredOperation {
+        space_seq,
+        received_at_unix_ms: 1,
+        envelope,
+    }
+}
+
+/// An edit of `stream_id` on top of the operation at position `parent_seq`.
+fn edit_in_epoch(
+    key_epoch: u32,
+    space_seq: u64,
+    stream_id: Uuid,
+    parent_seq: Option<u64>,
+) -> CloudStoredOperation {
+    let operation = task_upsert(
+        stream_id,
+        parent_seq.map(operation_id),
+        &format!("Edit {space_seq}"),
+    );
+    stored(
+        space_seq,
+        remote_envelope(
+            stream_id,
+            operation_id(space_seq),
+            key_epoch,
+            EnvelopeKind::Operation,
+            &operation.encode().unwrap(),
+        ),
+    )
+}
+
+fn edit(space_seq: u64, stream_id: Uuid, parent_seq: Option<u64>) -> CloudStoredOperation {
+    edit_in_epoch(1, space_seq, stream_id, parent_seq)
+}
+
+fn page(operations: Vec<CloudStoredOperation>) -> CloudOperationsPage {
+    CloudOperationsPage {
+        next_cursor: operations.last().map_or(0, |last| last.space_seq),
+        operations,
+    }
+}
+
+fn author_key() -> Vec<u8> {
+    SigningKey::from_bytes(&[8; 32])
+        .verifying_key()
+        .to_bytes()
+        .to_vec()
+}
+
+fn apply_page(
+    runner: &LocalBridgeRunner,
+    page: &CloudOperationsPage,
+) -> Result<apply::PageOutcome> {
+    let keys = BTreeMap::from([(1, [9; 32])]);
+    let directory = HashMap::from([(Uuid::from_u128(45), author_key())]);
+    runner
+        .state
+        .cache
+        .write(|tx| apply::apply_page(tx, SPACE, &keys, &directory, page))
+}
+
+fn quarantine_reason(runner: &LocalBridgeRunner, space_seq: u64) -> Option<String> {
+    runner
+        .state
+        .cache
+        .quarantined_reason(SPACE, operation_id(space_seq))
+        .unwrap()
+}
+
+fn quarantine_size(runner: &LocalBridgeRunner) -> i64 {
+    runner
+        .state
+        .cache
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT count(*) FROM quarantined_operations", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+}
+
+fn execute(runner: &LocalBridgeRunner, sql: &str) {
+    runner
+        .state
+        .cache
+        .write(|tx| Ok(tx.execute_batch(sql)?))
+        .unwrap();
+}
+
+/// Makes writing one particular operation to `table` fail.
+fn interrupt_operation(runner: &LocalBridgeRunner, table: &str, space_seq: u64) {
+    execute(
+        runner,
+        &format!(
+            "CREATE TRIGGER interrupted BEFORE INSERT ON {table} WHEN NEW.client_op_id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            operation_id(space_seq)
+        ),
+    );
+}
+
+#[tokio::test]
+async fn interrupted_page_is_replayed_without_gaps() {
+    let page = page(vec![edit(1, A, None), edit(2, B, None), edit(3, C, None)]);
+    let (runner, path) = offline_runner().await;
+    let before = written_rows(&runner);
+    interrupt_operation(&runner, "operation_states", 3);
+    let error = apply_page(&runner, &page).err().expect("page must fail");
+    assert_interrupted(&error, "page");
+    assert_rows_unchanged(&runner, &before, "page");
+    assert_eq!(quarantine_size(&runner), 0);
+    assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 0);
+
+    execute(&runner, "DROP TRIGGER interrupted");
+    let outcome = apply_page(&runner, &page).unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!((outcome.applied, outcome.cursor), (3, 3));
+    assert_eq!(visible_payloads(&runner).await.len(), 3);
+    assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 3);
+    remove_cache(runner, path);
+}
+
+/// Background sync and the open app may download the same page.
+#[tokio::test]
+async fn page_applied_twice_changes_nothing() {
+    let (runner, path) = offline_runner().await;
+    let first = page(vec![edit(1, A, None), edit(2, A, Some(1))]);
+    apply_page(&runner, &first).unwrap();
+    apply_page(&runner, &page(vec![edit(3, B, None)])).unwrap();
+    let before = written_rows(&runner);
+
+    let outcome = apply_page(&runner, &first).unwrap();
+    assert_eq!(outcome.cursor, 3);
+    assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 3);
+    assert_rows_unchanged(&runner, &before, "second delivery");
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn missing_key_keeps_the_applied_prefix() {
+    let (runner, path) = offline_runner().await;
+    let outcome = apply_page(
+        &runner,
+        &page(vec![
+            edit(1, A, None),
+            edit(2, B, None),
+            edit_in_epoch(2, 3, C, None),
+            edit(4, B, Some(2)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!((outcome.applied, outcome.cursor), (2, 2));
+    let reason = outcome.stopped.expect("stopped").to_string();
+    assert!(
+        reason.contains("missing security-space key epoch 2"),
+        "{reason}"
+    );
+    assert_eq!(visible_payloads(&runner).await.len(), 2);
+    assert_eq!(quarantine_size(&runner), 0);
+    remove_cache(runner, path);
+}
+
+/// The caller of a sync still learns why it stopped, and the next one continues
+/// behind the saved part instead of downloading it again.
+#[tokio::test]
+async fn stopped_sync_reports_the_reason_after_saving_the_prefix() {
+    #[derive(Serialize)]
+    struct Devices {
+        devices: Vec<cloud::CloudSpaceDevice>,
+    }
+    #[derive(Serialize)]
+    struct Page {
+        operations: Vec<CloudStoredOperation>,
+        next_cursor: u64,
+    }
+    let responses = [
+        msgpack(&Devices {
+            devices: vec![cloud::CloudSpaceDevice {
+                device_id: Uuid::from_u128(45),
+                signing_public_key: author_key(),
+            }],
+        }),
+        msgpack(&Page {
+            operations: vec![
+                edit(1, A, None),
+                edit(2, B, None),
+                edit_in_epoch(2, 3, C, None),
+            ],
+            next_cursor: 3,
+        }),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for body in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(socket.try_clone().unwrap()).lines();
+            while !request.next().unwrap().unwrap().is_empty() {}
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/msgpack\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            socket.write_all(&body).unwrap();
+        }
+    });
+    let path = std::env::temp_dir().join(format!("kamori-stopped-{}.sqlite3", Uuid::new_v4()));
+    let runner = LocalBridgeRunner::new(config(path.clone(), &endpoint, "T0")).unwrap();
+    let error = runner
+        .state
+        .sync_space(SPACE, &BTreeMap::from([(1, [9; 32])]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "missing security-space key epoch 2 before cursor 3"
+    );
+    assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 2);
+    assert_eq!(visible_payloads(&runner).await.len(), 2);
+    server.join().unwrap();
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn unresolved_operation_does_not_spoil_the_page() {
+    let (runner, path) = offline_runner().await;
+    let outcome = apply_page(
+        &runner,
+        &page(vec![
+            edit(1, A, None),
+            edit(2, B, Some(99)),
+            edit(3, C, None),
+        ]),
+    )
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!((outcome.applied, outcome.cursor), (2, 3));
+    assert_eq!(visible_payloads(&runner).await.len(), 2);
+    assert_eq!(quarantine_size(&runner), 1);
+    assert_eq!(
+        quarantine_reason(&runner, 2).as_deref(),
+        Some("unresolved_pim_graph")
+    );
+    remove_cache(runner, path);
+}
+
+/// Operation 2 names a parent that exists, but in another stream. Its row is
+/// written before the stream's graph turns out to be broken.
+#[tokio::test]
+async fn parent_in_another_stream_leaves_only_a_quarantine_row() {
+    let (good_first, bad, good_last) = (edit(1, A, None), edit(2, B, Some(1)), edit(3, C, None));
+    let (expected, expected_path) = offline_runner().await;
+    apply_page(
+        &expected,
+        &page(vec![good_first.clone(), good_last.clone()]),
+    )
+    .unwrap();
+
+    let (runner, path) = offline_runner().await;
+    let outcome = apply_page(&runner, &page(vec![good_first, bad.clone(), good_last])).unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!((outcome.applied, outcome.cursor), (2, 3));
+    assert_rows_unchanged(&runner, &written_rows(&expected), "page with a bad parent");
+    assert_eq!(quarantine_size(&runner), 1);
+    assert_eq!(
+        quarantine_reason(&runner, 2).as_deref(),
+        Some("unresolved_pim_graph")
+    );
+
+    let error = runner
+        .state
+        .cache
+        .write(|tx| {
+            let operation = PimOperationV1::decode(&bad.envelope.open(&[9; 32])?)?;
+            apply::apply_operation(tx, SPACE, 2, &bad.envelope, operation)
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "PIM operation dependency is missing");
+    assert!(error.chain().all(|cause| !cause.is::<rusqlite::Error>()));
+    remove_cache(runner, path);
+    remove_cache(expected, expected_path);
+}
+
+/// `rusqlite` reports an unreadable row with its own error type. It must not stop
+/// the whole space.
+#[tokio::test]
+async fn unreadable_local_row_affects_only_its_own_stream() {
+    let (runner, path) = offline_runner().await;
+    apply_page(&runner, &page(vec![edit(1, A, None)])).unwrap();
+    execute(
+        &runner,
+        "UPDATE operation_states SET resource_kind = 'unknown'",
+    );
+    let outcome = apply_page(&runner, &page(vec![edit(2, A, Some(1)), edit(3, B, None)])).unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!((outcome.applied, outcome.cursor), (1, 3));
+    assert_eq!(
+        quarantine_reason(&runner, 2).as_deref(),
+        Some("unresolved_pim_graph")
+    );
+
+    // The same holds for a quarantine row that can no longer be decoded.
+    execute(
+        &runner,
+        "UPDATE quarantined_operations SET envelope = x'00'",
+    );
+    let outcome = apply_page(&runner, &page(vec![edit(4, C, None)])).unwrap();
+    assert_eq!((outcome.applied, outcome.cursor), (1, 4));
+    assert_eq!(quarantine_size(&runner), 1);
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn failed_snapshot_stops_the_page_without_a_trace() {
+    let (runner, path) = offline_runner().await;
+    let first = edit(1, RESOURCE, None);
+    apply_page(&runner, &page(vec![first.clone()])).unwrap();
+    let before = written_rows(&runner);
+
+    // The snapshot's head claims a name that the known root already has.
+    let outcome = apply_page(
+        &runner,
+        &page(vec![
+            first,
+            stored(5, remote_snapshot().0),
+            edit(6, B, None),
+        ]),
+    )
+    .unwrap();
+    assert_eq!((outcome.applied, outcome.cursor), (1, 1));
+    assert_eq!(
+        outcome.stopped.expect("stopped").to_string(),
+        "duplicate PIM projection branch id"
+    );
+    assert_rows_unchanged(&runner, &before, "failed snapshot");
+    assert_eq!(quarantine_size(&runner), 0);
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn storage_error_is_not_quarantined() {
+    // The operation itself, a quarantine row, and an operation that is retried.
+    let waiting = || page(vec![edit(2, A, Some(1))]);
+    for (table, failing, earlier, interrupted) in [
+        ("operation_states", 1, None, page(vec![edit(1, A, None)])),
+        ("quarantined_operations", 2, None, waiting()),
+        (
+            "operation_states",
+            2,
+            Some(waiting()),
+            page(vec![edit(3, B, None), edit(1, A, None)]),
+        ),
+    ] {
+        let context = format!("operation {failing} interrupted at {table}");
+        let (runner, path) = offline_runner().await;
+        if let Some(earlier) = earlier {
+            apply_page(&runner, &earlier).unwrap();
+        }
+        let before = written_rows(&runner);
+        let cursor = runner.space_cursor(SPACE).await.unwrap();
+        let quarantined = quarantine_size(&runner);
+
+        interrupt_operation(&runner, table, failing);
+        let error = apply_page(&runner, &interrupted).err().expect(&context);
+        assert_interrupted(&error, &context);
+        assert_rows_unchanged(&runner, &before, &context);
+        assert_eq!(quarantine_size(&runner), quarantined, "{context}");
+        assert_eq!(
+            runner.space_cursor(SPACE).await.unwrap(),
+            cursor,
+            "{context}"
+        );
+        remove_cache(runner, path);
+    }
+}
+
+#[tokio::test]
+async fn quarantined_operations_are_applied_once_their_parent_arrives() {
+    let (runner, path) = offline_runner().await;
+    // Each one waits for the next, so a single pass over them is not enough.
+    let waiting = apply_page(
+        &runner,
+        &page(vec![edit(2, A, Some(3)), edit(3, A, Some(4))]),
+    )
+    .unwrap();
+    assert_eq!((waiting.applied, waiting.cursor), (0, 3));
+    assert_eq!(quarantine_size(&runner), 2);
+
+    let resolved = apply_page(&runner, &page(vec![edit(4, A, None)])).unwrap();
+    assert_eq!((resolved.applied, resolved.cursor), (3, 4));
+    assert_eq!(quarantine_size(&runner), 0);
+    let visible = visible_payloads(&runner).await;
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].contains("SUMMARY:Edit 2"));
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn reconcile_touches_only_changed_rows() {
+    let (runner, path) = offline_runner().await;
+    let history = (1..=50)
+        .map(|space_seq| edit(space_seq, A, (space_seq > 1).then(|| space_seq - 1)))
+        .collect();
+    assert_eq!(apply_page(&runner, &page(history)).unwrap().applied, 50);
+
+    let next = edit(51, A, Some(50));
+    let operation = PimOperationV1::decode(&next.envelope.open(&[9; 32]).unwrap()).unwrap();
+    let changed = runner
+        .state
+        .cache
+        .write(|tx| {
+            let before = tx.total_changes();
+            apply::apply_operation(tx, SPACE, 51, &next.envelope, operation)?;
+            Ok(tx.total_changes() - before)
+        })
+        .unwrap();
+    assert!(changed <= 5, "{changed} rows were written for one edit");
+    assert!(visible_payloads(&runner).await[0].contains("SUMMARY:Edit 51"));
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn stream_lookup_uses_an_index() {
+    let (runner, path) = offline_runner().await;
+    let plan = runner
+        .state
+        .cache
+        .read(|conn| {
+            let mut statement =
+                conn.prepare(&format!("EXPLAIN QUERY PLAN {}", cache::PIM_GRAPH_SQL))?;
+            let steps = statement.query_map(["space", "stream"], |row| row.get::<_, String>(3))?;
+            Ok(steps.collect::<rusqlite::Result<Vec<_>>>()?.join("\n"))
+        })
+        .unwrap();
+    assert!(plan.contains("idx_operation_states_stream"), "{plan}");
+    remove_cache(runner, path);
+}
+
+/// Run with `--release -- --ignored --nocapture`. Each page is timed as a whole,
+/// because other users of the cache wait for exactly that long.
+#[tokio::test]
+#[ignore = "benchmark for the first sync of a large space"]
+async fn applies_ten_thousand_operations() {
+    const OPERATIONS: u64 = 10_000;
+    const STREAMS: u64 = 2_000;
+    const PAGE: usize = 200;
+    let operations = (1..=OPERATIONS)
+        .map(|space_seq| {
+            let stream = Uuid::from_u128(0x10_0000 + u128::from(space_seq % STREAMS));
+            edit(
+                space_seq,
+                stream,
+                space_seq.checked_sub(STREAMS).filter(|seq| *seq > 0),
+            )
+        })
+        .collect::<Vec<_>>();
+    let pages = operations
+        .chunks(PAGE)
+        .map(|operations| page(operations.to_vec()))
+        .collect::<Vec<_>>();
+    let (runner, path) = offline_runner().await;
+
+    let mut applied = 0;
+    let mut page_times = Vec::new();
+    for page in &pages {
+        let started = std::time::Instant::now();
+        let outcome = apply_page(&runner, page).unwrap();
+        page_times.push(started.elapsed());
+        assert!(outcome.stopped.is_none());
+        applied += outcome.applied;
+    }
+    let total = page_times.iter().sum::<std::time::Duration>();
+    page_times.sort_unstable();
+    println!(
+        "{OPERATIONS} operations: {total:.2?}, {:.3} ms each; a page of {PAGE}: median {:.1?}, longest {:.1?}",
+        total.as_secs_f64() * 1000.0 / OPERATIONS as f64,
+        page_times[page_times.len() / 2],
+        page_times[page_times.len() - 1],
+    );
+
+    assert_eq!(applied, OPERATIONS);
+    assert_eq!(runner.space_cursor(SPACE).await.unwrap(), OPERATIONS);
+    assert_eq!(quarantine_size(&runner), 0);
+    let mut titles = visible_payloads(&runner)
+        .await
+        .iter()
+        .map(|payload| {
+            let (_, title) = payload.split_once("SUMMARY:Edit ").unwrap();
+            title.lines().next().unwrap().parse::<u64>().unwrap()
+        })
+        .collect::<Vec<_>>();
+    titles.sort_unstable();
+    assert!(titles.into_iter().eq(OPERATIONS - STREAMS + 1..=OPERATIONS));
+    assert!(total < std::time::Duration::from_secs(60), "{total:?}");
     remove_cache(runner, path);
 }

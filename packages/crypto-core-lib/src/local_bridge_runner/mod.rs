@@ -29,7 +29,9 @@ use cloud::CloudSyncClient;
 #[cfg(feature = "local-bridge")]
 use dav::dav_dispatch;
 use ed25519_dalek::SigningKey;
+#[cfg(feature = "local-bridge")]
 use rusqlite::Connection;
+use rusqlite::Transaction;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 #[cfg(feature = "local-bridge")]
@@ -336,7 +338,7 @@ impl LocalBridgeRunner {
             .or_default()
             .insert(key_epoch, key);
         let cache = self.state.cache.clone();
-        let scope = format!("space:{space_id}");
+        let scope = sync_scope(space_id);
         tokio::task::spawn_blocking(move || cache.advance_last_seq(&scope, sync_start_seq))
             .await??;
         Ok(())
@@ -420,7 +422,7 @@ impl LocalBridgeRunner {
     }
 
     pub async fn space_cursor(&self, space_id: Uuid) -> Result<u64> {
-        self.state.load_last_seq(&format!("space:{space_id}")).await
+        self.state.load_last_seq(&sync_scope(space_id)).await
     }
 
     pub async fn quarantined_stream_ids(
@@ -653,6 +655,8 @@ impl LocalBridgeState {
             .collect())
     }
 
+    /// Pulls everything after the stored cursor, one page per transaction. No
+    /// request is sent while a page is being written.
     async fn sync_space(&self, space_id: Uuid, keys: &BTreeMap<u32, [u8; 32]>) -> Result<u64> {
         let directory = self
             .cloud
@@ -661,343 +665,25 @@ impl LocalBridgeState {
             .into_iter()
             .map(|device| (device.device_id, device.signing_public_key))
             .collect::<HashMap<_, _>>();
-        let scope = format!("space:{space_id}");
-        let mut cursor = self.load_last_seq(&scope).await?;
-        let mut applied = self
-            .retry_unresolved_pim_operations(space_id, keys, &directory)
-            .await?;
-        loop {
-            let page = self.cloud.fetch_operations(space_id, cursor).await?;
-            let operation_count = page.operations.len();
-            for stored in &page.operations {
-                let public_key = directory
-                    .get(&stored.envelope.author_device_id)
-                    .ok_or_else(|| anyhow!("operation author key is missing"))?;
-                stored
-                    .envelope
-                    .verify(public_key)
-                    .context("verify operation author signature")?;
-                if let Some(key) = keys.get(&stored.envelope.key_epoch) {
-                    let plaintext = match stored.envelope.open(key) {
-                        Ok(plaintext) => plaintext,
-                        Err(error) => {
-                            tracing::warn!(
-                                %space_id,
-                                client_op_id = %stored.envelope.client_op_id,
-                                space_seq = stored.space_seq,
-                                %error,
-                                "quarantined authenticated operation with invalid ciphertext"
-                            );
-                            self.quarantine_operation(
-                                stored.envelope.clone(),
-                                stored.space_seq,
-                                "invalid_ciphertext",
-                            )
-                            .await?;
-                            continue;
-                        }
-                    };
-                    match stored.envelope.envelope_kind {
-                        EnvelopeKind::Operation => {
-                            let operation = match PimOperationV1::decode(&plaintext) {
-                                Ok(operation)
-                                    if operation_resource_id(&operation)
-                                        == stored.envelope.stream_id =>
-                                {
-                                    operation
-                                }
-                                Ok(_) => {
-                                    self.quarantine_operation(
-                                        stored.envelope.clone(),
-                                        stored.space_seq,
-                                        "operation_stream_mismatch",
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        %space_id,
-                                        client_op_id = %stored.envelope.client_op_id,
-                                        space_seq = stored.space_seq,
-                                        %error,
-                                        "quarantined invalid authenticated PIM operation"
-                                    );
-                                    self.quarantine_operation(
-                                        stored.envelope.clone(),
-                                        stored.space_seq,
-                                        "invalid_operation",
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                            };
-                            if let Err(error) = self
-                                .apply_pim_operation(
-                                    space_id,
-                                    stored.space_seq,
-                                    &stored.envelope,
-                                    operation,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    %space_id,
-                                    client_op_id = %stored.envelope.client_op_id,
-                                    space_seq = stored.space_seq,
-                                    %error,
-                                    "quarantined operation with an unresolved PIM graph"
-                                );
-                                self.quarantine_operation(
-                                    stored.envelope.clone(),
-                                    stored.space_seq,
-                                    "unresolved_pim_graph",
-                                )
-                                .await?;
-                                continue;
-                            }
-                            applied = applied.saturating_add(1);
-                        }
-                        EnvelopeKind::Snapshot => {
-                            let snapshot = match PimSnapshotV2::decode(&plaintext) {
-                                Ok(snapshot)
-                                    if snapshot.resource_id == stored.envelope.stream_id
-                                        && snapshot.covers_through_space_seq
-                                            <= stored.space_seq =>
-                                {
-                                    snapshot
-                                }
-                                Ok(_) => {
-                                    self.quarantine_operation(
-                                        stored.envelope.clone(),
-                                        stored.space_seq,
-                                        "invalid_snapshot_context",
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        %space_id,
-                                        client_op_id = %stored.envelope.client_op_id,
-                                        space_seq = stored.space_seq,
-                                        %error,
-                                        "quarantined invalid authenticated PIM snapshot"
-                                    );
-                                    self.quarantine_operation(
-                                        stored.envelope.clone(),
-                                        stored.space_seq,
-                                        "invalid_snapshot",
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                            };
-                            self.apply_pim_snapshot(
-                                space_id,
-                                stored.space_seq,
-                                &stored.envelope,
-                                snapshot,
-                            )
-                            .await?;
-                            applied = applied.saturating_add(1);
-                        }
-                        EnvelopeKind::Control => {
-                            return Err(anyhow!(
-                                "unsupported mandatory key-control envelope version"
-                            ));
-                        }
-                    }
-                } else {
-                    return Err(anyhow!(
-                        "missing security-space key epoch {} before cursor {}",
-                        stored.envelope.key_epoch,
-                        stored.space_seq
-                    ));
-                }
-            }
-            applied = applied.saturating_add(
-                self.retry_unresolved_pim_operations(space_id, keys, &directory)
-                    .await?,
-            );
-            if operation_count == 0 || page.next_cursor <= cursor {
-                break;
-            }
-            cursor = page.next_cursor;
-            self.store_last_seq(&scope, cursor).await?;
-        }
-        Ok(applied)
-    }
-
-    async fn retry_unresolved_pim_operations(
-        &self,
-        space_id: Uuid,
-        keys: &BTreeMap<u32, [u8; 32]>,
-        directory: &HashMap<Uuid, Vec<u8>>,
-    ) -> Result<u64> {
+        let (keys, directory) = (Arc::new(keys.clone()), Arc::new(directory));
+        let mut cursor = self.load_last_seq(&sync_scope(space_id)).await?;
         let mut applied = 0_u64;
         loop {
-            let cache = self.cache.clone();
-            let pending = tokio::task::spawn_blocking(move || {
-                cache.quarantined_operations(space_id, "unresolved_pim_graph")
-            })
-            .await??;
-            if pending.is_empty() {
-                break;
+            let page = self.cloud.fetch_operations(space_id, cursor).await?;
+            let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
+            let (keys, directory) = (keys.clone(), directory.clone());
+            let outcome = self
+                .write_cache(move |tx| apply::apply_page(tx, space_id, &keys, &directory, &page))
+                .await?;
+            applied = applied.saturating_add(outcome.applied);
+            if let Some(reason) = outcome.stopped {
+                return Err(reason);
             }
-            let mut made_progress = false;
-            for (envelope, space_seq) in pending {
-                let Some(public_key) = directory.get(&envelope.author_device_id) else {
-                    continue;
-                };
-                if envelope.verify(public_key).is_err() {
-                    continue;
-                }
-                let Some(key) = keys.get(&envelope.key_epoch) else {
-                    continue;
-                };
-                let Ok(plaintext) = envelope.open(key) else {
-                    continue;
-                };
-                let Ok(operation) = PimOperationV1::decode(&plaintext) else {
-                    continue;
-                };
-                if operation_resource_id(&operation) != envelope.stream_id
-                    || self
-                        .apply_pim_operation(space_id, space_seq, &envelope, operation)
-                        .await
-                        .is_err()
-                {
-                    continue;
-                }
-                let cache = self.cache.clone();
-                let client_op_id = envelope.client_op_id;
-                tokio::task::spawn_blocking(move || {
-                    cache.remove_quarantined_operation(space_id, client_op_id)
-                })
-                .await??;
-                applied = applied.saturating_add(1);
-                made_progress = true;
+            if last_page {
+                return Ok(applied);
             }
-            if !made_progress {
-                break;
-            }
+            cursor = outcome.cursor;
         }
-        Ok(applied)
-    }
-
-    async fn apply_pim_operation(
-        &self,
-        space_id: Uuid,
-        space_seq: u64,
-        envelope: &OperationEnvelopeV1,
-        operation: PimOperationV1,
-    ) -> Result<()> {
-        let envelope = envelope.clone();
-        self.write_cache(move |tx| {
-            apply::apply_operation(tx, space_id, space_seq, &envelope, operation)
-        })
-        .await
-    }
-
-    async fn apply_pim_snapshot(
-        &self,
-        space_id: Uuid,
-        space_seq: u64,
-        envelope: &OperationEnvelopeV1,
-        snapshot: PimSnapshotV2,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            snapshot.resource_id == envelope.stream_id,
-            "snapshot stream mismatch"
-        );
-        anyhow::ensure!(
-            snapshot.covers_through_space_seq <= space_seq,
-            "snapshot coverage exceeds its transport position"
-        );
-        let collection_id = space_id.to_string();
-        let kind = dav_kind(snapshot.resource_kind);
-        let logical_resource_id = default_resource_id(snapshot.resource_kind, snapshot.resource_id);
-        let stream_id = envelope.stream_id;
-        self.write_cache(move |tx| {
-            for branch in snapshot.branches {
-                if cache::load_operation_state(tx, &collection_id, branch.head_operation_id)?
-                    .is_some()
-                {
-                    cache::acknowledge_operation(
-                        tx,
-                        &collection_id,
-                        branch.head_operation_id,
-                        snapshot.covers_through_space_seq,
-                    )?;
-                    continue;
-                }
-                if let Some(head_id) =
-                    cache::load_resource_head(tx, &collection_id, &branch.projection_resource_id)?
-                    && let Some(head) = cache::load_operation_state(tx, &collection_id, head_id)?
-                    && (head.space_seq == 0 || head.space_seq > snapshot.covers_through_space_seq)
-                {
-                    tracing::debug!(
-                        %space_id,
-                        %stream_id,
-                        projection_resource_id = %branch.projection_resource_id,
-                        snapshot_coverage = snapshot.covers_through_space_seq,
-                        current_head_seq = head.space_seq,
-                        "ignored snapshot branch older than the current materialized head"
-                    );
-                    continue;
-                }
-                let payload = if branch.deleted {
-                    cache::delete_resource(
-                        tx,
-                        kind,
-                        &collection_id,
-                        &branch.projection_resource_id,
-                    )?;
-                    None
-                } else {
-                    let projection = String::from_utf8(branch.materialized_projection)
-                        .context("snapshot projection is not UTF-8")?;
-                    cache::upsert_authoritative(
-                        tx,
-                        &LocalResource {
-                            kind,
-                            collection_id: collection_id.clone(),
-                            resource_id: branch.projection_resource_id.clone(),
-                            etag: compute_etag(projection.as_bytes()),
-                            payload: projection.clone(),
-                            updated_at_ms: i64::try_from(space_seq).unwrap_or(i64::MAX),
-                        },
-                    )?;
-                    Some(projection)
-                };
-                let projection_resource_id = branch.projection_resource_id;
-                cache::upsert_operation_state(
-                    tx,
-                    &CachedOperationState {
-                        client_op_id: branch.head_operation_id,
-                        space_seq: snapshot.covers_through_space_seq,
-                        collection_id: collection_id.clone(),
-                        stream_id,
-                        logical_resource_id: logical_resource_id.clone(),
-                        materialized_resource_id: projection_resource_id.clone(),
-                        kind,
-                        payload,
-                        deleted: branch.deleted,
-                        parent_operation_id: None,
-                        seed_projection_resource_id: Some(projection_resource_id.clone()),
-                    },
-                )?;
-                cache::store_resource_head(
-                    tx,
-                    &collection_id,
-                    &projection_resource_id,
-                    branch.head_operation_id,
-                )?;
-            }
-            cache::reconcile_pim_stream(tx, &collection_id, stream_id, &logical_resource_id, kind)
-        })
-        .await
     }
 
     pub(crate) async fn list_resources(
@@ -1059,22 +745,16 @@ impl LocalBridgeState {
     /// started it completes or rolls back, even if the caller is cancelled.
     async fn write_cache<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.write(|tx| f(tx))).await?
+        tokio::task::spawn_blocking(move || cache.write(f)).await?
     }
 
     async fn load_last_seq(&self, scope: &str) -> Result<u64> {
         let cache = self.cache.clone();
         let scope = scope.to_string();
         tokio::task::spawn_blocking(move || cache.load_last_seq(&scope)).await?
-    }
-
-    async fn store_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
-        let cache = self.cache.clone();
-        let scope = scope.to_string();
-        tokio::task::spawn_blocking(move || cache.store_last_seq(&scope, seq)).await?
     }
 
     #[cfg(feature = "local-bridge")]
@@ -1099,19 +779,6 @@ impl LocalBridgeState {
         let cache = self.cache.clone();
         tokio::task::spawn_blocking(move || {
             cache.acknowledge_operation(&collection_id, operation_id, space_seq)
-        })
-        .await?
-    }
-
-    async fn quarantine_operation(
-        &self,
-        envelope: OperationEnvelopeV1,
-        space_seq: u64,
-        reason_code: &'static str,
-    ) -> Result<()> {
-        let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.quarantine_operation(&envelope, space_seq, reason_code)
         })
         .await?
     }
@@ -1683,6 +1350,11 @@ fn pim_kind(kind: DavResourceKind, payload: &str) -> Result<PimResourceKind> {
     }
 }
 
+/// Name of a security space's cursor.
+fn sync_scope(space_id: Uuid) -> String {
+    format!("space:{space_id}")
+}
+
 fn dav_kind(kind: PimResourceKind) -> DavResourceKind {
     match kind {
         PimResourceKind::Contact => DavResourceKind::Contact,
@@ -1929,8 +1601,8 @@ mod dav_identity_tests {
             .unwrap();
             runner
                 .state
-                .apply_pim_operation(space, 1, &envelope, operation)
-                .await
+                .cache
+                .write(|tx| apply::apply_operation(tx, space, 1, &envelope, operation))
                 .unwrap();
             history.push(envelope);
         }
@@ -2041,13 +1713,11 @@ mod dav_identity_tests {
             for _ in 0..2 {
                 replica
                     .state
-                    .apply_pim_operation(
-                        space,
-                        index as u64 + 1,
-                        envelope,
-                        PimOperationV1::decode(&envelope.open(&[11; 32]).unwrap()).unwrap(),
-                    )
-                    .await
+                    .cache
+                    .write(|tx| {
+                        let operation = PimOperationV1::decode(&envelope.open(&[11; 32])?)?;
+                        apply::apply_operation(tx, space, index as u64 + 1, envelope, operation)
+                    })
                     .unwrap();
             }
         }

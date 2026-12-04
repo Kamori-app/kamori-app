@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -156,6 +157,9 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_operation_states_resource
             ON operation_states (collection_id, logical_resource_id);
+
+        CREATE INDEX IF NOT EXISTS idx_operation_states_stream
+            ON operation_states (collection_id, stream_id);
 
         CREATE TABLE IF NOT EXISTS operation_outbox (
             space_id TEXT NOT NULL,
@@ -638,73 +642,12 @@ impl LocalCache {
         self.read(|conn| get_resource(conn, kind, collection_id, resource_id))
     }
 
-    /// Reads `sync_cursors.last_seq_id` for a workspace scope.
     pub(crate) fn load_last_seq(&self, scope: &str) -> Result<u64> {
-        let scope = normalize_sync_scope(scope);
-        self.read(|conn| {
-            let value: Option<i64> = conn
-                .query_row(
-                    "SELECT last_seq_id FROM sync_cursors WHERE scope = ?1",
-                    params![scope],
-                    |row| row.get(0),
-                )
-                .optional()?;
-
-            if let Some(value) = value {
-                return Ok(value.max(0) as u64);
-            }
-
-            if scope == DEFAULT_SYNC_SCOPE {
-                let legacy_value: i64 = conn.query_row(
-                    "SELECT last_seq_id FROM sync_state WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                return Ok(legacy_value.max(0) as u64);
-            }
-
-            Ok(0)
-        })
+        self.read(|conn| load_last_seq(conn, scope))
     }
 
-    /// Upserts `sync_cursors.last_seq_id` for a workspace scope.
-    pub(crate) fn store_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
-        let scope = normalize_sync_scope(scope);
-        self.write(|tx| {
-            tx.execute(
-                r#"
-            INSERT INTO sync_cursors (scope, last_seq_id)
-            VALUES (?1, ?2)
-            ON CONFLICT(scope) DO UPDATE SET last_seq_id = excluded.last_seq_id
-            "#,
-                params![scope, seq as i64],
-            )?;
-            if scope == DEFAULT_SYNC_SCOPE {
-                tx.execute(
-                    "UPDATE sync_state SET last_seq_id = ?1 WHERE id = 1",
-                    params![seq as i64],
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Raises a cursor to an authenticated membership boundary without ever
-    /// moving an existing local cursor backwards.
     pub(crate) fn advance_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
-        let scope = normalize_sync_scope(scope);
-        self.write(|tx| {
-            tx.execute(
-                r#"
-            INSERT INTO sync_cursors (scope, last_seq_id)
-            VALUES (?1, ?2)
-            ON CONFLICT(scope) DO UPDATE SET
-                last_seq_id = MAX(sync_cursors.last_seq_id, excluded.last_seq_id)
-            "#,
-                params![scope, i64::try_from(seq).unwrap_or(i64::MAX)],
-            )?;
-            Ok(())
-        })
+        self.write(|tx| advance_last_seq(tx, scope, seq))
     }
 
     #[cfg(any(test, feature = "local-bridge"))]
@@ -826,45 +769,6 @@ impl LocalCache {
         })
     }
 
-    /// Persists an authenticated but unusable envelope so one poisoned entry
-    /// cannot permanently block the space cursor. The local database is
-    /// encrypted in production and no decrypted payload is retained here.
-    pub(crate) fn quarantine_operation(
-        &self,
-        envelope: &OperationEnvelopeV1,
-        space_seq: u64,
-        reason_code: &str,
-    ) -> Result<()> {
-        let encoded = rmp_serde::to_vec_named(envelope).context("encode quarantined envelope")?;
-        let quarantined_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
-            .unwrap_or(0);
-        self.write(|tx| {
-            tx.execute(
-                r#"
-            INSERT INTO quarantined_operations (
-                space_id, client_op_id, space_seq, reason_code, envelope, quarantined_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(space_id, client_op_id) DO UPDATE SET
-                space_seq = MAX(quarantined_operations.space_seq, excluded.space_seq),
-                reason_code = excluded.reason_code,
-                envelope = excluded.envelope,
-                quarantined_at_ms = excluded.quarantined_at_ms
-            "#,
-                params![
-                    envelope.space_id.to_string(),
-                    envelope.client_op_id.to_string(),
-                    i64::try_from(space_seq).unwrap_or(i64::MAX),
-                    reason_code,
-                    encoded,
-                    i64::try_from(quarantined_at_ms).unwrap_or(i64::MAX),
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn quarantined_stream_ids(
         &self,
         space_id: Uuid,
@@ -881,7 +785,7 @@ impl LocalCache {
                 ],
                 |row| row.get::<_, Vec<u8>>(0),
             )?;
-            let mut streams = std::collections::HashSet::new();
+            let mut streams = HashSet::new();
             for encoded in envelopes {
                 let envelope: OperationEnvelopeV1 =
                     rmp_serde::from_slice(&encoded?).context("decode quarantined envelope")?;
@@ -893,44 +797,12 @@ impl LocalCache {
         })
     }
 
-    pub(crate) fn quarantined_operations(
-        &self,
-        space_id: Uuid,
-        reason_code: &str,
-    ) -> Result<Vec<(OperationEnvelopeV1, u64)>> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND reason_code = ?2 ORDER BY space_seq, client_op_id",
-            )?;
-            let rows = statement.query_map(params![space_id.to_string(), reason_code], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        rows.map(|row| {
-            let (encoded, space_seq) = row?;
-            let envelope =
-                rmp_serde::from_slice(&encoded).context("decode quarantined operation envelope")?;
-            Ok((envelope, u64::try_from(space_seq)?))
-        })
-        .collect()
-        })
-    }
-
-    pub(crate) fn remove_quarantined_operation(
+    #[cfg(test)]
+    pub(crate) fn quarantined_reason(
         &self,
         space_id: Uuid,
         client_op_id: Uuid,
-    ) -> Result<()> {
-        self.write(|tx| {
-            tx.execute(
-                "DELETE FROM quarantined_operations WHERE space_id = ?1 AND client_op_id = ?2",
-                params![space_id.to_string(), client_op_id.to_string()],
-            )?;
-            Ok(())
-        })
-    }
-
-    #[cfg(test)]
-    fn quarantined_reason(&self, space_id: Uuid, client_op_id: Uuid) -> Result<Option<String>> {
+    ) -> Result<Option<String>> {
         self.read(|conn| {
             conn.query_row(
                 "SELECT reason_code FROM quarantined_operations WHERE space_id = ?1 AND client_op_id = ?2",
@@ -945,6 +817,120 @@ impl LocalCache {
 
 // Building blocks for transactions that span several tables. They never open a
 // transaction of their own.
+
+/// Reads `sync_cursors.last_seq_id` for a workspace scope.
+pub(super) fn load_last_seq(conn: &Connection, scope: &str) -> Result<u64> {
+    let scope = normalize_sync_scope(scope);
+    let value: Option<i64> = conn
+        .query_row(
+            "SELECT last_seq_id FROM sync_cursors WHERE scope = ?1",
+            params![scope],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(value) = value {
+        return Ok(value.max(0) as u64);
+    }
+    if scope == DEFAULT_SYNC_SCOPE {
+        let legacy_value: i64 = conn.query_row(
+            "SELECT last_seq_id FROM sync_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        return Ok(legacy_value.max(0) as u64);
+    }
+    Ok(0)
+}
+
+/// Raises a cursor and never moves it backwards: a membership boundary or a page
+/// applied a second time may be older than what is already stored.
+pub(super) fn advance_last_seq(conn: &Connection, scope: &str, seq: u64) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO sync_cursors (scope, last_seq_id)
+        VALUES (?1, ?2)
+        ON CONFLICT(scope) DO UPDATE SET
+            last_seq_id = MAX(sync_cursors.last_seq_id, excluded.last_seq_id)
+        "#,
+        params![
+            normalize_sync_scope(scope),
+            i64::try_from(seq).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(())
+}
+
+/// Persists an authenticated but unusable envelope so one poisoned entry
+/// cannot permanently block the space cursor. The local database is
+/// encrypted in production and no decrypted payload is retained here.
+pub(super) fn quarantine_operation(
+    conn: &Connection,
+    envelope: &OperationEnvelopeV1,
+    space_seq: u64,
+    reason_code: &str,
+) -> Result<()> {
+    let encoded = rmp_serde::to_vec_named(envelope).context("encode quarantined envelope")?;
+    let quarantined_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    conn.execute(
+        r#"
+        INSERT INTO quarantined_operations (
+            space_id, client_op_id, space_seq, reason_code, envelope, quarantined_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(space_id, client_op_id) DO UPDATE SET
+            space_seq = MAX(quarantined_operations.space_seq, excluded.space_seq),
+            reason_code = excluded.reason_code,
+            envelope = excluded.envelope,
+            quarantined_at_ms = excluded.quarantined_at_ms
+        "#,
+        params![
+            envelope.space_id.to_string(),
+            envelope.client_op_id.to_string(),
+            i64::try_from(space_seq).unwrap_or(i64::MAX),
+            reason_code,
+            encoded,
+            i64::try_from(quarantined_at_ms).unwrap_or(i64::MAX),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn quarantined_operations(
+    conn: &Connection,
+    space_id: Uuid,
+    reason_code: &str,
+) -> Result<Vec<(OperationEnvelopeV1, u64)>> {
+    let mut statement = conn.prepare(
+        "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND reason_code = ?2 ORDER BY space_seq, client_op_id",
+    )?;
+    let rows = statement.query_map(params![space_id.to_string(), reason_code], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut operations = Vec::new();
+    for row in rows {
+        let (encoded, space_seq) = row?;
+        match rmp_serde::from_slice(&encoded) {
+            Ok(envelope) => operations.push((envelope, space_seq.max(0) as u64)),
+            // It stays quarantined. Failing here would stop the whole space.
+            Err(error) => tracing::warn!(%space_id, %error, "skipped an unreadable quarantine row"),
+        }
+    }
+    Ok(operations)
+}
+
+pub(super) fn remove_quarantined_operation(
+    conn: &Connection,
+    space_id: Uuid,
+    client_op_id: Uuid,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM quarantined_operations WHERE space_id = ?1 AND client_op_id = ?2",
+        params![space_id.to_string(), client_op_id.to_string()],
+    )?;
+    Ok(())
+}
 
 pub(super) fn get_resource(
     conn: &Connection,
@@ -1062,6 +1048,7 @@ pub(super) fn store_resource_head(
         VALUES (?1, ?2, ?3)
         ON CONFLICT(collection_id, resource_id) DO UPDATE SET
             client_op_id = excluded.client_op_id
+        WHERE resource_heads.client_op_id != excluded.client_op_id
         "#,
         params![collection_id, resource_id, client_op_id.to_string()],
     )?;
@@ -1090,6 +1077,9 @@ pub(super) fn acknowledge_operation(
 /// graph. Arrival order cannot influence branch identity or which branch
 /// inherits the canonical DAV resource name. The caller's transaction keeps the
 /// rows and the graph they were built from together.
+///
+/// Every edit of a long stream comes through here, so contents are read only for
+/// the branch heads and a row is written only when its value changes.
 pub(super) fn reconcile_pim_stream(
     conn: &Connection,
     collection_id: &str,
@@ -1097,26 +1087,21 @@ pub(super) fn reconcile_pim_stream(
     default_projection_resource_id: &str,
     kind: DavResourceKind,
 ) -> Result<()> {
-    let (states, assignments) = load_validated_pim_stream(
+    let versions = load_validated_pim_stream(
         conn,
         collection_id,
         stream_id,
         default_projection_resource_id,
     )?;
-    let assignment_by_id = assignments
+    let previous_projection_ids = versions
         .iter()
-        .map(|assignment| (assignment.operation_id, assignment))
-        .collect::<std::collections::HashMap<_, _>>();
-
-    let previous_projection_ids = states
+        .map(|(_, stored_name)| stored_name)
+        .collect::<HashSet<_>>();
+    let desired_projection_ids = versions
         .iter()
-        .map(|state| state.materialized_resource_id.clone())
-        .collect::<std::collections::HashSet<_>>();
-    let desired_projection_ids = assignments
-        .iter()
-        .filter(|assignment| assignment.head)
-        .map(|assignment| assignment.projection_resource_id.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .filter(|(assignment, _)| assignment.head)
+        .map(|(assignment, _)| &assignment.projection_resource_id)
+        .collect::<HashSet<_>>();
     let table = kind.table_name();
     for projection_id in previous_projection_ids.difference(&desired_projection_ids) {
         let deleted = conn.execute(
@@ -1135,18 +1120,17 @@ pub(super) fn reconcile_pim_stream(
         }
     }
 
-    for state in &states {
-        let assignment = assignment_by_id
-            .get(&state.client_op_id)
-            .ok_or_else(|| anyhow::anyhow!("missing PIM branch assignment"))?;
-        conn.execute(
-            "UPDATE operation_states SET materialized_resource_id = ?3 WHERE collection_id = ?1 AND client_op_id = ?2",
-            params![
-                collection_id,
-                state.client_op_id.to_string(),
-                assignment.projection_resource_id,
-            ],
-        )?;
+    for (assignment, stored_name) in &versions {
+        if assignment.projection_resource_id != *stored_name {
+            conn.execute(
+                "UPDATE operation_states SET materialized_resource_id = ?3 WHERE collection_id = ?1 AND client_op_id = ?2",
+                params![
+                    collection_id,
+                    assignment.operation_id.to_string(),
+                    assignment.projection_resource_id,
+                ],
+            )?;
+        }
         if !assignment.head {
             continue;
         }
@@ -1154,8 +1138,10 @@ pub(super) fn reconcile_pim_stream(
             conn,
             collection_id,
             &assignment.projection_resource_id,
-            state.client_op_id,
+            assignment.operation_id,
         )?;
+        let state = load_operation_state(conn, collection_id, assignment.operation_id)?
+            .context("PIM branch head operation is missing")?;
         let Some(payload) = state.payload.as_deref().filter(|_| !state.deleted) else {
             let deleted = conn.execute(
                 &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
@@ -1265,40 +1251,47 @@ pub(super) fn queue_operation(
     Ok(())
 }
 
-/// Read and validate exactly the complete graph used to rebuild a stream.
+/// The version graph of one stream, without the contents of its versions.
+pub(super) const PIM_GRAPH_SQL: &str = r#"
+    SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
+           materialized_resource_id
+    FROM operation_states
+    WHERE collection_id = ?1 AND stream_id = ?2
+"#;
+
+/// Reads and validates the complete graph used to rebuild a stream. Every version
+/// comes with the projection name that is stored for it now.
 pub(super) fn load_validated_pim_stream(
     conn: &Connection,
     collection_id: &str,
     stream_id: Uuid,
     default_projection_resource_id: &str,
-) -> Result<(Vec<CachedOperationState>, Vec<PimBranchAssignmentV1>)> {
-    let states = {
-        let mut statement = conn.prepare(
-            r#"
-                SELECT client_op_id, collection_id, stream_id, logical_resource_id,
-                       materialized_resource_id, resource_kind, payload, deleted, space_seq,
-                       parent_operation_id, seed_projection_resource_id
-                FROM operation_states
-                WHERE collection_id = ?1 AND stream_id = ?2
-                "#,
-        )?;
-        statement
-            .query_map(
-                params![collection_id, stream_id.to_string()],
-                map_operation_state,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let nodes = states
-        .iter()
-        .map(|state| PimBranchNodeV1 {
-            operation_id: state.client_op_id,
-            parent_operation_id: state.parent_operation_id,
-            seed_projection_resource_id: state.seed_projection_resource_id.clone(),
+) -> Result<Vec<(PimBranchAssignmentV1, String)>> {
+    let mut nodes = Vec::new();
+    let mut stored_names = HashMap::new();
+    let mut statement = conn.prepare(PIM_GRAPH_SQL)?;
+    let mut rows = statement.query(params![collection_id, stream_id.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let operation_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        nodes.push(PimBranchNodeV1 {
+            operation_id,
+            parent_operation_id: row
+                .get::<_, Option<String>>(1)?
+                .map(|value| uuid_column(1, &value))
+                .transpose()?,
+            seed_projection_resource_id: row.get(2)?,
+        });
+        stored_names.insert(operation_id, row.get(3)?);
+    }
+    assign_pim_branches(default_projection_resource_id, &nodes)?
+        .into_iter()
+        .map(|assignment| {
+            let stored_name = stored_names
+                .remove(&assignment.operation_id)
+                .context("PIM branch assignment has no stored version")?;
+            Ok((assignment, stored_name))
         })
-        .collect::<Vec<_>>();
-    let assignments = assign_pim_branches(default_projection_resource_id, &nodes)?;
-    Ok((states, assignments))
+        .collect()
 }
 
 pub(super) fn upsert_operation_state(
@@ -1343,6 +1336,16 @@ pub(super) fn upsert_operation_state(
     Ok(())
 }
 
+fn uuid_column(column: usize, value: &str) -> rusqlite::Result<Uuid> {
+    Uuid::parse_str(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperationState> {
     let kind: String = row.get(5)?;
     let kind = match kind.as_str() {
@@ -1357,19 +1360,11 @@ fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperat
             ));
         }
     };
-    let client_op_id: String = row.get(0)?;
-    let client_op_id = Uuid::parse_str(&client_op_id).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })?;
-    let stream_id: String = row.get(2)?;
-    let stream_id = Uuid::parse_str(&stream_id).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
-    })?;
     Ok(CachedOperationState {
-        client_op_id,
+        client_op_id: uuid_column(0, &row.get::<_, String>(0)?)?,
         space_seq: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
         collection_id: row.get(1)?,
-        stream_id,
+        stream_id: uuid_column(2, &row.get::<_, String>(2)?)?,
         logical_resource_id: row.get(3)?,
         materialized_resource_id: row.get(4)?,
         kind,
@@ -1377,15 +1372,8 @@ fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperat
         deleted: row.get::<_, i64>(7)? != 0,
         parent_operation_id: row
             .get::<_, Option<String>>(9)?
-            .map(|value| Uuid::parse_str(&value))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    9,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
+            .map(|value| uuid_column(9, &value))
+            .transpose()?,
         seed_projection_resource_id: row.get(10)?,
     })
 }
@@ -1871,7 +1859,7 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(cache.load_last_seq("space:one").unwrap(), 0);
-        cache.store_last_seq("space:one", 7).unwrap();
+        cache.advance_last_seq("space:one", 7).unwrap();
         assert_eq!(cache.load_last_seq("space:one").unwrap(), 7);
         drop(cache);
         remove_cache(&db_path);
@@ -1929,7 +1917,7 @@ mod tests {
                         let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("open");
                         let scope = format!("space:{owner}");
                         assert_eq!(cache.load_last_seq(&scope).unwrap(), seq - 1);
-                        cache.store_last_seq(&scope, seq).expect("store cursor");
+                        cache.advance_last_seq(&scope, seq).expect("store cursor");
                     }
                 });
             }
@@ -1941,7 +1929,7 @@ mod tests {
     fn open_file_rejects_another_key() {
         let db_path = temp_db_path("open_other_key");
         let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache");
-        cache.store_last_seq("space:one", 1).unwrap();
+        cache.advance_last_seq("space:one", 1).unwrap();
         for other in [Some([2; 32]), None] {
             let error = LocalCache::new(db_path.clone(), other)
                 .err()
@@ -1949,7 +1937,7 @@ mod tests {
             assert_unreadable(&error);
             assert_eq!(cache.load_last_seq("space:one").unwrap(), 1);
         }
-        cache.store_last_seq("space:one", 2).unwrap();
+        cache.advance_last_seq("space:one", 2).unwrap();
         assert_eq!(cache.load_last_seq("space:one").unwrap(), 2);
         drop(cache);
         remove_cache(&db_path);
@@ -1968,7 +1956,7 @@ mod tests {
                     let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("open");
                     for seq in 1..=100 {
                         cache
-                            .store_last_seq(&format!("space:{writer}"), seq)
+                            .advance_last_seq(&format!("space:{writer}"), seq)
                             .expect("store cursor");
                     }
                 });
@@ -2057,10 +2045,10 @@ mod tests {
         let cache = LocalCache::new(db_path.clone(), None).expect("cache");
 
         cache
-            .store_last_seq("workspace:personal", 10)
+            .advance_last_seq("workspace:personal", 10)
             .expect("store personal");
         cache
-            .store_last_seq("workspace:11111111-1111-1111-1111-111111111111", 77)
+            .advance_last_seq("workspace:11111111-1111-1111-1111-111111111111", 77)
             .expect("store workspace");
 
         let personal = cache
@@ -2226,10 +2214,10 @@ mod tests {
         let envelope = test_envelope(space_id, client_op_id);
 
         cache
-            .quarantine_operation(&envelope, 4, "invalid_ciphertext")
+            .write(|tx| quarantine_operation(tx, &envelope, 4, "invalid_ciphertext"))
             .expect("quarantine first");
         cache
-            .quarantine_operation(&envelope, 7, "invalid_operation")
+            .write(|tx| quarantine_operation(tx, &envelope, 7, "invalid_operation"))
             .expect("update quarantine");
 
         assert_eq!(
@@ -2241,22 +2229,22 @@ mod tests {
         );
         assert!(
             cache
-                .quarantined_operations(space_id, "unresolved_pim_graph")
+                .read(|conn| quarantined_operations(conn, space_id, "unresolved_pim_graph"))
                 .expect("filter quarantine")
                 .is_empty()
         );
         let pending = cache
-            .quarantined_operations(space_id, "invalid_operation")
+            .read(|conn| quarantined_operations(conn, space_id, "invalid_operation"))
             .expect("list quarantine");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0.client_op_id, client_op_id);
         assert_eq!(pending[0].1, 7);
         cache
-            .remove_quarantined_operation(space_id, client_op_id)
+            .write(|tx| remove_quarantined_operation(tx, space_id, client_op_id))
             .expect("remove quarantine");
         assert!(
             cache
-                .quarantined_operations(space_id, "invalid_operation")
+                .read(|conn| quarantined_operations(conn, space_id, "invalid_operation"))
                 .expect("list removed quarantine")
                 .is_empty()
         );
