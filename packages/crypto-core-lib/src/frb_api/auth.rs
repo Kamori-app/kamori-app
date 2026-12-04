@@ -141,7 +141,7 @@ async fn finish_mobile_login(
 
     if response.access_token.is_some() {
         let mut live = super::state::MOBILE_RUNNER.lock().await;
-        live.take();
+        super::state::retire_runner(&mut live).await;
         super::state::MOBILE_BRIDGE_RUNTIME.lock().await.last_config = None;
         set_mobile_refresh_token(response.refresh_token.clone()).await;
         drop(live);
@@ -199,8 +199,8 @@ pub(super) async fn mobile_import_refresh_token_impl(
     {
         return super::state::copy_runner_credentials(runner).await;
     }
+    super::state::retire_runner(&mut live).await;
     import_mobile_refresh_credential(refresh_token, rotation_request_id).await;
-    live.take();
     if super::state::MOBILE_BRIDGE_RUNTIME
         .lock()
         .await
@@ -212,8 +212,11 @@ pub(super) async fn mobile_import_refresh_token_impl(
     Ok(())
 }
 
-pub(super) async fn mobile_export_refresh_token_impl() -> Option<String> {
-    MOBILE_REFRESH_TOKEN.lock().await.clone()
+/// Sending replaces the token in the runner only. The copy is brought up to date here,
+/// where the caller holds the session, so that the id exported next belongs to it.
+pub(super) async fn mobile_export_refresh_token_impl() -> Result<Option<String>, String> {
+    super::bridge::persist_runner_refresh_token().await?;
+    Ok(MOBILE_REFRESH_TOKEN.lock().await.clone())
 }
 
 pub(super) async fn mobile_export_refresh_rotation_request_id_impl() -> Option<String> {
@@ -256,9 +259,24 @@ pub(super) async fn mobile_revoke_refresh_session_impl(
 ) -> Result<bool, String> {
     let cloud_base_url = crate::local_bridge_runner::normalize_cloud_base_url(&cloud_base_url)
         .map_err(|error| error.to_string())?;
-    let refresh_token = refresh_token.trim().to_owned();
+    let mut refresh_token = refresh_token.trim().to_owned();
     if refresh_token.is_empty() {
         return Err("refresh token is required".to_string());
+    }
+    // The server ends only the session of exactly this token, and sending may just have
+    // replaced it. The runner stays, because signing out erases what it has stored.
+    if let Some(runner) = super::state::MOBILE_RUNNER.lock().await.as_ref()
+        && runner
+            .continues_from(&refresh_token)
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        runner.stop_sending().await;
+        if let Some(current) = runner.current_refresh_token().await {
+            refresh_token = current;
+        }
+        // For the caller, who remembers the token if the server cannot be reached.
+        set_mobile_refresh_token(Some(refresh_token.clone())).await;
     }
     let response = mobile_http_client()?
         .post(endpoint(&cloud_base_url, "/auth/logout"))

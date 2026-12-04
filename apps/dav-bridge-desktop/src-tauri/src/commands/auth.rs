@@ -18,6 +18,7 @@ use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::bridge::{forget_tokens, retire_bridge, stop_bridge};
 use super::common::{
     BrowserLoginPollRequest, BrowserLoginStartRequest, DesktopDeviceSecrets, DesktopOpaqueSuite,
     MSGPACK_CONTENT_TYPE, OpaqueSigninFinishRequest, OpaqueSigninStartRequest, SigninTotpRequest,
@@ -492,9 +493,6 @@ pub(super) async fn reconcile_device_and_spaces(
             .await
             .map_err(to_ui_error)?;
     }
-    state
-        .set_access_token(Some(runner.current_access_token().await))
-        .await;
     Ok(())
 }
 
@@ -551,6 +549,15 @@ where
 /// Restores a keychain-backed desktop session after process restart.
 #[tauri::command]
 pub async fn restore_session(state: State<'_, DesktopState>) -> Result<bool, String> {
+    // A reloaded window asks again. A running bridge has the session already, and both
+    // would rotate one token.
+    let live = state.bridge.lock().await.clone();
+    if let Some(runner) = live
+        && runner.is_running().await
+    {
+        return Ok(true);
+    }
+    stop_bridge(state.inner()).await?;
     let base = state.cloud_base_url().await;
     let refresh_credential = load_refresh_credential_secure(&base)?;
     let stored_username = load_session_username_secure(&base)?;
@@ -649,6 +656,16 @@ async fn persist_fresh_session(
     access: &str,
     refresh: &str,
 ) -> Result<(), String> {
+    // The bridge of the session before must not store its token over the new one.
+    let retired = {
+        let mut bridge = state.bridge.lock().await;
+        let retired = retire_bridge(state, &mut bridge).await;
+        forget_tokens(state).await;
+        retired
+    };
+    if let Some(runner) = retired {
+        runner.stop().await.map_err(to_ui_error)?;
+    }
     let path = state.sqlite_cache_path().await;
     ensure_parent_dir(&path)?;
     let key = load_or_create_sqlite_key(&path)?;

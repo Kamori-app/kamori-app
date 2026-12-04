@@ -222,6 +222,11 @@ class MockRustBridgeApi implements RustBridgeApi {
   }
 
   @override
+  Future<void> sendPending() async {
+    // The mock has no server.
+  }
+
+  @override
   Future<List<PimItem>> listPimItems() async =>
       List<PimItem>.unmodifiable(_pimItems);
 

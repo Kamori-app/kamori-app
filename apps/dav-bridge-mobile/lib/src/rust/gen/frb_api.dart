@@ -172,6 +172,10 @@ Future<void> mobileResetUnreadableCache(
 Future<BigInt> mobileSyncNow({required MobileSessionLease session}) =>
     RustLib.instance.api.crateFrbApiMobileSyncNow(session: session);
 
+/// Sends the saved edits without the session lease, so that nobody waits for it.
+Future<void> mobileSendPending() =>
+    RustLib.instance.api.crateFrbApiMobileSendPending();
+
 Future<List<MobilePimItem>> mobileListPimItems(
         {required MobileSessionLease session}) =>
     RustLib.instance.api.crateFrbApiMobileListPimItems(session: session);

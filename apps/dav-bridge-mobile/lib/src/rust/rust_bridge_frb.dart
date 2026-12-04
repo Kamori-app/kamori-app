@@ -248,6 +248,12 @@ class FrbRustBridgeApi implements RustBridgeApi {
     return synced.toInt();
   }
 
+  @override
+  Future<void> sendPending() async {
+    await _ensureInitialized();
+    await frb_api.mobileSendPending();
+  }
+
   static PimTemporal? _fromFrbTemporal(frb_types.MobilePimTemporal? value) =>
       value == null
           ? null

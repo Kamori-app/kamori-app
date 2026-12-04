@@ -776,7 +776,7 @@ impl LocalCache {
         self.write(|tx| advance_last_seq(tx, scope, seq))
     }
 
-    #[cfg(any(test, feature = "local-bridge"))]
+    #[cfg(test)]
     pub(crate) fn load_operation_state(
         &self,
         collection_id: &str,

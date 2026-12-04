@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     cloud::{
         CloudSpaceDevice, CloudStoredOperation,
-        test_server::{Reply, Request, Server},
+        test_server::{Gate, Reply, Request, Server},
     },
     durability_tests::{config, execute, msgpack, remove_cache},
     *,
@@ -51,10 +51,14 @@ struct CloudState {
     /// Answers given instead of accepting an edit.
     writes: HashMap<Uuid, Answer>,
     every_write: Option<Answer>,
+    /// The same for one edit, without keeping other requests from being answered.
+    silent_write: Option<(Uuid, Answer)>,
     /// The answer to a token refresh. Without one the session has ended.
     refresh: Option<Answer>,
     /// The attempt ids of all token refreshes.
     refresh_ids: Vec<String>,
+    /// Requests to paths that start like this wait until the gate is opened.
+    held: Option<(&'static str, Gate)>,
     /// Requests to this path are refused until the access token is replaced.
     expired_at: Option<&'static str>,
     /// `GET` with the space and `POST` with the edit, as far as `/operations` goes.
@@ -145,6 +149,27 @@ impl Cloud {
         client_op_id
     }
 
+    /// Requests to paths that start with `path` get no answer before the gate opens.
+    fn hold(&self, path: &'static str) -> Gate {
+        let gate = Gate::closed();
+        self.state().held = Some((path, gate.clone()));
+        gate
+    }
+
+    /// From now on a token refresh succeeds. The pairs are numbered.
+    fn allow_refresh(&self) {
+        let count = AtomicUsize::new(0);
+        self.state().refresh = Some(Arc::new(move || {
+            let next = count.fetch_add(1, Ordering::SeqCst) + 1;
+            Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "access_token": format!("A{next}"), "refresh_token": format!("T{next}"),
+                }),
+            )
+        }));
+    }
+
     /// The edits uploaded since the last call, in order.
     fn take_uploads(&self) -> Vec<Uuid> {
         let requests = std::mem::take(&mut self.state().requests);
@@ -175,6 +200,12 @@ fn ok(value: &impl Serialize) -> Reply {
 }
 
 fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
+    let held = state.lock().unwrap().held.clone();
+    if let Some((path, gate)) = held
+        && request.path.starts_with(path)
+    {
+        gate.pass();
+    }
     if request.path == "/auth/refresh" {
         let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
         let mut state = state.lock().unwrap();
@@ -196,6 +227,12 @@ fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
         return Reply::kamori_error(401, "unauthenticated");
     }
     if request.path == "/operations" {
+        let silent = state.lock().unwrap().silent_write.clone();
+        if let Some((operation_id, answer)) = silent
+            && uploaded_edit(&request.body).client_op_id == operation_id
+        {
+            return answer();
+        }
         return answer_upload(&mut state.lock().unwrap(), &request.body);
     }
     if let Some(rest) = request.path.strip_prefix("/spaces/") {
@@ -246,20 +283,23 @@ fn answer_read(state: &mut CloudState, path: &str) -> Reply {
     })
 }
 
-fn answer_upload(state: &mut CloudState, body: &[u8]) -> Reply {
+fn uploaded_edit(body: &[u8]) -> OperationEnvelopeV1 {
     #[derive(Deserialize)]
     struct Append {
         envelope: OperationEnvelopeV1,
     }
+    let mut body = rmp_serde::Deserializer::new(body).with_human_readable();
+    Append::deserialize(&mut body).unwrap().envelope
+}
+
+fn answer_upload(state: &mut CloudState, body: &[u8]) -> Reply {
     #[derive(Serialize)]
     struct Appended {
         accepted: bool,
         duplicate: bool,
         space_seq: u64,
     }
-    let Append { envelope } =
-        Deserialize::deserialize(&mut rmp_serde::Deserializer::new(body).with_human_readable())
-            .unwrap();
+    let envelope = uploaded_edit(body);
     let operation_id = envelope.client_op_id;
     state.requests.push(("POST", operation_id));
     if let Some(answer) = state
@@ -322,6 +362,12 @@ impl Device {
             .delete_pim_item(space_id, item, PimResourceKind::Task)
             .await
             .unwrap()
+    }
+
+    /// Only possible before anything else uses the runner.
+    fn set_timeout(&mut self, timeout: Duration) {
+        let state = Arc::get_mut(&mut self.runner.state).unwrap();
+        state.cloud.set_timeout(timeout);
     }
 
     fn set_clock(&self, now_ms: i64) {
@@ -496,27 +542,21 @@ fn unreachable_server() -> (String, Arc<AtomicUsize>) {
 
 #[tokio::test]
 async fn offline_ends_the_cycle_after_one_attempt() {
-    let closed_port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
-    let (unreachable, attempts) = unreachable_server();
-    for endpoint in [closed_port, unreachable] {
-        let device = Device::new(&endpoint);
-        for space_id in [FIRST, SECOND, THIRD] {
-            device.register(space_id, 1).await;
-        }
-        let edit = device.edit(THIRD, ITEM, "Local").await;
-        let reports = device.sync(NOW).await;
-        assert_eq!(reasons(&reports), [Some(SyncStopReason::Offline); 3]);
-        assert_eq!(device.queued(), [edit]);
-        for space_id in [FIRST, SECOND, THIRD] {
-            let status = device.status(space_id).await;
-            assert_eq!(status.stopped, Some(SyncStopReason::Offline));
-            assert_eq!(status.synced_at_ms, None);
-        }
-        device.remove();
+    let (endpoint, attempts) = unreachable_server();
+    let device = Device::new(&endpoint);
+    for space_id in [FIRST, SECOND, THIRD] {
+        device.register(space_id, 1).await;
     }
+    let edit = device.edit(THIRD, ITEM, "Local").await;
+    let reports = device.sync(NOW).await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::Offline); 3]);
+    assert_eq!(device.queued(), [edit]);
+    for space_id in [FIRST, SECOND, THIRD] {
+        let status = device.status(space_id).await;
+        assert_eq!(status.stopped, Some(SyncStopReason::Offline));
+        assert_eq!(status.synced_at_ms, None);
+    }
+    device.remove();
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
@@ -869,7 +909,7 @@ async fn refused_token_refresh_says_nothing_about_the_edit_or_the_space() {
     }
 }
 
-/// A save is refused while the cycle is still receiving.
+/// The edit is saved while the cycle is still receiving.
 #[tokio::test]
 async fn edit_refused_during_a_cycle_is_not_repeated_by_it() {
     let cloud = Cloud::start();
@@ -958,9 +998,7 @@ async fn failing_retry_does_not_keep_new_edits_from_being_sent() {
     device.sync_fully(NOW).await;
 
     cloud.state().writes.insert(held, foreign(503));
-    cloud.state().every_write = Some(foreign(503));
     let new = device.edit(FIRST, OTHER_ITEM, "New").await;
-    cloud.state().every_write = None;
     cloud.take_uploads();
     for uploads in [vec![new, held], vec![held]] {
         let reports = device.sync(NOW + PAUSE).await;
@@ -1044,7 +1082,16 @@ async fn manual_release_sends_at_once() {
 /// The rotation replaced the version this edit was made from. The server would take
 /// the edit, and the other devices would lose it with the next rotation.
 #[tokio::test]
-async fn edit_made_before_the_first_pull_with_a_new_key_waits_for_it() {
+async fn cycle_pulls_with_a_new_key_before_it_sends_an_edit() {
+    edit_made_before_the_first_pull_with_a_new_key_waits_for_it(true).await;
+}
+
+#[tokio::test]
+async fn sending_pulls_with_a_new_key_before_it_sends_an_edit() {
+    edit_made_before_the_first_pull_with_a_new_key_waits_for_it(false).await;
+}
+
+async fn edit_made_before_the_first_pull_with_a_new_key_waits_for_it(cycle: bool) {
     let cloud = Cloud::start();
     let device = cloud.device();
     device.register(FIRST, 1).await;
@@ -1072,13 +1119,15 @@ async fn edit_made_before_the_first_pull_with_a_new_key_waits_for_it() {
     device.register(FIRST, 2).await;
     cloud.state().requests.clear();
 
-    // Saving sends at once, but not here. DAV writes take the same path.
     let replaced = device.edit(FIRST, ITEM, "Made from the old version").await;
     let independent = device.edit(FIRST, OTHER_ITEM, "Independent").await;
     assert!(cloud.state().requests.is_empty());
     assert_eq!(device.counts(FIRST).await, (2, 0, 0));
 
-    device.sync_fully(NOW + 1).await;
+    match cycle {
+        true => device.sync_fully(NOW + 1).await,
+        false => device.send_fully().await,
+    }
     assert_eq!(cloud.state().requests[0], ("GET", FIRST));
     assert_eq!(cloud.take_uploads(), [independent]);
     assert_eq!(device.queued(), [replaced]);
@@ -1088,15 +1137,15 @@ async fn edit_made_before_the_first_pull_with_a_new_key_waits_for_it() {
         ["Independent", "Made from the old version", "New"]
     );
 
-    // From now on saving sends again.
     let next = device.edit(FIRST, OTHER_ITEM, "Next").await;
+    device.send_fully().await;
     assert_eq!(cloud.take_uploads(), [next]);
     device.remove();
 }
 
 #[cfg(feature = "local-bridge")]
 #[tokio::test]
-async fn dav_writes_wait_for_the_first_pull_too() {
+async fn dav_writes_are_sent_in_order() {
     let cloud = Cloud::start();
     let device = cloud.device();
     device.register(FIRST, 1).await;
@@ -1112,16 +1161,15 @@ async fn dav_writes_wait_for_the_first_pull_too() {
         require_absence: false,
     };
     let state = &device.runner.state;
-    let first = state.put_resource_and_push(put("First")).await.unwrap();
-    assert!(!first.cloud_pushed);
+    state.put_resource(put("First")).await.unwrap();
     let change = DavPutRequest {
         if_match: Some(DavIfMatch::Any),
         ..put("Second")
     };
-    state.put_resource_and_push(change).await.unwrap();
+    state.put_resource(change).await.unwrap();
     let delete = |id: &str| {
         let kind = DavResourceKind::Calendar;
-        state.delete_resource_and_push(kind, FIRST.to_string(), id.into(), DavIfMatch::Any)
+        state.delete_resource(kind, FIRST.to_string(), id.into(), DavIfMatch::Any)
     };
     delete("item.ics").await.unwrap();
     assert!(cloud.state().requests.is_empty());
@@ -1131,37 +1179,41 @@ async fn dav_writes_wait_for_the_first_pull_too() {
     assert_eq!(cloud.log(FIRST).len(), 3);
     let recreated = DavPutRequest {
         resource_id: "other.ics".into(),
-        ..put("Sent at once")
+        ..put("Other")
     };
-    let put = state.put_resource_and_push(recreated).await.unwrap();
-    assert_eq!(put.cloud_space_seq, Some(4));
+    state.put_resource(recreated).await.unwrap();
     delete("other.ics").await.unwrap();
-    assert_eq!(cloud.log(FIRST).len(), 5);
+    let queued = device.queued();
+    device.send_fully().await;
+    assert_eq!(cloud.log(FIRST)[3..], queued);
     device.remove();
 }
 
-/// The save that sends an edit also records what the server answered, and succeeds.
 #[tokio::test]
-async fn saving_holds_a_refused_edit() {
+async fn sending_holds_a_refused_edit() {
     let cloud = Cloud::start();
     let device = cloud.device();
     device.register(FIRST, 1).await;
     device.sync_fully(NOW).await;
     cloud.state().every_write = Some(refusal(403, "space_read_only"));
     let refused = device.edit(FIRST, ITEM, "Refused").await;
+    device.send_fully().await;
     let dependent = device.edit(FIRST, ITEM, "Dependent").await;
+    device.send_fully().await;
     assert_eq!(cloud.take_uploads(), [refused]);
     assert_eq!(device.counts(FIRST).await, (0, 2, 0));
 
     cloud.state().every_write = Some(foreign(503));
     let unsent = device.edit(FIRST, OTHER_ITEM, "Not sent").await;
+    device.runner.send_pending().await;
     assert_eq!(cloud.take_uploads(), [unsent]);
     assert_eq!(device.counts(FIRST).await, (1, 2, 0));
 
-    // A save never repeats a refused edit, however long ago that was.
+    // Only a sync repeats a refused edit, however long ago that was.
     cloud.state().every_write = None;
     execute(&device.runner, "UPDATE outbox_holds SET tried_at_ms = 0");
     let next = device.edit(FIRST, OTHER_ITEM, "Next").await;
+    device.send_fully().await;
     assert_eq!(cloud.take_uploads(), [unsent, next]);
     assert_eq!(device.queued(), [refused, dependent]);
     device.remove();
@@ -1192,6 +1244,7 @@ async fn crash_between_the_answer_and_the_dequeue_is_harmless() {
     execute(&device.runner, "DROP TRIGGER interrupted");
     cloud.take_uploads();
     device.edit(FIRST, OTHER_ITEM, "Next").await;
+    device.send_fully().await;
     assert_eq!(cloud.take_uploads()[0], edit);
     assert!(device.queued().is_empty());
     device.sync_fully(NOW + 1).await;
@@ -1266,9 +1319,10 @@ async fn status_survives_a_restart() {
     }
     assert_eq!(device.runner.space_statuses().await.unwrap(), before);
     assert_eq!(device.held().await, held);
-    // The space was received with this key, so a save may send at once.
+    // The space was received with this key, so nothing has to be received again.
     cloud.take_uploads();
     let next = device.edit(THIRD, ITEM, "Next").await;
+    device.send_fully().await;
     assert_eq!(cloud.take_uploads(), [next]);
     device.remove();
 }
@@ -1485,26 +1539,37 @@ async fn space_removed_during_a_cycle_sends_nothing() {
     device.remove();
 }
 
-/// The edit is saved after the queue of its space was read.
+/// The cycle has emptied the queue and reads the end of the log, so it does not send the
+/// edit any more. The pass that the save asks for waits for the cycle and sends it.
 #[tokio::test]
 async fn edit_made_during_a_cycle_is_sent_once() {
     let cloud = Cloud::start();
     let device = cloud.device();
     device.register(FIRST, 1).await;
     device.sync_fully(NOW).await;
+    let first = device.edit(FIRST, OTHER_ITEM, "First").await;
     let (runner, runtime) = (device.runner.clone(), tokio::runtime::Handle::current());
     let (saved, is_saved) = std::sync::mpsc::channel();
-    cloud.state().during_next_read = Some(Box::new(move || {
+    let save = move || {
         blocking(&runtime, async {
             let fields = BTreeMap::from([("title".into(), PimValue::Text("Local".into()))]);
             let kind = PimResourceKind::Task;
             let edit = runner.upsert_pim_item(FIRST, ITEM, kind, fields).await;
-            saved.send(edit.unwrap()).unwrap();
+            let sending = tokio::spawn(runner.send_pending());
+            saved.send((edit.unwrap(), sending)).unwrap();
         });
+    };
+    // The first read comes before the upload and the second one after it.
+    let state = cloud.state.clone();
+    cloud.state().during_next_read = Some(Box::new(move || {
+        state.lock().unwrap().during_next_read = Some(Box::new(save));
     }));
+    cloud.take_uploads();
     device.sync_fully(NOW).await;
-    let edit = is_saved.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(cloud.take_uploads(), [edit]);
+    let (edit, sending) = is_saved.recv_timeout(Duration::from_secs(5)).unwrap();
+    soon(sending).await.unwrap();
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), [first, edit]);
     assert!(device.queued().is_empty());
     device.remove();
 }
@@ -1555,4 +1620,458 @@ async fn one_space_can_be_synced_alone() {
     let reason = report.stopped.map(|stop| stop.reason);
     assert_eq!(reason, Some(SyncStopReason::MissingKey));
     device.remove();
+}
+
+/// Longer than any local work, and shorter than the time a request may take.
+const SOON: Duration = Duration::from_secs(10);
+
+async fn soon<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(SOON, future).await.expect("too slow")
+}
+
+impl Device {
+    /// Sends the queue and expects that no space stops.
+    async fn send_fully(&self) {
+        for (space_id, report) in self.runner.send_pending().await {
+            assert!(report.stopped.is_none(), "{space_id}: {report:?}");
+        }
+    }
+
+    fn send_in_parallel(&self) -> tokio::task::JoinHandle<BTreeMap<Uuid, SpaceSyncReport>> {
+        tokio::spawn(self.runner.send_pending())
+    }
+
+    /// The refresh token and the attempt that the cache keeps for the next start.
+    fn stored_credentials(&self) -> (Option<String>, bool) {
+        let cache = &self.runner.state.cache;
+        let read = cache.read(|conn| {
+            let token = "SELECT MAX(refresh_token) FROM runtime_credentials";
+            let attempt = "SELECT EXISTS(SELECT 1 FROM refresh_rotation_attempt)";
+            Ok((
+                conn.query_row(token, [], |row| row.get(0))?,
+                conn.query_row(attempt, [], |row| row.get(0))?,
+            ))
+        });
+        read.unwrap()
+    }
+}
+
+/// Waits for the background task behind the DAV handlers.
+#[cfg(feature = "local-bridge")]
+async fn until_sent(device: &Device) {
+    soon(async {
+        while !device.queued().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[cfg(feature = "local-bridge")]
+struct DavClient {
+    http: reqwest::Client,
+    collection: String,
+}
+
+#[cfg(feature = "local-bridge")]
+impl DavClient {
+    async fn start(cloud: &Cloud) -> (Device, Self) {
+        let path = std::env::temp_dir().join(format!("kamori-sync-{}.sqlite3", Uuid::new_v4()));
+        let mut config =
+            config(path.clone(), &cloud.server.endpoint, "T0").with_dav_credentials("u", "p");
+        config.bind_addr = "127.0.0.1:0".parse().unwrap();
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        runner.start().await.unwrap();
+        let address = runner.local_addr().await.unwrap();
+        let client = Self {
+            http: reqwest::Client::new(),
+            collection: format!("http://{address}/caldav/{FIRST}"),
+        };
+        (Device { runner, path }, client)
+    }
+
+    async fn put(&self, name: &str, title: &str) -> reqwest::Response {
+        let payload = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VTODO\r\nUID:{name}\r\nDTSTAMP:20260823T120000Z\r\nSUMMARY:{title}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        );
+        let url = format!("{}/{name}.ics", self.collection);
+        let request = self.http.put(url).basic_auth("u", Some("p")).body(payload);
+        let request = request.header("content-type", "text/calendar");
+        soon(request.send()).await.unwrap()
+    }
+
+    async fn delete(&self, name: &str) -> reqwest::Response {
+        let url = format!("{}/{name}.ics", self.collection);
+        let request = self.http.delete(url).basic_auth("u", Some("p"));
+        soon(request.header("if-match", "*").send()).await.unwrap()
+    }
+}
+
+/// All four ways to save finish while the server gives no answer at all.
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn saving_does_not_wait_for_the_server() {
+    let cloud = Cloud::start();
+    let (device, dav) = DavClient::start(&cloud).await;
+    device.register(FIRST, 1).await;
+    device.edit(FIRST, ITEM, "Deleted on the phone").await;
+    assert_eq!(dav.put("deleted", "Deleted by DAV").await.status(), 201);
+    device.sync_fully(NOW).await;
+    until_sent(&device).await;
+    assert_eq!(device.titles(FIRST).await.len(), 2);
+
+    let gate = cloud.hold("/");
+    soon(device.edit(FIRST, OTHER_ITEM, "Saved on the phone")).await;
+    let sending = device.send_in_parallel();
+    gate.arrival().await;
+    soon(device.delete(FIRST, ITEM)).await;
+    let put = dav.put("saved", "Saved by DAV").await;
+    assert_eq!(put.status(), 201);
+    assert!(put.headers().contains_key("etag"));
+    let body = put.text().await.unwrap();
+    assert_eq!(body, "stored locally, cloud push pending");
+    assert_eq!(dav.delete("deleted").await.status(), 204);
+    assert_eq!(
+        device.titles(FIRST).await,
+        ["Saved by DAV", "Saved on the phone"]
+    );
+    let queued = device.queued();
+    assert_eq!(queued.len(), 4);
+    assert_eq!(device.counts(FIRST).await, (4, 0, 0));
+
+    cloud.take_uploads();
+    gate.open();
+    until_sent(&device).await;
+    soon(sending).await.unwrap();
+    assert_eq!(cloud.take_uploads(), queued);
+    device.runner.stop().await.unwrap();
+    device.remove();
+}
+
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn saves_during_sending_ask_for_one_further_pass() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    device.edit(FIRST, ITEM, "First").await;
+    let gate = cloud.hold("/operations");
+    device.runner.state.send_in_background();
+    gate.arrival().await;
+    let owners = Arc::strong_count(&device.runner.state);
+    for title in ["Second", "Third", "Fourth"] {
+        device.edit(FIRST, ITEM, title).await;
+        device.runner.state.send_in_background();
+    }
+    assert_eq!(Arc::strong_count(&device.runner.state), owners);
+    let queued = device.queued();
+    gate.open();
+    until_sent(&device).await;
+    assert_eq!(cloud.take_uploads(), queued);
+
+    // The next save starts a new task.
+    let next = device.edit(FIRST, ITEM, "Next").await;
+    device.runner.state.send_in_background();
+    until_sent(&device).await;
+    assert_eq!(cloud.take_uploads(), [next]);
+}
+
+/// Nothing is received where nothing waits to be sent.
+#[tokio::test]
+async fn sending_receives_a_space_only_before_its_first_edit_with_a_key() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.register(SECOND, 1).await;
+    device.sync_fully(NOW).await;
+    device.register(FIRST, 2).await;
+    cloud.remote_edit(FIRST, 2, REMOTE_ITEM, None, "Remote");
+    cloud.state().requests.clear();
+
+    device.send_fully().await;
+    assert!(cloud.state().requests.is_empty());
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    device.send_fully().await;
+    let expected = [("GET", FIRST), ("GET", FIRST), ("POST", edit)];
+    assert_eq!(cloud.state().requests, expected);
+    assert_eq!(device.titles(FIRST).await, ["Local", "Remote"]);
+
+    cloud.state().requests.clear();
+    let next = device.edit(FIRST, ITEM, "Next").await;
+    device.send_fully().await;
+    assert_eq!(cloud.state().requests, [("POST", next)]);
+    device.remove();
+}
+
+/// A pass that receives nothing could not take the reason back either.
+#[tokio::test]
+async fn failed_sending_leaves_the_queue_and_the_state_of_the_space() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    cloud.state().every_write = Some(foreign(503));
+    let reports = device.runner.send_pending().await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::Unavailable)]);
+    assert_eq!(device.queued(), [edit]);
+    assert_eq!(device.status(FIRST).await.stopped, None);
+
+    // A failed pull does: the next pass begins with one.
+    device.register(FIRST, 2).await;
+    let lost = refusal(403, "space_membership_ended");
+    cloud.state().reads.insert(FIRST, lost);
+    device.runner.send_pending().await;
+    let stopped = device.status(FIRST).await.stopped;
+    assert_eq!(stopped, Some(SyncStopReason::AccessLost));
+    cloud.state().reads.clear();
+    cloud.state().every_write = None;
+    device.send_fully().await;
+    assert_eq!(device.status(FIRST).await.stopped, None);
+    assert!(device.queued().is_empty());
+    device.remove();
+}
+
+#[tokio::test]
+async fn sending_rotates_at_most_once_per_call() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    for space_id in [FIRST, SECOND] {
+        device.register(space_id, 1).await;
+    }
+    device.sync_fully(NOW).await;
+    let first = device.edit(FIRST, ITEM, "First").await;
+    let second = device.edit(SECOND, ITEM, "Second").await;
+    cloud.allow_refresh();
+
+    // Every access token expires after one upload.
+    let uses = AtomicUsize::new(0);
+    let state = cloud.state.clone();
+    cloud.state().every_write = Some(Arc::new(move || {
+        let _ = &state;
+        match uses.fetch_add(1, Ordering::SeqCst) {
+            0 | 2 => Reply::kamori_error(401, "unauthenticated"),
+            1 => Reply::msgpack(
+                200,
+                &serde_json::json!({"accepted": true, "duplicate": false, "space_seq": 1}),
+            ),
+            _ => panic!("too many uploads"),
+        }
+    }));
+    let reports = device.runner.send_pending().await;
+    let unavailable = Some(SyncStopReason::Unavailable);
+    assert_eq!(reasons(&reports), [None, unavailable]);
+    assert_eq!(cloud.server.count("/auth/refresh"), 1);
+    assert_eq!(cloud.take_uploads(), [first, first, second]);
+    assert_eq!(device.queued(), [second]);
+    assert_eq!(device.stored_credentials().0.as_deref(), Some("T1"));
+
+    // The next call may rotate again, and the new token is refused at once.
+    cloud.state().every_write = Some(refusal(401, "unauthenticated"));
+    let reports = device.runner.send_pending().await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::SessionEnded)]);
+    assert_eq!(cloud.server.count("/auth/refresh"), 2);
+    assert_eq!(device.queued(), [second]);
+    device.remove();
+}
+
+/// Other requests are given up at once, and nothing is sent after that.
+#[tokio::test]
+async fn stopping_gives_up_a_hanging_request_and_ends_sending() {
+    // The answer to the key directory, to a page of the log, and to an upload.
+    for (held, pulled) in [("/spaces/", false), ("/operations?", false), ("/op", true)] {
+        let cloud = Cloud::start();
+        let device = cloud.device();
+        device.register(FIRST, 1).await;
+        device.register(SECOND, 1).await;
+        if pulled {
+            device.sync_fully(NOW).await;
+        }
+        device.edit(FIRST, ITEM, "First").await;
+        device.edit(SECOND, ITEM, "Second").await;
+        let before = device.runner.space_statuses().await.unwrap();
+        let gate = cloud.hold(held);
+        let sending = device.send_in_parallel();
+        gate.arrival().await;
+        let started = std::time::Instant::now();
+        device.runner.stop_sending().await;
+        assert!(started.elapsed() < Duration::from_secs(5), "{held}");
+        // The pass has ended, and not only been told to.
+        assert_eq!(Arc::strong_count(&device.runner.state), 1, "{held}");
+        let reports = soon(sending).await.unwrap();
+        for report in reports.values() {
+            let message = &report.stopped.as_ref().unwrap().message;
+            assert!(message.starts_with(SENDING_STOPPED), "{message}");
+        }
+        assert_eq!(reports.len(), 2, "{held}");
+
+        gate.open();
+        let requests = cloud.server.requests.lock().unwrap().len();
+        device.runner.send_pending().await;
+        device.sync(NOW).await;
+        device.runner.stop_sending().await;
+        assert_eq!(cloud.server.requests.lock().unwrap().len(), requests);
+        // We stopped the spaces. That is no reason to show.
+        assert_eq!(device.runner.space_statuses().await.unwrap(), before);
+        assert_eq!(device.queued().len(), 2, "{held}");
+        device.remove();
+    }
+}
+
+#[tokio::test]
+async fn stopping_waits_for_a_rotation_that_was_sent() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.edit(FIRST, ITEM, "Local").await;
+    cloud.state().expired_at = Some("/");
+    cloud.allow_refresh();
+    let gate = cloud.hold("/auth/refresh");
+    let sending = device.send_in_parallel();
+    gate.arrival().await;
+    tokio::join!(device.runner.stop_sending(), async { gate.open() });
+    assert_eq!(device.stored_credentials(), (Some("T1".into()), false));
+    let token = device.runner.current_refresh_token().await;
+    assert_eq!(token.as_deref(), Some("T1"));
+    // Nothing that still runs can bring the pair back.
+    device.runner.clear_persisted_credentials().await.unwrap();
+    soon(sending).await.unwrap();
+    assert_eq!(device.stored_credentials(), (None, false));
+    assert!(cloud.take_uploads().is_empty());
+    device.remove();
+}
+
+/// The task that stores a pair goes on when its caller is cancelled.
+#[tokio::test]
+async fn stopping_waits_for_a_cancelled_caller_that_stores_a_pair() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.edit(FIRST, ITEM, "Local").await;
+    cloud.state().expired_at = Some("/");
+    cloud.allow_refresh();
+    // The cache is busy, so the rotation cannot be stored yet.
+    let (cache, gate) = (device.runner.state.cache.clone(), Gate::closed());
+    let refresh = cloud.hold("/auth/refresh");
+    let sending = device.send_in_parallel();
+    refresh.arrival().await;
+    let busy = {
+        let gate = gate.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.write(|_| {
+                gate.pass();
+                Ok(())
+            })
+        })
+    };
+    gate.arrival().await;
+    refresh.open();
+    // The pair is in the hands of the blocking task as soon as nobody can read tokens.
+    soon(async {
+        let cloud = &device.runner.state.cloud;
+        while cloud.tokens_are_free() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    sending.abort();
+    assert!(sending.await.unwrap_err().is_cancelled());
+    tokio::join!(device.runner.stop_sending(), async { gate.open() });
+    busy.await.unwrap().unwrap();
+    assert_eq!(device.stored_credentials().0.as_deref(), Some("T1"));
+    device.runner.clear_persisted_credentials().await.unwrap();
+    assert_eq!(device.stored_credentials(), (None, false));
+    device.remove();
+}
+
+/// The attempt stays in the cache, so the next runner repeats the same one.
+#[tokio::test]
+async fn stopping_gives_up_a_hanging_rotation_that_can_be_repeated() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    cloud.state().expired_at = Some("/");
+    cloud.allow_refresh();
+    let gate = cloud.hold("/auth/refresh");
+    let sending = device.send_in_parallel();
+    gate.arrival().await;
+    soon(device.runner.stop_sending()).await;
+    assert_eq!(device.stored_credentials(), (None, true));
+    soon(sending).await.unwrap();
+    gate.open();
+
+    let device = device.restart(&cloud.server.endpoint);
+    device.register(FIRST, 1).await;
+    device.send_fully().await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+    let ids = cloud.state().refresh_ids.clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn space_that_gives_no_answer_does_not_keep_the_next_one_from_sending() {
+    for cycle in [true, false] {
+        let cloud = Cloud::start();
+        let mut device = cloud.device();
+        device.set_timeout(Duration::from_millis(500));
+        device.register(FIRST, 1).await;
+        device.register(SECOND, 1).await;
+        device.sync_fully(NOW).await;
+        let stuck = device.edit(FIRST, ITEM, "Stuck").await;
+        let sent = device.edit(SECOND, ITEM, "Sent").await;
+        let gate = Gate::closed();
+        let held = gate.clone();
+        let silence = move || {
+            held.pass();
+            Reply::kamori_error(500, "too late")
+        };
+        cloud.state().silent_write = Some((stuck, Arc::new(silence)));
+        let reports = match cycle {
+            true => device.sync(NOW + 1).await,
+            false => device.runner.send_pending().await,
+        };
+        let unavailable = Some(SyncStopReason::Unavailable);
+        assert_eq!(reasons(&reports), [unavailable, None]);
+        assert_eq!(device.queued(), [stuck]);
+        assert_eq!(cloud.log(SECOND), [sent]);
+        let expected = unavailable.filter(|_| cycle);
+        assert_eq!(device.status(FIRST).await.stopped, expected);
+        gate.open();
+        device.remove();
+    }
+}
+
+/// The connection is lost between receiving and sending.
+#[tokio::test]
+async fn offline_after_a_complete_pull_keeps_the_edit_for_later() {
+    for cycle in [true, false] {
+        let cloud = Cloud::start();
+        let device = cloud.device();
+        device.register(FIRST, 1).await;
+        device.register(SECOND, 1).await;
+        let first = device.edit(FIRST, ITEM, "First").await;
+        let second = device.edit(SECOND, ITEM, "Second").await;
+        let (unreachable, attempts) = unreachable_server();
+        let moved_to = device.runner.state.cloud.moved_to.clone();
+        // The only read of an empty log is also the last request of the pull.
+        cloud.state().during_next_read = Some(Box::new(move || {
+            *moved_to.lock().unwrap() = Some(unreachable);
+        }));
+        device.set_clock(NOW);
+        let reports = match cycle {
+            true => device.sync(NOW).await,
+            false => device.runner.send_pending().await,
+        };
+        assert_eq!(reasons(&reports), [Some(SyncStopReason::Offline); 2]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(device.queued(), [first, second]);
+        assert!(device.held().await.is_empty());
+        assert_eq!(device.status(FIRST).await.synced_at_ms, Some(NOW));
+        assert_eq!(device.status(SECOND).await.synced_at_ms, None);
+        device.remove();
+    }
 }

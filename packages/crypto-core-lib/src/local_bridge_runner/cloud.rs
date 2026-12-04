@@ -1,11 +1,11 @@
 //! MessagePack client for the signed security-space operation API.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{Mutex, RwLock};
+use std::{cell::Cell, future::Future, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -15,6 +15,29 @@ const MSGPACK_CONTENT_TYPE: &str = "application/msgpack";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
 const HTTP_REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// How long a stopped client still waits for the answer to a token refresh. After that
+/// the stored attempt is all that is left, and whoever comes next can repeat it.
+const ROTATION_GRACE: Duration = Duration::from_secs(5);
+
+/// How the message of a request begins that was given up because the runner was stopped.
+pub const SENDING_STOPPED: &str = "sending_stopped:";
+
+tokio::task_local! {
+    /// Whether the current pass has already rotated the token.
+    static ROTATED: Cell<bool>;
+}
+
+/// Allows `pass` one token refresh. The secure storage of a phone learns of a new token
+/// only between two passes and must not fall behind by two.
+pub(crate) async fn rotating_once<T>(pass: impl Future<Output = T>) -> T {
+    ROTATED.scope(Cell::new(false), pass).await
+}
+
+/// The queue stays as it is, as after any other temporary failure.
+fn sending_stopped() -> anyhow::Error {
+    anyhow::Error::from(CloudError::Unavailable)
+        .context(format!("{SENDING_STOPPED} the session is being replaced"))
+}
 
 type CredentialRotationSink = dyn Fn(&str, &str, &str) -> Result<()> + Send + Sync;
 type CredentialRotationAttemptSource = dyn Fn(&str) -> Result<Uuid> + Send + Sync;
@@ -159,6 +182,10 @@ pub(crate) struct CloudSyncClient {
     base_url: String,
     tokens: Arc<RwLock<CloudAuthTokens>>,
     refresh_lock: Arc<Mutex<()>>,
+    stopped: Arc<watch::Sender<bool>>,
+    /// Where the server has gone, for tests in which it disappears.
+    #[cfg(test)]
+    pub(crate) moved_to: Arc<std::sync::Mutex<Option<String>>>,
     http: Client,
     rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
     rotation_sink: Arc<CredentialRotationSink>,
@@ -198,13 +225,63 @@ impl CloudSyncClient {
                 refresh_token,
             })),
             refresh_lock: Arc::new(Mutex::new(())),
+            stopped: Arc::new(watch::Sender::new(false)),
+            #[cfg(test)]
+            moved_to: Arc::default(),
             http,
             rotation_attempt_source,
             rotation_sink,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.http = cloud_http_client_builder()
+            .timeout(timeout)
+            .build()
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tokens_are_free(&self) -> bool {
+        self.tokens.try_read().is_ok()
+    }
+
+    /// Gives up every request and refuses new ones. After that this client changes no
+    /// stored credentials any more.
+    pub(crate) async fn stop(&self) {
+        self.stopped.send_replace(true);
+        // A refresh that was already sent is complete or given up once this is free.
+        let _rotation = self.refresh_lock.lock().await;
+        // Its caller may be gone, while the blocking task goes on with the tokens.
+        let _tokens = self.tokens.write().await;
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    /// Completes when the client is stopped.
+    async fn stopping(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
+    }
+
+    /// Waits for the network. Giving up is safe: the server takes every request of this
+    /// client a second time.
+    async fn unless_stopped<T>(&self, request: impl Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.stopping() => Err(sending_stopped()),
+            answer = request => Ok(answer),
+        }
+    }
+
     fn endpoint(&self, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(base_url) = &*self.moved_to.lock().unwrap() {
+            return format!("{base_url}{path}");
+        }
         format!(
             "{}/{}",
             self.base_url.trim_end_matches('/'),
@@ -233,7 +310,8 @@ impl CloudSyncClient {
                 "cloud operations fetch",
             )
             .await?;
-        let response: CloudListOperationsResponse = decode_msgpack(response).await?;
+        let response: CloudListOperationsResponse =
+            self.unless_stopped(decode_msgpack(response)).await??;
         Ok(CloudOperationsPage {
             operations: response.operations,
             next_cursor: response.next_cursor,
@@ -256,9 +334,9 @@ impl CloudSyncClient {
                 "cloud space device directory fetch",
             )
             .await?;
-        Ok(decode_msgpack::<CloudListSpaceDevicesResponse>(response)
-            .await?
-            .devices)
+        let response: CloudListSpaceDevicesResponse =
+            self.unless_stopped(decode_msgpack(response)).await??;
+        Ok(response.devices)
     }
 
     pub(crate) async fn append_operation(&self, envelope: &OperationEnvelopeV1) -> Result<u64> {
@@ -277,7 +355,8 @@ impl CloudSyncClient {
                 "cloud operation append",
             )
             .await?;
-        let payload: CloudAppendOperationResponse = decode_msgpack(response).await?;
+        let payload: CloudAppendOperationResponse =
+            self.unless_stopped(decode_msgpack(response)).await??;
         // Kamori refuses with an error status, and its positions start at one.
         if !payload.accepted || payload.space_seq == 0 {
             return Err(anyhow::Error::from(CloudError::Unavailable)
@@ -288,6 +367,16 @@ impl CloudSyncClient {
 
     pub(crate) async fn current_refresh_token(&self) -> Option<String> {
         self.tokens.read().await.refresh_token.clone()
+    }
+
+    /// Runs `check` away from the async threads with the current refresh token, which
+    /// cannot be replaced meanwhile, neither here nor in the cache.
+    pub(crate) async fn with_refresh_token<T: Send + 'static>(
+        &self,
+        check: impl FnOnce(Option<&str>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let tokens = self.tokens.clone().read_owned().await;
+        tokio::task::spawn_blocking(move || check(tokens.refresh_token.as_deref())).await?
     }
 
     pub(crate) async fn current_access_token(&self) -> String {
@@ -307,7 +396,7 @@ impl CloudSyncClient {
                 "authenticated MessagePack GET",
             )
             .await?;
-        read_answer(response).await
+        self.unless_stopped(read_answer(response)).await?
     }
 
     pub(crate) async fn post_msgpack(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
@@ -326,7 +415,7 @@ impl CloudSyncClient {
                 "authenticated MessagePack POST",
             )
             .await?;
-        read_answer(response).await
+        self.unless_stopped(read_answer(response)).await?
     }
 
     async fn send_with_access_retry<F>(
@@ -337,12 +426,17 @@ impl CloudSyncClient {
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
+        let send = async |access_token: &str| -> Result<_> {
+            let request = build_request(access_token);
+            let answer = async {
+                let response = request.send().await;
+                let response = response.map_err(|error| request_failure(error, operation))?;
+                Ok(check_response(response).await)
+            };
+            self.unless_stopped(answer).await?
+        };
         let access_token = self.tokens.read().await.access_token.clone();
-        let response = build_request(&access_token)
-            .send()
-            .await
-            .map_err(|error| request_failure(error, operation))?;
-        match check_response(response).await {
+        match send(&access_token).await? {
             Ok(response) => return Ok(response),
             Err(CloudError::SessionEnded) => {}
             Err(error) => return Err(with_operation(error, operation)),
@@ -351,11 +445,7 @@ impl CloudSyncClient {
             .await
             .map_err(|error| ended_or(error, operation))?;
         let access_token = self.tokens.read().await.access_token.clone();
-        let retried = build_request(&access_token)
-            .send()
-            .await
-            .map_err(|error| request_failure(error, operation))?;
-        check_response(retried).await.map_err(|error| match error {
+        send(&access_token).await?.map_err(|error| match error {
             CloudError::SessionEnded => session_ended(operation),
             other => with_operation(other, operation),
         })
@@ -369,8 +459,15 @@ impl CloudSyncClient {
         if self.tokens.read().await.access_token != failed_access_token {
             return Ok(());
         }
-        let Some((refresh_token, rotation_request_id)) = self
-            .begin_current_rotation()
+        if ROTATED
+            .try_with(|rotated| rotated.replace(true))
+            .unwrap_or(false)
+        {
+            return Err(anyhow::Error::from(CloudError::Unavailable)
+                .context("the new access token has expired as well"));
+        }
+        let Some((_, refresh_token, rotation_request_id)) = self
+            .begin_rotation()
             .await
             .context("persist refresh rotation attempt before request")?
         else {
@@ -380,19 +477,29 @@ impl CloudSyncClient {
             refresh_token: Some(refresh_token.clone()),
             rotation_request_id,
         })?;
-        let response = self
-            .http
-            .post(self.endpoint("/auth/refresh"))
-            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| request_failure(error, "auth refresh"))?;
-        let response = check_response(response)
-            .await
-            .map_err(|error| with_operation(refresh_failure(error), "auth refresh"))?;
-        let payload: CloudRefreshResponse = decode_msgpack(response).await?;
+        let answer = async {
+            let response = self
+                .http
+                .post(self.endpoint("/auth/refresh"))
+                .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| request_failure(error, "auth refresh"))?;
+            let response = check_response(response)
+                .await
+                .map_err(|error| with_operation(refresh_failure(error), "auth refresh"))?;
+            decode_msgpack::<CloudRefreshResponse>(response).await
+        };
+        let too_late = async {
+            self.stopping().await;
+            tokio::time::sleep(ROTATION_GRACE).await;
+        };
+        let payload = tokio::select! {
+            answer = answer => answer?,
+            () = too_late => return Err(sending_stopped()),
+        };
         let Some(new_refresh_token) = payload.refresh_token else {
             return Err(anyhow::Error::from(CloudError::Unavailable)
                 .context("body refresh transport returned no refresh token"));
@@ -412,6 +519,9 @@ impl CloudSyncClient {
         refresh: String,
     ) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
+        if self.is_stopped() {
+            return Err(sending_stopped());
+        }
         self.replace_tokens(previous, access, refresh).await
     }
 
@@ -440,27 +550,25 @@ impl CloudSyncClient {
         .await?
     }
 
-    /// Returns the stored attempt id of `refresh`, creating it if needed. Fails for
-    /// a token that is not the current one: it may already have been replaced, and
-    /// its new id would overwrite the attempt of its successor.
-    pub(crate) async fn begin_rotation(&self, refresh: &str) -> Result<Uuid> {
-        match self.begin_current_rotation().await? {
-            Some((current, request_id)) if current == refresh => Ok(request_id),
-            _ => Err(anyhow!("refresh credential is not the current one")),
-        }
-    }
-
+    /// Returns the current access and refresh token and the stored attempt id of the
+    /// latter, which is created if needed. Without a refresh token there is nothing.
+    ///
     /// The blocking task keeps the read guard, so the token cannot be replaced
-    /// before its attempt is stored, even if the caller is cancelled.
-    async fn begin_current_rotation(&self) -> Result<Option<(String, Uuid)>> {
+    /// before its attempt is stored, even if the caller is cancelled. An id for a token
+    /// that was already replaced would overwrite the attempt of its successor.
+    pub(crate) async fn begin_rotation(&self) -> Result<Option<(String, String, Uuid)>> {
         let tokens = self.tokens.clone().read_owned().await;
+        // With the guard: `stop` waits for it after it has set the flag.
+        if self.is_stopped() {
+            return Err(sending_stopped());
+        }
         let attempt_source = self.rotation_attempt_source.clone();
         tokio::task::spawn_blocking(move || {
             let Some(refresh) = tokens.refresh_token.clone() else {
                 return Ok(None);
             };
             let request_id = attempt_source(&refresh)?;
-            Ok(Some((refresh, request_id)))
+            Ok(Some((tokens.access_token.clone(), refresh, request_id)))
         })
         .await?
     }
@@ -725,16 +833,33 @@ mod rotation_tests {
     #[tokio::test]
     async fn a_replaced_token_gets_no_new_attempt() {
         let (client, _) = recording_client();
+        let id = Uuid::from_u128(1);
+        let credentials = |access: &str, refresh: &str| Some((access.into(), refresh.into(), id));
         assert_eq!(
-            client.begin_rotation("T0").await.unwrap(),
-            Uuid::from_u128(1)
+            client.begin_rotation().await.unwrap(),
+            credentials("A0", "T0")
         );
         client
             .adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into())
             .await
             .unwrap();
-        assert!(client.begin_rotation("T0").await.is_err());
-        assert!(client.begin_rotation("T1").await.is_ok());
+        assert_eq!(
+            client.begin_rotation().await.unwrap(),
+            credentials("A1", "T1")
+        );
+    }
+
+    /// A pair that arrives too late belongs to a session that may have ended.
+    #[tokio::test]
+    async fn stopped_client_changes_no_stored_credentials() {
+        let (client, commits) = recording_client();
+        client.stop().await;
+        assert!(client.begin_rotation().await.is_err());
+        let adopted = client.adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into());
+        assert!(adopted.await.is_err());
+        assert!(client.try_refresh_tokens("A0").await.is_err());
+        assert!(commits.lock().unwrap().is_empty());
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T0"));
     }
 }
 
@@ -745,7 +870,7 @@ pub(crate) mod test_server {
         io::{Read, Write},
         net::TcpListener,
         sync::{
-            Arc, Mutex,
+            Arc, Condvar, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
@@ -792,6 +917,43 @@ pub(crate) mod test_server {
         pub(crate) fn delayed(mut self, delay: Duration) -> Self {
             self.delay = delay;
             self
+        }
+    }
+
+    /// Holds requests back until the test lets them go.
+    #[derive(Clone)]
+    pub(crate) struct Gate {
+        arrived: Arc<tokio::sync::Semaphore>,
+        open: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Gate {
+        pub(crate) fn closed() -> Self {
+            Self {
+                arrived: Arc::new(tokio::sync::Semaphore::new(0)),
+                open: Arc::default(),
+            }
+        }
+
+        /// Called by the server for a request that has to wait.
+        pub(crate) fn pass(&self) {
+            self.arrived.add_permits(1);
+            let (open, opened) = &*self.open;
+            let limit = Duration::from_secs(60);
+            let guard = open.lock().unwrap();
+            drop(opened.wait_timeout_while(guard, limit, |open| !*open));
+        }
+
+        /// Waits until one more request is being held back.
+        pub(crate) async fn arrival(&self) {
+            let limit = Duration::from_secs(10);
+            let arrived = tokio::time::timeout(limit, self.arrived.acquire()).await;
+            arrived.expect("no request arrived").unwrap().forget();
+        }
+
+        pub(crate) fn open(&self) {
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
         }
     }
 

@@ -169,6 +169,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int syncCalls = 0;
   int revokeCalls = 0;
   bool failRevocation = false;
+  Future<void> Function()? beforeRevoke;
   int createCollectionCalls = 0;
   bool failProvisioning = false;
   Future<void> Function()? beforeProvision;
@@ -248,6 +249,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required String refreshToken,
   }) async {
     revokeCalls += 1;
+    await beforeRevoke?.call();
     if (failRevocation) throw StateError('offline');
     return true;
   }
@@ -289,6 +291,13 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     syncCalls += 1;
     await onSync?.call();
     return syncResult;
+  }
+
+  int sendCalls = 0;
+
+  @override
+  Future<void> sendPending() async {
+    sendCalls += 1;
   }
 
   @override
@@ -386,6 +395,57 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   }
 }
 
+/// The token of a native runner, which sending replaces without the lease. The copy
+/// that the app exports and imports follows only when the app asks for it.
+class _SendingBridge extends _FakeRustBridgeApi {
+  int _generation = 0;
+
+  /// Every token that was exchanged for a new one, in order.
+  final List<String> replaced = [];
+
+  /// Runs while a pass waits for the server. The number of the pass starts at one.
+  Future<void> Function(int call)? onSend;
+  int running = 0;
+  int mostRunning = 0;
+
+  String get current => 'T$_generation';
+
+  void rotate() {
+    replaced.add(current);
+    _generation += 1;
+  }
+
+  @override
+  Future<void> sendPending() async {
+    await super.sendPending();
+    running += 1;
+    mostRunning = running > mostRunning ? running : mostRunning;
+    try {
+      await onSend?.call(sendCalls);
+    } finally {
+      running -= 1;
+    }
+  }
+
+  @override
+  Future<void> importRefreshToken({
+    required String refreshToken,
+    required String rotationRequestId,
+  }) async {
+    if (refreshToken != current && refreshToken != 'T${_generation - 1}') {
+      throw StateError('Fresh sign-in required');
+    }
+    await exportRefreshToken();
+  }
+
+  @override
+  Future<String?> exportRefreshToken() async {
+    if (_refreshToken == null) return null;
+    _refreshRotationRequestId = 'attempt-$current';
+    return _refreshToken = current;
+  }
+}
+
 class _FakeDeviceVaultStorage implements DeviceVaultStorage {
   final Map<String, MobileDeviceVault> _vaults = <String, MobileDeviceVault>{};
   MobileDeviceVault? legacyVault;
@@ -450,6 +510,7 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
   final Map<String, RefreshCredential> _tokens = <String, RefreshCredential>{};
   PendingRefreshRevocation? _pending;
   Future<void> Function()? afterCredentialRead;
+  bool failWrites = false;
 
   @override
   Future<void> write({
@@ -457,6 +518,7 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
     required String refreshToken,
     required String rotationRequestId,
   }) async {
+    if (failWrites) throw StateError('secure storage is unavailable');
     _tokens[cloudBaseUrl] = RefreshCredential(
       refreshToken: refreshToken,
       rotationRequestId: rotationRequestId,
@@ -754,6 +816,205 @@ void main() {
     }
     expect(runtime.snapshot, isNull);
     expect(container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+  });
+
+  group('saved edits', () {
+    late _SendingBridge bridge;
+    late _FakeRefreshTokenStorage tokens;
+    late ProviderContainer container;
+    late BridgeController controller;
+    late String spaceId;
+    late String cloudBaseUrl;
+
+    setUp(() async {
+      bridge = _SendingBridge();
+      tokens = _FakeRefreshTokenStorage();
+      container = createContainer(bridge: bridge, refreshTokenStorage: tokens);
+      controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      final state = container.read(bridgeControllerProvider);
+      spaceId = state.collections.first.id;
+      cloudBaseUrl = state.cloudBaseUrl;
+    });
+    tearDown(() => container.dispose());
+
+    Future<PimSaveResult> save(String title) => controller
+        .savePimItem(PimDraft(
+          spaceId: spaceId,
+          kind: PimItemKind.task,
+          title: title,
+        ))
+        .timeout(const Duration(seconds: 5));
+
+    Future<String?> stored() async {
+      final credential = await tokens.readCredential(
+        cloudBaseUrl: cloudBaseUrl,
+      );
+      if (credential == null) return null;
+      expect(
+          credential.rotationRequestId, 'attempt-${credential.refreshToken}');
+      return credential.refreshToken;
+    }
+
+    /// Lets everything run that does not wait for a test.
+    Future<void> settle() => pumpEventQueue(times: 50);
+
+    test('save returns before sending ends', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (_) => answer.future;
+      expect(await save('First'), PimSaveResult.saved);
+      await settle();
+      expect(bridge.running, 1);
+      expect(container.read(bridgeControllerProvider).isBusy, isFalse);
+
+      // Neither the next save nor a deletion waits for the first pass.
+      expect(await save('Second'), PimSaveResult.saved);
+      final item = container.read(bridgeControllerProvider).pimItems.first;
+      await controller.deletePimItem(item).timeout(const Duration(seconds: 5));
+      expect(bridge.running, 1);
+      answer.complete();
+      await settle();
+      expect(bridge.running, 0);
+    });
+
+    test('rotated token is stored after every pass', () async {
+      final storedBefore = <String?>[];
+      bridge.onSend = (call) async {
+        storedBefore.add(await stored());
+        bridge.rotate();
+        // Asks for the second pass.
+        if (call == 1) unawaited(save('Second'));
+        await Future<void>.delayed(Duration.zero);
+      };
+      await save('First');
+      await settle();
+      expect(bridge.sendCalls, 2);
+      expect(storedBefore, ['T0', 'T1']);
+      expect(await stored(), 'T2');
+      expect(bridge.replaced, ['T0', 'T1']);
+    });
+
+    test('a token that could not be stored stops further passes', () async {
+      bridge.onSend = (call) async {
+        bridge.rotate();
+        if (call == 1) {
+          await save('Second');
+          tokens.failWrites = true;
+        }
+      };
+      await save('First');
+      await settle();
+      expect(bridge.sendCalls, 1);
+
+      // The next save first brings the storage up to date.
+      tokens.failWrites = false;
+      expect(await save('Third'), PimSaveResult.saved);
+      await settle();
+      expect(bridge.sendCalls, 2);
+      expect(await stored(), 'T2');
+    });
+
+    test('a token that a failed sync got is stored by the next operation',
+        () async {
+      bridge.onSync = () async {
+        bridge.rotate();
+        throw StateError('offline');
+      };
+      await controller.syncNow();
+      var before = '';
+      bridge.onSend = (_) async => before = (await stored())!;
+      await save('Edit');
+      await settle();
+      expect(before, 'T1');
+    });
+
+    test('edits made while sending are sent afterwards', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call == 1) await answer.future;
+      };
+      await save('First');
+      await settle();
+      for (final title in ['Second', 'Third', 'Fourth']) {
+        await save(title);
+      }
+      await settle();
+      expect(bridge.sendCalls, 1);
+      answer.complete();
+      await settle();
+      expect(bridge.sendCalls, 2);
+      expect(bridge.mostRunning, 1);
+
+      // A later save starts again.
+      await save('Fifth');
+      await settle();
+      expect(bridge.sendCalls, 3);
+    });
+
+    test('failed sending is no error of the save', () async {
+      bridge.onSend = (_) async => throw StateError('offline');
+      expect(await save('Edit'), PimSaveResult.saved);
+      await settle();
+      expect(bridge.sendCalls, 1);
+      expect(container.read(bridgeControllerProvider).error, isNull);
+    });
+
+    test('sending goes on after the runtime was configured anew', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call > 1) return;
+        await answer.future;
+        throw StateError('$kSendingStopped the session is being replaced');
+      };
+      await save('Edit');
+      await settle();
+      answer.complete();
+      await settle();
+      expect(bridge.sendCalls, 2);
+    });
+
+    test('a failed save sends nothing', () async {
+      bridge.upsertError = StateError('refused');
+      expect(await save('Edit'), PimSaveResult.failed);
+      await settle();
+      expect(bridge.sendCalls, 0);
+    });
+
+    test('sign-out during sending keeps the token storage empty', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (_) async {
+        await answer.future;
+        bridge.rotate();
+        throw StateError('$kSendingStopped the session is being replaced');
+      };
+      await save('Edit');
+      await settle();
+      expect(bridge.running, 1);
+      await controller.logout().timeout(const Duration(seconds: 5));
+      expect(await stored(), isNull);
+      answer.complete();
+      await settle();
+      expect(await stored(), isNull);
+      expect(bridge.sendCalls, 1);
+      expect(container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+    });
+
+    test('offline sign-out remembers the token that sending got', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (_) => answer.future;
+      await save('Edit');
+      await settle();
+      bridge.failRevocation = true;
+      // The native side waits for the rotation before it asks the server.
+      bridge.beforeRevoke = () async => bridge.rotate();
+      await controller.logout();
+      final queued = await tokens.readQueuedRevocation();
+      expect(queued?.refreshToken, 'T1');
+      expect(await stored(), isNull);
+      answer.complete();
+      await settle();
+    });
   });
 
   group('BridgeController', () {
@@ -1914,6 +2175,27 @@ void backgroundTests() {
       expect(osContacts, hasLength(1));
       expect((await projection.readSettings()).contactsCollectionIds,
           contains('enabled'));
+    });
+
+    // The app has sent an edit and waits for the session to store the new token. Nothing
+    // else would store it if the system ended the process after this.
+    test('token that sending got is stored before the sync can replace it',
+        () async {
+      final sending = _SendingBridge().._refreshToken = 'T0';
+      bridge = sending;
+      await tokens.write(
+          cloudBaseUrl: base,
+          refreshToken: 'T0',
+          rotationRequestId: 'attempt-T0');
+      sending.rotate();
+      sending.onSync = () async {
+        sending.rotate();
+        throw StateError('offline');
+      };
+      expect(await run(), isFalse);
+      final stored = await tokens.readCredential(cloudBaseUrl: base);
+      expect(stored?.refreshToken, 'T1');
+      expect(stored?.rotationRequestId, 'attempt-T1');
     });
 
     test('reads current opt-ins after sync and skips disabled collection',

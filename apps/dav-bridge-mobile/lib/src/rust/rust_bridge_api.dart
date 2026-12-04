@@ -4,6 +4,10 @@ import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_frb.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_mock.dart';
 
+/// How the native runtime marks sending that ended because a new configuration, a
+/// sign-out or a cache reset took its place.
+const String kSendingStopped = 'sending_stopped:';
+
 /// Platform bridge contract used by Flutter state layer.
 ///
 /// Implementations can be backed by either generated FRB bindings or a local
@@ -82,6 +86,13 @@ abstract class RustBridgeApi {
 
   /// Triggers one explicit sync cycle and returns number of synced items.
   Future<int> syncNow();
+
+  /// Sends the saved edits. Runs without the session lease, so that nobody waits for it.
+  ///
+  /// It may replace the refresh token once. The token has to be exported and stored
+  /// before the next call. An error that contains [kSendingStopped] means that the
+  /// runtime was configured anew meanwhile and the rest is still to be sent.
+  Future<void> sendPending();
 
   Future<List<PimItem>> listPimItems();
 

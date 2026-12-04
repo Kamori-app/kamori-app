@@ -149,6 +149,8 @@ pub(super) async fn revoke_refresh_session(
     })?;
     let response = reqwest::Client::new()
         .post(endpoint(cloud_base_url, "/auth/logout"))
+        // Signing out waits for this before it erases the local credentials.
+        .timeout(std::time::Duration::from_secs(20))
         .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
         .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
         .body(body)

@@ -61,6 +61,7 @@ async fn crash_child() {
             )
             .await
             .unwrap();
+        runner.send_pending().await;
         assert_eq!(
             runner.state.cache.list_queued_operations().unwrap().len(),
             1
@@ -258,8 +259,8 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
     crash_after_commit(&path, &endpoint, "pending");
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        5,
-        "two uploads, device directory and two cursor pages"
+        4,
+        "one upload, device directory and two cursor pages"
     );
     assert_ne!(&std::fs::read(&path).unwrap()[..16], b"SQLite format 3\0");
     let plaintext = sqlite::open_connection(&path).unwrap();
@@ -315,7 +316,7 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
     );
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        5,
+        4,
         "unsupported secure-store token must emit zero additional requests"
     );
     let store = RefreshCredentialStore::open(&path, KEY, &endpoint, "T1", "alice").unwrap();
@@ -495,7 +496,7 @@ impl LocalEdit {
             #[cfg(feature = "local-bridge")]
             Self::DavPut => runner
                 .state
-                .put_resource_and_push(DavPutRequest {
+                .put_resource(DavPutRequest {
                     kind: DavResourceKind::Calendar,
                     collection_id: SPACE.to_string(),
                     resource_id: format!("{RESOURCE}.ics"),
@@ -509,7 +510,7 @@ impl LocalEdit {
             #[cfg(feature = "local-bridge")]
             Self::DavDelete => runner
                 .state
-                .delete_resource_and_push(
+                .delete_resource(
                     DavResourceKind::Calendar,
                     SPACE.to_string(),
                     format!("{RESOURCE}.ics"),
@@ -683,6 +684,7 @@ async fn held_edits_do_not_stop_the_outbox() {
         .unwrap();
     mark_received(&runner);
     let refused = upsert_title(&runner, "Refused").await.unwrap();
+    runner.send_pending().await;
     hold_edit(&runner, refused);
     let dependent = upsert_title(&runner, "Dependent").await.unwrap();
     let independent = runner
@@ -694,6 +696,7 @@ async fn held_edits_do_not_stop_the_outbox() {
         )
         .await
         .unwrap();
+    runner.send_pending().await;
     assert_eq!(server.join().unwrap(), [refused, independent]);
     // Nothing is left to send, so the closed server is not asked.
     let sent = runner.state.flush_outbox(SPACE, false).await;
@@ -732,7 +735,7 @@ async fn dav_write_on_a_held_item_is_stored() {
     hold_edit(&runner, refused);
     let put = runner
         .state
-        .put_resource_and_push(DavPutRequest {
+        .put_resource(DavPutRequest {
             kind: DavResourceKind::Calendar,
             collection_id: SPACE.to_string(),
             resource_id: format!("{RESOURCE}.ics"),
@@ -743,8 +746,7 @@ async fn dav_write_on_a_held_item_is_stored() {
         })
         .await
         .unwrap();
-    assert!(!put.cloud_pushed);
-    assert_eq!(put.cloud_space_seq, None);
+    assert_eq!(put.outcome, UpsertOutcome::Updated);
     assert!(visible_payloads(&runner).await[0].contains("SUMMARY:Replaced"));
     assert_eq!(
         runner.state.cache.list_queued_operations().unwrap().len(),
@@ -2259,7 +2261,7 @@ async fn dav_client_cannot_change_the_kind_of_a_partly_deleted_item() {
     receive(&runner, vec![snapshot(5, 2, 4, &branches)]);
     let before = all_rows(&runner);
     let put = |payload: String| {
-        runner.state.put_resource_and_push(DavPutRequest {
+        runner.state.put_resource(DavPutRequest {
             kind: DavResourceKind::Calendar,
             collection_id: SPACE.to_string(),
             resource_id: item_name(),
@@ -2321,7 +2323,7 @@ async fn dav_client_can_create_a_deleted_item_again_after_a_snapshot() {
     );
     runner
         .state
-        .put_resource_and_push(DavPutRequest {
+        .put_resource(DavPutRequest {
             kind: DavResourceKind::Calendar,
             collection_id: SPACE.to_string(),
             resource_id: item_name(),

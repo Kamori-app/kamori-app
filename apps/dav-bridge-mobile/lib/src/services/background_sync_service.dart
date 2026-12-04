@@ -61,11 +61,24 @@ Future<bool> runBackgroundSync({
     if (refreshCredential == null) {
       return false;
     }
-    final refreshToken = refreshCredential.refreshToken;
+    var refreshToken = refreshCredential.refreshToken;
     await bridge.importRefreshToken(
       refreshToken: refreshCredential.refreshToken,
       rotationRequestId: refreshCredential.rotationRequestId,
     );
+    // The app may have sent edits and not stored the new token yet. The sync can replace
+    // it again, and the storage must not fall behind by two.
+    final known = await bridge.exportRefreshToken();
+    if (known != null && known.isNotEmpty && known != refreshToken) {
+      final knownRequestId = await bridge.exportRefreshRotationRequestId();
+      if (knownRequestId == null || knownRequestId.isEmpty) return false;
+      await tokenStorage.write(
+        cloudBaseUrl: snapshot.cloudBaseUrl,
+        refreshToken: known,
+        rotationRequestId: knownRequestId,
+      );
+      refreshToken = known;
+    }
     await bridge.configureSync(
       cloudBaseUrl: snapshot.cloudBaseUrl,
       sqlitePath: snapshot.sqlitePath,

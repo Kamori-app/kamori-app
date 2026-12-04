@@ -1216,6 +1216,8 @@ async fn native_redeemed_invite_gives_the_live_runner_the_key_of_the_new_space()
     mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "In the shared space"))
         .await
         .unwrap();
+    // This server has no answer to an upload.
+    mobile_send_pending().await.unwrap_err();
     let requests = server.requests.lock().unwrap().clone();
     let read: Vec<_> = requests
         .iter()
@@ -2248,5 +2250,414 @@ mod key_package_tests {
         runner.unregister_collection_key(ids[2].to_string()).await.unwrap_err();
         drop(runner);
         finish(lease, &path).await;
+    }
+}
+
+/// Edits are sent without the session lease, at the same time as everything else.
+mod sending_tests {
+    use super::*;
+    use crate::local_bridge_runner::{
+        SENDING_STOPPED,
+        cloud::test_server::{Gate, Reply, Request, Server as CloudServer},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    type Lease = crate::frb_generated::RustOpaque<MobileSessionLease>;
+    type Sending = tokio::task::JoinHandle<Result<(), String>>;
+
+    /// Shorter than the 20 seconds a request may take. It allows for the 5 seconds that a
+    /// rotation gets, and for the cache tests that keep every other cache from being
+    /// opened while they wait twice 5 seconds for a busy file.
+    async fn soon<T>(future: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(18);
+        tokio::time::timeout(limit, future).await.expect("too slow")
+    }
+
+    #[derive(Default)]
+    struct CloudState {
+        /// Access tokens below this number are refused.
+        valid_from: u64,
+        /// Requests to paths that start like this wait until the gate is opened.
+        held: Option<(&'static str, Gate)>,
+        /// The attempt ids that came with every refresh token.
+        attempts: BTreeMap<String, BTreeSet<String>>,
+        refreshes: usize,
+        uploads: u64,
+        signed_out: Vec<String>,
+    }
+
+    struct Cloud {
+        state: Arc<Mutex<CloudState>>,
+        server: CloudServer,
+        path: String,
+        space: String,
+    }
+
+    fn number(token: &str) -> u64 {
+        token[1..].parse().unwrap()
+    }
+
+    fn answer(state: &Mutex<CloudState>, request: &Request) -> Reply {
+        let held = state.lock().unwrap().held.clone();
+        if let Some((path, gate)) = held
+            && request.path.starts_with(path)
+        {
+            gate.pass();
+        }
+        let mut state = state.lock().unwrap();
+        if request.path == "/auth/refresh" {
+            let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
+            let token = body["refresh_token"].as_str().unwrap().to_string();
+            let next = number(&token) + 1;
+            let attempt = body["rotation_request_id"].as_str().unwrap().to_string();
+            state.refreshes += 1;
+            state.attempts.entry(token).or_default().insert(attempt);
+            return Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "access_token": format!("A{next}"), "refresh_token": format!("T{next}"),
+                }),
+            );
+        }
+        if request.path == "/auth/logout" {
+            let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
+            let token = body["refresh_token"].as_str().unwrap().to_string();
+            state.signed_out.push(token);
+            return Reply::msgpack(200, &serde_json::json!({"revoked": true}));
+        }
+        if request.path == "/auth/signin/totp" {
+            let wrapped = crate::account_keys::wrap(&[5; 64], &[6; 32]).unwrap();
+            return Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "access_token": "B0", "refresh_token": "U0", "totp_verified": true,
+                    "totp_continuation_token": null, "device_enrollment_token": "E1",
+                    "encrypted_master_key": wrapped, "public_key_bundle": [],
+                }),
+            );
+        }
+        if number(request.bearer.as_deref().unwrap()) < state.valid_from {
+            return Reply::kamori_error(401, "unauthenticated");
+        }
+        if request.path == "/operations" {
+            state.uploads += 1;
+            return Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "accepted": true, "duplicate": false, "space_seq": state.uploads,
+                }),
+            );
+        }
+        Reply::msgpack(
+            200,
+            &serde_json::json!({"devices": [], "operations": [], "next_cursor": 0}),
+        )
+    }
+
+    impl Cloud {
+        /// A signed-in device with one space that was received completely.
+        async fn start(lease: &Lease) -> Self {
+            let state = Arc::new(Mutex::new(CloudState::default()));
+            let shared = state.clone();
+            let cloud = Self {
+                state,
+                server: CloudServer::start(move |request| answer(&shared, request)),
+                path: path(),
+                space: Uuid::new_v4().to_string(),
+            };
+            import(lease, "T0").await.unwrap();
+            cloud.configure(lease).await.unwrap();
+            mobile_register_collection_key(lease.clone(), cloud.space.clone(), 1, 0, [8; 32])
+                .await
+                .unwrap();
+            mobile_sync_now(lease.clone()).await.unwrap();
+            cloud
+        }
+
+        async fn configure(&self, lease: &Lease) -> Result<(), String> {
+            let device = state::MOBILE_DEVICE_SECRETS.lock().await.clone();
+            mobile_configure_sync(
+                lease.clone(),
+                self.server.endpoint.clone(),
+                self.path.clone(),
+                "A0".into(),
+                [7; 32],
+                Some(device.unwrap_or_else(mobile_generate_device_secrets)),
+                "alice".into(),
+                false,
+            )
+            .await
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, CloudState> {
+            self.state.lock().unwrap()
+        }
+
+        fn hold(&self, path: &'static str) -> Gate {
+            let gate = Gate::closed();
+            self.state().held = Some((path, gate.clone()));
+            gate
+        }
+
+        async fn save(&self, lease: &Lease, title: &str) {
+            let saved = mobile_upsert_pim_item(lease.clone(), task(&self.space, title));
+            soon(saved).await.unwrap();
+        }
+
+        /// Starts to send and returns when the server holds a request to `path` back.
+        async fn send_until(&self, path: &'static str) -> (Sending, Gate) {
+            let gate = self.hold(path);
+            let sending = tokio::spawn(mobile_send_pending());
+            gate.arrival().await;
+            (sending, gate)
+        }
+
+        fn count(&self, table: &str) -> u32 {
+            let count = format!("SELECT COUNT(*) FROM {table}");
+            let conn = encrypted_cache(&self.path);
+            conn.query_row(&count, [], |row| row.get(0)).unwrap()
+        }
+
+        fn assert_one_attempt_per_token(&self) {
+            for (token, attempts) in &self.state().attempts {
+                assert_eq!(attempts.len(), 1, "{token} was sent with {attempts:?}");
+            }
+        }
+    }
+
+    async fn exported(lease: &Lease) -> Option<String> {
+        mobile_export_refresh_token(lease.clone()).await.unwrap()
+    }
+
+    fn assert_stopped(result: Result<(), String>) {
+        let error = result.unwrap_err();
+        assert!(error.contains(SENDING_STOPPED), "{error}");
+    }
+
+    #[tokio::test]
+    async fn native_second_save_does_not_wait_for_the_first_to_be_sent() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "First").await;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        cloud.save(&lease, "Second").await;
+        let items = soon(mobile_list_pim_items(lease.clone())).await.unwrap();
+        assert_eq!(items.len(), 2);
+        let item = items.iter().find(|item| item.title == "First").unwrap();
+        let deleted = mobile_delete_pim_item(
+            lease.clone(),
+            item.space_id.clone(),
+            item.resource_id.clone(),
+            item.projection_id.clone(),
+            item.head_operation_id.clone(),
+            item.resource_kind.clone(),
+        );
+        soon(deleted).await.unwrap();
+        assert_eq!(cloud.count("operation_outbox"), 3);
+        assert_eq!(cloud.state().uploads, 0);
+
+        gate.open();
+        soon(sending).await.unwrap().unwrap();
+        assert_eq!(cloud.state().uploads, 3);
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_sending_without_a_session_does_nothing() {
+        let lease = session().await;
+        mobile_send_pending().await.unwrap();
+        assert!(state::MOBILE_RUNNER.lock().await.is_none());
+        drop(lease);
+    }
+
+    /// The pair is in the cache at once, and the next export finds it.
+    #[tokio::test]
+    async fn native_export_returns_the_pair_that_sending_got() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        for (round, token) in [(1, "T1"), (2, "T2")] {
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = round;
+            mobile_send_pending().await.unwrap();
+            assert_eq!(exported(&lease).await.as_deref(), Some(token));
+            let attempt = mobile_export_refresh_rotation_request_id(lease.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let store = RefreshCredentialStore::open(
+                &cloud.path, [7; 32], &cloud.server.endpoint, token, "alice",
+            )
+            .unwrap();
+            assert_eq!(store.begin(token).unwrap().to_string(), attempt);
+        }
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        cloud.assert_one_attempt_per_token();
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_signout_during_sending_leaves_no_credentials() {
+        // The server answers the refresh while the user signs out, or much later.
+        for answered in [true, false] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = 1;
+            let (sending, gate) = cloud.send_until("/auth/refresh").await;
+            let opened = async {
+                if answered {
+                    gate.open();
+                }
+            };
+            let (signed_out, ()) =
+                soon(async { tokio::join!(mobile_clear_refresh_token(lease.clone()), opened) })
+                    .await;
+            signed_out.unwrap();
+            gate.open();
+            assert_stopped(soon(sending).await.unwrap());
+            assert!(state::MOBILE_REFRESH_TOKEN.lock().await.is_none());
+            assert_eq!(exported(&lease).await, None);
+            assert_eq!(cloud.count("runtime_credentials"), 0);
+            assert_eq!(cloud.count("refresh_rotation_attempt"), 0);
+            // The edit waits for the next session.
+            assert_eq!(cloud.count("operation_outbox"), 1);
+            mobile_send_pending().await.unwrap();
+            assert_eq!(cloud.state().uploads, 0);
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The app knows only the token that was stored before the pass.
+    #[tokio::test]
+    async fn native_revocation_names_the_token_that_sending_got() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "Edit").await;
+        cloud.state().valid_from = 1;
+        let (sending, gate) = cloud.send_until("/auth/refresh").await;
+        let revoked = mobile_revoke_refresh_session(
+            lease.clone(), cloud.server.endpoint.clone(), "T0".into(),
+        );
+        let (revoked, ()) = soon(async { tokio::join!(revoked, async { gate.open() }) }).await;
+        assert!(revoked.unwrap());
+        assert_stopped(soon(sending).await.unwrap());
+        assert_eq!(cloud.state().signed_out, ["T1"]);
+        assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+        // A later pass must not be told that it was interrupted: it would be repeated.
+        mobile_send_pending().await.unwrap();
+
+        mobile_clear_refresh_token(lease.clone()).await.unwrap();
+        assert_eq!(cloud.count("runtime_credentials"), 0);
+        // The token of a session that ended long ago is taken as it is.
+        let old = mobile_revoke_refresh_session(
+            lease.clone(), cloud.server.endpoint.clone(), "T7".into(),
+        );
+        assert!(old.await.unwrap());
+        assert_eq!(cloud.state().signed_out, ["T1", "T7"]);
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_reconfigure_during_sending_never_repeats_a_token() {
+        for answered in [true, false] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = 1;
+            let (sending, gate) = cloud.send_until("/auth/refresh").await;
+            let opened = async {
+                if answered {
+                    gate.open();
+                }
+            };
+            let (configured, ()) =
+                soon(async { tokio::join!(cloud.configure(&lease), opened) }).await;
+            configured.unwrap();
+            gate.open();
+            assert_stopped(soon(sending).await.unwrap());
+            soon(mobile_send_pending()).await.unwrap();
+            assert_eq!(cloud.count("operation_outbox"), 0);
+            assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+            assert_eq!(cloud.state().refreshes, if answered { 1 } else { 2 });
+
+            cloud.save(&lease, "Next").await;
+            cloud.state().valid_from = 2;
+            mobile_send_pending().await.unwrap();
+            assert_eq!(exported(&lease).await.as_deref(), Some("T2"));
+            cloud.assert_one_attempt_per_token();
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The pass of the session before ends before the new credentials are used.
+    #[tokio::test]
+    async fn native_new_session_ends_sending_of_the_one_before() {
+        for signs_in in [true, false] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            let (sending, gate) = cloud.send_until("/operations").await;
+            if signs_in {
+                *state::MOBILE_PENDING_TOTP_LOGIN.lock().await =
+                    Some(state::MobilePendingTotpLogin {
+                        username: "bob".into(),
+                        continuation_token: "C1".into(),
+                        export_key: vec![5; 64],
+                    });
+                let login = mobile_password_login(
+                    lease.clone(),
+                    cloud.server.endpoint.clone(),
+                    "bob".into(),
+                    "password".into(),
+                    Some("123456".into()),
+                );
+                soon(login).await.unwrap();
+            } else {
+                soon(import(&lease, "U0")).await.unwrap_err();
+            }
+            assert_stopped(soon(sending).await.unwrap());
+            gate.open();
+            assert!(state::MOBILE_RUNNER.lock().await.is_none());
+            assert_eq!(exported(&lease).await.as_deref(), Some("U0"));
+            assert_eq!(cloud.count("operation_outbox"), 1);
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The file counts as in use for as long as a pass has it open.
+    #[tokio::test]
+    async fn native_reset_waits_for_sending() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "Edit").await;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        // Nobody can read the file with this key.
+        let reset = mobile_reset_unreadable_cache(lease.clone(), cloud.path.clone(), [2; 32]);
+        soon(reset).await.unwrap();
+        assert!(!std::path::Path::new(&cloud.path).exists());
+        assert_stopped(soon(sending).await.unwrap());
+        gate.open();
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn native_sending_rotates_at_most_once_per_call() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "First").await;
+        cloud.save(&lease, "Second").await;
+        cloud.state().valid_from = u64::MAX;
+        soon(mobile_send_pending()).await.unwrap_err();
+        assert_eq!(cloud.state().refreshes, 1);
+        assert_eq!(cloud.count("operation_outbox"), 2);
+        assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+
+        cloud.state().valid_from = 2;
+        soon(mobile_send_pending()).await.unwrap();
+        assert_eq!(cloud.state().refreshes, 2);
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        cloud.assert_one_attempt_per_token();
+        finish(lease, &cloud.path).await;
     }
 }

@@ -1,16 +1,21 @@
 //! The sync cycle: every space is received and sent on its own, and a space that
 //! cannot go on says why.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
+use tokio::sync::OwnedRwLockReadGuard;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::{
     CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, SpaceStatus, SpaceSyncReport,
-    SyncStop, SyncStopReason, apply, cache, now_unix_ms, outbox, sync_scope,
+    SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox, sync_scope,
 };
 use crate::operation_envelope::OperationEnvelopeV1;
 
@@ -31,11 +36,31 @@ impl Clock {
     }
 }
 
+/// Something that sends. `stop_sending` waits until all of them are gone, and with them
+/// the state: the cache is closed then if the runner was the last to use it.
+struct Pass {
+    // In this order, which is the one they are dropped in.
+    state: Arc<LocalBridgeState>,
+    _running: OwnedRwLockReadGuard<()>,
+}
+
+/// The one task that sends what the DAV handlers have saved.
+#[cfg(feature = "local-bridge")]
+#[derive(Default, PartialEq)]
+pub(super) enum BackgroundSending {
+    #[default]
+    Idle,
+    Running,
+    /// Something was saved since the pass began.
+    Again,
+}
+
 impl LocalBridgeRunner {
     /// Receives and sends the changes of every registered space. One that stops does
     /// not stop the others, unless none of them could get an answer either.
     pub async fn sync_spaces(&self) -> BTreeMap<Uuid, SpaceSyncReport> {
         let state = &self.state;
+        let _running = state.passes.read().await;
         let _cycle = state.sync_cycle_lock.lock().await;
         let mut reports = BTreeMap::new();
         let mut ended: Option<SyncStop> = None;
@@ -61,8 +86,38 @@ impl LocalBridgeRunner {
 
     /// The same for one space, for callers that need nothing from the others.
     pub async fn sync_space(&self, space_id: Uuid) -> SpaceSyncReport {
+        let _running = self.state.passes.read().await;
         let _cycle = self.state.sync_cycle_lock.lock().await;
         self.state.sync_space(space_id).await
+    }
+
+    /// Sends the queued edits of every registered space and reports on those that had
+    /// any. A space that was not received completely with its current key is received
+    /// first. The token is replaced at most once.
+    ///
+    /// The pass belongs to the future and not to this handle, so the caller can give up
+    /// its own before waiting for the end.
+    pub fn send_pending(
+        &self,
+    ) -> impl Future<Output = BTreeMap<Uuid, SpaceSyncReport>> + Send + use<> {
+        let pass = self.state.begin_pass();
+        async move {
+            match pass {
+                Some(pass) => pass.state.send_spaces().await,
+                None => BTreeMap::new(),
+            }
+        }
+    }
+
+    /// Ends sending for good and waits until nothing of it is left. Everyone who
+    /// replaces this runner or its credentials calls this first: afterwards it neither
+    /// sends its token nor stores a new one.
+    ///
+    /// Requests are given up at once. Only a token refresh that was already sent may
+    /// still take a few seconds, and its result is stored.
+    pub async fn stop_sending(&self) {
+        self.state.cloud.stop().await;
+        let _all_ended = self.state.passes.write().await;
     }
 
     /// The registered spaces and those that only have unsent edits left.
@@ -101,6 +156,102 @@ impl LocalBridgeRunner {
 }
 
 impl LocalBridgeState {
+    /// Nothing begins once the runner is being stopped.
+    fn begin_pass(self: &Arc<Self>) -> Option<Pass> {
+        let running = self.passes.clone().try_read_owned().ok()?;
+        (!self.cloud.is_stopped()).then(|| Pass {
+            state: self.clone(),
+            _running: running,
+        })
+    }
+
+    /// Sends what was saved, without making the caller wait. However much is saved
+    /// during a pass, one more pass sends it.
+    #[cfg(feature = "local-bridge")]
+    pub(super) fn send_in_background(self: &Arc<Self>) {
+        use BackgroundSending::{Again, Idle, Running};
+        let mut background = self.background.lock().unwrap();
+        if *background != Idle {
+            *background = Again;
+            return;
+        }
+        let Some(pass) = self.begin_pass() else {
+            return;
+        };
+        *background = Running;
+        tokio::spawn(async move {
+            loop {
+                for (space_id, report) in pass.state.send_spaces().await {
+                    if let Some(stop) = report.stopped {
+                        warn!(%space_id, reason = ?stop.reason, "saved edits are still unsent");
+                    }
+                }
+                let mut background = pass.state.background.lock().unwrap();
+                if *background == Running {
+                    *background = Idle;
+                    return;
+                }
+                *background = Running;
+            }
+        });
+    }
+
+    async fn send_spaces(&self) -> BTreeMap<Uuid, SpaceSyncReport> {
+        let pass = async {
+            let mut reports = BTreeMap::new();
+            let mut ended: Option<SyncStop> = None;
+            for space_id in self.registered_spaces().await {
+                // Per space: a sync that has to know the end of one log waits for no more.
+                let _cycle = self.sync_cycle_lock.lock().await;
+                let mut applied = 0;
+                let result = match (self.has_sendable_edit(space_id).await, &ended) {
+                    (Ok(false), _) => continue,
+                    (Ok(true), None) => self.send_space(space_id, &mut applied).await,
+                    (Ok(true), Some(stop)) => Err(stop.clone()),
+                    (Err(error), _) => Err(stop(error)),
+                };
+                let stopped = result.err();
+                ended = ended.or_else(|| {
+                    let stopped = stopped.clone();
+                    stopped.filter(|stop| ends_the_cycle(stop.reason))
+                });
+                reports.insert(space_id, SpaceSyncReport { applied, stopped });
+            }
+            reports
+        };
+        cloud::rotating_once(pass).await
+    }
+
+    /// The caller holds `sync_cycle_lock`.
+    async fn send_space(&self, space_id: Uuid, applied: &mut u64) -> Result<(), SyncStop> {
+        let synced_epoch = self
+            .read_cache(move |conn| cache::load_synced_epoch(conn, space_id))
+            .await
+            .map_err(stop)?;
+        if synced_epoch.is_none() || synced_epoch != self.current_epoch(space_id).await {
+            let received = self.receive(space_id, applied).await;
+            if let Err(stop) = &received {
+                // Only a complete pull takes a reason back, so what goes wrong while
+                // sending is not stored.
+                self.store_stop(space_id, stop).await;
+            }
+            received?;
+        }
+        let sent = self.flush_outbox(space_id, false).await;
+        sent.map(drop).map_err(stop)
+    }
+
+    async fn has_sendable_edit(&self, space_id: Uuid) -> Result<bool> {
+        let next = move |conn: &Connection| outbox::next_sendable(conn, space_id);
+        Ok(self.read_cache(next).await?.is_some())
+    }
+
+    async fn current_epoch(&self, space_id: Uuid) -> Option<u32> {
+        let keys = self.collection_keys.read().await;
+        let newest = keys.get(&space_id)?.last_key_value()?;
+        Some(*newest.0)
+    }
+
     async fn registered_spaces(&self) -> BTreeSet<Uuid> {
         self.collection_keys.read().await.keys().copied().collect()
     }
@@ -235,11 +386,7 @@ impl LocalBridgeState {
             .read_cache(move |conn| Ok((pick(conn)?, cache::load_synced_epoch(conn, space_id)?)))
             .await?;
         // In this order: an edit made with a new key is queued after its registration.
-        let keys = self.collection_keys.read().await;
-        let current_epoch = keys
-            .get(&space_id)
-            .and_then(|keys| keys.last_key_value())
-            .map(|(epoch, _)| *epoch);
+        let current_epoch = self.current_epoch(space_id).await;
         Ok(edit.filter(|_| current_epoch.is_some() && current_epoch == synced_epoch))
     }
 
@@ -282,7 +429,11 @@ impl LocalBridgeState {
     }
 
     /// The report says the same, so a failure here only shortens what a restart knows.
+    /// That the runner itself was stopped says nothing about the space.
     async fn store_stop(&self, space_id: Uuid, stop: &SyncStop) {
+        if self.cloud.is_stopped() {
+            return;
+        }
         let reason = stop.reason;
         let stored = self
             .write_cache(move |tx| cache::store_stopped(tx, space_id, reason))

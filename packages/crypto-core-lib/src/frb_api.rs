@@ -173,7 +173,7 @@ pub async fn mobile_import_refresh_token(
 pub async fn mobile_export_refresh_token(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,
 ) -> Result<Option<String>, String> {
-    with_mobile_session(session, auth::mobile_export_refresh_token_impl()).await
+    with_mobile_session(session, auth::mobile_export_refresh_token_impl()).await?
 }
 
 #[flutter_rust_bridge::frb]
@@ -280,6 +280,12 @@ pub async fn mobile_sync_now(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,
 ) -> Result<u64, String> {
     with_mobile_session(session, bridge::mobile_sync_now_impl()).await?
+}
+
+/// Sends the saved edits without the session lease, so that nobody waits for it.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_send_pending() -> Result<(), String> {
+    bridge::mobile_send_pending_impl().await
 }
 
 #[flutter_rust_bridge::frb]

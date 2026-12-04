@@ -139,6 +139,18 @@ fn oldest_edit(
         .transpose()
 }
 
+/// The queued versions of the item that an edit belongs to, with their parents.
+const QUEUED_CHILDREN_SQL: &str = r#"
+    SELECT state.client_op_id, state.parent_operation_id
+    FROM operation_states root
+    CROSS JOIN operation_states state
+        ON state.collection_id = root.collection_id AND state.stream_id = root.stream_id
+    CROSS JOIN operation_outbox queued
+        ON queued.space_id = state.collection_id AND queued.client_op_id = state.client_op_id
+    WHERE root.collection_id = ?1 AND root.client_op_id = ?2
+      AND state.parent_operation_id IS NOT NULL
+"#;
+
 /// An edit and its queued descendants. Empty if the edit itself is not queued.
 ///
 /// Descendants belong to the same item, so only its versions are read. The queue can
@@ -154,18 +166,7 @@ fn queued_chain(conn: &Connection, space_id: Uuid, root: Uuid) -> Result<Vec<Uui
         return Ok(Vec::new());
     }
     let mut children = HashMap::<Uuid, Vec<Uuid>>::new();
-    let mut statement = conn.prepare(
-        r#"
-        SELECT state.client_op_id, state.parent_operation_id
-        FROM operation_states root
-        CROSS JOIN operation_states state
-            ON state.collection_id = root.collection_id AND state.stream_id = root.stream_id
-        CROSS JOIN operation_outbox queued
-            ON queued.space_id = state.collection_id AND queued.client_op_id = state.client_op_id
-        WHERE root.collection_id = ?1 AND root.client_op_id = ?2
-          AND state.parent_operation_id IS NOT NULL
-        "#,
-    )?;
+    let mut statement = conn.prepare(QUEUED_CHILDREN_SQL)?;
     let mut rows = statement.query(key)?;
     while let Some(row) = rows.next()? {
         let child = uuid_column(0, &row.get::<_, String>(0)?)?;
@@ -849,30 +850,42 @@ mod tests {
         test.remove();
     }
 
-    /// The other edits in the queue and the history of the item must not matter much:
-    /// the cache is locked meanwhile.
+    /// The other edits in the queue must not matter: the cache is locked meanwhile.
     #[test]
-    fn long_chain_in_a_long_queue_is_held_quickly() {
+    fn chain_is_found_without_reading_the_queue() {
+        let test = TestCache::new();
+        let plan = test.cache.read(|conn| {
+            let mut statement =
+                conn.prepare(&format!("EXPLAIN QUERY PLAN {QUEUED_CHILDREN_SQL}"))?;
+            let steps = statement.query_map(["space", "edit"], |row| row.get::<_, String>(3))?;
+            Ok(steps.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        let plan = plan.unwrap();
+        assert_eq!(plan.len(), 3, "{plan:?}");
+        assert!(
+            plan.iter().all(|step| step.starts_with("SEARCH ")),
+            "{plan:?}"
+        );
+        assert!(plan[1].contains("idx_operation_states_stream"), "{plan:?}");
+        assert!(plan[2].contains("client_op_id=?"), "{plan:?}");
+        test.remove();
+    }
+
+    #[test]
+    fn long_chain_is_held_completely() {
         const CHAIN: u128 = 1_000;
         let test = TestCache::new();
         let id = |number: u128| Uuid::from_u128(0x1_0000 + number);
         test.write(|tx| {
-            for number in 0..5 * CHAIN {
-                let (item, parent) = if number < CHAIN {
-                    (ITEM, number.checked_sub(1).map(id))
-                } else {
-                    (id(number), None)
-                };
-                queue_operation(tx, &envelope(item, id(number)), 1)?;
-                upsert_operation_state(tx, &version(item, id(number), parent, Some("text")))?;
+            for number in 0..CHAIN {
+                let parent = number.checked_sub(1).map(id);
+                queue_operation(tx, &envelope(ITEM, id(number)), 1)?;
+                upsert_operation_state(tx, &version(ITEM, id(number), parent, Some("text")))?;
             }
             Ok(())
         });
-        let started = std::time::Instant::now();
         test.block(id(0));
-        let elapsed = started.elapsed();
         assert_eq!(test.holds().len() as u128, CHAIN);
-        assert!(elapsed.as_millis() < 500, "{elapsed:?}");
         test.remove();
     }
 

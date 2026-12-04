@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -95,6 +96,47 @@ class BridgeController extends Notifier<BridgeState> {
       return await operation();
     } finally {
       lease.release();
+    }
+  }
+
+  bool _isSending = false;
+  bool _sendAgain = false;
+
+  /// Sends saved edits without making anyone wait, one pass at a time. However much is
+  /// saved during a pass, one more pass sends it.
+  void _sendInBackground() {
+    _sendAgain = true;
+    if (_isSending) return;
+    _isSending = true;
+    unawaited(_sendSavedEdits());
+  }
+
+  /// A failure is not shown: the edits stay queued, and the next save or sync sends
+  /// them.
+  Future<void> _sendSavedEdits() async {
+    try {
+      while (_sendAgain) {
+        _sendAgain = false;
+        var wasStopped = false;
+        try {
+          await _rustBridge.sendPending();
+        } catch (error) {
+          wasStopped = '$error'.contains(kSendingStopped);
+        }
+        // Each pass can replace the token once, also a failed one. The storage must not
+        // fall behind by two, so no other pass starts before this is done.
+        final isSignedIn = await _withSession(() async {
+          if (!state.isAuthenticated) return false;
+          await _persistRuntimeRefreshToken();
+          return true;
+        });
+        if (wasStopped && isSignedIn) _sendAgain = true;
+      }
+    } catch (error) {
+      // The next save stores the token before it asks for another pass.
+      debugPrint('the token could not be stored after sending: $error');
+    } finally {
+      _isSending = false;
     }
   }
 
@@ -327,9 +369,14 @@ class BridgeController extends Notifier<BridgeState> {
           );
           await _refreshTokenStorage.deleteQueuedRevocation();
         } catch (error) {
+          // Sending may have replaced the stored token. The attempt to revoke it has
+          // ended sending, so this one is the last.
+          final current = await _rustBridge
+              .exportRefreshToken()
+              .catchError((Object _) => null);
           await _refreshTokenStorage.queueRevocation(
             cloudBaseUrl: state.cloudBaseUrl,
-            refreshToken: refreshToken,
+            refreshToken: current ?? refreshToken,
           );
           serverWarning =
               'Signed out locally. Server session revocation will retry when online.';
@@ -417,7 +464,7 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       final item = await _rustBridge.upsertPimItem(draft: draft);
-      await _persistRuntimeRefreshToken();
+      _sendInBackground();
       final items = [...state.pimItems]
         ..removeWhere(
           (existing) =>
@@ -455,7 +502,7 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       await _rustBridge.deletePimItem(item: item);
-      await _persistRuntimeRefreshToken();
+      _sendInBackground();
       state = state.copyWith(
         isBusy: false,
         pimItems: state.pimItems
@@ -1124,6 +1171,9 @@ class BridgeController extends Notifier<BridgeState> {
   }
 
   /// Imports refresh token from secure storage into Rust runtime state.
+  ///
+  /// The runtime may know its successor already. That is stored at once, because what
+  /// follows can replace the token again and fail.
   Future<void> _hydrateRefreshTokenIntoRuntime() async {
     final credential = await _refreshTokenStorage.readCredential(
       cloudBaseUrl: state.cloudBaseUrl,
@@ -1136,6 +1186,10 @@ class BridgeController extends Notifier<BridgeState> {
       refreshToken: credential.refreshToken,
       rotationRequestId: credential.rotationRequestId,
     );
+    final current = await _rustBridge.exportRefreshToken();
+    if (current != null && current != credential.refreshToken) {
+      await _persistRuntimeRefreshToken();
+    }
   }
 
   /// Persists refresh token from Rust runtime into platform secure storage.

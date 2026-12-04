@@ -7,6 +7,7 @@ use crate::{
     state::DesktopState,
 };
 
+use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
     clear_refresh_token_secure, clear_session_username_secure, revoke_refresh_session, to_ui_error,
 };
@@ -23,18 +24,23 @@ pub async fn dashboard_snapshot(
 #[tauri::command]
 pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, String> {
     let cloud_base_url = state.cloud_base_url().await;
-    let refresh_token = state.refresh_token().await;
+    let mut bridge = state.bridge.lock().await;
+    let retired = retire_bridge(state.inner(), &mut bridge).await;
+    // The server ends only the session of exactly this token, and the runner may have
+    // replaced the one that was stored last.
+    let refresh_token = match &retired {
+        Some(runner) => runner.current_refresh_token().await,
+        None => state.refresh_token().await,
+    };
+    forget_tokens(state.inner()).await;
+    drop(bridge);
     let server_result = match refresh_token.as_deref() {
         Some(refresh_token) => revoke_refresh_session(&cloud_base_url, refresh_token).await,
         None => Ok(false),
     };
 
-    if let Some(handle) = state.sync_task.lock().await.take() {
-        handle.abort();
-        let _ = handle.await;
-    }
     let mut local_warnings = Vec::new();
-    if let Some(runner) = state.bridge.lock().await.take() {
+    if let Some(runner) = retired {
         if let Err(error) = runner.clear_persisted_credentials().await {
             local_warnings.push(format!(
                 "Encrypted cached credentials could not be removed: {}",
@@ -50,12 +56,6 @@ pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, Stri
     }
     let keychain_warning = clear_refresh_token_secure(&cloud_base_url).err();
     let username_keychain_warning = clear_session_username_secure(&cloud_base_url).err();
-    if let Some(mut token) = state.access_token.write().await.take() {
-        token.zeroize();
-    }
-    if let Some(mut token) = state.refresh_token.write().await.take() {
-        token.zeroize();
-    }
     state.set_username(None).await;
     let mut collections = state.collections.write().await;
     for (_, mut collection) in collections.drain() {

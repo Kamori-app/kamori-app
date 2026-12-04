@@ -149,6 +149,7 @@ pub(super) async fn mobile_configure_sync_impl(
             .map_err(|error| format!("create sqlite cache folder: {error}"))?;
     }
     let mut live = MOBILE_RUNNER.lock().await;
+    super::state::retire_runner(&mut live).await;
     if fresh_session {
         let refresh = MOBILE_REFRESH_TOKEN
             .lock()
@@ -174,7 +175,6 @@ pub(super) async fn mobile_configure_sync_impl(
         sqlite_key,
     });
     drop(runtime);
-    live.take();
     if let Some(device) = device {
         *MOBILE_DEVICE_SECRETS.lock().await = Some(device);
     }
@@ -190,7 +190,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     // Locked until the reset ends, so that nobody rebuilds the runner meanwhile. The
     // configuration and the credentials stay: after a refusal the next call rebuilds it.
     let mut live = MOBILE_RUNNER.lock().await;
-    let runner = live.take();
+    let runner = super::state::retire_runner(&mut live).await;
     tokio::task::spawn_blocking(move || {
         // Our own runner would make the file count as in use.
         drop(runner);
@@ -217,6 +217,22 @@ pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
         applied = applied.saturating_add(report.applied);
     }
     Ok(applied)
+}
+
+/// Sends what is queued and leaves the statics alone, because it runs beside whoever
+/// holds the session. Without a live runner nothing can have been saved.
+pub(super) async fn mobile_send_pending_impl() -> Result<(), String> {
+    // The pass starts under the lock and keeps nothing of the runner, so whoever
+    // retires the runner can wait for the end of both.
+    let pass = match MOBILE_RUNNER.lock().await.as_ref() {
+        Some(runner) => runner.send_pending(),
+        None => return Ok(()),
+    };
+    let stops = pass.await.into_values().filter_map(|report| report.stopped);
+    match stops.map(|stop| stop.message).next() {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
 }
 
 fn materialize_mobile_item(branch: MaterializedPimBranch) -> Option<MobilePimItem> {
@@ -658,7 +674,6 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             .await,
         _ => unreachable!("paired branch fields were validated"),
     };
-    persist_runner_refresh_token().await?;
     let head_operation_id = result.map_err(|error| error.to_string())?;
     runner
         .list_materialized_pim_branches(space_id)
@@ -686,7 +701,7 @@ pub(super) async fn mobile_delete_pim_item_impl(
     let head_operation_id = uuid::Uuid::parse_str(&head_operation_id)
         .map_err(|error| format!("invalid PIM branch head: {error}"))?;
     let runner = mobile_runner().await?;
-    let result = runner
+    runner
         .delete_pim_branch(
             space_id,
             resource_id,
@@ -694,10 +709,9 @@ pub(super) async fn mobile_delete_pim_item_impl(
             head_operation_id,
             kind,
         )
-        .await;
-    persist_runner_refresh_token().await?;
-    result.map_err(|error| error.to_string())?;
-    Ok(())
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 pub(super) async fn mobile_register_collection_key_impl(
