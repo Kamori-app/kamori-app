@@ -77,7 +77,7 @@ pub(super) async fn forget_tokens(state: &DesktopState) {
 }
 
 /// Stops the bridge of a session that goes on.
-pub(super) async fn stop_bridge(state: &DesktopState) -> Result<(), String> {
+async fn stop_bridge(state: &DesktopState) -> Result<(), String> {
     let mut bridge = state.bridge.lock().await;
     let Some(runner) = retire_bridge(state, &mut bridge).await else {
         return Ok(());
@@ -132,7 +132,7 @@ async fn record_sync_reports(
     }
 }
 
-async fn start_sync_task(state: &DesktopState, runner: LocalBridgeRunner) {
+pub(super) async fn start_sync_task(state: &DesktopState, runner: LocalBridgeRunner) {
     stop_sync_task(state).await;
     let task_state = state.clone();
     let handle = tokio::spawn(async move {
@@ -335,7 +335,7 @@ pub async fn sync_now(state: State<'_, DesktopState>) -> Result<u64, String> {
 mod tests {
     use super::*;
     use crate::state::{CollectionRecord, FIXED_SQLITE_CACHE_PATH};
-    use crypto_core_lib::local_bridge_runner::{SENDING_STOPPED, SyncStop, SyncStopReason};
+    use crypto_core_lib::local_bridge_runner::{SyncStop, SyncStopReason};
 
     /// `sync_now` and the status command keep a handle of the runner, and may come back
     /// to the tokens only after the user has signed out.
@@ -354,7 +354,7 @@ mod tests {
         assert!(retired.unwrap().same_instance(&runner));
         assert!(state.sync_task.lock().await.is_none());
         let error = runner.cloud_get_msgpack("/spaces").await.unwrap_err();
-        assert!(error.to_string().starts_with(SENDING_STOPPED), "{error}");
+        assert_eq!(error.to_string(), "the session is being replaced");
 
         sync_runtime_tokens(&state, &runner).await.unwrap();
         assert!(state.refresh_token().await.is_none());
@@ -385,6 +385,7 @@ mod tests {
                 reason: SyncStopReason::Unavailable,
                 message: message.into(),
             }),
+            ..SpaceSyncReport::default()
         };
         let mut reports = BTreeMap::from([
             (healthy, report(4, None)),

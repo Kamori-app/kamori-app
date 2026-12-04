@@ -699,8 +699,10 @@ async fn held_edits_do_not_stop_the_outbox() {
     runner.send_pending().await;
     assert_eq!(server.join().unwrap(), [refused, independent]);
     // Nothing is left to send, so the closed server is not asked.
-    let sent = runner.state.flush_outbox(SPACE, false).await;
-    assert_eq!(sent.unwrap(), 0);
+    let mut sent = 0;
+    let flushed = runner.state.flush_outbox(SPACE, false, &mut sent).await;
+    flushed.unwrap();
+    assert_eq!(sent, 0);
 
     let queued = runner.state.cache.list_queued_operations().unwrap();
     let queued = queued.iter().map(|envelope| envelope.client_op_id);

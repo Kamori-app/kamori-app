@@ -9,7 +9,8 @@ use crate::{
 
 use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
-    clear_refresh_token_secure, clear_session_username_secure, revoke_refresh_session, to_ui_error,
+    clear_refresh_token_secure, clear_session_username_secure, load_refresh_token_secure,
+    revoke_refresh_session, to_ui_error,
 };
 
 /// Returns a dashboard snapshot used by SPA cards.
@@ -23,16 +24,29 @@ pub async fn dashboard_snapshot(
 /// Clears active session and stops local server.
 #[tauri::command]
 pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, String> {
+    sign_out(state.inner()).await
+}
+
+pub(super) async fn sign_out(state: &DesktopState) -> Result<LogoutResult, String> {
+    let changes = &state.session_changes;
+    changes.sign_out(end_session(state)).await
+}
+
+/// The caller has the turn in `state.session_changes`, until everything is erased.
+async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     let cloud_base_url = state.cloud_base_url().await;
     let mut bridge = state.bridge.lock().await;
-    let retired = retire_bridge(state.inner(), &mut bridge).await;
+    let retired = retire_bridge(state, &mut bridge).await;
     // The server ends only the session of exactly this token, and the runner may have
     // replaced the one that was stored last.
     let refresh_token = match &retired {
         Some(runner) => runner.current_refresh_token().await,
         None => state.refresh_token().await,
     };
-    forget_tokens(state.inner()).await;
+    // A restore that was given up may not have got as far as the state.
+    let refresh_token =
+        refresh_token.or_else(|| load_refresh_token_secure(&cloud_base_url).ok().flatten());
+    forget_tokens(state).await;
     drop(bridge);
     let server_result = match refresh_token.as_deref() {
         Some(refresh_token) => revoke_refresh_session(&cloud_base_url, refresh_token).await,

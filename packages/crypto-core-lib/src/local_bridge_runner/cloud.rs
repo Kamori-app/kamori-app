@@ -19,24 +19,27 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// the stored attempt is all that is left, and whoever comes next can repeat it.
 const ROTATION_GRACE: Duration = Duration::from_secs(5);
 
-/// How the message of a request begins that was given up because the runner was stopped.
-pub const SENDING_STOPPED: &str = "sending_stopped:";
-
 tokio::task_local! {
-    /// Whether the current pass has already rotated the token.
-    static ROTATED: Cell<bool>;
+    /// How many times the current pass has needed a new token.
+    static ROTATIONS_NEEDED: Cell<u32>;
 }
 
 /// Allows `pass` one token refresh. The secure storage of a phone learns of a new token
 /// only between two passes and must not fall behind by two.
 pub(crate) async fn rotating_once<T>(pass: impl Future<Output = T>) -> T {
-    ROTATED.scope(Cell::new(false), pass).await
+    ROTATIONS_NEEDED.scope(Cell::new(0), pass).await
+}
+
+/// Whether the surrounding [`rotating_once`] has refused a second refresh.
+pub(crate) fn met_rotation_limit() -> bool {
+    ROTATIONS_NEEDED
+        .try_with(|needed| needed.get() > 1)
+        .unwrap_or(false)
 }
 
 /// The queue stays as it is, as after any other temporary failure.
 fn sending_stopped() -> anyhow::Error {
-    anyhow::Error::from(CloudError::Unavailable)
-        .context(format!("{SENDING_STOPPED} the session is being replaced"))
+    anyhow::Error::from(CloudError::Unavailable).context("the session is being replaced")
 }
 
 type CredentialRotationSink = dyn Fn(&str, &str, &str) -> Result<()> + Send + Sync;
@@ -186,6 +189,11 @@ pub(crate) struct CloudSyncClient {
     /// Where the server has gone, for tests in which it disappears.
     #[cfg(test)]
     pub(crate) moved_to: Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(test)]
+    pub(crate) rotation_grace: Arc<std::sync::Mutex<Duration>>,
+    /// Stops the client between the answer 401 and the rotation.
+    #[cfg(test)]
+    pub(crate) stop_before_rotation: Arc<std::sync::atomic::AtomicBool>,
     http: Client,
     rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
     rotation_sink: Arc<CredentialRotationSink>,
@@ -228,6 +236,10 @@ impl CloudSyncClient {
             stopped: Arc::new(watch::Sender::new(false)),
             #[cfg(test)]
             moved_to: Arc::default(),
+            #[cfg(test)]
+            rotation_grace: Arc::new(std::sync::Mutex::new(ROTATION_GRACE)),
+            #[cfg(test)]
+            stop_before_rotation: Arc::default(),
             http,
             rotation_attempt_source,
             rotation_sink,
@@ -255,6 +267,13 @@ impl CloudSyncClient {
         let _rotation = self.refresh_lock.lock().await;
         // Its caller may be gone, while the blocking task goes on with the tokens.
         let _tokens = self.tokens.write().await;
+    }
+
+    fn rotation_grace(&self) -> Duration {
+        #[cfg(test)]
+        return *self.rotation_grace.lock().unwrap();
+        #[cfg(not(test))]
+        ROTATION_GRACE
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -459,12 +478,17 @@ impl CloudSyncClient {
         if self.tokens.read().await.access_token != failed_access_token {
             return Ok(());
         }
-        if ROTATED
-            .try_with(|rotated| rotated.replace(true))
-            .unwrap_or(false)
-        {
+        let _ = ROTATIONS_NEEDED.try_with(|needed| needed.set(needed.get() + 1));
+        if met_rotation_limit() {
             return Err(anyhow::Error::from(CloudError::Unavailable)
                 .context("the new access token has expired as well"));
+        }
+        #[cfg(test)]
+        if self
+            .stop_before_rotation
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.stopped.send_replace(true);
         }
         let Some((_, refresh_token, rotation_request_id)) = self
             .begin_rotation()
@@ -494,7 +518,7 @@ impl CloudSyncClient {
         };
         let too_late = async {
             self.stopping().await;
-            tokio::time::sleep(ROTATION_GRACE).await;
+            tokio::time::sleep(self.rotation_grace()).await;
         };
         let payload = tokio::select! {
             answer = answer => answer?,
@@ -946,7 +970,7 @@ pub(crate) mod test_server {
 
         /// Waits until one more request is being held back.
         pub(crate) async fn arrival(&self) {
-            let limit = Duration::from_secs(10);
+            let limit = Duration::from_secs(5);
             let arrived = tokio::time::timeout(limit, self.arrived.acquire()).await;
             arrived.expect("no request arrived").unwrap().forget();
         }

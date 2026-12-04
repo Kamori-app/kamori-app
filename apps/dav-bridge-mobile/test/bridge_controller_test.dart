@@ -408,6 +408,30 @@ class _SendingBridge extends _FakeRustBridgeApi {
   int running = 0;
   int mostRunning = 0;
 
+  /// Set by a revocation until the next import, as in the native runtime. Nothing is
+  /// sent meanwhile, and that is not reported as an error.
+  bool isStopped = false;
+
+  /// Run once, just before the next lease or the next token is handed out.
+  void Function()? afterLease;
+  void Function()? afterExport;
+
+  /// How many leases have not been released.
+  int leases = 0;
+
+  @override
+  Future<SessionLease> acquireSessionLease() async {
+    final lease = await super.acquireSessionLease();
+    leases += 1;
+    final hook = afterLease;
+    afterLease = null;
+    hook?.call();
+    return _CountedLease(() {
+      leases -= 1;
+      lease.release();
+    });
+  }
+
   String get current => 'T$_generation';
 
   void rotate() {
@@ -417,6 +441,7 @@ class _SendingBridge extends _FakeRustBridgeApi {
 
   @override
   Future<void> sendPending() async {
+    if (isStopped) return;
     await super.sendPending();
     running += 1;
     mostRunning = running > mostRunning ? running : mostRunning;
@@ -435,11 +460,27 @@ class _SendingBridge extends _FakeRustBridgeApi {
     if (refreshToken != current && refreshToken != 'T${_generation - 1}') {
       throw StateError('Fresh sign-in required');
     }
+    isStopped = false;
     await exportRefreshToken();
   }
 
   @override
+  Future<bool> revokeRefreshSession({
+    required String cloudBaseUrl,
+    required String refreshToken,
+  }) {
+    isStopped = true;
+    return super.revokeRefreshSession(
+      cloudBaseUrl: cloudBaseUrl,
+      refreshToken: refreshToken,
+    );
+  }
+
+  @override
   Future<String?> exportRefreshToken() async {
+    final hook = afterExport;
+    afterExport = null;
+    hook?.call();
     if (_refreshToken == null) return null;
     _refreshRotationRequestId = 'attempt-$current';
     return _refreshToken = current;
@@ -511,6 +552,7 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
   PendingRefreshRevocation? _pending;
   Future<void> Function()? afterCredentialRead;
   bool failWrites = false;
+  bool failQueue = false;
 
   @override
   Future<void> write({
@@ -548,6 +590,7 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
     required String cloudBaseUrl,
     required String refreshToken,
   }) async {
+    if (failQueue) throw StateError('secure storage is unavailable');
     _pending = PendingRefreshRevocation(cloudBaseUrl, refreshToken);
   }
 
@@ -622,6 +665,14 @@ class _FakeSystemProjectionService implements SystemProjectionService {
 class _WidgetTestBridge extends _FakeRustBridgeApi {
   @override
   Future<SessionLease> acquireSessionLease() async => _NoLease();
+}
+
+class _CountedLease implements SessionLease {
+  _CountedLease(this._release);
+  final void Function() _release;
+
+  @override
+  void release() => _release();
 }
 
 class _NoLease implements SessionLease {
@@ -965,7 +1016,7 @@ void main() {
       bridge.onSend = (call) async {
         if (call > 1) return;
         await answer.future;
-        throw StateError('$kSendingStopped the session is being replaced');
+        throw StateError('$kSendAgain saved edits are still waiting');
       };
       await save('Edit');
       await settle();
@@ -986,7 +1037,7 @@ void main() {
       bridge.onSend = (_) async {
         await answer.future;
         bridge.rotate();
-        throw StateError('$kSendingStopped the session is being replaced');
+        throw StateError('$kSendAgain saved edits are still waiting');
       };
       await save('Edit');
       await settle();
@@ -999,6 +1050,49 @@ void main() {
       expect(bridge.sendCalls, 1);
       expect(container.read(bridgeControllerProvider).isAuthenticated, isFalse);
     });
+
+    test('edits are sent after a sign-out that failed', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call > 1) return;
+        await answer.future;
+        throw StateError('$kSendAgain saved edits are still waiting');
+      };
+      await save('Edit');
+      await settle();
+      bridge.failRevocation = true;
+      bridge.beforeRevoke = () async {
+        bridge.rotate();
+        answer.complete();
+      };
+      tokens.failQueue = true;
+      await controller.logout();
+      await settle();
+      expect(container.read(bridgeControllerProvider).isAuthenticated, isTrue);
+      expect(bridge.sendCalls, 2);
+      expect(await stored(), 'T1');
+    });
+
+    // The app can go away at every step of the loop, and the token is in the native cache.
+    for (final step in ['sending', 'lease', 'export']) {
+      test('nothing is used after the controller is disposed while in $step',
+          () async {
+        final printed = <String?>[];
+        final original = debugPrint;
+        debugPrint = (message, {wrapWidth}) => printed.add(message);
+        addTearDown(() => debugPrint = original);
+        bridge.onSend = (_) async {
+          if (step == 'sending') container.dispose();
+          if (step == 'lease') bridge.afterLease = container.dispose;
+          if (step == 'export') bridge.afterExport = container.dispose;
+        };
+        await save('Edit');
+        await settle();
+        expect(bridge.sendCalls, 1);
+        expect(bridge.leases, 0);
+        expect(printed, isEmpty);
+      });
+    }
 
     test('offline sign-out remembers the token that sending got', () async {
       final answer = Completer<void>();

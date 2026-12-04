@@ -289,6 +289,9 @@ pub struct SpaceSyncReport {
     /// How many operations were applied, also if the space stopped afterwards.
     pub applied: u64,
     pub stopped: Option<SyncStop>,
+    /// Edits are still waiting, and another pass would go on at once. Any other failure
+    /// waits for the next save or sync.
+    pub send_again: bool,
 }
 
 /// What is known about a space without asking the server.

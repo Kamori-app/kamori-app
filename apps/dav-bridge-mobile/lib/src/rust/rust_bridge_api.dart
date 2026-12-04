@@ -4,9 +4,9 @@ import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_frb.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_mock.dart';
 
-/// How the native runtime marks sending that ended because a new configuration, a
-/// sign-out or a cache reset took its place.
-const String kSendingStopped = 'sending_stopped:';
+/// How the native runtime marks sending that has to be repeated at once: the runtime was
+/// stopped or got a new key meanwhile, or the pass needed a second new token.
+const String kSendAgain = 'send_again:';
 
 /// Platform bridge contract used by Flutter state layer.
 ///
@@ -90,8 +90,8 @@ abstract class RustBridgeApi {
   /// Sends the saved edits. Runs without the session lease, so that nobody waits for it.
   ///
   /// It may replace the refresh token once. The token has to be exported and stored
-  /// before the next call. An error that contains [kSendingStopped] means that the
-  /// runtime was configured anew meanwhile and the rest is still to be sent.
+  /// before the next call. An error that contains [kSendAgain] asks for that call; after
+  /// any other one the edits wait for the next save or sync.
   Future<void> sendPending();
 
   Future<List<PimItem>> listPimItems();

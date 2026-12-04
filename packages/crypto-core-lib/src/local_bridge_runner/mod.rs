@@ -15,7 +15,7 @@ mod sync_tests;
 mod types;
 
 pub use cache::reset_unreadable_cache;
-pub use cloud::{CloudError, SENDING_STOPPED, send_checked};
+pub use cloud::{CloudError, send_checked};
 pub use outbox::HoldState;
 pub use types::{
     CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
@@ -236,6 +236,16 @@ impl LocalBridgeRunner {
             #[cfg(feature = "local-bridge")]
             lifecycle: Arc::new(Mutex::new(ServerLifecycle::default())),
         })
+    }
+
+    #[cfg(all(test, feature = "frb"))]
+    pub(crate) fn cloud(&self) -> &cloud::CloudSyncClient {
+        &self.state.cloud
+    }
+
+    /// Whether [`Self::stop_sending`] was called.
+    pub fn is_stopped(&self) -> bool {
+        self.state.cloud.is_stopped()
     }
 
     /// Whether both are handles of one runner.

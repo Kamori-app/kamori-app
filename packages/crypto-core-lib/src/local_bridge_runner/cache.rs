@@ -72,6 +72,7 @@ pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connecti
     // proven, so a rejected open changes neither file.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .context("keep the wal untouched until the key is verified")?;
+    conn.busy_timeout(busy_timeout())?;
     if let Some(key) = key {
         // The literal form `x'<hex>'` is a ready key: SQLCipher skips PBKDF2.
         // Every buffer holding the key is zeroized, and the pragma is sized up
@@ -344,9 +345,22 @@ fn open_cache(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Other processes are not covered by our mutex and may hold the file briefly.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BUSY_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(BUSY_TIMEOUT) };
+}
+
+fn busy_timeout() -> Duration {
+    #[cfg(test)]
+    return TEST_BUSY_TIMEOUT.get();
+    #[cfg(not(test))]
+    BUSY_TIMEOUT
+}
+
 fn prepare_connection(conn: &mut Connection) -> Result<()> {
-    // Other processes are not covered by our mutex and may hold the file briefly.
-    conn.busy_timeout(Duration::from_secs(5))?;
     // Apple systems flush the drive's own cache only with `fullfsync`.
     conn.execute_batch(
         r#"
@@ -2491,6 +2505,8 @@ mod tests {
 
     #[test]
     fn reset_refuses_a_busy_cache() {
+        // The reset keeps every other cache from being opened while it waits.
+        TEST_BUSY_TIMEOUT.set(Duration::from_millis(50));
         let db_path = temp_db_path("reset_busy");
         // Not opened through the registry, like a connection of another process.
         let other = open_keyed(&db_path, Some(&[1; 32])).unwrap();
@@ -2597,6 +2613,7 @@ mod tests {
 
     #[test]
     fn reset_refuses_a_busy_damaged_cache() {
+        TEST_BUSY_TIMEOUT.set(Duration::from_millis(50));
         let path = temp_db_path("damaged_busy");
         drop(LocalCache::new(path.clone(), Some([1; 32])).expect("cache"));
         damage_page(&path, READ_BY_THE_SCHEMA_SETUP);

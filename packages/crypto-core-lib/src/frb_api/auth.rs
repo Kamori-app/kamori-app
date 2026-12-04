@@ -197,7 +197,13 @@ pub(super) async fn mobile_import_refresh_token_impl(
             .await
             .map_err(|error| error.to_string())?
     {
-        return super::state::copy_runner_credentials(runner).await;
+        if !runner.is_stopped() {
+            return super::state::copy_runner_credentials(runner).await;
+        }
+        // Signing out stopped the runner and then failed. The session goes on with a new
+        // one, which takes the pair and the attempt from the cache.
+        live.take();
+        return super::bridge::ensure_runner(&mut live).await.map(drop);
     }
     super::state::retire_runner(&mut live).await;
     import_mobile_refresh_credential(refresh_token, rotation_request_id).await;
@@ -275,8 +281,10 @@ pub(super) async fn mobile_revoke_refresh_session_impl(
         if let Some(current) = runner.current_refresh_token().await {
             refresh_token = current;
         }
-        // For the caller, who remembers the token if the server cannot be reached.
+        // For the caller, who remembers the token if the server cannot be reached. Its
+        // attempt may have been sent already, so the id comes from the cache.
         set_mobile_refresh_token(Some(refresh_token.clone())).await;
+        super::bridge::recover_credentials().await?;
     }
     let response = mobile_http_client()?
         .post(endpoint(&cloud_base_url, "/auth/logout"))

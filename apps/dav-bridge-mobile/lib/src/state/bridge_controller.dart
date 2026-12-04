@@ -117,20 +117,26 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       while (_sendAgain) {
         _sendAgain = false;
-        var wasStopped = false;
+        var canGoOn = false;
         try {
           await _rustBridge.sendPending();
         } catch (error) {
-          wasStopped = '$error'.contains(kSendingStopped);
+          canGoOn = '$error'.contains(kSendAgain);
         }
+        if (!ref.mounted) return;
         // Each pass can replace the token once, also a failed one. The storage must not
         // fall behind by two, so no other pass starts before this is done.
         final isSignedIn = await _withSession(() async {
-          if (!state.isAuthenticated) return false;
-          await _persistRuntimeRefreshToken();
-          return true;
+          if (!ref.mounted || !state.isAuthenticated) return false;
+          if (canGoOn) {
+            // A sign-out that failed has left a stopped runtime, which an import replaces.
+            await _hydrateRefreshTokenIntoRuntime();
+          } else {
+            await _persistRuntimeRefreshToken();
+          }
+          return ref.mounted;
         });
-        if (wasStopped && isSignedIn) _sendAgain = true;
+        if (canGoOn && isSignedIn) _sendAgain = true;
       }
     } catch (error) {
       // The next save stores the token before it asks for another pass.
@@ -1178,6 +1184,7 @@ class BridgeController extends Notifier<BridgeState> {
     final credential = await _refreshTokenStorage.readCredential(
       cloudBaseUrl: state.cloudBaseUrl,
     );
+    if (!ref.mounted) return;
     if (credential == null) {
       await _rustBridge.clearRefreshToken();
       return;
@@ -1186,6 +1193,7 @@ class BridgeController extends Notifier<BridgeState> {
       refreshToken: credential.refreshToken,
       rotationRequestId: credential.rotationRequestId,
     );
+    if (!ref.mounted) return;
     final current = await _rustBridge.exportRefreshToken();
     if (current != null && current != credential.refreshToken) {
       await _persistRuntimeRefreshToken();
@@ -1195,12 +1203,14 @@ class BridgeController extends Notifier<BridgeState> {
   /// Persists refresh token from Rust runtime into platform secure storage.
   Future<void> _persistRuntimeRefreshToken() async {
     final refreshToken = await _rustBridge.exportRefreshToken();
+    if (!ref.mounted) return;
     if (refreshToken == null || refreshToken.isEmpty) {
       await _refreshTokenStorage.delete(cloudBaseUrl: state.cloudBaseUrl);
       return;
     }
     final rotationRequestId =
         await _rustBridge.exportRefreshRotationRequestId();
+    if (!ref.mounted) return;
     if (rotationRequestId == null || rotationRequestId.isEmpty) {
       throw StateError(
           'Rust runtime did not expose a refresh rotation identity');

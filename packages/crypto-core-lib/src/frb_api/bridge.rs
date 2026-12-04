@@ -22,23 +22,18 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
     ensure_runner(&mut *MOBILE_RUNNER.lock().await).await
 }
 
-/// Returns the live runner or builds it from the statics. The caller keeps
-/// `MOBILE_RUNNER` locked meanwhile: two runners would rotate the same single-use
-/// token independently.
-pub(super) async fn ensure_runner(
-    live: &mut Option<LocalBridgeRunner>,
-) -> Result<LocalBridgeRunner, String> {
-    if let Some(runner) = live {
-        return Ok(runner.clone());
-    }
+/// Brings the statics up to the newest pair that the cache has for the known token, and
+/// to the attempt id that is stored for it.
+pub(super) async fn recover_credentials() -> Result<MobileSyncConfig, String> {
     let mut config = MOBILE_BRIDGE_RUNTIME
         .lock()
         .await
         .last_config
         .clone()
         .ok_or_else(|| "mobile sync has not been configured yet".to_string())?;
-    let mut refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    if let Some(imported) = refresh_token.clone() {
+    // On its own line: the lock is taken again below.
+    let known = MOBILE_REFRESH_TOKEN.lock().await.clone();
+    if let Some(imported) = known {
         let store = crate::local_bridge_runner::RefreshCredentialStore::open(
             config.sqlite_path.clone(),
             config.sqlite_key,
@@ -48,14 +43,14 @@ pub(super) async fn ensure_runner(
         )
         .map_err(|error| format!("Fresh sign-in required: {error}"))?;
         let imported_id = super::state::mobile_refresh_rotation_request_id(&imported).await?;
+        let mut current = imported.clone();
         if let Some((access, refresh)) = store
             .recover(&imported)
             .map_err(|error| error.to_string())?
         {
             config.access_token = access;
-            refresh_token = Some(refresh);
+            current = refresh;
         }
-        let current = refresh_token.as_deref().expect("imported credential");
         // A pending native attempt wins over a stale OS-store request id. A
         // new generation receives its own id, durably before any request.
         let fallback = if current == imported {
@@ -64,11 +59,25 @@ pub(super) async fn ensure_runner(
             uuid::Uuid::new_v4()
         };
         let request_id = store
-            .begin_with_fallback(current, fallback)
+            .begin_with_fallback(&current, fallback)
             .map_err(|error| error.to_string())?;
-        super::state::import_mobile_refresh_credential(current.to_string(), request_id).await;
+        super::state::import_mobile_refresh_credential(current, request_id).await;
         MOBILE_BRIDGE_RUNTIME.lock().await.last_config = Some(config.clone());
     }
+    Ok(config)
+}
+
+/// Returns the live runner or builds it from the statics. The caller keeps
+/// `MOBILE_RUNNER` locked meanwhile: two runners would rotate the same single-use
+/// token independently.
+pub(super) async fn ensure_runner(
+    live: &mut Option<LocalBridgeRunner>,
+) -> Result<LocalBridgeRunner, String> {
+    if let Some(runner) = live {
+        return Ok(runner.clone());
+    }
+    let config = recover_credentials().await?;
+    let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
     let mut local_config = LocalBridgeConfig::new(
         config.sqlite_path,
         config.cloud_base_url,
@@ -219,6 +228,9 @@ pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
     Ok(applied)
 }
 
+/// The error of a pass that has to be repeated at once. The app knows it by this text.
+pub(super) const SEND_AGAIN: &str = "send_again: saved edits are still waiting";
+
 /// Sends what is queued and leaves the statics alone, because it runs beside whoever
 /// holds the session. Without a live runner nothing can have been saved.
 pub(super) async fn mobile_send_pending_impl() -> Result<(), String> {
@@ -228,7 +240,11 @@ pub(super) async fn mobile_send_pending_impl() -> Result<(), String> {
         Some(runner) => runner.send_pending(),
         None => return Ok(()),
     };
-    let stops = pass.await.into_values().filter_map(|report| report.stopped);
+    let reports = pass.await;
+    if reports.values().any(|report| report.send_again) {
+        return Err(SEND_AGAIN.to_string());
+    }
+    let stops = reports.into_values().filter_map(|report| report.stopped);
     match stops.map(|stop| stop.message).next() {
         Some(message) => Err(message),
         None => Ok(()),
