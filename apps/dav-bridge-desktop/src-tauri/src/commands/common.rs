@@ -1,5 +1,5 @@
 //! Shared command helpers and request payload models.
-use crypto_core_lib::local_bridge_runner::LocalBridgeConfig;
+use crypto_core_lib::local_bridge_runner::{CacheKey, LocalBridgeConfig};
 use keyring_core::{Entry, Error as KeyringError};
 use opaque_ke::{
     Ristretto255, argon2::Argon2, ciphersuite::CipherSuite, key_exchange::tripledh::TripleDh,
@@ -351,8 +351,19 @@ fn new_dav_credentials() -> (String, String) {
     ("kamori".to_string(), hex_encode(&secret))
 }
 
+/// The keychain holds the key as 64 hex characters. Any other shape is an error,
+/// never a reason to create a new key: a new key would orphan the existing cache.
+fn decode_sqlite_key(value: &str) -> Result<CacheKey, String> {
+    let mut bytes = hex_decode(value.trim())
+        .map_err(|_| "system keychain returned a malformed sqlite key".to_string())?;
+    let key = CacheKey::try_from(bytes.as_slice())
+        .map_err(|_| "system keychain returned a sqlite key of the wrong length".to_string());
+    zeroize::Zeroize::zeroize(&mut bytes);
+    key
+}
+
 /// Loads or creates a persistent SQLCipher key in the system keychain.
-pub(super) fn load_or_create_sqlite_key(sqlite_path: &str) -> Result<String, String> {
+pub(super) fn load_or_create_sqlite_key(sqlite_path: &str) -> Result<CacheKey, String> {
     const KEYCHAIN_SERVICE: &str = "app.kamori.davbridge.local-sqlite";
 
     let account_digest = Sha256::digest(sqlite_path.as_bytes());
@@ -362,18 +373,12 @@ pub(super) fn load_or_create_sqlite_key(sqlite_path: &str) -> Result<String, Str
         .map_err(|error| format!("failed to initialize system keychain entry: {error}"))?;
 
     match entry.get_password() {
-        Ok(value) => {
-            let key = value.trim().to_string();
-            if key.is_empty() {
-                return Err("system keychain returned empty sqlite key".to_string());
-            }
-            Ok(key)
-        }
+        Ok(value) => decode_sqlite_key(&zeroize::Zeroizing::new(value)),
         Err(KeyringError::NoEntry) => {
-            let mut random = [0_u8; 32];
-            OsRng.fill_bytes(&mut random);
-            let key = hex_encode(&random);
-            entry.set_password(&key).map_err(|error| {
+            let mut key = [0_u8; 32];
+            OsRng.fill_bytes(&mut key);
+            let encoded = zeroize::Zeroizing::new(hex_encode(&key));
+            entry.set_password(&encoded).map_err(|error| {
                 format!("failed to store sqlite key in system keychain: {error}")
             })?;
             Ok(key)
@@ -553,7 +558,10 @@ pub(super) fn clear_session_username_secure(cloud_base_url: &str) -> Result<(), 
 }
 
 /// Applies local bridge sqlite key to config in a single place.
-pub(super) fn with_sqlite_key(config: LocalBridgeConfig, sqlite_key: String) -> LocalBridgeConfig {
+pub(super) fn with_sqlite_key(
+    config: LocalBridgeConfig,
+    sqlite_key: CacheKey,
+) -> LocalBridgeConfig {
     config.with_sqlite_key(sqlite_key)
 }
 
@@ -609,6 +617,24 @@ mod tests {
             scoped_keychain_account("dav", "https://api.kamori.app", "alice"),
             scoped_keychain_account("dav", "https://other.kamori.app", "alice")
         );
+    }
+
+    #[test]
+    fn sqlite_key_decodes_only_exactly_32_bytes() {
+        assert_eq!(decode_sqlite_key(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+        assert_eq!(
+            decode_sqlite_key(&format!(" {}\n", "01".repeat(32))).unwrap(),
+            [1; 32]
+        );
+        for bad in [
+            "".to_string(),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+            "synthetic-passphrase".to_string(),
+        ] {
+            assert!(decode_sqlite_key(&bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]

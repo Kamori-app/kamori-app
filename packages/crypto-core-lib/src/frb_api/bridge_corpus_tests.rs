@@ -8,6 +8,10 @@ fn item(file: &str) -> MobilePimItem {
             .join(file),
     )
     .unwrap();
+    item_from(file, payload).unwrap()
+}
+
+fn item_from(file: &str, payload: String) -> Option<MobilePimItem> {
     materialize_mobile_item(MaterializedPimBranch {
         space_id: Uuid::from_u128(1),
         logical_resource_id: Uuid::from_u128(2),
@@ -18,7 +22,6 @@ fn item(file: &str) -> MobilePimItem {
         deleted: false,
         conflict: false,
     })
-    .unwrap()
 }
 
 #[test]
@@ -85,4 +88,17 @@ fn mobile_read_model_keeps_date_identity_and_flags_unexpanded_advanced_forms() {
     );
     assert!(advanced.recurrence_rdates.is_empty());
     assert!(advanced.recurrence_overrides.is_empty());
+}
+
+#[test]
+fn mobile_list_keeps_an_item_with_an_unreadable_date() {
+    for due in [";VALUE=DATE:", ";VALUE=DATE:202й010", ":20261399T120000Z"] {
+        let payload = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:task-1\r\n\
+             SUMMARY:Pay rent\r\nDUE{due}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        );
+        let value = item_from("task.ics", payload).expect(due);
+        assert_eq!(value.title, "Pay rent");
+        assert!(value.due_at.is_none(), "{due}");
+    }
 }

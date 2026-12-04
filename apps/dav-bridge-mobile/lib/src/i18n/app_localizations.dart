@@ -32,6 +32,11 @@ class AppLocalizations {
       'password': 'Password',
       'totp': 'TOTP (optional)',
       'login': 'Sign in',
+      'cacheUnreadable': 'Local data on this device cannot be opened',
+      'cacheReset': 'Reset local data',
+      'cacheResetBody':
+          'Data will be downloaded again after you sign in. Edits that were not sent from this device will be lost.',
+      'cacheResetConfirm': 'Reset',
       'passkeyPlan':
           'Mobile passkey sign-in will arrive with native platform credential support. This release uses OPAQUE password sign-in.',
       'organizer': 'Organizer',
@@ -201,6 +206,11 @@ class AppLocalizations {
       'password': 'Пароль',
       'totp': 'TOTP (необязательно)',
       'login': 'Войти',
+      'cacheUnreadable': 'Локальные данные на этом устройстве не открываются',
+      'cacheReset': 'Сбросить локальные данные',
+      'cacheResetBody':
+          'Данные с сервера загрузятся заново после входа. Правки, которые не успели отправиться с этого устройства, пропадут.',
+      'cacheResetConfirm': 'Сбросить',
       'passkeyPlan':
           'Вход с passkey появится вместе с нативной поддержкой учётных данных платформы. В этой версии используется парольный вход OPAQUE.',
       'organizer': 'Органайзер',

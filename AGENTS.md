@@ -16,6 +16,9 @@ Kamori is a monorepo using Bun workspaces + Turborepo and a Rust Cargo workspace
 - Local SQLite cache paths are fixed:
   - Desktop: `.kamori/local-cache.sqlite3`
   - Mobile: `.kamori/mobile-cache.sqlite3`
+    On the phone this is relative to Application Support (iOS) or the app's
+    internal files folder (Android), resolved at runtime, and excluded from
+    backups.
 - Mobile target platforms are Android + iOS only.
 - Web and mobile are first-party offline PIM clients for calendars, tasks, and
   contacts. Desktop is the CalDAV/CardDAV bridge and control center.

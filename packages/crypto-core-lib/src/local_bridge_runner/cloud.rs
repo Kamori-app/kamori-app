@@ -226,11 +226,13 @@ impl CloudSyncClient {
 
     async fn try_refresh_tokens(&self) -> Result<bool> {
         let _guard = self.refresh_lock.lock().await;
-        let Some(refresh_token) = self.tokens.read().await.refresh_token.clone() else {
+        let Some((refresh_token, rotation_request_id)) = self
+            .begin_current_rotation()
+            .await
+            .context("persist refresh rotation attempt before request")?
+        else {
             return Ok(false);
         };
-        let rotation_request_id = (self.rotation_attempt_source)(&refresh_token)
-            .context("persist refresh rotation attempt before request")?;
         let body = encode_msgpack(&CloudRefreshRequest {
             refresh_token: Some(refresh_token.clone()),
             rotation_request_id,
@@ -251,12 +253,72 @@ impl CloudSyncClient {
         let Some(new_refresh_token) = payload.refresh_token else {
             return Err(anyhow!("body refresh transport returned no refresh token"));
         };
-        (self.rotation_sink)(&refresh_token, &payload.access_token, &new_refresh_token)
+        self.replace_tokens(refresh_token, payload.access_token, new_refresh_token)
+            .await
             .context("persist rotated credentials before request retry")?;
-        let mut tokens = self.tokens.write().await;
-        tokens.access_token = payload.access_token;
-        tokens.refresh_token = Some(new_refresh_token);
         Ok(true)
+    }
+
+    /// Takes over a rotation another transport made with the same attempt id. A
+    /// pair this client already has, or has moved past, changes nothing.
+    pub(crate) async fn adopt_rotated_tokens(
+        &self,
+        previous: String,
+        access: String,
+        refresh: String,
+    ) -> Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        self.replace_tokens(previous, access, refresh).await
+    }
+
+    /// Stores the pair that replaced `previous` and switches to it, if `previous`
+    /// is still the current token. The caller holds `refresh_lock`.
+    async fn replace_tokens(
+        &self,
+        previous: String,
+        access: String,
+        refresh: String,
+    ) -> Result<()> {
+        // The caller may be cancelled here. Once the blocking task has started it
+        // finishes, so memory never keeps a token the cache has already replaced:
+        // sending the old one again would look like token theft to the server.
+        let mut tokens = self.tokens.clone().write_owned().await;
+        if tokens.refresh_token.as_ref() != Some(&previous) {
+            return Ok(());
+        }
+        let sink = self.rotation_sink.clone();
+        tokio::task::spawn_blocking(move || {
+            sink(&previous, &access, &refresh)?;
+            tokens.access_token = access;
+            tokens.refresh_token = Some(refresh);
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Returns the stored attempt id of `refresh`, creating it if needed. Fails for
+    /// a token that is not the current one: it may already have been replaced, and
+    /// its new id would overwrite the attempt of its successor.
+    pub(crate) async fn begin_rotation(&self, refresh: &str) -> Result<Uuid> {
+        match self.begin_current_rotation().await? {
+            Some((current, request_id)) if current == refresh => Ok(request_id),
+            _ => Err(anyhow!("refresh credential is not the current one")),
+        }
+    }
+
+    /// The blocking task keeps the read guard, so the token cannot be replaced
+    /// before its attempt is stored, even if the caller is cancelled.
+    async fn begin_current_rotation(&self) -> Result<Option<(String, Uuid)>> {
+        let tokens = self.tokens.clone().read_owned().await;
+        let attempt_source = self.rotation_attempt_source.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(refresh) = tokens.refresh_token.clone() else {
+                return Ok(None);
+            };
+            let request_id = attempt_source(&refresh)?;
+            Ok(Some((refresh, request_id)))
+        })
+        .await?
     }
 }
 
@@ -331,5 +393,163 @@ mod tls_tests {
     #[tokio::test]
     async fn cloud_factory_verifies_synthetic_ca_and_hostname() {
         crate::native_http::tests::assert_https_policy(super::cloud_http_client_builder).await;
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        sync::mpsc,
+    };
+
+    #[tokio::test]
+    async fn cancelled_caller_still_gets_the_rotated_token_into_memory() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(2).any(|bytes| bytes == b"T0") {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = encode_msgpack(&serde_json::json!({
+                "access_token": "A1",
+                "refresh_token": "T1",
+            }))
+            .unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        });
+
+        let (started, mut sink_started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        let client = CloudSyncClient::new(
+            endpoint,
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                started.send(())?;
+                released.lock().unwrap().recv()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let caller = tokio::spawn({
+            let client = client.clone();
+            async move { client.try_refresh_tokens().await }
+        });
+        sink_started.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
+        assert_eq!(client.current_access_token().await, "A1");
+        server.join().unwrap();
+    }
+
+    type Commits = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    fn recording_client() -> (CloudSyncClient, Commits) {
+        let commits = Commits::default();
+        let recorded = commits.clone();
+        let client = CloudSyncClient::new(
+            "http://127.0.0.1:9".into(),
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |previous: &str, access: &str, refresh: &str| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((previous.into(), access.into(), refresh.into()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+        (client, commits)
+    }
+
+    #[tokio::test]
+    async fn adopting_a_known_or_older_pair_changes_nothing() {
+        let (client, commits) = recording_client();
+        let adopt = |previous: &str, access: &str, refresh: &str| {
+            client.adopt_rotated_tokens(previous.into(), access.into(), refresh.into())
+        };
+        adopt("T0", "A1", "T1").await.unwrap();
+        adopt("T0", "A1-repeated", "T1").await.unwrap();
+        assert_eq!(client.current_access_token().await, "A1");
+        adopt("T1", "A2", "T2").await.unwrap();
+        adopt("T0", "A1", "T1").await.unwrap();
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T2"));
+        assert_eq!(client.current_access_token().await, "A2");
+        assert_eq!(
+            *commits.lock().unwrap(),
+            [
+                ("T0".into(), "A1".into(), "T1".into()),
+                ("T1".into(), "A2".into(), "T2".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_adoption_still_reaches_memory() {
+        let (started, mut sink_started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        let client = CloudSyncClient::new(
+            "http://127.0.0.1:9".into(),
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                started.send(())?;
+                released.lock().unwrap().recv()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let caller = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into())
+                    .await
+            }
+        });
+        sink_started.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
+        assert_eq!(client.current_access_token().await, "A1");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_gets_no_new_attempt() {
+        let (client, _) = recording_client();
+        assert_eq!(
+            client.begin_rotation("T0").await.unwrap(),
+            Uuid::from_u128(1)
+        );
+        client
+            .adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into())
+            .await
+            .unwrap();
+        assert!(client.begin_rotation("T0").await.is_err());
+        assert!(client.begin_rotation("T1").await.is_ok());
     }
 }

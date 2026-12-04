@@ -26,12 +26,18 @@ async fn execute_mobile_opaque_login_round(
     totp_code: Option<String>,
 ) -> Result<MobileLoginResult, String> {
     let http = mobile_http_client()?;
-    if let Some(code) = totp_code
+    let code = totp_code
         .as_deref()
         .map(str::trim)
-        .filter(|code| !code.is_empty())
-        && let Some(pending) = MOBILE_PENDING_TOTP_LOGIN.lock().await.clone()
-    {
+        .filter(|code| !code.is_empty());
+    // Cloned in its own statement: locked inside the `if let`, the guard would live
+    // through the request and deadlock with `finish_mobile_login`. It holds the
+    // export key, so it is copied only when there is a code to use it with.
+    let pending = match code {
+        Some(_) => MOBILE_PENDING_TOTP_LOGIN.lock().await.clone(),
+        None => None,
+    };
+    if let (Some(code), Some(pending)) = (code, pending) {
         if pending.username != username {
             return Err("pending TOTP continuation belongs to another account".to_string());
         }
@@ -134,9 +140,11 @@ async fn finish_mobile_login(
     };
 
     if response.access_token.is_some() {
-        super::state::MOBILE_RUNNER.lock().await.take();
+        let mut live = super::state::MOBILE_RUNNER.lock().await;
+        live.take();
         super::state::MOBILE_BRIDGE_RUNTIME.lock().await.last_config = None;
         set_mobile_refresh_token(response.refresh_token.clone()).await;
+        drop(live);
         *MOBILE_PENDING_TOTP_LOGIN.lock().await = None;
     }
 
@@ -180,15 +188,26 @@ pub(super) async fn mobile_import_refresh_token_impl(
     let rotation_request_id = uuid::Uuid::parse_str(rotation_request_id.trim())
         .map_err(|error| format!("invalid refresh rotation request id: {error}"))?;
     let _lease = super::state::MOBILE_RUNTIME_LEASE.lock().await;
+    let mut live = super::state::MOBILE_RUNNER.lock().await;
+    // The app imports before most operations. The OS copy may be one rotation
+    // behind and its attempt id may be stale, so a runner of that line decides.
+    if let Some(runner) = live.as_ref()
+        && runner
+            .continues_from(&refresh_token)
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return super::state::copy_runner_credentials(runner).await;
+    }
     import_mobile_refresh_credential(refresh_token, rotation_request_id).await;
-    super::state::MOBILE_RUNNER.lock().await.take();
+    live.take();
     if super::state::MOBILE_BRIDGE_RUNTIME
         .lock()
         .await
         .last_config
         .is_some()
     {
-        super::bridge::mobile_runner().await?;
+        super::bridge::ensure_runner(&mut live).await?;
     }
     Ok(())
 }
@@ -206,7 +225,6 @@ pub(super) async fn mobile_export_refresh_rotation_request_id_impl() -> Option<S
 
 pub(super) async fn mobile_clear_refresh_token_impl() {
     let _lease = super::state::MOBILE_RUNTIME_LEASE.lock().await;
-    set_mobile_refresh_token(None).await;
     if let Some(mut key) = super::state::MOBILE_ACCOUNT_MASTER_KEY.lock().await.take() {
         key.fill(0);
     }

@@ -996,7 +996,7 @@ mod tests {
     ) -> crypto_core_lib::local_bridge_runner::RefreshCredentialStore {
         crypto_core_lib::local_bridge_runner::RefreshCredentialStore::open(
             path,
-            "synthetic-cache-key".into(),
+            [9; 32],
             "http://127.0.0.1:9",
             token,
             "alice",
@@ -1236,7 +1236,7 @@ mod tests {
             std::env::temp_dir().join(format!("kamori-runtime-crash-{}.sqlite3", Uuid::new_v4()));
         let runner = LocalBridgeRunner::new(
             LocalBridgeConfig::new(&path, &base, "expired")
-                .with_sqlite_key("synthetic-key")
+                .with_sqlite_key([7; 32])
                 .with_refresh_token("T0"),
         )
         .unwrap();
@@ -1244,11 +1244,7 @@ mod tests {
         let runtime_attempt = server.join().unwrap();
         drop(runner);
         let store = crypto_core_lib::local_bridge_runner::RefreshCredentialStore::open(
-            &path,
-            "synthetic-key".into(),
-            &base,
-            "T0",
-            "alice",
+            &path, [7; 32], &base, "T0", "alice",
         )
         .unwrap();
         let stale_keychain = ("T0".into(), Uuid::new_v4());
@@ -1417,7 +1413,7 @@ mod tests {
         let store = credential_store(&path, "T0");
         let runner = LocalBridgeRunner::new(
             LocalBridgeConfig::new(&path, base, "A0")
-                .with_sqlite_key("synthetic-cache-key")
+                .with_sqlite_key([9; 32])
                 .with_refresh_token("T0"),
         )
         .unwrap();
@@ -1431,8 +1427,7 @@ mod tests {
             .unwrap();
         drop(runner);
         drop(store);
-        let stale =
-            RefreshCredentialStore::open(&path, "synthetic-cache-key".into(), base, "T0", "alice");
+        let stale = RefreshCredentialStore::open(&path, [9; 32], base, "T0", "alice");
         assert!(
             stale.is_err(),
             "production startup must stop before sending unknown old T0"
@@ -1441,7 +1436,7 @@ mod tests {
         // even for a different account/backend using the same fixed cache path.
         let store = RefreshCredentialStore::start_session(
             &path,
-            "synthetic-cache-key".into(),
+            [9; 32],
             "https://new.example",
             "bob",
             "new-access",
@@ -1452,7 +1447,7 @@ mod tests {
         drop(store);
         let store = RefreshCredentialStore::open(
             &path,
-            "synthetic-cache-key".into(),
+            [9; 32],
             "https://new.example",
             "new-refresh",
             "bob",
