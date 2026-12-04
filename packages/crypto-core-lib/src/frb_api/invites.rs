@@ -148,9 +148,22 @@ pub(super) async fn mobile_create_invite_code_impl(
     }
 
     let runner = super::bridge::mobile_runner().await?;
-    let synced = runner.sync_once().await.map_err(|error| error.to_string());
+    let report = runner.sync_space(space_id).await;
     super::bridge::persist_runner_refresh_token().await?;
-    synced?;
+    if let Some(stop) = report.stopped {
+        return Err(stop.message);
+    }
+    // The server takes only the current key, so an edit left behind would be stuck.
+    // Held edits are stuck already and do not keep anybody from being invited.
+    let unsent = runner
+        .space_statuses()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .any(|status| status.space_id == space_id && status.pending > 0);
+    if unsent {
+        return Err("some edits of this space have not been sent yet; sync and retry".to_string());
+    }
     let base_space_seq = runner
         .space_cursor(space_id)
         .await

@@ -1161,15 +1161,18 @@ async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
     mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "After the invite"))
         .await
         .unwrap();
-    let sealed: Vec<_> = server
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(line, _)| line.starts_with("POST /operations"))
-        .map(|(_, body)| body["key_epoch"].clone())
-        .collect();
-    assert_eq!(sealed, [2]);
+    let sealed = || -> Vec<_> {
+        let requests = server.requests.lock().unwrap();
+        let appends = requests
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /operations"));
+        appends.map(|(_, body)| body["key_epoch"].clone()).collect()
+    };
+    // Nothing is sent before the space was received with the new key.
+    assert!(sealed().is_empty());
+    // This server has no answer to an upload.
+    mobile_sync_now(lease.clone()).await.unwrap_err();
+    assert_eq!(sealed(), [2]);
     assert!(live_runner().await.same_instance(&runner));
     drop(runner);
     finish(lease, &path).await;
@@ -1249,6 +1252,107 @@ async fn native_failed_invite_keeps_the_pair_rotated_by_its_sync() {
     let failed = mobile_create_invite_code(lease.clone(), space, [8; 32], 60).await;
     assert!(failed.is_err());
     assert_exported_credentials(&lease, &server, &path, "T1").await;
+    finish(lease, &path).await;
+}
+
+fn rotations(server: &Server) -> usize {
+    let requests = server.requests.lock().unwrap();
+    let rotated = requests.iter().filter(|(line, _)| line.contains("/rotate-key"));
+    rotated.count()
+}
+
+#[tokio::test]
+async fn native_invite_ignores_other_stopped_spaces() {
+    let lease = session().await;
+    let key = [8; 32];
+    let metadata = crate::secret_vault::encrypt(&key, b"metadata").unwrap();
+    // Spaces are synced in the order of their ids, so the broken one comes first.
+    let (broken, space) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let summary = |space_id: Uuid| {
+        serde_json::json!({
+            "space_id": space_id, "workspace_id": Uuid::new_v4(), "role": "owner",
+            "key_epoch": 1, "history_start_seq": 0, "current_state_start_seq": 0,
+            "encrypted_metadata": metadata, "device_key_packages": [],
+            "created_at_unix_ms": 0,
+        })
+    };
+    let server = Server::with_responses(
+        false,
+        vec![
+            ("GET /spaces ", serde_json::json!({"spaces": [summary(broken), summary(space)]})),
+            // The answer of something that is not Kamori.
+            (
+                "/spaces/00000000-0000-0000-0000-000000000001/devices",
+                serde_json::json!({}),
+            ),
+            ("/members", serde_json::json!({"members": []})),
+            (
+                "/rotate-key",
+                serde_json::json!({"rotated": true, "key_epoch": 2}),
+            ),
+            ("POST /invite-codes", serde_json::json!({"id": Uuid::new_v4()})),
+        ],
+    );
+    let path = path();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    for space_id in [broken, space] {
+        mobile_register_collection_key(lease.clone(), space_id.to_string(), 1, 0, key)
+            .await
+            .unwrap();
+    }
+    let invite = |space_id: Uuid| {
+        let lease = lease.clone();
+        async move { mobile_create_invite_code(lease, space_id.to_string(), key, 60).await }
+    };
+    mobile_sync_now(lease.clone()).await.unwrap_err();
+
+    let error = invite(broken).await.unwrap_err();
+    assert!(error.contains("temporarily unavailable"), "{error}");
+    assert_eq!(rotations(&server), 0);
+
+    // An edit that the server has not answered yet.
+    for title in ["Root", "Child"] {
+        let mut draft = task(&space.to_string(), title);
+        if let Some(item) = mobile_list_pim_items(lease.clone()).await.unwrap().pop() {
+            draft = renamed(&item, title);
+        }
+        mobile_upsert_pim_item(lease.clone(), draft).await.unwrap();
+    }
+    invite(space).await.unwrap_err();
+    assert_eq!(rotations(&server), 0);
+
+    // Only the first of the two edits is held, so the other one is still to be sent.
+    let conn = encrypted_cache(&path);
+    let hold = "INSERT INTO outbox_holds
+                    (space_id, client_op_id, root_op_id, state, reason_code, tried_at_ms)
+                SELECT space_id, client_op_id, client_op_id, 'blocked', 'payload_too_large', 1
+                FROM operation_outbox";
+    conn.execute(&format!("{hold} ORDER BY queue_order LIMIT 1"), [])
+        .unwrap();
+    let error = invite(space).await.unwrap_err();
+    assert!(error.contains("not been sent"), "{error}");
+    assert_eq!(rotations(&server), 0);
+
+    // Held edits may stay behind.
+    conn.execute(&format!("{hold} WHERE true ON CONFLICT DO NOTHING"), [])
+        .unwrap();
+    drop(conn);
+    assert_eq!(invite(space).await.unwrap().key_epoch, 2);
+    assert_eq!(rotations(&server), 1);
     finish(lease, &path).await;
 }
 

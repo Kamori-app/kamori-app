@@ -207,9 +207,16 @@ pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
         return Err("no collection keys are registered for sync".to_string());
     }
     let runner = mobile_runner().await?;
-    let result = runner.sync_once().await.map_err(|error| error.to_string());
+    let reports = runner.sync_spaces().await;
     persist_runner_refresh_token().await?;
-    result
+    let mut applied = 0_u64;
+    for report in reports.into_values() {
+        if let Some(stop) = report.stopped {
+            return Err(stop.message);
+        }
+        applied = applied.saturating_add(report.applied);
+    }
+    Ok(applied)
 }
 
 fn materialize_mobile_item(branch: MaterializedPimBranch) -> Option<MobilePimItem> {

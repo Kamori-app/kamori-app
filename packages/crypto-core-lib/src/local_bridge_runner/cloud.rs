@@ -252,8 +252,10 @@ impl CloudSyncClient {
             )
             .await?;
         let payload: CloudAppendOperationResponse = decode_msgpack(response).await?;
-        if !payload.accepted {
-            return Err(anyhow!("cloud rejected operation"));
+        // Kamori refuses with an error status, and its positions start at one.
+        if !payload.accepted || payload.space_seq == 0 {
+            return Err(anyhow::Error::from(CloudError::Unavailable)
+                .context("cloud operation append: the answer confirms nothing"));
         }
         Ok(payload.space_seq)
     }
@@ -527,12 +529,14 @@ async fn read_answer(response: reqwest::Response) -> Result<Vec<u8>> {
 
 /// A success status whose body is not what Kamori sends (a captive portal's page,
 /// for one) is not an answer from the server, so it is a temporary failure.
+/// The decoder's own text can quote the body, so it stays in the chain.
 pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let bytes = read_body(response).await?;
     let mut deserializer = rmp_serde::Deserializer::new(bytes.as_slice()).with_human_readable();
     T::deserialize(&mut deserializer).map_err(|error| {
-        anyhow::Error::from(CloudError::Unavailable)
-            .context(format!("decode msgpack payload: {error}"))
+        let kind = CloudError::Unavailable;
+        let text = format!("decode msgpack payload: {kind}");
+        anyhow::Error::new(error).context(kind).context(text)
     })
 }
 

@@ -1,0 +1,1379 @@
+//! The sync cycle against an HTTP server that keeps a log per space.
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    cloud::{
+        CloudSpaceDevice, CloudStoredOperation,
+        test_server::{Reply, Request, Server},
+    },
+    durability_tests::{config, execute, msgpack, remove_cache},
+    *,
+};
+
+/// Spaces are synced in the order of their ids.
+const FIRST: Uuid = Uuid::from_u128(1);
+const SECOND: Uuid = Uuid::from_u128(2);
+const THIRD: Uuid = Uuid::from_u128(3);
+const ITEM: Uuid = Uuid::from_u128(0x11);
+const OTHER_ITEM: Uuid = Uuid::from_u128(0x12);
+const REMOTE_ITEM: Uuid = Uuid::from_u128(0x13);
+const REMOTE_DEVICE: Uuid = Uuid::from_u128(45);
+const REMOTE_SIGNER: [u8; 32] = [8; 32];
+
+const NOW: i64 = 1_800_000_000_000;
+const PAUSE: i64 = 15 * 60 * 1000;
+
+type Answer = Arc<dyn Fn() -> Reply + Send + Sync>;
+type Hook = Box<dyn FnOnce() + Send>;
+
+fn refusal(status: u16, code: &'static str) -> Answer {
+    Arc::new(move || Reply::kamori_error(status, code))
+}
+
+fn foreign(status: u16) -> Answer {
+    Arc::new(move || Reply::new(status, "text/html", b"<html>busy</html>".to_vec()))
+}
+
+#[derive(Default)]
+struct CloudState {
+    log: BTreeMap<Uuid, Vec<CloudStoredOperation>>,
+    /// Answers given instead of the log of a space.
+    reads: HashMap<Uuid, Answer>,
+    /// Answers given instead of accepting an edit.
+    writes: HashMap<Uuid, Answer>,
+    every_write: Option<Answer>,
+    /// `GET` with the space and `POST` with the edit, as far as `/operations` goes.
+    requests: Vec<(&'static str, Uuid)>,
+    /// Runs while the next read of the log waits for its answer.
+    during_next_read: Option<Hook>,
+}
+
+struct Cloud {
+    server: Server,
+    state: Arc<StdMutex<CloudState>>,
+}
+
+impl Cloud {
+    fn start() -> Self {
+        let state = Arc::new(StdMutex::new(CloudState::default()));
+        let shared = state.clone();
+        Self {
+            server: Server::start(move |request| answer(&shared, request)),
+            state,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, CloudState> {
+        self.state.lock().unwrap()
+    }
+
+    fn device(&self) -> Device {
+        Device::new(&self.server.endpoint)
+    }
+
+    /// Adds an edit by another device to the log of a space.
+    fn remote_edit(
+        &self,
+        space_id: Uuid,
+        key_epoch: u32,
+        stream_id: Uuid,
+        parent: Option<Uuid>,
+        title: &str,
+    ) -> Uuid {
+        let operation = PimOperationV1::Upsert(PimUpsertV1 {
+            schema_version: CURRENT_PIM_SCHEMA_VERSION,
+            resource_kind: PimResourceKind::Task,
+            resource_id: stream_id,
+            dependencies: Vec::from_iter(parent),
+            fields: BTreeMap::from([
+                ("title".into(), PimValue::Text(title.into())),
+                ("dtstamp".into(), PimValue::Text("20260823T120000Z".into())),
+            ]),
+            raw_projection: Vec::new(),
+        });
+        let plaintext = operation.encode().unwrap();
+        self.remote(
+            space_id,
+            key_epoch,
+            stream_id,
+            EnvelopeKind::Operation,
+            &plaintext,
+            REMOTE_SIGNER,
+        )
+    }
+
+    fn remote(
+        &self,
+        space_id: Uuid,
+        key_epoch: u32,
+        stream_id: Uuid,
+        envelope_kind: EnvelopeKind,
+        plaintext: &[u8],
+        signer: [u8; 32],
+    ) -> Uuid {
+        let client_op_id = Uuid::new_v4();
+        let envelope = OperationEnvelopeV1::seal_xchacha(
+            OperationSealContext {
+                space_id,
+                stream_id,
+                client_op_id,
+                author_device_id: REMOTE_DEVICE,
+                key_epoch,
+                envelope_kind,
+            },
+            plaintext,
+            &space_key(key_epoch),
+            &SigningKey::from_bytes(&signer),
+        )
+        .unwrap();
+        append(self.state().log.entry(space_id).or_default(), envelope);
+        client_op_id
+    }
+
+    /// The edits uploaded since the last call, in order.
+    fn take_uploads(&self) -> Vec<Uuid> {
+        let requests = std::mem::take(&mut self.state().requests);
+        let uploads = requests.into_iter().filter(|(method, _)| *method == "POST");
+        uploads.map(|(_, operation_id)| operation_id).collect()
+    }
+
+    /// Every edit in the log of a space.
+    fn log(&self, space_id: Uuid) -> Vec<Uuid> {
+        let state = self.state();
+        let log = state.log.get(&space_id).into_iter().flatten();
+        log.map(|stored| stored.envelope.client_op_id).collect()
+    }
+}
+
+fn append(log: &mut Vec<CloudStoredOperation>, envelope: OperationEnvelopeV1) -> u64 {
+    let space_seq = log.len() as u64 + 1;
+    log.push(CloudStoredOperation {
+        space_seq,
+        received_at_unix_ms: 1,
+        envelope,
+    });
+    space_seq
+}
+
+fn ok(value: &impl Serialize) -> Reply {
+    Reply::new(200, "application/msgpack", msgpack(value))
+}
+
+fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
+    if request.path == "/auth/refresh" {
+        return Reply::kamori_error(401, "unauthenticated");
+    }
+    if request.path == "/operations" {
+        return answer_upload(&mut state.lock().unwrap(), &request.body);
+    }
+    if let Some(rest) = request.path.strip_prefix("/spaces/") {
+        #[derive(Serialize)]
+        struct Devices {
+            devices: Vec<CloudSpaceDevice>,
+        }
+        let space_id = rest.split('/').next().unwrap().parse().unwrap();
+        if let Some(answer) = state.lock().unwrap().reads.get(&space_id) {
+            return answer();
+        }
+        let device = |id, signer| CloudSpaceDevice {
+            device_id: Uuid::from_u128(id),
+            signing_public_key: SigningKey::from_bytes(&signer)
+                .verifying_key()
+                .to_bytes()
+                .to_vec(),
+        };
+        return ok(&Devices {
+            devices: vec![device(44, [7; 32]), device(45, REMOTE_SIGNER)],
+        });
+    }
+    let hook = state.lock().unwrap().during_next_read.take();
+    if let Some(hook) = hook {
+        hook();
+    }
+    answer_read(&mut state.lock().unwrap(), &request.path)
+}
+
+/// Pages hold two operations, so that most reads need more than one.
+fn answer_read(state: &mut CloudState, path: &str) -> Reply {
+    #[derive(Serialize)]
+    struct Page {
+        operations: Vec<CloudStoredOperation>,
+        next_cursor: u64,
+    }
+    let url = Url::parse(&format!("http://cloud{path}")).unwrap();
+    let query = url.query_pairs().collect::<HashMap<_, _>>();
+    let space_id = query["space_id"].parse().unwrap();
+    let since = query["since"].parse().unwrap();
+    state.requests.push(("GET", space_id));
+    let log = state.log.get(&space_id).cloned().unwrap_or_default();
+    let newer = log.into_iter().filter(|stored| stored.space_seq > since);
+    let operations = newer.take(2).collect::<Vec<_>>();
+    ok(&Page {
+        next_cursor: operations.last().map_or(since, |last| last.space_seq),
+        operations,
+    })
+}
+
+fn answer_upload(state: &mut CloudState, body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    struct Append {
+        envelope: OperationEnvelopeV1,
+    }
+    #[derive(Serialize)]
+    struct Appended {
+        accepted: bool,
+        duplicate: bool,
+        space_seq: u64,
+    }
+    let Append { envelope } =
+        Deserialize::deserialize(&mut rmp_serde::Deserializer::new(body).with_human_readable())
+            .unwrap();
+    let operation_id = envelope.client_op_id;
+    state.requests.push(("POST", operation_id));
+    if let Some(answer) = state
+        .writes
+        .get(&operation_id)
+        .or(state.every_write.as_ref())
+    {
+        return answer();
+    }
+    let log = state.log.entry(envelope.space_id).or_default();
+    let known = log
+        .iter()
+        .find(|stored| stored.envelope.client_op_id == operation_id)
+        .map(|stored| stored.space_seq);
+    ok(&Appended {
+        accepted: true,
+        duplicate: known.is_some(),
+        space_seq: known.unwrap_or_else(|| append(log, envelope)),
+    })
+}
+
+fn space_key(key_epoch: u32) -> [u8; 32] {
+    [100 + key_epoch as u8; 32]
+}
+
+struct Device {
+    runner: LocalBridgeRunner,
+    path: PathBuf,
+}
+
+impl Device {
+    fn new(endpoint: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kamori-sync-{}.sqlite3", Uuid::new_v4()));
+        let runner = LocalBridgeRunner::new(config(path.clone(), endpoint, "T0")).unwrap();
+        Self { runner, path }
+    }
+
+    async fn register(&self, space_id: Uuid, key_epoch: u32) {
+        self.runner
+            .register_collection_key_epoch_from(
+                space_id.to_string(),
+                key_epoch,
+                space_key(key_epoch),
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn edit(&self, space_id: Uuid, item: Uuid, title: &str) -> Uuid {
+        let fields = BTreeMap::from([("title".into(), PimValue::Text(title.into()))]);
+        self.runner
+            .upsert_pim_item(space_id, item, PimResourceKind::Task, fields)
+            .await
+            .unwrap()
+    }
+
+    async fn delete(&self, space_id: Uuid, item: Uuid) -> Uuid {
+        self.runner
+            .delete_pim_item(space_id, item, PimResourceKind::Task)
+            .await
+            .unwrap()
+    }
+
+    async fn sync(&self, now_ms: i64) -> BTreeMap<Uuid, SpaceSyncReport> {
+        self.runner.sync_spaces_at(now_ms).await
+    }
+
+    /// Syncs and expects that no space stops.
+    async fn sync_fully(&self, now_ms: i64) {
+        for (space_id, report) in self.sync(now_ms).await {
+            assert!(report.stopped.is_none(), "{space_id}: {report:?}");
+        }
+    }
+
+    async fn status(&self, space_id: Uuid) -> SpaceStatus {
+        let statuses = self.runner.space_statuses().await.unwrap();
+        let found = statuses.into_iter().find(|one| one.space_id == space_id);
+        found.expect("space has a status")
+    }
+
+    /// The numbers of pending, blocked and waiting edits.
+    async fn counts(&self, space_id: Uuid) -> (u32, u32, u32) {
+        let status = self.status(space_id).await;
+        (status.pending, status.blocked, status.waiting_for_keys)
+    }
+
+    async fn held(&self) -> Vec<HeldEdit> {
+        self.runner.held_edits().await.unwrap()
+    }
+
+    fn queued(&self) -> Vec<Uuid> {
+        let queued = self.runner.state.cache.list_queued_operations().unwrap();
+        queued.iter().map(|edit| edit.client_op_id).collect()
+    }
+
+    async fn titles(&self, space_id: Uuid) -> Vec<String> {
+        let mut titles = self
+            .runner
+            .list_cached_resources(space_id, DavResourceKind::Calendar)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|resource| {
+                let (_, title) = resource.payload.split_once("SUMMARY:").unwrap();
+                title.lines().next().unwrap().to_string()
+            })
+            .collect::<Vec<_>>();
+        titles.sort();
+        titles
+    }
+
+    /// Closes the cache and opens it again, as after a restart without any key.
+    fn restart(self, endpoint: &str) -> Self {
+        let Self { runner, path } = self;
+        drop(runner);
+        let runner = LocalBridgeRunner::new(config(path.clone(), endpoint, "T0")).unwrap();
+        Self { runner, path }
+    }
+
+    fn remove(self) {
+        remove_cache(self.runner, self.path);
+    }
+}
+
+fn reasons(reports: &BTreeMap<Uuid, SpaceSyncReport>) -> Vec<Option<SyncStopReason>> {
+    let stops = reports.values().map(|report| report.stopped.as_ref());
+    stops.map(|stop| stop.map(|stop| stop.reason)).collect()
+}
+
+#[tokio::test]
+async fn broken_space_does_not_stop_the_others() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    let spaces = (1..=7).map(Uuid::from_u128).collect::<Vec<_>>();
+    for space_id in &spaces {
+        device.register(*space_id, 1).await;
+        cloud.remote_edit(*space_id, 1, REMOTE_ITEM, None, "Remote");
+    }
+    cloud.remote_edit(spaces[0], 2, OTHER_ITEM, None, "With a new key");
+    let forged = (EnvelopeKind::Operation, [6; 32]);
+    cloud.remote(spaces[1], 1, OTHER_ITEM, forged.0, b"forged", forged.1);
+    for (space_id, answer) in [
+        (spaces[2], refusal(403, "space_membership_ended")),
+        (spaces[3], refusal(403, "forbidden")),
+        (spaces[4], refusal(403, "space_trashed")),
+        (spaces[5], foreign(503)),
+    ] {
+        cloud.state().reads.insert(space_id, answer);
+    }
+    let mut edits = Vec::new();
+    for space_id in &spaces {
+        edits.push(device.edit(*space_id, ITEM, "Local").await);
+    }
+
+    let reports = device.sync(NOW).await;
+    let expected = [
+        Some(SyncStopReason::MissingKey),
+        Some(SyncStopReason::InvalidHistory),
+        Some(SyncStopReason::AccessLost),
+        Some(SyncStopReason::AccessLost),
+        Some(SyncStopReason::SpaceTrashed),
+        Some(SyncStopReason::Unavailable),
+        None,
+    ];
+    assert_eq!(reasons(&reports), expected);
+    // What came before the bad operation is kept and counted.
+    let applied = reports.values().map(|report| report.applied);
+    assert!(applied.eq([1, 1, 0, 0, 0, 0, 2]), "{reports:?}");
+    assert_eq!(device.titles(spaces[0]).await, ["Local", "Remote"]);
+    assert_eq!(device.titles(spaces[6]).await, ["Local", "Remote"]);
+    // A space that could not be received sends nothing.
+    assert_eq!(cloud.take_uploads(), [edits[6]]);
+    assert_eq!(device.queued(), edits[..6]);
+
+    for (space_id, stopped) in spaces.iter().zip(expected) {
+        let status = device.status(*space_id).await;
+        assert_eq!(status.stopped, stopped);
+        assert_eq!(status.synced_at_ms, stopped.is_none().then_some(NOW));
+        assert!(status.available);
+        assert_eq!(status.pending, u32::from(stopped.is_some()));
+    }
+    for stop in reports
+        .values()
+        .filter_map(|report| report.stopped.as_ref())
+    {
+        assert!(!stop.message.is_empty());
+        for secret in ["http", "127.0.0.1", "A0", "T0", "Remote", "Local"] {
+            assert!(!stop.message.contains(secret), "{stop:?}");
+        }
+    }
+
+    // The reasons disappear as soon as the spaces work again.
+    device.register(spaces[0], 2).await;
+    cloud.state().reads.clear();
+    let reports = device.sync(NOW + 1).await;
+    assert_eq!(
+        reports[&spaces[1]].stopped.as_ref().unwrap().reason,
+        SyncStopReason::InvalidHistory
+    );
+    for space_id in spaces.iter().filter(|id| **id != spaces[1]) {
+        assert!(reports[space_id].stopped.is_none(), "{reports:?}");
+        let status = device.status(*space_id).await;
+        assert_eq!((status.stopped, status.pending), (None, 0));
+        assert_eq!(status.synced_at_ms, Some(NOW + 1));
+    }
+    device.remove();
+}
+
+/// The connection fails while it is being set up, as with a closed port, but this
+/// way the attempts can be counted.
+fn unreachable_server() -> (String, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("https://{}", listener.local_addr().unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(connection);
+        }
+    });
+    (endpoint, attempts)
+}
+
+#[tokio::test]
+async fn offline_ends_the_cycle_after_one_attempt() {
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let (unreachable, attempts) = unreachable_server();
+    for endpoint in [closed_port, unreachable] {
+        let device = Device::new(&endpoint);
+        for space_id in [FIRST, SECOND, THIRD] {
+            device.register(space_id, 1).await;
+        }
+        let edit = device.edit(THIRD, ITEM, "Local").await;
+        let reports = device.sync(NOW).await;
+        assert_eq!(reasons(&reports), [Some(SyncStopReason::Offline); 3]);
+        assert_eq!(device.queued(), [edit]);
+        for space_id in [FIRST, SECOND, THIRD] {
+            let status = device.status(space_id).await;
+            assert_eq!(status.stopped, Some(SyncStopReason::Offline));
+            assert_eq!(status.synced_at_ms, None);
+        }
+        device.remove();
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+/// The decoder would quote what it found instead of the list.
+#[tokio::test]
+async fn stop_message_does_not_quote_the_answer() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let odd = || Reply::msgpack(200, &serde_json::json!({"devices": "private text"}));
+    cloud.state().reads.insert(FIRST, Arc::new(odd));
+    let reports = device.sync(NOW).await;
+    let stop = reports[&FIRST].stopped.as_ref().unwrap();
+    assert_eq!(stop.reason, SyncStopReason::Unavailable);
+    assert!(!stop.message.contains("private"), "{stop:?}");
+    device.remove();
+}
+
+/// The space before the one that met the limit keeps its own result.
+#[tokio::test]
+async fn rate_limit_and_ended_session_end_the_cycle_after_one_attempt() {
+    for (answer, reason, requests) in [
+        (
+            refusal(429, "rate_limited"),
+            SyncStopReason::RateLimited,
+            [1, 0],
+        ),
+        (
+            refusal(401, "unauthenticated"),
+            SyncStopReason::SessionEnded,
+            [1, 1],
+        ),
+    ] {
+        let cloud = Cloud::start();
+        let device = cloud.device();
+        for space_id in [FIRST, SECOND, THIRD] {
+            device.register(space_id, 1).await;
+        }
+        cloud.state().reads.insert(SECOND, answer);
+        let edit = device.edit(THIRD, ITEM, "Local").await;
+        let reports = device.sync(NOW).await;
+        assert_eq!(reasons(&reports), [None, Some(reason), Some(reason)]);
+        assert_eq!(device.status(FIRST).await.synced_at_ms, Some(NOW));
+        assert_eq!(device.status(THIRD).await.stopped, Some(reason));
+        assert_eq!(device.queued(), [edit]);
+        let count = |path: String| cloud.server.count(&path);
+        assert_eq!(count(format!("/spaces/{SECOND}/devices")), requests[0]);
+        assert_eq!(count("/auth/refresh".into()), requests[1]);
+        assert_eq!(count(format!("/spaces/{THIRD}/devices")), 0);
+        assert_eq!(cloud.state().requests, [("GET", FIRST)]);
+        device.remove();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    RetriesItself,
+    OnlyByHand,
+    WaitsForKeys,
+    /// Nothing changes in the queue.
+    Stops(SyncStopReason),
+}
+
+/// One row per answer to an upload. The edit that gets it has a dependent one, and
+/// there are independent edits in its own and in the next space.
+#[tokio::test]
+async fn refused_edit_does_not_stop_the_queue() {
+    use Outcome::*;
+    let rejected = || -> Answer {
+        Arc::new(|| {
+            let body = serde_json::json!({"accepted": false, "duplicate": false, "space_seq": 1});
+            Reply::msgpack(200, &body)
+        })
+    };
+    let unavailable = Stops(SyncStopReason::Unavailable);
+    let rows: Vec<(&str, Answer, Outcome)> = [
+        (403, "space_read_only", RetriesItself),
+        (403, "space_membership_ended", RetriesItself),
+        (403, "space_trashed", RetriesItself),
+        (403, "forbidden", RetriesItself),
+        (429, "quota_exceeded", RetriesItself),
+        (409, "conflict", RetriesItself),
+        (403, "device_revoked", OnlyByHand),
+        (409, "operation_id_conflict", OnlyByHand),
+        (400, "invalid_request", OnlyByHand),
+        (413, "payload_too_large", OnlyByHand),
+        (418, "from_a_newer_server", OnlyByHand),
+        (409, "stale_key_epoch", WaitsForKeys),
+        (429, "rate_limited", Stops(SyncStopReason::RateLimited)),
+        (401, "unauthenticated", Stops(SyncStopReason::SessionEnded)),
+        (500, "internal_error", unavailable),
+    ]
+    .into_iter()
+    .map(|(status, code, outcome)| (code, refusal(status, code), outcome))
+    .chain([
+        ("busy proxy", foreign(503), unavailable),
+        ("foreign refusal", foreign(403), unavailable),
+        ("captive portal", foreign(200), unavailable),
+        ("accepted: false", rejected(), unavailable),
+    ])
+    .collect();
+
+    for (code, answer, outcome) in rows {
+        let cloud = Cloud::start();
+        let device = cloud.device();
+        device.register(FIRST, 1).await;
+        device.register(SECOND, 1).await;
+        let refused = device.edit(FIRST, ITEM, "Refused").await;
+        let dependent = device.edit(FIRST, ITEM, "Dependent").await;
+        let independent = device.edit(FIRST, OTHER_ITEM, "Independent").await;
+        let elsewhere = device.edit(SECOND, ITEM, "Elsewhere").await;
+        cloud.state().writes.insert(refused, answer);
+
+        let reports = device.sync(NOW).await;
+        let uploads = cloud.take_uploads();
+        if let Stops(reason) = outcome {
+            assert_eq!(device.counts(FIRST).await, (3, 0, 0), "{code}");
+            assert!(device.held().await.is_empty(), "{code}");
+            if reason == SyncStopReason::Unavailable {
+                assert_eq!(reasons(&reports), [Some(reason), None], "{code}");
+                assert_eq!(uploads, [refused, elsewhere], "{code}");
+            } else {
+                assert_eq!(reasons(&reports), [Some(reason); 2], "{code}");
+                assert_eq!(uploads, [refused], "{code}");
+            }
+            // Nothing has to wait once the server works again.
+            cloud.state().writes.clear();
+            device.sync_fully(NOW).await;
+            assert!(device.queued().is_empty(), "{code}");
+            assert_eq!(cloud.log(FIRST), [refused, dependent, independent]);
+            device.remove();
+            continue;
+        }
+
+        assert_eq!(reasons(&reports), [None, None], "{code}");
+        assert_eq!(uploads, [refused, independent, elsewhere], "{code}");
+        assert_eq!(device.queued(), [refused, dependent], "{code}");
+        let (state, counts) = match outcome {
+            WaitsForKeys => (HoldState::WaitingForKeys, (0, 0, 2)),
+            _ => (HoldState::Blocked, (0, 2, 0)),
+        };
+        assert_eq!(device.counts(FIRST).await, counts, "{code}");
+        assert_eq!(
+            device.held().await,
+            [HeldEdit {
+                space_id: FIRST,
+                operation_id: refused,
+                title: "Refused".into(),
+                deletes_item: false,
+                state,
+                reason_code: code.into(),
+                dependents: 1,
+            }]
+        );
+
+        cloud.state().writes.clear();
+        device.sync_fully(NOW + PAUSE - 1).await;
+        assert!(cloud.take_uploads().is_empty(), "{code}");
+        device.sync_fully(NOW + PAUSE).await;
+        if outcome != RetriesItself {
+            assert!(cloud.take_uploads().is_empty(), "{code}");
+            device.runner.release_blocked_edits(FIRST).await.unwrap();
+            device.sync_fully(NOW + PAUSE).await;
+        }
+        if outcome == WaitsForKeys {
+            assert!(cloud.take_uploads().is_empty(), "{code}");
+            assert_eq!(device.counts(FIRST).await, counts, "{code}");
+        } else {
+            assert_eq!(cloud.take_uploads(), [refused, dependent], "{code}");
+            assert!(device.queued().is_empty(), "{code}");
+        }
+        device.remove();
+    }
+}
+
+#[tokio::test]
+async fn stuck_space_still_receives_changes() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let refused = device.edit(FIRST, ITEM, "Refused").await;
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(refused, read_only);
+    device.sync_fully(NOW).await;
+    assert_eq!(device.counts(FIRST).await, (0, 1, 0));
+
+    cloud.remote_edit(FIRST, 1, REMOTE_ITEM, None, "Remote");
+    device.sync_fully(NOW + 1).await;
+    assert_eq!(device.titles(FIRST).await, ["Refused", "Remote"]);
+    assert_eq!(device.counts(FIRST).await, (0, 1, 0));
+    device.remove();
+}
+
+/// What is sent raises the log, and a key rotation needs its exact end.
+#[tokio::test]
+async fn cursor_reaches_the_edits_that_were_just_sent() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    cloud.remote_edit(FIRST, 1, REMOTE_ITEM, None, "Remote");
+    for title in ["One", "Two", "Three"] {
+        device.edit(FIRST, ITEM, title).await;
+    }
+    device.sync_fully(NOW).await;
+    assert_eq!(device.runner.space_cursor(FIRST).await.unwrap(), 4);
+
+    // Without anything to send one read is enough.
+    cloud.state().requests.clear();
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.state().requests, [("GET", FIRST)]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn returned_role_sends_the_chain_in_order() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let mut chain = Vec::new();
+    for title in ["One", "Two", "Three"] {
+        chain.push(device.edit(FIRST, ITEM, title).await);
+    }
+    let independent = device.edit(FIRST, OTHER_ITEM, "Independent").await;
+    for operation_id in chain.iter().chain([&independent]) {
+        let read_only = refusal(403, "space_read_only");
+        cloud.state().writes.insert(*operation_id, read_only);
+    }
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), [chain[0], independent]);
+    assert_eq!(device.counts(FIRST).await, (0, 4, 0));
+
+    // One attempt stands for all edits with this reason, and the pause starts again.
+    device.sync_fully(NOW + PAUSE - 1).await;
+    assert!(cloud.take_uploads().is_empty());
+    device.sync_fully(NOW + PAUSE).await;
+    assert_eq!(cloud.take_uploads(), [chain[0]]);
+    cloud.state().writes.clear();
+    device.sync_fully(NOW + 2 * PAUSE - 1).await;
+    assert!(cloud.take_uploads().is_empty());
+
+    device.sync_fully(NOW + 2 * PAUSE).await;
+    let expected = [chain[0], chain[1], chain[2], independent];
+    assert_eq!(cloud.take_uploads(), expected);
+    assert!(device.queued().is_empty());
+    assert_eq!(device.titles(FIRST).await, ["Independent", "Three"]);
+    device.remove();
+}
+
+/// The oldest edit may be refused for another reason now. That says nothing about
+/// the next one, but it still waits for its turn.
+#[tokio::test]
+async fn failed_retry_pauses_every_edit_with_the_same_reason() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let first = device.edit(FIRST, ITEM, "First").await;
+    let child = device.edit(FIRST, ITEM, "Child").await;
+    let second = device.edit(FIRST, OTHER_ITEM, "Second").await;
+    for operation_id in [first, second] {
+        let read_only = refusal(403, "space_read_only");
+        cloud.state().writes.insert(operation_id, read_only);
+    }
+    device.sync_fully(NOW).await;
+    cloud.take_uploads();
+
+    let invalid = refusal(400, "invalid_request");
+    cloud.state().writes.insert(first, invalid);
+    device.sync_fully(NOW + PAUSE).await;
+    device.sync_fully(NOW + PAUSE + 1).await;
+    assert_eq!(cloud.take_uploads(), [first]);
+    let held = device.held().await;
+    let held = held.iter().map(|edit| {
+        let reason = edit.reason_code.as_str();
+        (edit.operation_id, reason, edit.dependents)
+    });
+    assert!(held.eq([
+        (first, "invalid_request", 1),
+        (second, "space_read_only", 0)
+    ]));
+
+    cloud.state().writes.clear();
+    device.sync_fully(NOW + 2 * PAUSE).await;
+    assert_eq!(cloud.take_uploads(), [second]);
+    assert_eq!(device.queued(), [first, child]);
+    device.remove();
+}
+
+/// A temporary failure says nothing about the reason, so it costs no pause.
+#[tokio::test]
+async fn interrupted_retry_is_repeated_in_the_next_cycle() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let quota = refusal(429, "quota_exceeded");
+    cloud.state().writes.insert(edit, quota);
+    device.sync_fully(NOW).await;
+
+    cloud.state().writes.insert(edit, foreign(503));
+    let reports = device.sync(NOW + PAUSE).await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::Unavailable)]);
+    assert_eq!(device.counts(FIRST).await, (0, 1, 0));
+    cloud.state().writes.clear();
+    device.sync_fully(NOW + PAUSE + 1).await;
+    assert!(device.queued().is_empty());
+    device.remove();
+}
+
+/// Holds written while the clock was wrong must not last until that date.
+#[tokio::test]
+async fn retry_does_not_wait_for_a_clock_that_was_ahead() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let quota = refusal(429, "quota_exceeded");
+    cloud.state().writes.insert(edit, quota);
+    device.sync_fully(NOW + 1000 * PAUSE).await;
+    cloud.state().writes.clear();
+    device.sync_fully(NOW).await;
+    assert!(device.queued().is_empty());
+    device.remove();
+}
+
+/// The server takes the edit back, but not the one made from it.
+#[tokio::test]
+async fn child_of_an_accepted_retry_can_be_refused_for_another_reason() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let root = device.edit(FIRST, ITEM, "Root").await;
+    let child = device.edit(FIRST, ITEM, "Child").await;
+    let grandchild = device.edit(FIRST, ITEM, "Grandchild").await;
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(root, read_only);
+    device.sync_fully(NOW).await;
+    cloud.take_uploads();
+
+    cloud.state().writes.clear();
+    let too_large = refusal(413, "payload_too_large");
+    cloud.state().writes.insert(child, too_large);
+    device.sync_fully(NOW + PAUSE).await;
+    assert_eq!(cloud.take_uploads(), [root, child]);
+    assert_eq!(device.queued(), [child, grandchild]);
+    let held = device.held().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].operation_id, held[0].dependents), (child, 1));
+    assert_eq!(held[0].reason_code, "payload_too_large");
+    device.remove();
+}
+
+#[tokio::test]
+async fn manual_release_sends_at_once() {
+    for (status, code) in [(403, "space_read_only"), (403, "device_revoked")] {
+        let cloud = Cloud::start();
+        let device = cloud.device();
+        device.register(FIRST, 1).await;
+        device.register(SECOND, 1).await;
+        let edit = device.edit(FIRST, ITEM, "Local").await;
+        let elsewhere = device.edit(SECOND, ITEM, "Elsewhere").await;
+        for operation_id in [edit, elsewhere] {
+            let refused = refusal(status, code);
+            cloud.state().writes.insert(operation_id, refused);
+        }
+        device.sync_fully(NOW).await;
+        cloud.state().writes.clear();
+        cloud.take_uploads();
+
+        device.runner.release_blocked_edits(FIRST).await.unwrap();
+        assert_eq!(device.counts(FIRST).await, (1, 0, 0));
+        device.sync_fully(NOW).await;
+        assert_eq!(cloud.take_uploads(), [edit], "{code}");
+        assert_eq!(device.counts(SECOND).await, (0, 1, 0));
+        device.remove();
+    }
+}
+
+/// The rotation replaced the version this edit was made from. The server would take
+/// the edit, and the other devices would lose it with the next rotation.
+#[tokio::test]
+async fn edit_made_before_the_first_pull_with_a_new_key_waits_for_it() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let old = cloud.remote_edit(FIRST, 1, ITEM, None, "Old");
+    device.sync_fully(NOW).await;
+    assert_eq!(device.status(FIRST).await.synced_at_ms, Some(NOW));
+
+    let new = cloud.remote_edit(FIRST, 1, ITEM, Some(old), "New");
+    let projection = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Kamori//EN\r\nBEGIN:VTODO\r\nUID:item\r\nDTSTAMP:20260823T120000Z\r\nSUMMARY:New\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let snapshot = PimSnapshotV2 {
+        schema_version: PimSnapshotV2::SCHEMA_VERSION,
+        covers_through_space_seq: 2,
+        resource_kind: PimResourceKind::Task,
+        resource_id: ITEM,
+        branches: vec![PimSnapshotBranchV2 {
+            projection_resource_id: format!("{ITEM}.ics"),
+            head_operation_id: new,
+            deleted: false,
+            materialized_projection: projection.as_bytes().to_vec(),
+        }],
+    };
+    let plaintext = snapshot.encode().unwrap();
+    let kind = EnvelopeKind::Snapshot;
+    cloud.remote(FIRST, 2, ITEM, kind, &plaintext, REMOTE_SIGNER);
+    device.register(FIRST, 2).await;
+    cloud.state().requests.clear();
+
+    // Saving sends at once, but not here. DAV writes take the same path.
+    let replaced = device.edit(FIRST, ITEM, "Made from the old version").await;
+    let independent = device.edit(FIRST, OTHER_ITEM, "Independent").await;
+    assert!(cloud.state().requests.is_empty());
+    assert_eq!(device.counts(FIRST).await, (2, 0, 0));
+
+    device.sync_fully(NOW + 1).await;
+    assert_eq!(cloud.state().requests[0], ("GET", FIRST));
+    assert_eq!(cloud.take_uploads(), [independent]);
+    assert_eq!(device.queued(), [replaced]);
+    assert_eq!(device.counts(FIRST).await, (0, 0, 1));
+    assert_eq!(
+        device.titles(FIRST).await,
+        ["Independent", "Made from the old version", "New"]
+    );
+
+    // From now on saving sends again.
+    let next = device.edit(FIRST, OTHER_ITEM, "Next").await;
+    assert_eq!(cloud.take_uploads(), [next]);
+    device.remove();
+}
+
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn dav_writes_wait_for_the_first_pull_too() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let put = |title: &str| DavPutRequest {
+        kind: DavResourceKind::Calendar,
+        collection_id: FIRST.to_string(),
+        resource_id: "item.ics".into(),
+        payload: format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VTODO\r\nUID:item\r\nDTSTAMP:20260823T120000Z\r\nSUMMARY:{title}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        ),
+        updated_at_ms: 1,
+        if_match: None,
+        require_absence: false,
+    };
+    let state = &device.runner.state;
+    let first = state.put_resource_and_push(put("First")).await.unwrap();
+    assert!(!first.cloud_pushed);
+    let change = DavPutRequest {
+        if_match: Some(DavIfMatch::Any),
+        ..put("Second")
+    };
+    state.put_resource_and_push(change).await.unwrap();
+    let delete = |id: &str| {
+        let kind = DavResourceKind::Calendar;
+        state.delete_resource_and_push(kind, FIRST.to_string(), id.into(), DavIfMatch::Any)
+    };
+    delete("item.ics").await.unwrap();
+    assert!(cloud.state().requests.is_empty());
+    assert_eq!(device.queued().len(), 3);
+
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.log(FIRST).len(), 3);
+    let recreated = DavPutRequest {
+        resource_id: "other.ics".into(),
+        ..put("Sent at once")
+    };
+    let put = state.put_resource_and_push(recreated).await.unwrap();
+    assert_eq!(put.cloud_space_seq, Some(4));
+    delete("other.ics").await.unwrap();
+    assert_eq!(cloud.log(FIRST).len(), 5);
+    device.remove();
+}
+
+/// The save that sends an edit also records what the server answered, and succeeds.
+#[tokio::test]
+async fn saving_holds_a_refused_edit() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    cloud.state().every_write = Some(refusal(403, "space_read_only"));
+    let refused = device.edit(FIRST, ITEM, "Refused").await;
+    let dependent = device.edit(FIRST, ITEM, "Dependent").await;
+    assert_eq!(cloud.take_uploads(), [refused]);
+    assert_eq!(device.counts(FIRST).await, (0, 2, 0));
+
+    cloud.state().every_write = Some(foreign(503));
+    let unsent = device.edit(FIRST, OTHER_ITEM, "Not sent").await;
+    assert_eq!(cloud.take_uploads(), [unsent]);
+    assert_eq!(device.counts(FIRST).await, (1, 2, 0));
+
+    // A save never repeats a refused edit, however long ago that was.
+    cloud.state().every_write = None;
+    execute(&device.runner, "UPDATE outbox_holds SET tried_at_ms = 0");
+    let next = device.edit(FIRST, OTHER_ITEM, "Next").await;
+    assert_eq!(cloud.take_uploads(), [unsent, next]);
+    assert_eq!(device.queued(), [refused, dependent]);
+    device.remove();
+}
+
+/// The server has the edit and the cache does not know it yet.
+#[tokio::test]
+async fn crash_between_the_answer_and_the_dequeue_is_harmless() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    execute(
+        &device.runner,
+        "CREATE TRIGGER interrupted BEFORE DELETE ON operation_outbox
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    );
+    let reports = device.sync(NOW).await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::Storage)]);
+    assert_eq!(cloud.log(FIRST), [edit]);
+    assert_eq!(device.queued(), [edit]);
+    let status = device.status(FIRST).await;
+    assert_eq!(status.stopped, Some(SyncStopReason::Storage));
+    // Sending failed, but everything was received before.
+    assert_eq!(status.synced_at_ms, Some(NOW));
+
+    // The log would report the edit as well, so the answer has to come first.
+    execute(&device.runner, "DROP TRIGGER interrupted");
+    cloud.take_uploads();
+    device.edit(FIRST, OTHER_ITEM, "Next").await;
+    assert_eq!(cloud.take_uploads()[0], edit);
+    assert!(device.queued().is_empty());
+    device.sync_fully(NOW + 1).await;
+    assert_eq!(device.titles(FIRST).await, ["Local", "Next"]);
+    assert_eq!(cloud.log(FIRST).len(), 2);
+    assert_eq!(device.status(FIRST).await.stopped, None);
+    device.remove();
+}
+
+/// The same for a retry: the edit stays held, or is sent and frees the others.
+#[tokio::test]
+async fn crash_while_a_retry_is_recorded_is_harmless() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let first = device.edit(FIRST, ITEM, "First").await;
+    let second = device.edit(FIRST, OTHER_ITEM, "Second").await;
+    for operation_id in [first, second] {
+        let quota = refusal(429, "quota_exceeded");
+        cloud.state().writes.insert(operation_id, quota);
+    }
+    device.sync_fully(NOW).await;
+    cloud.state().writes.clear();
+    cloud.take_uploads();
+    execute(
+        &device.runner,
+        &format!(
+            "CREATE TRIGGER interrupted BEFORE DELETE ON outbox_holds
+             WHEN OLD.client_op_id = '{second}'
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
+        ),
+    );
+    let reports = device.sync(NOW + PAUSE).await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::Storage)]);
+    assert_eq!(device.counts(FIRST).await, (0, 2, 0));
+    execute(&device.runner, "DROP TRIGGER interrupted");
+
+    // The log confirms the first edit, so only the second one is left to retry.
+    device.sync_fully(NOW + PAUSE).await;
+    assert!(device.queued().is_empty());
+    assert_eq!(cloud.log(FIRST), [first, second]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn status_survives_a_restart() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.register(SECOND, 1).await;
+    device.register(THIRD, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Refused").await;
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(edit, read_only);
+    device.sync_fully(NOW).await;
+    let trashed = refusal(403, "space_trashed");
+    cloud.state().reads.insert(SECOND, trashed);
+    device.sync(NOW + 1).await;
+    let before = device.runner.space_statuses().await.unwrap();
+    let held = device.held().await;
+    assert_eq!(before.len(), 3);
+    assert_eq!(held.len(), 1);
+    assert_eq!(before[0].synced_at_ms, Some(NOW + 1));
+    assert_eq!(before[0].blocked, 1);
+    // A stop does not hide when the space was last complete.
+    assert_eq!(before[1].stopped, Some(SyncStopReason::SpaceTrashed));
+    assert_eq!(before[1].synced_at_ms, Some(NOW));
+
+    let device = device.restart(&cloud.server.endpoint);
+    for space_id in [FIRST, SECOND, THIRD] {
+        device.register(space_id, 1).await;
+    }
+    assert_eq!(device.runner.space_statuses().await.unwrap(), before);
+    assert_eq!(device.held().await, held);
+    // The space was received with this key, so a save may send at once.
+    cloud.take_uploads();
+    let next = device.edit(THIRD, ITEM, "Next").await;
+    assert_eq!(cloud.take_uploads(), [next]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn cache_without_a_status_shows_its_queue_and_waits_for_the_first_pull() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let unknown = SpaceStatus {
+        space_id: FIRST,
+        available: true,
+        synced_at_ms: None,
+        stopped: None,
+        pending: 1,
+        blocked: 0,
+        waiting_for_keys: 0,
+    };
+    assert_eq!(device.runner.space_statuses().await.unwrap(), [unknown]);
+    assert!(cloud.state().requests.is_empty());
+    device.sync_fully(NOW).await;
+    let requests = cloud.state().requests[..2].to_vec();
+    assert_eq!(requests, [("GET", FIRST), ("POST", edit)]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn edits_of_a_lost_space_stay_listed() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    for space_id in [FIRST, SECOND, THIRD] {
+        device.register(space_id, 1).await;
+    }
+    let edit = device.edit(FIRST, ITEM, "Refused").await;
+    let read_only = refusal(403, "space_membership_ended");
+    cloud.state().writes.insert(edit, read_only);
+    device.sync_fully(NOW).await;
+    for space_id in [FIRST, SECOND] {
+        let space_id = space_id.to_string();
+        device
+            .runner
+            .unregister_collection_key(space_id)
+            .await
+            .unwrap();
+    }
+
+    let check = async |device: &Device| {
+        let statuses = device.runner.space_statuses().await.unwrap();
+        let lost = statuses.iter().find(|status| !status.available).unwrap();
+        assert_eq!((lost.space_id, lost.blocked), (FIRST, 1));
+        // The second space has nothing left to show.
+        assert!(statuses.iter().all(|status| status.space_id != SECOND));
+        let held = device.held().await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].title, "Refused");
+        statuses.len()
+    };
+    assert_eq!(check(&device).await, 2);
+    let reports = device.sync(NOW + PAUSE).await;
+    assert!(reports.keys().eq([&THIRD]));
+    let device = device.restart(&cloud.server.endpoint);
+    assert_eq!(check(&device).await, 1);
+    let discarded = device.runner.discard_blocked_edit(FIRST, edit).await;
+    assert_eq!(discarded.unwrap(), 1);
+    assert!(device.runner.space_statuses().await.unwrap().is_empty());
+    device.remove();
+}
+
+#[tokio::test]
+async fn held_edits_name_what_they_change() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.edit(FIRST, OTHER_ITEM, "Shopping").await;
+    device.sync_fully(NOW).await;
+    device.register(FIRST, 2).await;
+    let fields = BTreeMap::from([("title".into(), PimValue::Text("Ann, Lee".into()))]);
+    let contact = device
+        .runner
+        .upsert_pim_item(FIRST, REMOTE_ITEM, PimResourceKind::Contact, fields)
+        .await
+        .unwrap();
+    let deletion = device.delete(FIRST, OTHER_ITEM).await;
+    let edit = device.edit(FIRST, ITEM, "Before").await;
+    device.edit(FIRST, ITEM, "After").await;
+    device.delete(FIRST, ITEM).await;
+    for operation_id in [contact, deletion, edit] {
+        let read_only = refusal(403, "space_read_only");
+        cloud.state().writes.insert(operation_id, read_only);
+    }
+    device.sync_fully(NOW).await;
+    let held = device.held().await;
+    let held = held.iter().map(|edit| {
+        let title = edit.title.as_str();
+        (edit.operation_id, title, edit.deletes_item, edit.dependents)
+    });
+    assert!(held.eq([
+        (contact, "Ann, Lee", false, 0),
+        (deletion, "Shopping", true, 0),
+        (edit, "Before", false, 2),
+    ]));
+    assert_eq!(device.counts(FIRST).await, (0, 5, 0));
+
+    let discarded = device.runner.discard_blocked_edit(FIRST, edit).await;
+    assert_eq!(discarded.unwrap(), 3);
+    assert_eq!(device.counts(FIRST).await, (0, 2, 0));
+    assert!(device.titles(FIRST).await.is_empty());
+    let discarded = device.runner.discard_blocked_edit(FIRST, deletion).await;
+    assert_eq!(discarded.unwrap(), 1);
+    assert_eq!(device.titles(FIRST).await, ["Shopping"]);
+    let again = device.runner.discard_blocked_edit(FIRST, deletion).await;
+    assert!(again.is_err());
+    device.remove();
+}
+
+/// Stage 2A could leave an edit in the queue that the server has. It is not lost by
+/// discarding, so it is in neither of the two numbers.
+#[tokio::test]
+async fn discarding_counts_only_edits_the_server_does_not_have() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let root = device.edit(FIRST, ITEM, "Root").await;
+    device.edit(FIRST, ITEM, "Child").await;
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(root, read_only);
+    device.sync_fully(NOW).await;
+    execute(
+        &device.runner,
+        &format!("UPDATE operation_states SET space_seq = 5 WHERE client_op_id = '{root}'"),
+    );
+    assert_eq!(device.held().await[0].dependents, 1);
+    let discarded = device.runner.discard_blocked_edit(FIRST, root).await;
+    assert_eq!(discarded.unwrap(), 1);
+    assert_eq!(device.titles(FIRST).await, ["Root"]);
+    device.remove();
+}
+
+fn blocking(runtime: &tokio::runtime::Handle, future: impl Future<Output = ()>) {
+    runtime.block_on(future);
+}
+
+/// The key arrives after the last page was asked for, so the snapshots of the
+/// rotation may be missing.
+#[tokio::test]
+async fn key_replaced_during_a_cycle_stops_sending() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let (runner, runtime) = (device.runner.clone(), tokio::runtime::Handle::current());
+    cloud.state().during_next_read = Some(Box::new(move || {
+        blocking(&runtime, async {
+            let id = FIRST.to_string();
+            let key = space_key(2);
+            runner.register_collection_key_epoch(id, 2, key).await;
+        });
+    }));
+    device.sync(NOW).await;
+    assert!(cloud.take_uploads().is_empty());
+    assert_eq!(device.queued(), [edit]);
+    device.sync_fully(NOW + 1).await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+    device.remove();
+}
+
+/// A key that arrives in time is used for the pages after it.
+#[tokio::test]
+async fn key_added_between_two_pages_is_used_at_once() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    for title in ["One", "Two"] {
+        cloud.remote_edit(FIRST, 1, Uuid::new_v4(), None, title);
+    }
+    cloud.remote_edit(FIRST, 2, Uuid::new_v4(), None, "With a new key");
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let (runner, runtime) = (device.runner.clone(), tokio::runtime::Handle::current());
+    cloud.state().during_next_read = Some(Box::new(move || {
+        blocking(&runtime, async {
+            let id = FIRST.to_string();
+            let key = space_key(2);
+            runner.register_collection_key_epoch(id, 2, key).await;
+        });
+    }));
+    device.sync_fully(NOW).await;
+    assert_eq!(device.titles(FIRST).await.len(), 4);
+    assert_eq!(cloud.take_uploads(), [edit]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn space_removed_during_a_cycle_sends_nothing() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.register(SECOND, 1).await;
+    cloud.remote_edit(FIRST, 1, REMOTE_ITEM, None, "Remote");
+    let lost = device.edit(FIRST, ITEM, "Lost").await;
+    let kept = device.edit(SECOND, ITEM, "Kept").await;
+    let (runner, runtime) = (device.runner.clone(), tokio::runtime::Handle::current());
+    cloud.state().during_next_read = Some(Box::new(move || {
+        blocking(&runtime, async {
+            let id = FIRST.to_string();
+            runner.unregister_collection_key(id).await.unwrap();
+        });
+    }));
+    let reports = device.sync(NOW).await;
+    assert_eq!(reasons(&reports), [Some(SyncStopReason::MissingKey), None]);
+    assert_eq!(cloud.take_uploads(), [kept]);
+    assert_eq!(device.queued(), [lost]);
+    assert!(!device.status(FIRST).await.available);
+    device.remove();
+}
+
+/// The edit is saved after the queue of its space was read.
+#[tokio::test]
+async fn edit_made_during_a_cycle_is_sent_once() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let (runner, runtime) = (device.runner.clone(), tokio::runtime::Handle::current());
+    let (saved, is_saved) = std::sync::mpsc::channel();
+    cloud.state().during_next_read = Some(Box::new(move || {
+        blocking(&runtime, async {
+            let fields = BTreeMap::from([("title".into(), PimValue::Text("Local".into()))]);
+            let kind = PimResourceKind::Task;
+            let edit = runner.upsert_pim_item(FIRST, ITEM, kind, fields).await;
+            saved.send(edit.unwrap()).unwrap();
+        });
+    }));
+    device.sync_fully(NOW).await;
+    let edit = is_saved.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(cloud.take_uploads(), [edit]);
+    assert!(device.queued().is_empty());
+    device.remove();
+}
+
+#[tokio::test]
+async fn two_cycles_at_the_same_time_send_every_edit_once() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let refused = device.edit(FIRST, ITEM, "Refused").await;
+    let mut edits = vec![refused];
+    for item in 0..5 {
+        edits.push(
+            device
+                .edit(FIRST, Uuid::from_u128(0x100 + item), "Edit")
+                .await,
+        );
+    }
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(refused, read_only);
+    tokio::join!(device.sync_fully(NOW), device.sync_fully(NOW));
+    assert_eq!(cloud.take_uploads(), edits);
+    tokio::join!(
+        device.sync_fully(NOW + PAUSE),
+        device.sync_fully(NOW + PAUSE)
+    );
+    assert_eq!(cloud.take_uploads(), [refused]);
+    device.remove();
+}
+
+/// The rest of the queue does not wait for spaces that have nothing to do with it.
+#[tokio::test]
+async fn one_space_can_be_synced_alone() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.register(SECOND, 1).await;
+    let limited = refusal(429, "rate_limited");
+    cloud.state().reads.insert(FIRST, limited);
+    device.edit(SECOND, ITEM, "Local").await;
+    let report = device.runner.sync_space(SECOND).await;
+    assert!(report.stopped.is_none(), "{report:?}");
+    assert_eq!(report.applied, 1);
+    assert!(device.queued().is_empty());
+    assert_eq!(device.status(FIRST).await.stopped, None);
+
+    let report = device.runner.sync_space(THIRD).await;
+    let reason = report.stopped.map(|stop| stop.reason);
+    assert_eq!(reason, Some(SyncStopReason::MissingKey));
+    device.remove();
+}

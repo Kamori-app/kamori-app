@@ -41,6 +41,14 @@ pub(crate) struct PageOutcome {
     pub(crate) stopped: Option<anyhow::Error>,
 }
 
+/// The log continues with a key this device does not have. It may arrive later.
+#[derive(Debug, thiserror::Error)]
+#[error("missing security-space key epoch {key_epoch} before cursor {space_seq}")]
+pub(crate) struct MissingKey {
+    key_epoch: u32,
+    space_seq: u64,
+}
+
 enum Payload {
     Operation(PimOperationV1),
     Snapshot(PimSnapshotV2),
@@ -171,10 +179,14 @@ fn open_envelope(
         .context("verify operation author signature")
         .map_err(Refusal::Stop)?;
     let key = keys.get(&envelope.key_epoch).ok_or_else(|| {
-        Refusal::Stop(anyhow!(
-            "missing security-space key epoch {} before cursor {space_seq}",
-            envelope.key_epoch
-        ))
+        let key_epoch = envelope.key_epoch;
+        Refusal::Stop(
+            MissingKey {
+                key_epoch,
+                space_seq,
+            }
+            .into(),
+        )
     })?;
     let plaintext = envelope
         .open(key)

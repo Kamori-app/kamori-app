@@ -9,13 +9,18 @@ mod dav;
 mod durability_tests;
 mod outbox;
 pub(crate) mod sqlite;
+mod sync;
+#[cfg(test)]
+mod sync_tests;
 mod types;
 
 pub use cache::reset_unreadable_cache;
 pub use cloud::CloudError;
+pub use outbox::HoldState;
 pub use types::{
-    CacheKey, CacheOpenError, DavResourceKind, LocalBridgeConfig, LocalDeviceIdentity,
-    LocalResource, MaterializedPimBranch, UpsertOutcome,
+    CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
+    LocalResource, MaterializedPimBranch, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
+    UpsertOutcome,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -365,30 +370,6 @@ impl LocalBridgeRunner {
         Ok(())
     }
 
-    /// Flushes durable local writes and pulls all accessible operations for registered spaces.
-    pub async fn sync_once(&self) -> Result<u64> {
-        Ok(self
-            .sync_once_by_space()
-            .await?
-            .values()
-            .copied()
-            .fold(0_u64, u64::saturating_add))
-    }
-
-    /// Runs one serialized sync cycle and reports materialized operations by
-    /// security space so multi-collection clients do not attribute all work to
-    /// an arbitrary collection.
-    pub async fn sync_once_by_space(&self) -> Result<BTreeMap<Uuid, u64>> {
-        let _sync_guard = self.state.sync_cycle_lock.lock().await;
-        let spaces = self.state.collection_keys.read().await.clone();
-        let mut applied = BTreeMap::new();
-        for (space_id, keys) in spaces {
-            self.state.flush_outbox(space_id).await?;
-            applied.insert(space_id, self.state.sync_space(space_id, &keys).await?);
-        }
-        Ok(applied)
-    }
-
     pub async fn current_refresh_token(&self) -> Option<String> {
         self.state.cloud.current_refresh_token().await
     }
@@ -714,37 +695,6 @@ impl LocalBridgeState {
             .collect())
     }
 
-    /// Pulls everything after the stored cursor, one page per transaction. No
-    /// request is sent while a page is being written.
-    async fn sync_space(&self, space_id: Uuid, keys: &BTreeMap<u32, [u8; 32]>) -> Result<u64> {
-        let directory = self
-            .cloud
-            .fetch_space_devices(space_id)
-            .await?
-            .into_iter()
-            .map(|device| (device.device_id, device.signing_public_key))
-            .collect::<HashMap<_, _>>();
-        let (keys, directory) = (Arc::new(keys.clone()), Arc::new(directory));
-        let mut cursor = self.load_last_seq(&sync_scope(space_id)).await?;
-        let mut applied = 0_u64;
-        loop {
-            let page = self.cloud.fetch_operations(space_id, cursor).await?;
-            let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
-            let (keys, directory) = (keys.clone(), directory.clone());
-            let outcome = self
-                .write_cache(move |tx| apply::apply_page(tx, space_id, &keys, &directory, &page))
-                .await?;
-            applied = applied.saturating_add(outcome.applied);
-            if let Some(reason) = outcome.stopped {
-                return Err(reason);
-            }
-            if last_page {
-                return Ok(applied);
-            }
-            cursor = outcome.cursor;
-        }
-    }
-
     pub(crate) async fn list_resources(
         &self,
         kind: DavResourceKind,
@@ -985,7 +935,7 @@ impl LocalBridgeState {
                 Ok(client_op_id)
             })
             .await?;
-        let _ = self.flush_outbox(space_id).await;
+        let _ = self.flush_outbox(space_id, now_unix_ms(), false).await;
         Ok(client_op_id)
     }
 
@@ -1067,7 +1017,7 @@ impl LocalBridgeState {
                 Ok(client_op_id)
             })
             .await?;
-        let _ = self.flush_outbox(space_id).await;
+        let _ = self.flush_outbox(space_id, now_unix_ms(), false).await;
         Ok(client_op_id)
     }
 
@@ -1192,9 +1142,9 @@ impl LocalBridgeState {
                 Ok((client_op_id, outcome))
             })
             .await?;
-        let pushed = self.flush_outbox(space_id).await;
+        let pushed = self.flush_outbox(space_id, now_unix_ms(), false).await;
         let (cloud_space_seq, cloud_pushed) = match pushed {
-            Ok(()) => {
+            Ok(_) => {
                 let acknowledged = self
                     .load_operation_state(written_collection_id, client_op_id)
                     .await?
@@ -1286,7 +1236,7 @@ impl LocalBridgeState {
             )
         })
         .await?;
-        let _ = self.flush_outbox(space_id).await;
+        let _ = self.flush_outbox(space_id, now_unix_ms(), false).await;
         Ok(true)
     }
 
@@ -1307,27 +1257,6 @@ impl LocalBridgeState {
             .get(&space_id)
             .and_then(|keys| keys.last_key_value().map(|(epoch, key)| (*epoch, *key)))
             .ok_or_else(|| anyhow!("missing current key for security space {space_id}"))
-    }
-
-    /// Sends the queued edits of a space and stops at the first error. `Ok` does not
-    /// mean an empty queue: held edits stay in it.
-    async fn flush_outbox(&self, space_id: Uuid) -> Result<()> {
-        let _flush_guard = self.outbox_flush_lock.lock().await;
-        loop {
-            let cache = self.cache.clone();
-            let next = tokio::task::spawn_blocking(move || {
-                cache.read(|conn| outbox::next_sendable(conn, space_id))
-            })
-            .await??;
-            let Some(envelope) = next else {
-                return Ok(());
-            };
-            let space_seq = self.cloud.append_operation(&envelope).await?;
-            self.write_cache(move |tx| {
-                outbox::confirm(tx, space_id, envelope.client_op_id, space_seq)
-            })
-            .await?;
-        }
     }
 }
 

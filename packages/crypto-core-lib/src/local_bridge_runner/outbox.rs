@@ -4,38 +4,47 @@
 //! together with every queued edit that descends from it, and independent edits
 //! still go out. Everything here runs inside the caller's transaction.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{
+    Connection, OptionalExtension, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
 use uuid::Uuid;
 
 use super::{
+    HeldEdit,
     cache::{
         CachedOperationState, acknowledge_operation, delete_resource, is_covered,
-        load_operation_state, reconcile_pim_stream, stream_names,
+        load_live_version, load_operation_state, reconcile_pim_stream, stream_names, uuid_column,
     },
-    now_unix_ms,
+    now_unix_ms, pim_kind_from_cached_state,
 };
-use crate::operation_envelope::OperationEnvelopeV1;
+use crate::{
+    operation_envelope::OperationEnvelopeV1,
+    pim::{PimValue, projection_fields},
+};
 
-/// The edit `?2` of space `?1` and its queued descendants. It is empty if the edit
-/// itself is no longer queued. The join order is fixed because the queue is short
-/// and a space's history is not.
-const QUEUED_CHAIN: &str = r#"
-    WITH RECURSIVE chain (client_op_id) AS (
-        SELECT client_op_id FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2
-        UNION
-        SELECT queued.client_op_id
-        FROM chain
-        CROSS JOIN operation_outbox queued ON queued.space_id = ?1
-        CROSS JOIN operation_states state
-            ON state.collection_id = queued.space_id
-           AND state.client_op_id = queued.client_op_id
-        WHERE state.parent_operation_id = chain.client_op_id
-    )
-"#;
+/// Refusals that can go away without anybody doing something on this device: a role
+/// comes back, a space leaves the trash, a limit is raised.
+pub(super) const RETRIED_REASONS: [&str; 6] = [
+    "space_read_only",
+    "space_membership_ended",
+    "space_trashed",
+    "forbidden",
+    "quota_exceeded",
+    // Older servers say this for a changed role, a stale key and a reused id alike.
+    "conflict",
+];
+
+/// How long a refused edit waits for the next automatic attempt.
+pub(super) const RETRY_PAUSE_MS: i64 = 15 * 60 * 1000;
+
+const STALE_KEY_EPOCH: &str = "stale_key_epoch";
 
 /// Why a queued edit is not being sent. An edit without a hold waits for its turn.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoldState {
     /// The server refused it.
     Blocked,
@@ -52,22 +61,62 @@ impl HoldState {
     }
 }
 
-/// The oldest edit that is not held and whose parent has left the queue. The parent
-/// is checked by itself, because holds of one chain can be released separately and
-/// other devices cannot apply an edit without its parent.
+impl FromSql for HoldState {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "blocked" => Ok(Self::Blocked),
+            "waiting_for_keys" => Ok(Self::WaitingForKeys),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
+}
+
+/// The oldest edit that is not held and whose parent has left the queue.
 pub(super) fn next_sendable(
     conn: &Connection,
     space_id: Uuid,
+) -> Result<Option<OperationEnvelopeV1>> {
+    oldest_edit(conn, space_id, None)
+}
+
+/// The oldest edit that is held for `reason`, if none of them was tried in the last
+/// [`RETRY_PAUSE_MS`]. One attempt stands for all edits of a space with the reason.
+pub(super) fn due_retry(
+    conn: &Connection,
+    space_id: Uuid,
+    reason: &str,
+    now_ms: i64,
+) -> Result<Option<OperationEnvelopeV1>> {
+    let tried_at_ms: Option<i64> = conn.query_row(
+        "SELECT MAX(tried_at_ms) FROM outbox_holds WHERE space_id = ?1 AND reason_code = ?2",
+        params![space_id.to_string(), reason],
+        |row| row.get(0),
+    )?;
+    // A time in the future comes from a clock that was wrong and does not count.
+    let is_due = |tried_at_ms| !(0..RETRY_PAUSE_MS).contains(&(now_ms - tried_at_ms));
+    if !tried_at_ms.is_some_and(is_due) {
+        return Ok(None);
+    }
+    oldest_edit(conn, space_id, Some(reason))
+}
+
+/// The oldest edit that is held for `reason`, or that is not held, and whose parent
+/// has left the queue. The parent is checked by itself, because holds of one chain can
+/// be released separately and other devices cannot apply an edit without its parent.
+fn oldest_edit(
+    conn: &Connection,
+    space_id: Uuid,
+    reason: Option<&str>,
 ) -> Result<Option<OperationEnvelopeV1>> {
     let encoded: Option<Vec<u8>> = conn
         .query_row(
             r#"
             SELECT queued.envelope FROM operation_outbox queued
-            WHERE queued.space_id = ?1 AND NOT EXISTS (
-                SELECT 1 FROM outbox_holds held
+            WHERE queued.space_id = ?1 AND (
+                SELECT held.reason_code FROM outbox_holds held
                 WHERE held.space_id = queued.space_id
                   AND held.client_op_id = queued.client_op_id
-            ) AND NOT EXISTS (
+            ) IS ?2 AND NOT EXISTS (
                 SELECT 1 FROM operation_states state
                 JOIN operation_outbox parent
                   ON parent.space_id = state.collection_id
@@ -77,13 +126,56 @@ pub(super) fn next_sendable(
             )
             ORDER BY queued.queue_order LIMIT 1
             "#,
-            [space_id.to_string()],
+            params![space_id.to_string(), reason],
             |row| row.get(0),
         )
         .optional()?;
     encoded
         .map(|encoded| rmp_serde::from_slice(&encoded).context("decode operation outbox item"))
         .transpose()
+}
+
+/// An edit and its queued descendants. Empty if the edit itself is not queued.
+///
+/// Descendants belong to the same item, so only its versions are read. The queue can
+/// be much longer, and nobody else can use the cache meanwhile.
+fn queued_chain(conn: &Connection, space_id: Uuid, root: Uuid) -> Result<Vec<Uuid>> {
+    let key = params![space_id.to_string(), root.to_string()];
+    let is_queued: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2)",
+        key,
+        |row| row.get(0),
+    )?;
+    if !is_queued {
+        return Ok(Vec::new());
+    }
+    let mut children = HashMap::<Uuid, Vec<Uuid>>::new();
+    let mut statement = conn.prepare(
+        r#"
+        SELECT state.client_op_id, state.parent_operation_id
+        FROM operation_states root
+        CROSS JOIN operation_states state
+            ON state.collection_id = root.collection_id AND state.stream_id = root.stream_id
+        CROSS JOIN operation_outbox queued
+            ON queued.space_id = state.collection_id AND queued.client_op_id = state.client_op_id
+        WHERE root.collection_id = ?1 AND root.client_op_id = ?2
+          AND state.parent_operation_id IS NOT NULL
+        "#,
+    )?;
+    let mut rows = statement.query(key)?;
+    while let Some(row) = rows.next()? {
+        let child = uuid_column(0, &row.get::<_, String>(0)?)?;
+        let parent = uuid_column(1, &row.get::<_, String>(1)?)?;
+        children.entry(parent).or_default().push(child);
+    }
+    let mut chain = vec![root];
+    let mut position = 0;
+    while let Some(parent) = chain.get(position) {
+        let next = children.remove(parent).unwrap_or_default();
+        chain.extend(next);
+        position += 1;
+    }
+    Ok(chain)
 }
 
 /// Holds an edit together with its queued descendants. Does nothing if the edit has
@@ -96,30 +188,44 @@ pub(super) fn hold(
     reason: &str,
     now_ms: i64,
 ) -> Result<()> {
-    tx.execute(
-        &format!(
-            r#"
-            {QUEUED_CHAIN}
-            INSERT INTO outbox_holds (
-                space_id, client_op_id, root_op_id, state, reason_code, tried_at_ms
-            )
-            SELECT ?1, client_op_id, ?2, ?3, ?4, ?5 FROM chain WHERE true
-            ON CONFLICT(space_id, client_op_id) DO UPDATE SET
-                root_op_id = excluded.root_op_id,
-                state = excluded.state,
-                reason_code = excluded.reason_code,
-                tried_at_ms = excluded.tried_at_ms
-            "#
-        ),
-        params![
+    let mut statement = tx.prepare(
+        r#"
+        INSERT INTO outbox_holds (
+            space_id, client_op_id, root_op_id, state, reason_code, tried_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(space_id, client_op_id) DO UPDATE SET
+            root_op_id = excluded.root_op_id,
+            state = excluded.state,
+            reason_code = excluded.reason_code,
+            tried_at_ms = excluded.tried_at_ms
+        "#,
+    )?;
+    for operation_id in queued_chain(tx, space_id, root)? {
+        statement.execute(params![
             space_id.to_string(),
+            operation_id.to_string(),
             root.to_string(),
             state.as_str(),
             reason,
             now_ms
-        ],
-    )?;
+        ])?;
+    }
     Ok(())
+}
+
+/// Holds an edit that the server refused with `code`.
+pub(super) fn hold_refused(
+    tx: &Connection,
+    space_id: Uuid,
+    operation_id: Uuid,
+    code: &str,
+    now_ms: i64,
+) -> Result<()> {
+    let state = match code {
+        STALE_KEY_EPOCH => HoldState::WaitingForKeys,
+        _ => HoldState::Blocked,
+    };
+    hold(tx, space_id, operation_id, state, code, now_ms)
 }
 
 /// Gives a new edit the hold of the version it was made from, if there is one.
@@ -147,7 +253,6 @@ pub(super) fn inherit_hold(
 }
 
 /// Frees the edits of a space that are held for `reason`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
 pub(super) fn release_reason(tx: &Connection, space_id: Uuid, reason: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM outbox_holds WHERE space_id = ?1 AND reason_code = ?2",
@@ -156,8 +261,21 @@ pub(super) fn release_reason(tx: &Connection, space_id: Uuid, reason: &str) -> R
     Ok(())
 }
 
+/// Records a failed attempt for every edit of a space that is held for `reason`.
+pub(super) fn pause_reason(
+    tx: &Connection,
+    space_id: Uuid,
+    reason: &str,
+    now_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE outbox_holds SET tried_at_ms = ?3 WHERE space_id = ?1 AND reason_code = ?2",
+        params![space_id.to_string(), reason, now_ms],
+    )?;
+    Ok(())
+}
+
 /// Frees every blocked edit of a space. Those that wait for keys stay held.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
 pub(super) fn release_blocked(tx: &Connection, space_id: Uuid) -> Result<()> {
     tx.execute(
         "DELETE FROM outbox_holds WHERE space_id = ?1 AND state = ?2",
@@ -245,7 +363,7 @@ pub(super) fn remove_versions(
         )?;
         if queued_key_epoch(tx, space_id, orphan)?.is_some_and(|epoch| epoch >= snapshot_epoch) {
             let (state, now_ms) = (HoldState::WaitingForKeys, now_unix_ms());
-            hold(tx, space_id, orphan, state, "stale_key_epoch", now_ms)?;
+            hold(tx, space_id, orphan, state, STALE_KEY_EPOCH, now_ms)?;
         }
     }
     reconcile_pim_stream(
@@ -285,8 +403,7 @@ fn queued_key_epoch(conn: &Connection, space_id: Uuid, operation_id: Uuid) -> Re
 }
 
 /// Gives up a blocked edit and its queued descendants, and shows what is left of the
-/// item. Returns the removed edits. This is the only way an unsent edit is lost.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
+/// item. Returns the edits that are lost. This is the only way to lose an unsent one.
 pub(super) fn discard(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Result<Vec<Uuid>> {
     let collection_id = space_id.to_string();
     let blocked: bool = tx.query_row(
@@ -300,17 +417,14 @@ pub(super) fn discard(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Re
     )?;
     anyhow::ensure!(blocked, "the edit is not blocked and was not discarded");
 
-    let removed = tx
-        .prepare(&format!("{QUEUED_CHAIN} SELECT client_op_id FROM chain"))?
-        .query_map(params![collection_id, operation_id.to_string()], |row| {
-            row.get::<_, String>(0)
-        })?
-        .map(|id| Uuid::parse_str(&id?).context("invalid queued operation id"))
-        .collect::<Result<Vec<_>>>()?;
+    let mut discarded = Vec::new();
     let mut item = None;
-    for id in &removed {
-        remove_queued(tx, space_id, *id)?;
-        let Some(version) = load_operation_state(tx, &collection_id, *id)? else {
+    for id in queued_chain(tx, space_id, operation_id)? {
+        if !is_confirmed(tx, &collection_id, id)? {
+            discarded.push(id);
+        }
+        remove_queued(tx, space_id, id)?;
+        let Some(version) = load_operation_state(tx, &collection_id, id)? else {
             continue;
         };
         // The rebuild only knows the names of the versions that remain, so it would
@@ -321,7 +435,6 @@ pub(super) fn discard(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Re
             "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
             params![collection_id, name],
         )?;
-        // Stage 2A could leave an edit in the queue after the server confirmed it.
         tx.execute(
             "DELETE FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2 AND space_seq = 0",
             params![collection_id, id.to_string()],
@@ -337,7 +450,80 @@ pub(super) fn discard(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Re
             item.kind,
         )?;
     }
-    Ok(removed)
+    Ok(discarded)
+}
+
+/// Stage 2A could leave an edit in the queue after the server confirmed it.
+fn is_confirmed(conn: &Connection, collection_id: &str, operation_id: Uuid) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2 AND space_seq > 0)",
+        params![collection_id, operation_id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// The refused edits of all spaces, oldest first, without those that only depend on one.
+pub(super) fn held_edits(conn: &Connection) -> Result<Vec<HeldEdit>> {
+    let mut statement = conn.prepare(
+        r#"
+        SELECT held.space_id, held.client_op_id, held.state, held.reason_code
+        FROM outbox_holds held
+        JOIN operation_outbox queued
+          ON queued.space_id = held.space_id AND queued.client_op_id = held.client_op_id
+        WHERE held.client_op_id = held.root_op_id
+        ORDER BY queued.queue_order
+        "#,
+    )?;
+    let mut rows = statement.query([])?;
+    let mut edits = Vec::new();
+    while let Some(row) = rows.next()? {
+        let collection_id: String = row.get(0)?;
+        let space_id = uuid_column(0, &collection_id)?;
+        let operation_id = uuid_column(1, &row.get::<_, String>(1)?)?;
+        let mut dependents = 0;
+        for id in queued_chain(conn, space_id, operation_id)? {
+            let is_dependent = id != operation_id && !is_confirmed(conn, &collection_id, id)?;
+            dependents += u32::from(is_dependent);
+        }
+        let version = load_operation_state(conn, &collection_id, operation_id)?;
+        edits.push(HeldEdit {
+            space_id,
+            operation_id,
+            deletes_item: version.as_ref().is_some_and(|version| version.deleted),
+            title: match version {
+                Some(version) => edit_title(conn, version)?,
+                None => String::new(),
+            },
+            state: row.get(2)?,
+            reason_code: row.get(3)?,
+            dependents,
+        });
+    }
+    Ok(edits)
+}
+
+/// The title of the item after the edit. A deletion has none, so it takes the one of
+/// the version it removes, or of any other if a snapshot has replaced that.
+fn edit_title(conn: &Connection, edit: CachedOperationState) -> Result<String> {
+    let (collection_id, stream_id) = (edit.collection_id.clone(), edit.stream_id);
+    let mut named = Some(edit);
+    if let Some(deletion) = named.take_if(|edit| edit.deleted) {
+        if let Some(parent) = deletion.parent_operation_id {
+            named = load_operation_state(conn, &collection_id, parent)?;
+        }
+        if named.as_ref().is_none_or(|version| version.deleted) {
+            named = load_live_version(conn, &collection_id, stream_id)?;
+        }
+    }
+    let title = named.and_then(|version| {
+        let kind = pim_kind_from_cached_state(&version);
+        let mut fields = projection_fields(version.payload.as_deref()?, kind).ok()?;
+        fields.remove("title")
+    });
+    Ok(match title {
+        Some(PimValue::Text(title)) => title,
+        _ => String::new(),
+    })
 }
 
 /// The foreign key removes the edit's hold as well.
@@ -656,6 +842,33 @@ mod tests {
             test.holds(),
             [A, B, C].map(|id| held(id, A, "waiting_for_keys", "stale_key_epoch"))
         );
+        test.remove();
+    }
+
+    /// The other edits in the queue and the history of the item must not matter much:
+    /// the cache is locked meanwhile.
+    #[test]
+    fn long_chain_in_a_long_queue_is_held_quickly() {
+        const CHAIN: u128 = 1_000;
+        let test = TestCache::new();
+        let id = |number: u128| Uuid::from_u128(0x1_0000 + number);
+        test.write(|tx| {
+            for number in 0..5 * CHAIN {
+                let (item, parent) = if number < CHAIN {
+                    (ITEM, number.checked_sub(1).map(id))
+                } else {
+                    (id(number), None)
+                };
+                queue_operation(tx, &envelope(item, id(number)), 1)?;
+                upsert_operation_state(tx, &version(item, id(number), parent, Some("text")))?;
+            }
+            Ok(())
+        });
+        let started = std::time::Instant::now();
+        test.block(id(0));
+        let elapsed = started.elapsed();
+        assert_eq!(test.holds().len() as u128, CHAIN);
+        assert!(elapsed.as_millis() < 500, "{elapsed:?}");
         test.remove();
     }
 
@@ -987,7 +1200,7 @@ mod tests {
             )?)
         });
         test.block(A);
-        test.write(|tx| discard(tx, SPACE, A));
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A)), [B]);
         assert!(test.queued().is_empty());
         assert_eq!(test.space_seq(A), Some(5));
         assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);

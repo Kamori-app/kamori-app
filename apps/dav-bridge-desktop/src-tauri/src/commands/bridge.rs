@@ -3,7 +3,7 @@ use crate::{
     models::{DavCollectionEndpoint, DavConnectionInfo, LocalServerStatus},
     state::DesktopState,
 };
-use crypto_core_lib::local_bridge_runner::{LocalBridgeConfig, LocalBridgeRunner};
+use crypto_core_lib::local_bridge_runner::{LocalBridgeConfig, LocalBridgeRunner, SpaceSyncReport};
 use std::collections::BTreeMap;
 use tauri::State;
 use tokio::time::{Duration, MissedTickBehavior};
@@ -42,19 +42,44 @@ async fn stop_sync_task(state: &DesktopState) {
 async fn sync_once_with_reconciliation(
     state: &DesktopState,
     runner: &LocalBridgeRunner,
-) -> Result<BTreeMap<uuid::Uuid, u64>, String> {
+) -> Result<u64, String> {
     let result = async {
         reconcile_device_and_spaces(state, runner).await?;
-        runner.sync_once_by_space().await.map_err(to_ui_error)
+        Ok::<_, String>(runner.sync_spaces().await)
     }
     .await;
     // Rotation persistence is independent from application-request success.
     // A refresh response may have been committed before a later request failed.
     let token_result = sync_runtime_tokens(state, runner).await;
-    match (result, token_result) {
-        (Ok(applied), Ok(())) => Ok(applied),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+    let applied = record_sync_reports(state, &result?).await;
+    token_result?;
+    applied
+}
+
+/// Counts what was applied in every space. Fails with the reason of the first space
+/// that stopped, if there is one.
+async fn record_sync_reports(
+    state: &DesktopState,
+    reports: &BTreeMap<uuid::Uuid, SpaceSyncReport>,
+) -> Result<u64, String> {
+    let applied_by_space = reports
+        .iter()
+        .map(|(space_id, report)| (*space_id, report.applied))
+        .collect::<BTreeMap<_, _>>();
+    state.record_sync_results(&applied_by_space).await;
+    let mut first_stop = None;
+    for (space_id, report) in reports {
+        if let Some(stop) = &report.stopped {
+            warn!(%space_id, reason = ?stop.reason, message = %stop.message, "space sync stopped");
+            first_stop.get_or_insert_with(|| stop.message.clone());
+        }
+    }
+    match first_stop {
+        Some(message) => Err(message),
+        None => Ok(applied_by_space
+            .values()
+            .copied()
+            .fold(0_u64, u64::saturating_add)),
     }
 }
 
@@ -66,11 +91,8 @@ async fn start_sync_task(state: &DesktopState, runner: LocalBridgeRunner) {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            match sync_once_with_reconciliation(&task_state, &runner).await {
-                Ok(applied_by_space) => {
-                    task_state.record_sync_results(&applied_by_space).await;
-                }
-                Err(error) => warn!(?error, "desktop background sync failed"),
+            if let Err(error) = sync_once_with_reconciliation(&task_state, &runner).await {
+                warn!(?error, "desktop background sync failed");
             }
         }
     });
@@ -253,10 +275,53 @@ pub async fn sync_now(state: State<'_, DesktopState>) -> Result<u64, String> {
         return Err("local server is not running".to_string());
     }
 
-    let applied_by_space = sync_once_with_reconciliation(state.inner(), &runner).await?;
-    state.record_sync_results(&applied_by_space).await;
-    Ok(applied_by_space
-        .values()
-        .copied()
-        .fold(0_u64, u64::saturating_add))
+    sync_once_with_reconciliation(state.inner(), &runner).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{CollectionRecord, FIXED_SQLITE_CACHE_PATH};
+    use crypto_core_lib::local_bridge_runner::{SyncStop, SyncStopReason};
+
+    #[tokio::test]
+    async fn stopped_space_is_reported_and_the_others_are_counted() {
+        let state = DesktopState::new("https://api.kamori.app", FIXED_SQLITE_CACHE_PATH);
+        let [healthy, stopped, also_stopped] = [3, 1, 2].map(uuid::Uuid::from_u128);
+        for id in [healthy, stopped, also_stopped] {
+            state
+                .upsert_collection(CollectionRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    cmk: [0_u8; 32],
+                    key_epoch: 1,
+                    sync_start_seq: 0,
+                    synced_items: 0,
+                })
+                .await;
+        }
+        let report = |applied, message: Option<&str>| SpaceSyncReport {
+            applied,
+            stopped: message.map(|message| SyncStop {
+                reason: SyncStopReason::Unavailable,
+                message: message.into(),
+            }),
+        };
+        let mut reports = BTreeMap::from([
+            (healthy, report(4, None)),
+            (stopped, report(2, Some("first"))),
+            (also_stopped, report(0, Some("second"))),
+        ]);
+        let result = record_sync_reports(&state, &reports).await;
+        assert_eq!(result.unwrap_err(), "first");
+        // What was received before the stop is stored and will not be counted again.
+        for (id, expected) in [(healthy, 4), (stopped, 2), (also_stopped, 0)] {
+            let collections = state.list_collections().await;
+            let found = collections.iter().find(|one| one.id == id.to_string());
+            assert_eq!(found.unwrap().synced_items, expected);
+        }
+
+        reports.retain(|id, _| *id == healthy);
+        assert_eq!(record_sync_reports(&state, &reports).await, Ok(4));
+    }
 }

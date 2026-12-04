@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 const KEY: CacheKey = [0x5a; 32];
@@ -19,7 +20,7 @@ const SPACE: Uuid = Uuid::from_u128(41);
 const RESOURCE: Uuid = Uuid::from_u128(42);
 const ATTEMPT: Uuid = Uuid::from_u128(43);
 
-fn config(path: PathBuf, endpoint: &str, refresh: &str) -> LocalBridgeConfig {
+pub(super) fn config(path: PathBuf, endpoint: &str, refresh: &str) -> LocalBridgeConfig {
     LocalBridgeConfig::new(path, endpoint, "A0")
         .with_sqlite_key(KEY)
         .with_refresh_token(refresh)
@@ -50,6 +51,7 @@ async fn crash_child() {
             .register_collection_key_epoch_from(SPACE.to_string(), 1, [9; 32], 0)
             .await
             .unwrap();
+        mark_received(&runner);
         runner
             .upsert_pim_item(
                 SPACE,
@@ -65,11 +67,7 @@ async fn crash_child() {
         );
         // Pull through the real verifier/materializer without retrying the
         // deliberately unavailable upload, retaining the local durable outbox.
-        runner
-            .state
-            .sync_space(SPACE, &BTreeMap::from([(1, [9; 32])]))
-            .await
-            .unwrap();
+        runner.state.receive(SPACE, 1, &mut 0).await.unwrap();
         assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 73);
         // The log confirmed the first edit. The second one stays queued.
         assert!(
@@ -336,7 +334,7 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-fn msgpack(value: &impl Serialize) -> Vec<u8> {
+pub(super) fn msgpack(value: &impl Serialize) -> Vec<u8> {
     let mut bytes = Vec::new();
     value
         .serialize(
@@ -462,7 +460,7 @@ fn assert_interrupted(error: &anyhow::Error, context: &str) {
     assert!(error.to_string().contains("interrupted"), "{context}");
 }
 
-fn remove_cache(runner: LocalBridgeRunner, path: PathBuf) {
+pub(super) fn remove_cache(runner: LocalBridgeRunner, path: PathBuf) {
     drop(runner);
     std::fs::remove_file(path).unwrap();
 }
@@ -599,6 +597,35 @@ async fn concurrent_local_edits_form_one_chain() {
     remove_cache(runner, path);
 }
 
+/// Edits are sent only after the space was received with its current key.
+fn mark_received(runner: &LocalBridgeRunner) {
+    runner
+        .state
+        .cache
+        .write(|tx| cache::store_synced(tx, SPACE, 1, 1))
+        .unwrap();
+}
+
+/// Waits for a client, but not forever: a missing request must fail the test.
+fn accept(listener: &TcpListener) -> TcpStream {
+    let timeout = Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
+    listener.set_nonblocking(true).unwrap();
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "no request arrived");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    socket
+}
+
 /// Reads one request to `POST /operations`, answers it and returns the edit's id.
 fn answer_append(listener: &TcpListener, status: &str, space_seq: u64) -> Uuid {
     #[derive(Deserialize)]
@@ -611,7 +638,7 @@ fn answer_append(listener: &TcpListener, status: &str, space_seq: u64) -> Uuid {
         duplicate: bool,
         space_seq: u64,
     }
-    let (mut socket, _) = listener.accept().unwrap();
+    let mut socket = accept(listener);
     let mut request = BufReader::new(socket.try_clone().unwrap());
     let mut length = 0;
     loop {
@@ -654,6 +681,7 @@ async fn held_edits_do_not_stop_the_outbox() {
         .register_collection_key_epoch_from(SPACE.to_string(), 1, [9; 32], 0)
         .await
         .unwrap();
+    mark_received(&runner);
     let refused = upsert_title(&runner, "Refused").await.unwrap();
     hold_edit(&runner, refused);
     let dependent = upsert_title(&runner, "Dependent").await.unwrap();
@@ -668,7 +696,8 @@ async fn held_edits_do_not_stop_the_outbox() {
         .unwrap();
     assert_eq!(server.join().unwrap(), [refused, independent]);
     // Nothing is left to send, so the closed server is not asked.
-    runner.state.flush_outbox(SPACE).await.unwrap();
+    let sent = runner.state.flush_outbox(SPACE, 1, false).await;
+    assert_eq!(sent.unwrap(), 0);
 
     let queued = runner.state.cache.list_queued_operations().unwrap();
     let queued = queued.iter().map(|envelope| envelope.client_op_id);
@@ -1008,7 +1037,7 @@ fn quarantine_size(runner: &LocalBridgeRunner) -> i64 {
         .unwrap()
 }
 
-fn execute(runner: &LocalBridgeRunner, sql: &str) {
+pub(super) fn execute(runner: &LocalBridgeRunner, sql: &str) {
     runner
         .state
         .cache
@@ -1122,7 +1151,7 @@ async fn stopped_sync_reports_the_reason_after_saving_the_prefix() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         for body in responses {
-            let (mut socket, _) = listener.accept().unwrap();
+            let mut socket = accept(&listener);
             let mut request = BufReader::new(socket.try_clone().unwrap()).lines();
             while !request.next().unwrap().unwrap().is_empty() {}
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/msgpack\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -1131,13 +1160,14 @@ async fn stopped_sync_reports_the_reason_after_saving_the_prefix() {
     });
     let path = std::env::temp_dir().join(format!("kamori-stopped-{}.sqlite3", Uuid::new_v4()));
     let runner = LocalBridgeRunner::new(config(path.clone(), &endpoint, "T0")).unwrap();
-    let error = runner
-        .state
-        .sync_space(SPACE, &BTreeMap::from([(1, [9; 32])]))
+    runner
+        .register_collection_key_epoch_from(SPACE.to_string(), 1, [9; 32], 0)
         .await
-        .unwrap_err();
+        .unwrap();
+    let stop = runner.state.receive(SPACE, 1, &mut 0).await.unwrap_err();
+    assert_eq!(stop.reason, SyncStopReason::MissingKey);
     assert_eq!(
-        error.to_string(),
+        stop.message,
         "missing security-space key epoch 2 before cursor 3"
     );
     assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 2);

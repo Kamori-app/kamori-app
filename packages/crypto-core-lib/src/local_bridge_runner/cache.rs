@@ -4,12 +4,12 @@ use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::types::{CacheKey, CacheOpenError};
-use super::{DavResourceKind, LocalResource, sync_scope};
+use super::{DavResourceKind, HoldState, LocalResource, SpaceStatus, SyncStopReason, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -215,6 +215,15 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS skipped_log (
             space_id TEXT PRIMARY KEY,
             through_seq INTEGER NOT NULL
+        );
+
+        -- `synced_epoch` is the newest key that the whole log was received with.
+        -- `stopped_reason` is empty if the last cycle got to the end.
+        CREATE TABLE IF NOT EXISTS space_sync_status (
+            space_id TEXT PRIMARY KEY,
+            synced_epoch INTEGER,
+            synced_at_ms INTEGER,
+            stopped_reason TEXT
         );
 
         CREATE TABLE IF NOT EXISTS quarantined_operations (
@@ -1046,6 +1055,108 @@ pub(super) fn load_skipped_through(conn: &Connection, space_id: Uuid) -> Result<
     Ok(through.map(|through| through.max(0) as u64))
 }
 
+/// Records that the whole log of a space was received with `key_epoch`.
+pub(super) fn store_synced(
+    conn: &Connection,
+    space_id: Uuid,
+    key_epoch: u32,
+    now_ms: i64,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO space_sync_status (space_id, synced_epoch, synced_at_ms, stopped_reason)
+        VALUES (?1, ?2, ?3, NULL)
+        ON CONFLICT(space_id) DO UPDATE SET
+            synced_epoch = excluded.synced_epoch,
+            synced_at_ms = excluded.synced_at_ms,
+            stopped_reason = NULL
+        "#,
+        params![space_id.to_string(), key_epoch, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Records why a space stopped. When it was last complete stays known.
+pub(super) fn store_stopped(
+    conn: &Connection,
+    space_id: Uuid,
+    reason: SyncStopReason,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO space_sync_status (space_id, stopped_reason) VALUES (?1, ?2)
+        ON CONFLICT(space_id) DO UPDATE SET stopped_reason = excluded.stopped_reason
+        "#,
+        params![space_id.to_string(), reason.as_str()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn load_synced_epoch(conn: &Connection, space_id: Uuid) -> Result<Option<u32>> {
+    let epoch = conn
+        .query_row(
+            "SELECT synced_epoch FROM space_sync_status WHERE space_id = ?1",
+            [space_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(epoch.flatten())
+}
+
+/// The status of the `registered` spaces and of the others that have queued edits.
+pub(super) fn space_statuses(
+    conn: &Connection,
+    registered: &BTreeSet<Uuid>,
+) -> Result<Vec<SpaceStatus>> {
+    let unknown = |space_id: Uuid| SpaceStatus {
+        space_id,
+        available: registered.contains(&space_id),
+        synced_at_ms: None,
+        stopped: None,
+        pending: 0,
+        blocked: 0,
+        waiting_for_keys: 0,
+    };
+    let mut statuses = registered
+        .iter()
+        .map(|space_id| (*space_id, unknown(*space_id)))
+        .collect::<BTreeMap<_, _>>();
+    let mut statement = conn.prepare(
+        r#"
+        SELECT queued.space_id, held.state, count(*)
+        FROM operation_outbox queued
+        LEFT JOIN outbox_holds held
+          ON held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        GROUP BY queued.space_id, held.state
+        "#,
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        let status = statuses
+            .entry(space_id)
+            .or_insert_with(|| unknown(space_id));
+        let count = match row.get::<_, Option<HoldState>>(1)? {
+            None => &mut status.pending,
+            Some(HoldState::Blocked) => &mut status.blocked,
+            Some(HoldState::WaitingForKeys) => &mut status.waiting_for_keys,
+        };
+        *count = row.get(2)?;
+    }
+    let mut statement =
+        conn.prepare("SELECT space_id, synced_at_ms, stopped_reason FROM space_sync_status")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        if let Some(status) = statuses.get_mut(&space_id) {
+            status.synced_at_ms = row.get(1)?;
+            let stopped: Option<String> = row.get(2)?;
+            status.stopped = stopped.as_deref().and_then(SyncStopReason::parse);
+        }
+    }
+    Ok(statuses.into_values().collect())
+}
+
 /// The streams whose state at `through_space_seq` this device knows only in part:
 /// something in quarantine, or a skipped part of the log, is newer than the last
 /// snapshot. Sent as the full state, they would erase versions on other devices.
@@ -1231,7 +1342,6 @@ pub(super) fn load_operation_state(
 }
 
 /// Any version of a stream that has contents.
-#[cfg(feature = "local-bridge")]
 pub(super) fn load_live_version(
     conn: &Connection,
     collection_id: &str,
@@ -1642,7 +1752,7 @@ pub(super) fn upsert_operation_state(
     Ok(())
 }
 
-fn uuid_column(column: usize, value: &str) -> rusqlite::Result<Uuid> {
+pub(super) fn uuid_column(column: usize, value: &str) -> rusqlite::Result<Uuid> {
     Uuid::parse_str(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             column,

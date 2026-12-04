@@ -1,0 +1,325 @@
+//! The sync cycle: every space is received and sent on its own, and a space that
+//! cannot go on says why.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use tracing::warn;
+use uuid::Uuid;
+
+use super::{
+    CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, SpaceStatus, SpaceSyncReport,
+    SyncStop, SyncStopReason, apply, cache, now_unix_ms, outbox, sync_scope,
+};
+use crate::operation_envelope::OperationEnvelopeV1;
+
+impl LocalBridgeRunner {
+    /// Receives and sends the changes of every registered space. One that stops does
+    /// not stop the others, unless none of them could get an answer either.
+    pub async fn sync_spaces(&self) -> BTreeMap<Uuid, SpaceSyncReport> {
+        self.sync_spaces_at(now_unix_ms()).await
+    }
+
+    /// The same for one space, for callers that need nothing from the others.
+    pub async fn sync_space(&self, space_id: Uuid) -> SpaceSyncReport {
+        let _cycle = self.state.sync_cycle_lock.lock().await;
+        self.state.sync_space(space_id, now_unix_ms()).await
+    }
+
+    pub(super) async fn sync_spaces_at(&self, now_ms: i64) -> BTreeMap<Uuid, SpaceSyncReport> {
+        let state = &self.state;
+        let _cycle = state.sync_cycle_lock.lock().await;
+        let mut reports = BTreeMap::new();
+        let mut ended: Option<SyncStop> = None;
+        for space_id in state.registered_spaces().await {
+            let report = match &ended {
+                Some(stop) => {
+                    state.store_stop(space_id, stop).await;
+                    SpaceSyncReport {
+                        applied: 0,
+                        stopped: Some(stop.clone()),
+                    }
+                }
+                None => state.sync_space(space_id, now_ms).await,
+            };
+            ended = ended.or_else(|| {
+                let stopped = report.stopped.clone();
+                stopped.filter(|stop| ends_the_cycle(stop.reason))
+            });
+            reports.insert(space_id, report);
+        }
+        reports
+    }
+
+    /// The registered spaces and those that only have unsent edits left.
+    pub async fn space_statuses(&self) -> Result<Vec<SpaceStatus>> {
+        let registered = self.state.registered_spaces().await;
+        self.state
+            .read_cache(move |conn| cache::space_statuses(conn, &registered))
+            .await
+    }
+
+    /// The edits that the server refused, oldest first. Edits made from them are
+    /// counted in `dependents`.
+    pub async fn held_edits(&self) -> Result<Vec<HeldEdit>> {
+        self.state.read_cache(outbox::held_edits).await
+    }
+
+    /// Puts every blocked edit of a space back in the queue, whatever the reason was.
+    /// The next pass sends them without waiting any longer.
+    pub async fn release_blocked_edits(&self, space_id: Uuid) -> Result<()> {
+        let _sending = self.state.outbox_flush_lock.lock().await;
+        self.state
+            .write_cache(move |tx| outbox::release_blocked(tx, space_id))
+            .await
+    }
+
+    /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+    pub async fn discard_blocked_edit(&self, space_id: Uuid, operation_id: Uuid) -> Result<u32> {
+        // The edit must not be on its way to the server at the same time.
+        let _sending = self.state.outbox_flush_lock.lock().await;
+        let discarded = self
+            .state
+            .write_cache(move |tx| outbox::discard(tx, space_id, operation_id))
+            .await?;
+        Ok(u32::try_from(discarded.len())?)
+    }
+}
+
+impl LocalBridgeState {
+    async fn registered_spaces(&self) -> BTreeSet<Uuid> {
+        self.collection_keys.read().await.keys().copied().collect()
+    }
+
+    async fn read_cache<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || cache.read(f)).await?
+    }
+
+    /// The caller holds `sync_cycle_lock`.
+    async fn sync_space(&self, space_id: Uuid, now_ms: i64) -> SpaceSyncReport {
+        let mut applied = 0;
+        let result = self.receive_and_send(space_id, now_ms, &mut applied).await;
+        let stopped = result.err();
+        if let Some(stop) = &stopped {
+            self.store_stop(space_id, stop).await;
+        }
+        SpaceSyncReport { applied, stopped }
+    }
+
+    async fn receive_and_send(
+        &self,
+        space_id: Uuid,
+        now_ms: i64,
+        applied: &mut u64,
+    ) -> Result<(), SyncStop> {
+        self.receive(space_id, now_ms, applied).await?;
+        let sent = self.flush_outbox(space_id, now_ms, true).await;
+        if sent.map_err(stop)? > 0 {
+            // A key rotation needs the exact end of the log, and these edits moved it.
+            self.receive(space_id, now_ms, applied).await?;
+        }
+        Ok(())
+    }
+
+    /// Receives everything after the stored cursor, one page per transaction. No
+    /// request is sent while a page is being written.
+    ///
+    /// The keys are read again for every page, because they can be replaced or removed
+    /// meanwhile. The newest one that was there before the last page was requested is
+    /// stored as the key the space was received with: that page was asked for after
+    /// its rotation, so the snapshots of the rotation have arrived.
+    pub(super) async fn receive(
+        &self,
+        space_id: Uuid,
+        now_ms: i64,
+        applied: &mut u64,
+    ) -> Result<(), SyncStop> {
+        let mut keys = self.space_keys(space_id).await?;
+        let devices = self.cloud.fetch_space_devices(space_id).await;
+        let directory = devices
+            .map_err(stop)?
+            .into_iter()
+            .map(|device| (device.device_id, device.signing_public_key))
+            .collect::<HashMap<_, _>>();
+        let directory = std::sync::Arc::new(directory);
+        let cursor = self.load_last_seq(&sync_scope(space_id)).await;
+        let mut cursor = cursor.map_err(stop)?;
+        loop {
+            let page = self.cloud.fetch_operations(space_id, cursor).await;
+            let page = page.map_err(stop)?;
+            let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
+            let directory = directory.clone();
+            let outcome = self
+                .write_cache(move |tx| {
+                    let outcome = apply::apply_page(tx, space_id, &keys, &directory, &page)?;
+                    if last_page && outcome.stopped.is_none() {
+                        let newest = keys.last_key_value().context("space has no keys")?;
+                        cache::store_synced(tx, space_id, *newest.0, now_ms)?;
+                    }
+                    Ok(outcome)
+                })
+                .await
+                .map_err(stop)?;
+            *applied = applied.saturating_add(outcome.applied);
+            if let Some(error) = outcome.stopped {
+                return Err(history_stop(&error));
+            }
+            if last_page {
+                return Ok(());
+            }
+            cursor = outcome.cursor;
+            keys = self.space_keys(space_id).await?;
+        }
+    }
+
+    async fn space_keys(&self, space_id: Uuid) -> Result<BTreeMap<u32, [u8; 32]>, SyncStop> {
+        let keys = self.collection_keys.read().await.get(&space_id).cloned();
+        keys.ok_or_else(|| SyncStop {
+            reason: SyncStopReason::MissingKey,
+            message: "no key is registered for the space".into(),
+        })
+    }
+
+    /// Sends the queued edits of a space and returns how many the server accepted. A
+    /// refused edit is held together with its descendants and the others go on. An
+    /// error means that the queue is unchanged from there on.
+    ///
+    /// `retry_held` also sends the oldest edit of every reason that may have gone away,
+    /// at most once per [`outbox::RETRY_PAUSE_MS`].
+    pub(super) async fn flush_outbox(
+        &self,
+        space_id: Uuid,
+        now_ms: i64,
+        retry_held: bool,
+    ) -> Result<u64> {
+        let _sending = self.outbox_flush_lock.lock().await;
+        let mut sent = 0;
+        if retry_held {
+            for reason in outbox::RETRIED_REASONS {
+                let due =
+                    move |conn: &Connection| outbox::due_retry(conn, space_id, reason, now_ms);
+                if let Some(edit) = self.pick_edit(space_id, due).await? {
+                    sent += u64::from(self.send_edit(edit, Some(reason), now_ms).await?);
+                }
+            }
+        }
+        let next = move |conn: &Connection| outbox::next_sendable(conn, space_id);
+        while let Some(edit) = self.pick_edit(space_id, next).await? {
+            sent += u64::from(self.send_edit(edit, None, now_ms).await?);
+        }
+        Ok(sent)
+    }
+
+    /// The edit that `pick` finds, if the space was received completely with its
+    /// current key. Otherwise the edit may be based on a version that a rotation has
+    /// replaced: the server would accept it, and the other devices would not.
+    async fn pick_edit(
+        &self,
+        space_id: Uuid,
+        pick: impl FnOnce(&Connection) -> Result<Option<OperationEnvelopeV1>> + Send + 'static,
+    ) -> Result<Option<OperationEnvelopeV1>> {
+        let (edit, synced_epoch) = self
+            .read_cache(move |conn| Ok((pick(conn)?, cache::load_synced_epoch(conn, space_id)?)))
+            .await?;
+        // In this order: an edit made with a new key is queued after its registration.
+        let keys = self.collection_keys.read().await;
+        let current_epoch = keys
+            .get(&space_id)
+            .and_then(|keys| keys.last_key_value())
+            .map(|(epoch, _)| *epoch);
+        Ok(edit.filter(|_| current_epoch.is_some() && current_epoch == synced_epoch))
+    }
+
+    /// Sends one edit and records the answer. Returns whether the server has it now.
+    /// `retried` is the reason the edit was held for.
+    async fn send_edit(
+        &self,
+        edit: OperationEnvelopeV1,
+        retried: Option<&'static str>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let (space_id, operation_id) = (edit.space_id, edit.client_op_id);
+        let error = match self.cloud.append_operation(&edit).await {
+            Ok(space_seq) => {
+                self.write_cache(move |tx| {
+                    outbox::confirm(tx, space_id, operation_id, space_seq)?;
+                    match retried {
+                        Some(reason) => outbox::release_reason(tx, space_id, reason),
+                        None => Ok(()),
+                    }
+                })
+                .await?;
+                return Ok(true);
+            }
+            Err(error) => error,
+        };
+        let Some(CloudError::Refused { code, .. }) = error.downcast_ref() else {
+            return Err(error);
+        };
+        warn!(%space_id, %operation_id, %code, "the server refused an edit");
+        let code = code.clone();
+        self.write_cache(move |tx| {
+            if let Some(reason) = retried {
+                outbox::pause_reason(tx, space_id, reason, now_ms)?;
+            }
+            outbox::hold_refused(tx, space_id, operation_id, &code, now_ms)
+        })
+        .await?;
+        Ok(false)
+    }
+
+    /// The report says the same, so a failure here only shortens what a restart knows.
+    async fn store_stop(&self, space_id: Uuid, stop: &SyncStop) {
+        let reason = stop.reason;
+        let stored = self
+            .write_cache(move |tx| cache::store_stopped(tx, space_id, reason))
+            .await;
+        if let Err(error) = stored {
+            warn!(%space_id, %error, "could not store why a space stopped");
+        }
+    }
+}
+
+/// The next space would meet the same obstacle.
+fn ends_the_cycle(reason: SyncStopReason) -> bool {
+    use SyncStopReason::{Offline, RateLimited, SessionEnded};
+    matches!(reason, Offline | RateLimited | SessionEnded)
+}
+
+/// Why a request or an access to the cache stopped a space.
+fn stop(error: anyhow::Error) -> SyncStop {
+    let reason = match error.downcast_ref() {
+        Some(CloudError::Offline) => SyncStopReason::Offline,
+        Some(CloudError::RateLimited) => SyncStopReason::RateLimited,
+        Some(CloudError::SessionEnded) => SyncStopReason::SessionEnded,
+        Some(CloudError::Refused { status: 403, code }) if code == "space_trashed" => {
+            SyncStopReason::SpaceTrashed
+        }
+        Some(CloudError::Refused { status: 403, .. }) => SyncStopReason::AccessLost,
+        // Kamori does not refuse reads in any other way, so there is nothing to tell
+        // the user but that it does not work now.
+        Some(CloudError::Unavailable | CloudError::Refused { .. }) => SyncStopReason::Unavailable,
+        None => SyncStopReason::Storage,
+    };
+    SyncStop {
+        reason,
+        message: error.to_string(),
+    }
+}
+
+/// Why the log itself stopped a space.
+fn history_stop(error: &anyhow::Error) -> SyncStop {
+    let reason = match error.downcast_ref::<apply::MissingKey>() {
+        Some(_) => SyncStopReason::MissingKey,
+        None => SyncStopReason::InvalidHistory,
+    };
+    SyncStop {
+        reason,
+        message: error.to_string(),
+    }
+}
