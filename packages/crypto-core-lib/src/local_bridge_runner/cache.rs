@@ -1,12 +1,15 @@
-use super::sqlite::open_connection;
+use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::types::{CacheKey, CacheOpenError};
 use super::{DavResourceKind, LocalResource, UpsertOutcome};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, config::DbConfig, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params,
+};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -87,163 +90,235 @@ pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connecti
     }
 }
 
+/// Creates required local tables for contacts/calendars/notes and sync metadata.
+fn init_schema(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS contacts (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            vcard TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS calendars (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            ical TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS notes (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            note_text TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_seq_id INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_cursors (
+            scope TEXT PRIMARY KEY,
+            last_seq_id INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS resource_heads (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS operation_states (
+            collection_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            stream_id TEXT NOT NULL,
+            logical_resource_id TEXT NOT NULL,
+            materialized_resource_id TEXT NOT NULL,
+            resource_kind TEXT NOT NULL,
+            payload TEXT,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            space_seq INTEGER NOT NULL DEFAULT 0,
+            parent_operation_id TEXT,
+            seed_projection_resource_id TEXT,
+            PRIMARY KEY (collection_id, client_op_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operation_states_resource
+            ON operation_states (collection_id, logical_resource_id);
+
+        CREATE TABLE IF NOT EXISTS operation_outbox (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            envelope BLOB NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            queue_order INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order
+            ON operation_outbox (queue_order);
+
+        CREATE TABLE IF NOT EXISTS quarantined_operations (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            space_seq INTEGER NOT NULL,
+            reason_code TEXT NOT NULL,
+            envelope BLOB NOT NULL,
+            quarantined_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS dav_changes (
+            revision INTEGER PRIMARY KEY AUTOINCREMENT,
+            resource_kind TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            etag TEXT,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_dav_changes_collection_revision
+            ON dav_changes (resource_kind, collection_id, revision);
+
+        CREATE TABLE IF NOT EXISTS runtime_credentials (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            access_token TEXT NOT NULL,
+            refresh_token TEXT NOT NULL,
+            previous_refresh_hash BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS refresh_credential_scope (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            endpoint TEXT NOT NULL,
+            account TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS refresh_rotation_attempt (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            refresh_token_hash BLOB NOT NULL,
+            rotation_request_id TEXT NOT NULL
+        );
+
+        INSERT OR IGNORE INTO sync_state (id, last_seq_id) VALUES (1, 0);
+        INSERT INTO sync_cursors (scope, last_seq_id)
+        SELECT 'workspace:personal', last_seq_id
+        FROM sync_state
+        WHERE id = 1
+        ON CONFLICT(scope) DO NOTHING;
+        "#,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Opens a cache file for use: key, durability settings and schema.
+fn open_cache(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
+    let mut conn = open_keyed(path, key)?;
+    // Other processes are not covered by our mutex and may hold the file briefly.
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // Apple systems flush the drive's own cache only with `fullfsync`.
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = FULL;
+        PRAGMA fullfsync = ON;
+        PRAGMA foreign_keys = ON;
+        "#,
+    )?;
+    init_schema(&mut conn)?;
+    Ok(conn)
+}
+
 /// SQLite cache access layer for decrypted DAV resources.
+///
+/// Every handle to the same file in this process shares one connection, so its
+/// owners (the runner, the credential store, background sync) take turns instead
+/// of competing for SQLite's file lock.
 #[derive(Clone)]
 pub(crate) struct LocalCache {
-    db_path: PathBuf,
-    db_key: Option<CacheKey>,
+    /// `None` only while the handle is being dropped.
+    inner: Option<Arc<CacheInner>>,
+}
+
+impl Drop for LocalCache {
+    /// The last owner closes the connection. Doing that under the registry lock
+    /// makes a concurrent open wait for the close instead of meeting it halfway.
+    fn drop(&mut self) {
+        let mut caches = open_caches();
+        drop(self.inner.take());
+        caches.retain(|_, inner| inner.strong_count() > 0);
+    }
 }
 
 impl LocalCache {
-    /// Creates cache handle and initializes schema.
-    pub(crate) fn new(db_path: PathBuf, db_key: Option<CacheKey>) -> Result<Self> {
-        let cache = Self { db_path, db_key };
-        cache.init_schema()?;
-        Ok(cache)
+    /// Returns a handle to the file's shared connection, opening it if needed.
+    ///
+    /// The registry stays locked for the whole open, so two first opens cannot
+    /// create two connections, and a failed open leaves nothing behind.
+    pub(crate) fn new(path: PathBuf, key: Option<CacheKey>) -> Result<Self> {
+        let path = registry_path(&path)?;
+        let mut caches = open_caches();
+        if let Some(inner) = caches.get(&path).and_then(|inner| inner.upgrade()) {
+            if inner.key != key {
+                return Err(CacheOpenError::Unreadable.into());
+            }
+            return Ok(Self { inner: Some(inner) });
+        }
+        let inner = Arc::new(CacheInner {
+            conn: Mutex::new(open_cache(&path, key.as_ref())?),
+            key,
+        });
+        caches.insert(path, Arc::downgrade(&inner));
+        Ok(Self { inner: Some(inner) })
     }
 
-    /// Opens a SQLite connection configured for local bridge workload.
-    fn connect(&self) -> Result<Connection> {
-        let conn = open_keyed(&self.db_path, self.db_key.as_ref())?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA foreign_keys = ON;
-            "#,
-        )?;
-        Ok(conn)
+    fn shared(&self) -> &Arc<CacheInner> {
+        self.inner.as_ref().expect("cache handle is in use")
     }
 
-    /// Creates required local tables for contacts/calendars/notes and sync metadata.
-    fn init_schema(&self) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS contacts (
-                collection_id TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                vcard TEXT NOT NULL,
-                etag TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (collection_id, resource_id)
-            );
+    fn has_key(&self) -> bool {
+        self.shared().key.is_some()
+    }
 
-            CREATE TABLE IF NOT EXISTS calendars (
-                collection_id TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                ical TEXT NOT NULL,
-                etag TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (collection_id, resource_id)
-            );
+    /// A panic in an earlier closure must not lock the cache for good. Unwinding
+    /// already rolled its transaction back, so the connection is still usable.
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.shared()
+            .conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 
-            CREATE TABLE IF NOT EXISTS notes (
-                collection_id TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                note_text TEXT NOT NULL,
-                etag TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (collection_id, resource_id)
-            );
+    /// Runs a read on the shared connection.
+    ///
+    /// The lock is not reentrant: `f` must not call any `LocalCache` method, not
+    /// even on another handle. Share helpers that take `&Connection` instead.
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(&self.lock())
+    }
 
-            CREATE TABLE IF NOT EXISTS sync_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                last_seq_id INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sync_cursors (
-                scope TEXT PRIMARY KEY,
-                last_seq_id INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS resource_heads (
-                collection_id TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                client_op_id TEXT NOT NULL,
-                PRIMARY KEY (collection_id, resource_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS operation_states (
-                collection_id TEXT NOT NULL,
-                client_op_id TEXT NOT NULL,
-                stream_id TEXT NOT NULL,
-                logical_resource_id TEXT NOT NULL,
-                materialized_resource_id TEXT NOT NULL,
-                resource_kind TEXT NOT NULL,
-                payload TEXT,
-                deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
-                space_seq INTEGER NOT NULL DEFAULT 0,
-                parent_operation_id TEXT,
-                seed_projection_resource_id TEXT,
-                PRIMARY KEY (collection_id, client_op_id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_operation_states_resource
-                ON operation_states (collection_id, logical_resource_id);
-
-            CREATE TABLE IF NOT EXISTS operation_outbox (
-                space_id TEXT NOT NULL,
-                client_op_id TEXT NOT NULL,
-                envelope BLOB NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                queue_order INTEGER NOT NULL,
-                PRIMARY KEY (space_id, client_op_id)
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order
-                ON operation_outbox (queue_order);
-
-            CREATE TABLE IF NOT EXISTS quarantined_operations (
-                space_id TEXT NOT NULL,
-                client_op_id TEXT NOT NULL,
-                space_seq INTEGER NOT NULL,
-                reason_code TEXT NOT NULL,
-                envelope BLOB NOT NULL,
-                quarantined_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (space_id, client_op_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS dav_changes (
-                revision INTEGER PRIMARY KEY AUTOINCREMENT,
-                resource_kind TEXT NOT NULL,
-                collection_id TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                etag TEXT,
-                deleted INTEGER NOT NULL CHECK (deleted IN (0, 1))
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_dav_changes_collection_revision
-                ON dav_changes (resource_kind, collection_id, revision);
-
-            CREATE TABLE IF NOT EXISTS runtime_credentials (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                access_token TEXT NOT NULL,
-                refresh_token TEXT NOT NULL,
-                previous_refresh_hash BLOB NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS refresh_credential_scope (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                endpoint TEXT NOT NULL,
-                account TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS refresh_rotation_attempt (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                refresh_token_hash BLOB NOT NULL,
-                rotation_request_id TEXT NOT NULL
-            );
-
-            INSERT OR IGNORE INTO sync_state (id, last_seq_id) VALUES (1, 0);
-            INSERT INTO sync_cursors (scope, last_seq_id)
-            SELECT 'workspace:personal', last_seq_id
-            FROM sync_state
-            WHERE id = 1
-            ON CONFLICT(scope) DO NOTHING;
-            "#,
-        )?;
-        Ok(())
+    /// Runs `f` in one `IMMEDIATE` transaction and commits it only on `Ok`.
+    ///
+    /// `IMMEDIATE` takes the write lock up front: a transaction that starts with a
+    /// read and upgrades later can fail without waiting for `busy_timeout`. The
+    /// same rule about `LocalCache` methods applies as in [`Self::read`].
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// A newly authenticated session deliberately replaces only credential
@@ -256,16 +331,15 @@ impl LocalCache {
         refresh: &str,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.db_key.is_some(),
+            self.has_key(),
             "encrypted cache is required for token rotation"
         );
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM refresh_rotation_attempt", [])?;
-        tx.execute("INSERT INTO runtime_credentials (id, access_token, refresh_token, previous_refresh_hash) VALUES (1, ?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, previous_refresh_hash = excluded.previous_refresh_hash", params![access, refresh, Sha256::digest(refresh.as_bytes()).as_slice()])?;
-        tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            tx.execute("DELETE FROM refresh_rotation_attempt", [])?;
+            tx.execute("INSERT INTO runtime_credentials (id, access_token, refresh_token, previous_refresh_hash) VALUES (1, ?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, previous_refresh_hash = excluded.previous_refresh_hash", params![access, refresh, Sha256::digest(refresh.as_bytes()).as_slice()])?;
+            tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
+            Ok(())
+        })
     }
 
     /// Bind credential state to an endpoint before selecting or sending tokens.
@@ -276,62 +350,61 @@ impl LocalCache {
         trusted_token: &str,
         account: Option<&str>,
     ) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        let scope: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT endpoint, account FROM refresh_credential_scope WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        // Account attribution is established by desktop fresh signin/startup.
-        // Unattributed FRB caches retain their existing lifecycle; the desktop
-        // guard must not reinterpret mobile login or backend switches.
-        if account.is_none() && scope.as_ref().is_none_or(|(_, stored)| stored.is_none()) {
-            return Ok(());
-        }
-        if let Some((stored_endpoint, stored_account)) = &scope {
-            anyhow::ensure!(
-                stored_endpoint == endpoint,
-                "refresh cache endpoint does not match configured endpoint"
-            );
-            if let (Some(stored), Some(supplied)) = (stored_account, account) {
-                anyhow::ensure!(
-                    stored == supplied,
-                    "refresh cache account does not match stored account"
-                );
-            }
-        }
-        // Every desktop selection needs an exact generation anchor. Unknown
-        // older tokens must never be retried with a new id (account-wide reuse).
-        {
-            let current: Option<(String, Vec<u8>)> = tx.query_row("SELECT refresh_token, previous_refresh_hash FROM runtime_credentials WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-            let pending: Option<Vec<u8>> = tx
+        self.write(|tx| {
+            let scope: Option<(String, Option<String>)> = tx
                 .query_row(
-                    "SELECT refresh_token_hash FROM refresh_rotation_attempt WHERE id = 1",
+                    "SELECT endpoint, account FROM refresh_credential_scope WHERE id = 1",
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let hash = Sha256::digest(trusted_token.as_bytes());
-            let current_anchored = current.as_ref().is_none_or(|(token, previous)| {
-                token == trusted_token || previous.as_slice() == hash.as_slice()
-            });
-            let pending_anchored = pending.as_ref().is_none_or(|value| {
-                value.as_slice() == hash.as_slice()
-                    || current.as_ref().is_some_and(|(token, _)| {
-                        value.as_slice() == Sha256::digest(token.as_bytes()).as_slice()
-                    })
-            });
-            anyhow::ensure!(
-                current_anchored && pending_anchored,
-                "legacy refresh cache has no trusted credential anchor"
-            );
-            tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET account = COALESCE(excluded.account, refresh_credential_scope.account)", params![endpoint, account])?;
-        }
-        tx.commit()?;
-        Ok(())
+            // Account attribution is established by desktop fresh signin/startup.
+            // Unattributed FRB caches retain their existing lifecycle; the desktop
+            // guard must not reinterpret mobile login or backend switches.
+            if account.is_none() && scope.as_ref().is_none_or(|(_, stored)| stored.is_none()) {
+                return Ok(());
+            }
+            if let Some((stored_endpoint, stored_account)) = &scope {
+                anyhow::ensure!(
+                    stored_endpoint == endpoint,
+                    "refresh cache endpoint does not match configured endpoint"
+                );
+                if let (Some(stored), Some(supplied)) = (stored_account, account) {
+                    anyhow::ensure!(
+                        stored == supplied,
+                        "refresh cache account does not match stored account"
+                    );
+                }
+            }
+            // Every desktop selection needs an exact generation anchor. Unknown
+            // older tokens must never be retried with a new id (account-wide reuse).
+            {
+                let current: Option<(String, Vec<u8>)> = tx.query_row("SELECT refresh_token, previous_refresh_hash FROM runtime_credentials WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+                let pending: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT refresh_token_hash FROM refresh_rotation_attempt WHERE id = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let hash = Sha256::digest(trusted_token.as_bytes());
+                let current_anchored = current.as_ref().is_none_or(|(token, previous)| {
+                    token == trusted_token || previous.as_slice() == hash.as_slice()
+                });
+                let pending_anchored = pending.as_ref().is_none_or(|value| {
+                    value.as_slice() == hash.as_slice()
+                        || current.as_ref().is_some_and(|(token, _)| {
+                            value.as_slice() == Sha256::digest(token.as_bytes()).as_slice()
+                        })
+                });
+                anyhow::ensure!(
+                    current_anchored && pending_anchored,
+                    "legacy refresh cache has no trusted credential anchor"
+                );
+                tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET account = COALESCE(excluded.account, refresh_credential_scope.account)", params![endpoint, account])?;
+            }
+            Ok(())
+        })
     }
 
     /// Recovers a refresh rotation only when the caller supplied either the
@@ -344,9 +417,8 @@ impl LocalCache {
         let Some(supplied) = supplied_refresh_token else {
             return Ok(None);
         };
-        let row = self
-            .connect()?
-            .query_row(
+        let row = self.read(|conn| {
+            Ok(conn.query_row(
                 "SELECT access_token, refresh_token, previous_refresh_hash FROM runtime_credentials WHERE id = 1",
                 [],
                 |row| {
@@ -357,7 +429,8 @@ impl LocalCache {
                     ))
                 },
             )
-            .optional()?;
+            .optional()?)
+        })?;
         let Some((access_token, refresh_token, previous_hash)) = row else {
             return Ok(None);
         };
@@ -379,13 +452,12 @@ impl LocalCache {
         refresh_token: &str,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.db_key.is_some(),
+            self.has_key(),
             "encrypted cache is required for token rotation"
         );
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        transaction.execute(
-            r#"
+        self.write(|transaction| {
+            transaction.execute(
+                r#"
             INSERT INTO runtime_credentials (
                 id, access_token, refresh_token, previous_refresh_hash
             ) VALUES (1, ?1, ?2, ?3)
@@ -394,18 +466,18 @@ impl LocalCache {
                 refresh_token = excluded.refresh_token,
                 previous_refresh_hash = excluded.previous_refresh_hash
             "#,
-            params![
-                access_token,
-                refresh_token,
-                Sha256::digest(previous_refresh_token.as_bytes()).as_slice(),
-            ],
-        )?;
-        transaction.execute(
-            "DELETE FROM refresh_rotation_attempt WHERE id = 1 AND refresh_token_hash = ?1",
-            params![Sha256::digest(previous_refresh_token.as_bytes()).as_slice()],
-        )?;
-        transaction.commit()?;
-        Ok(())
+                params![
+                    access_token,
+                    refresh_token,
+                    Sha256::digest(previous_refresh_token.as_bytes()).as_slice(),
+                ],
+            )?;
+            transaction.execute(
+                "DELETE FROM refresh_rotation_attempt WHERE id = 1 AND refresh_token_hash = ?1",
+                params![Sha256::digest(previous_refresh_token.as_bytes()).as_slice()],
+            )?;
+            Ok(())
+        })
     }
 
     /// Returns one crash-stable random identity for rotating this exact token.
@@ -421,151 +493,145 @@ impl LocalCache {
         fallback: Uuid,
     ) -> Result<Uuid> {
         anyhow::ensure!(
-            self.db_key.is_some(),
+            self.has_key(),
             "encrypted cache is required for token rotation"
         );
         let token_hash = Sha256::digest(refresh_token.as_bytes()).to_vec();
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        let existing: Option<(Vec<u8>, String)> = transaction
-            .query_row(
-                "SELECT refresh_token_hash, rotation_request_id FROM refresh_rotation_attempt WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((stored_hash, request_id)) = existing
-            && stored_hash == token_hash
-        {
-            let request_id = Uuid::parse_str(&request_id)
-                .context("parse persisted refresh rotation request id")?;
-            transaction.commit()?;
-            return Ok(request_id);
-        }
+        self.write(|transaction| {
+            let existing: Option<(Vec<u8>, String)> = transaction
+                .query_row(
+                    "SELECT refresh_token_hash, rotation_request_id FROM refresh_rotation_attempt WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((stored_hash, request_id)) = existing
+                && stored_hash == token_hash
+            {
+                let request_id = Uuid::parse_str(&request_id)
+                    .context("parse persisted refresh rotation request id")?;
+                return Ok(request_id);
+            }
 
-        let request_id = fallback;
-        transaction.execute(
-            r#"
-            INSERT INTO refresh_rotation_attempt (id, refresh_token_hash, rotation_request_id)
-            VALUES (1, ?1, ?2)
-            ON CONFLICT(id) DO UPDATE SET
-                refresh_token_hash = excluded.refresh_token_hash,
-                rotation_request_id = excluded.rotation_request_id
-            "#,
-            params![token_hash, request_id.to_string()],
-        )?;
-        transaction.commit()?;
-        Ok(request_id)
+            let request_id = fallback;
+            transaction.execute(
+                r#"
+                INSERT INTO refresh_rotation_attempt (id, refresh_token_hash, rotation_request_id)
+                VALUES (1, ?1, ?2)
+                ON CONFLICT(id) DO UPDATE SET
+                    refresh_token_hash = excluded.refresh_token_hash,
+                    rotation_request_id = excluded.rotation_request_id
+                "#,
+                params![token_hash, request_id.to_string()],
+            )?;
+            Ok(request_id)
+        })
     }
 
     pub(crate) fn clear_runtime_credentials(&self) -> Result<()> {
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        transaction.execute("DELETE FROM runtime_credentials WHERE id = 1", [])?;
-        transaction.execute("DELETE FROM refresh_credential_scope WHERE id = 1", [])?;
-        transaction.execute("DELETE FROM refresh_rotation_attempt WHERE id = 1", [])?;
-        transaction.commit()?;
-        Ok(())
+        self.write(|transaction| {
+            transaction.execute("DELETE FROM runtime_credentials WHERE id = 1", [])?;
+            transaction.execute("DELETE FROM refresh_credential_scope WHERE id = 1", [])?;
+            transaction.execute("DELETE FROM refresh_rotation_attempt WHERE id = 1", [])?;
+            Ok(())
+        })
     }
 
     /// Inserts/updates a resource using LWW timestamp semantics.
     #[cfg(test)]
     pub(crate) fn upsert_lww(&self, resource: &LocalResource) -> Result<UpsertOutcome> {
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        let table = resource.kind.table_name();
-        let payload_col = resource.kind.payload_column();
+        self.write(|transaction| {
+            let table = resource.kind.table_name();
+            let payload_col = resource.kind.payload_column();
 
-        let select_sql = format!(
-            "SELECT updated_at_ms FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
-        );
-        let current_ts: Option<i64> = transaction
-            .query_row(
-                &select_sql,
-                params![resource.collection_id, resource.resource_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+            let select_sql = format!(
+                "SELECT updated_at_ms FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
+            );
+            let current_ts: Option<i64> = transaction
+                .query_row(
+                    &select_sql,
+                    params![resource.collection_id, resource.resource_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
 
-        if let Some(existing) = current_ts {
-            if resource.updated_at_ms < existing {
-                return Ok(UpsertOutcome::IgnoredStale);
+            if let Some(existing) = current_ts {
+                if resource.updated_at_ms < existing {
+                    return Ok(UpsertOutcome::IgnoredStale);
+                }
+                let update_sql = format!(
+                    "UPDATE {table} SET {payload_col} = ?1, etag = ?2, updated_at_ms = ?3 WHERE collection_id = ?4 AND resource_id = ?5"
+                );
+                transaction.execute(
+                    &update_sql,
+                    params![
+                        resource.payload,
+                        resource.etag,
+                        resource.updated_at_ms,
+                        resource.collection_id,
+                        resource.resource_id
+                    ],
+                )?;
+                record_dav_change(transaction, resource, false)?;
+                return Ok(UpsertOutcome::Updated);
             }
-            let update_sql = format!(
-                "UPDATE {table} SET {payload_col} = ?1, etag = ?2, updated_at_ms = ?3 WHERE collection_id = ?4 AND resource_id = ?5"
+
+            let insert_sql = format!(
+                "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)"
             );
             transaction.execute(
-                &update_sql,
+                &insert_sql,
                 params![
+                    resource.collection_id,
+                    resource.resource_id,
                     resource.payload,
                     resource.etag,
-                    resource.updated_at_ms,
-                    resource.collection_id,
-                    resource.resource_id
+                    resource.updated_at_ms
                 ],
             )?;
-            record_dav_change(&transaction, resource, false)?;
-            transaction.commit()?;
-            return Ok(UpsertOutcome::Updated);
-        }
-
-        let insert_sql = format!(
-            "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)"
-        );
-        transaction.execute(
-            &insert_sql,
-            params![
-                resource.collection_id,
-                resource.resource_id,
-                resource.payload,
-                resource.etag,
-                resource.updated_at_ms
-            ],
-        )?;
-        record_dav_change(&transaction, resource, false)?;
-        transaction.commit()?;
-        Ok(UpsertOutcome::Inserted)
+            record_dav_change(transaction, resource, false)?;
+            Ok(UpsertOutcome::Inserted)
+        })
     }
 
     /// Applies an operation already ordered and authorized by the cloud log.
     /// Local wall-clock values are intentionally ignored because they are not
     /// comparable with server sequence cursors.
     pub(crate) fn upsert_authoritative(&self, resource: &LocalResource) -> Result<UpsertOutcome> {
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        let table = resource.kind.table_name();
-        let payload_col = resource.kind.payload_column();
-        let exists_sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM {table} WHERE collection_id = ?1 AND resource_id = ?2)"
-        );
-        let exists: bool = transaction.query_row(
-            &exists_sql,
-            params![resource.collection_id, resource.resource_id],
-            |row| row.get(0),
-        )?;
-        let sql = format!(
-            "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(collection_id, resource_id) DO UPDATE SET \
-             {payload_col} = excluded.{payload_col}, etag = excluded.etag, \
-             updated_at_ms = excluded.updated_at_ms"
-        );
-        transaction.execute(
-            &sql,
-            params![
-                resource.collection_id,
-                resource.resource_id,
-                resource.payload,
-                resource.etag,
-                resource.updated_at_ms
-            ],
-        )?;
-        record_dav_change(&transaction, resource, false)?;
-        transaction.commit()?;
-        Ok(if exists {
-            UpsertOutcome::Updated
-        } else {
-            UpsertOutcome::Inserted
+        self.write(|transaction| {
+            let table = resource.kind.table_name();
+            let payload_col = resource.kind.payload_column();
+            let exists_sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE collection_id = ?1 AND resource_id = ?2)"
+            );
+            let exists: bool = transaction.query_row(
+                &exists_sql,
+                params![resource.collection_id, resource.resource_id],
+                |row| row.get(0),
+            )?;
+            let sql = format!(
+                "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(collection_id, resource_id) DO UPDATE SET \
+                 {payload_col} = excluded.{payload_col}, etag = excluded.etag, \
+                 updated_at_ms = excluded.updated_at_ms"
+            );
+            transaction.execute(
+                &sql,
+                params![
+                    resource.collection_id,
+                    resource.resource_id,
+                    resource.payload,
+                    resource.etag,
+                    resource.updated_at_ms
+                ],
+            )?;
+            record_dav_change(transaction, resource, false)?;
+            Ok(if exists {
+                UpsertOutcome::Updated
+            } else {
+                UpsertOutcome::Inserted
+        })
         })
     }
 
@@ -575,23 +641,23 @@ impl LocalCache {
         kind: DavResourceKind,
         collection_id: &str,
     ) -> Result<Vec<LocalResource>> {
-        let conn = self.connect()?;
-        let table = kind.table_name();
-        let payload_col = kind.payload_column();
-        let query = format!(
-            "SELECT resource_id, {payload_col}, etag, updated_at_ms FROM {table} WHERE collection_id = ?1 ORDER BY resource_id"
-        );
+        self.read(|conn| {
+            let table = kind.table_name();
+            let payload_col = kind.payload_column();
+            let query = format!(
+                "SELECT resource_id, {payload_col}, etag, updated_at_ms FROM {table} WHERE collection_id = ?1 ORDER BY resource_id"
+            );
 
-        let mut stmt = conn.prepare(&query)?;
-        let rows = stmt.query_map(params![collection_id], |row| {
-            Ok(LocalResource {
-                kind,
-                collection_id: collection_id.to_string(),
-                resource_id: row.get(0)?,
-                payload: row.get(1)?,
-                etag: row.get(2)?,
-                updated_at_ms: row.get(3)?,
-            })
+            let mut stmt = conn.prepare(&query)?;
+            let rows = stmt.query_map(params![collection_id], |row| {
+                Ok(LocalResource {
+                    kind,
+                    collection_id: collection_id.to_string(),
+                    resource_id: row.get(0)?,
+                    payload: row.get(1)?,
+                    etag: row.get(2)?,
+                    updated_at_ms: row.get(3)?,
+                })
         })?;
 
         let mut out = Vec::new();
@@ -599,6 +665,7 @@ impl LocalCache {
             out.push(row?);
         }
         Ok(out)
+        })
     }
 
     /// Returns a single resource row for the specified key.
@@ -608,91 +675,95 @@ impl LocalCache {
         collection_id: &str,
         resource_id: &str,
     ) -> Result<Option<LocalResource>> {
-        let conn = self.connect()?;
-        let table = kind.table_name();
-        let payload_col = kind.payload_column();
-        let query = format!(
-            "SELECT {payload_col}, etag, updated_at_ms FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
-        );
-        let row = conn
-            .query_row(&query, params![collection_id, resource_id], |row| {
-                Ok(LocalResource {
-                    kind,
-                    collection_id: collection_id.to_string(),
-                    resource_id: resource_id.to_string(),
-                    payload: row.get(0)?,
-                    etag: row.get(1)?,
-                    updated_at_ms: row.get(2)?,
+        self.read(|conn| {
+            let table = kind.table_name();
+            let payload_col = kind.payload_column();
+            let query = format!(
+                "SELECT {payload_col}, etag, updated_at_ms FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
+            );
+            let row = conn
+                .query_row(&query, params![collection_id, resource_id], |row| {
+                    Ok(LocalResource {
+                        kind,
+                        collection_id: collection_id.to_string(),
+                        resource_id: resource_id.to_string(),
+                        payload: row.get(0)?,
+                        etag: row.get(1)?,
+                        updated_at_ms: row.get(2)?,
+                    })
                 })
-            })
-            .optional()?;
-        Ok(row)
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Reads `sync_cursors.last_seq_id` for a workspace scope.
     pub(crate) fn load_last_seq(&self, scope: &str) -> Result<u64> {
         let scope = normalize_sync_scope(scope);
-        let conn = self.connect()?;
-        let value: Option<i64> = conn
-            .query_row(
-                "SELECT last_seq_id FROM sync_cursors WHERE scope = ?1",
-                params![scope],
-                |row| row.get(0),
-            )
-            .optional()?;
+        self.read(|conn| {
+            let value: Option<i64> = conn
+                .query_row(
+                    "SELECT last_seq_id FROM sync_cursors WHERE scope = ?1",
+                    params![scope],
+                    |row| row.get(0),
+                )
+                .optional()?;
 
-        if let Some(value) = value {
-            return Ok(value.max(0) as u64);
-        }
+            if let Some(value) = value {
+                return Ok(value.max(0) as u64);
+            }
 
-        if scope == DEFAULT_SYNC_SCOPE {
-            let legacy_value: i64 = conn.query_row(
-                "SELECT last_seq_id FROM sync_state WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            return Ok(legacy_value.max(0) as u64);
-        }
+            if scope == DEFAULT_SYNC_SCOPE {
+                let legacy_value: i64 = conn.query_row(
+                    "SELECT last_seq_id FROM sync_state WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                return Ok(legacy_value.max(0) as u64);
+            }
 
-        Ok(0)
+            Ok(0)
+        })
     }
 
     /// Upserts `sync_cursors.last_seq_id` for a workspace scope.
     pub(crate) fn store_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
         let scope = normalize_sync_scope(scope);
-        let conn = self.connect()?;
-        conn.execute(
-            r#"
+        self.write(|tx| {
+            tx.execute(
+                r#"
             INSERT INTO sync_cursors (scope, last_seq_id)
             VALUES (?1, ?2)
             ON CONFLICT(scope) DO UPDATE SET last_seq_id = excluded.last_seq_id
             "#,
-            params![scope, seq as i64],
-        )?;
-        if scope == DEFAULT_SYNC_SCOPE {
-            conn.execute(
-                "UPDATE sync_state SET last_seq_id = ?1 WHERE id = 1",
-                params![seq as i64],
+                params![scope, seq as i64],
             )?;
-        }
-        Ok(())
+            if scope == DEFAULT_SYNC_SCOPE {
+                tx.execute(
+                    "UPDATE sync_state SET last_seq_id = ?1 WHERE id = 1",
+                    params![seq as i64],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Raises a cursor to an authenticated membership boundary without ever
     /// moving an existing local cursor backwards.
     pub(crate) fn advance_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
         let scope = normalize_sync_scope(scope);
-        let conn = self.connect()?;
-        conn.execute(
-            r#"
+        self.write(|tx| {
+            tx.execute(
+                r#"
             INSERT INTO sync_cursors (scope, last_seq_id)
             VALUES (?1, ?2)
             ON CONFLICT(scope) DO UPDATE SET
                 last_seq_id = MAX(sync_cursors.last_seq_id, excluded.last_seq_id)
             "#,
-            params![scope, i64::try_from(seq).unwrap_or(i64::MAX)],
-        )?;
-        Ok(())
+                params![scope, i64::try_from(seq).unwrap_or(i64::MAX)],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn load_resource_head(
@@ -700,17 +771,18 @@ impl LocalCache {
         collection_id: &str,
         resource_id: &str,
     ) -> Result<Option<Uuid>> {
-        let conn = self.connect()?;
-        let value: Option<String> = conn
-            .query_row(
-                "SELECT client_op_id FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
-                params![collection_id, resource_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        value
-            .map(|value| Uuid::parse_str(&value).context("invalid cached operation head"))
-            .transpose()
+        self.read(|conn| {
+            let value: Option<String> = conn
+                .query_row(
+                    "SELECT client_op_id FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
+                    params![collection_id, resource_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            value
+                .map(|value| Uuid::parse_str(&value).context("invalid cached operation head"))
+                .transpose()
+        })
     }
 
     pub(crate) fn load_operation_state(
@@ -718,25 +790,27 @@ impl LocalCache {
         collection_id: &str,
         client_op_id: Uuid,
     ) -> Result<Option<CachedOperationState>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            r#"
+        self.read(|conn| {
+            conn.query_row(
+                r#"
             SELECT client_op_id, collection_id, stream_id, logical_resource_id,
                    materialized_resource_id, resource_kind, payload, deleted, space_seq,
                    parent_operation_id, seed_projection_resource_id
             FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2
             "#,
-            params![collection_id, client_op_id.to_string()],
-            map_operation_state,
-        )
-        .optional()
-        .map_err(Into::into)
+                params![collection_id, client_op_id.to_string()],
+                map_operation_state,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     pub(crate) fn store_operation_state(&self, state: &CachedOperationState) -> Result<()> {
-        let conn = self.connect()?;
-        upsert_operation_state(&conn, state)?;
-        Ok(())
+        self.write(|tx| {
+            upsert_operation_state(tx, state)?;
+            Ok(())
+        })
     }
 
     /// Commits an operation and its materialized resource head together.
@@ -749,24 +823,23 @@ impl LocalCache {
         state: &CachedOperationState,
         resource_id: &str,
     ) -> Result<()> {
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        upsert_operation_state(&transaction, state)?;
-        transaction.execute(
-            r#"
+        self.write(|transaction| {
+            upsert_operation_state(transaction, state)?;
+            transaction.execute(
+                r#"
             INSERT INTO resource_heads (collection_id, resource_id, client_op_id)
             VALUES (?1, ?2, ?3)
             ON CONFLICT(collection_id, resource_id) DO UPDATE SET
                 client_op_id = excluded.client_op_id
             "#,
-            params![
-                state.collection_id,
-                resource_id,
-                state.client_op_id.to_string()
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
+                params![
+                    state.collection_id,
+                    resource_id,
+                    state.client_op_id.to_string()
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn acknowledge_operation(
@@ -775,7 +848,8 @@ impl LocalCache {
         client_op_id: Uuid,
         space_seq: u64,
     ) -> Result<()> {
-        self.connect()?.execute(
+        self.write(|tx| {
+            tx.execute(
             "UPDATE operation_states SET space_seq = MAX(space_seq, ?3) WHERE collection_id = ?1 AND client_op_id = ?2",
             params![
                 collection_id,
@@ -784,15 +858,16 @@ impl LocalCache {
             ],
         )?;
         Ok(())
+        })
     }
 
     pub(crate) fn list_materialized_head_states(
         &self,
         collection_id: &str,
     ) -> Result<Vec<CachedOperationState>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            r#"
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                r#"
             SELECT state.client_op_id, state.collection_id, state.stream_id,
                    state.logical_resource_id, state.materialized_resource_id,
                    state.resource_kind, state.payload, state.deleted, state.space_seq,
@@ -805,11 +880,12 @@ impl LocalCache {
             WHERE state.collection_id = ?1
             ORDER BY state.stream_id, state.materialized_resource_id
             "#,
-        )?;
-        statement
-            .query_map(params![collection_id], map_operation_state)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            )?;
+            statement
+                .query_map(params![collection_id], map_operation_state)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
     /// Preflight the complete stream before a DAV write persists its envelope/state.
@@ -820,13 +896,15 @@ impl LocalCache {
         stream_id: Uuid,
         default_projection_resource_id: &str,
     ) -> Result<()> {
-        load_validated_pim_stream(
-            &self.connect()?,
-            collection_id,
-            stream_id,
-            default_projection_resource_id,
-        )?;
-        Ok(())
+        self.read(|conn| {
+            load_validated_pim_stream(
+                conn,
+                collection_id,
+                stream_id,
+                default_projection_resource_id,
+            )?;
+            Ok(())
+        })
     }
 
     /// Rebuilds one stream's projection rows from its complete known version
@@ -839,129 +917,128 @@ impl LocalCache {
         default_projection_resource_id: &str,
         kind: DavResourceKind,
     ) -> Result<()> {
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        let (states, assignments) = load_validated_pim_stream(
-            &transaction,
-            collection_id,
-            stream_id,
-            default_projection_resource_id,
-        )?;
-        let assignment_by_id = assignments
-            .iter()
-            .map(|assignment| (assignment.operation_id, assignment))
-            .collect::<std::collections::HashMap<_, _>>();
+        self.write(|transaction| {
+            let (states, assignments) = load_validated_pim_stream(
+                transaction,
+                collection_id,
+                stream_id,
+                default_projection_resource_id,
+            )?;
+            let assignment_by_id = assignments
+                .iter()
+                .map(|assignment| (assignment.operation_id, assignment))
+                .collect::<std::collections::HashMap<_, _>>();
 
-        let previous_projection_ids = states
-            .iter()
-            .map(|state| state.materialized_resource_id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let desired_projection_ids = assignments
-            .iter()
-            .filter(|assignment| assignment.head)
-            .map(|assignment| assignment.projection_resource_id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let table = kind.table_name();
-        for projection_id in previous_projection_ids.difference(&desired_projection_ids) {
-            let deleted = transaction.execute(
-                &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
-                params![collection_id, projection_id],
-            )?;
-            transaction.execute(
-                "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
-                params![collection_id, projection_id],
-            )?;
-            if deleted > 0 {
-                transaction.execute(
-                    "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
-                    params![kind.route_prefix(), collection_id, projection_id],
-                )?;
-            }
-        }
-
-        for state in &states {
-            let assignment = assignment_by_id
-                .get(&state.client_op_id)
-                .ok_or_else(|| anyhow::anyhow!("missing PIM branch assignment"))?;
-            transaction.execute(
-                "UPDATE operation_states SET materialized_resource_id = ?3 WHERE collection_id = ?1 AND client_op_id = ?2",
-                params![
-                    collection_id,
-                    state.client_op_id.to_string(),
-                    assignment.projection_resource_id,
-                ],
-            )?;
-            if !assignment.head {
-                continue;
-            }
-            transaction.execute(
-                r#"
-                INSERT INTO resource_heads (collection_id, resource_id, client_op_id)
-                VALUES (?1, ?2, ?3)
-                ON CONFLICT(collection_id, resource_id) DO UPDATE SET
-                    client_op_id = excluded.client_op_id
-                "#,
-                params![
-                    collection_id,
-                    assignment.projection_resource_id,
-                    state.client_op_id.to_string(),
-                ],
-            )?;
-            let Some(payload) = state.payload.as_deref().filter(|_| !state.deleted) else {
+            let previous_projection_ids = states
+                .iter()
+                .map(|state| state.materialized_resource_id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            let desired_projection_ids = assignments
+                .iter()
+                .filter(|assignment| assignment.head)
+                .map(|assignment| assignment.projection_resource_id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            let table = kind.table_name();
+            for projection_id in previous_projection_ids.difference(&desired_projection_ids) {
                 let deleted = transaction.execute(
                     &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
-                    params![collection_id, assignment.projection_resource_id],
+                    params![collection_id, projection_id],
+                )?;
+                transaction.execute(
+                    "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
+                    params![collection_id, projection_id],
                 )?;
                 if deleted > 0 {
                     transaction.execute(
                         "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
-                        params![kind.route_prefix(), collection_id, assignment.projection_resource_id],
+                        params![kind.route_prefix(), collection_id, projection_id],
                     )?;
                 }
-                continue;
-            };
-            let payload_column = kind.payload_column();
-            let etag = hex::encode(Sha256::digest(payload.as_bytes()));
-            let existing: Option<(String, String)> = transaction
-                .query_row(
-                    &format!(
-                        "SELECT {payload_column}, etag FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
-                    ),
-                    params![collection_id, assignment.projection_resource_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if existing
-                .as_ref()
-                .is_some_and(|(existing_payload, existing_etag)| {
-                    existing_payload == payload && existing_etag == &etag
-                })
-            {
-                continue;
             }
-            transaction.execute(
-                &format!(
-                    "INSERT INTO {table} (collection_id, resource_id, {payload_column}, etag, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(collection_id, resource_id) DO UPDATE SET
-                       {payload_column} = excluded.{payload_column},
-                       etag = excluded.etag,
-                       updated_at_ms = excluded.updated_at_ms"
-                ),
-                params![
-                    collection_id,
-                    assignment.projection_resource_id,
-                    payload,
-                    etag,
-                    i64::try_from(state.space_seq).unwrap_or(i64::MAX),
-                ],
-            )?;
-            transaction.execute(
-                "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, 0)",
-                params![kind.route_prefix(), collection_id, assignment.projection_resource_id, etag],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(())
+
+            for state in &states {
+                let assignment = assignment_by_id
+                    .get(&state.client_op_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing PIM branch assignment"))?;
+                transaction.execute(
+                    "UPDATE operation_states SET materialized_resource_id = ?3 WHERE collection_id = ?1 AND client_op_id = ?2",
+                    params![
+                        collection_id,
+                        state.client_op_id.to_string(),
+                        assignment.projection_resource_id,
+                    ],
+                )?;
+                if !assignment.head {
+                    continue;
+                }
+                transaction.execute(
+                    r#"
+                    INSERT INTO resource_heads (collection_id, resource_id, client_op_id)
+                    VALUES (?1, ?2, ?3)
+                    ON CONFLICT(collection_id, resource_id) DO UPDATE SET
+                        client_op_id = excluded.client_op_id
+                    "#,
+                    params![
+                        collection_id,
+                        assignment.projection_resource_id,
+                        state.client_op_id.to_string(),
+                    ],
+                )?;
+                let Some(payload) = state.payload.as_deref().filter(|_| !state.deleted) else {
+                    let deleted = transaction.execute(
+                        &format!("DELETE FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"),
+                        params![collection_id, assignment.projection_resource_id],
+                    )?;
+                    if deleted > 0 {
+                        transaction.execute(
+                            "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
+                            params![kind.route_prefix(), collection_id, assignment.projection_resource_id],
+                        )?;
+                    }
+                    continue;
+                };
+                let payload_column = kind.payload_column();
+                let etag = hex::encode(Sha256::digest(payload.as_bytes()));
+                let existing: Option<(String, String)> = transaction
+                    .query_row(
+                        &format!(
+                            "SELECT {payload_column}, etag FROM {table} WHERE collection_id = ?1 AND resource_id = ?2"
+                        ),
+                        params![collection_id, assignment.projection_resource_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|(existing_payload, existing_etag)| {
+                        existing_payload == payload && existing_etag == &etag
+                    })
+                {
+                    continue;
+                }
+                transaction.execute(
+                    &format!(
+                        "INSERT INTO {table} (collection_id, resource_id, {payload_column}, etag, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(collection_id, resource_id) DO UPDATE SET
+                           {payload_column} = excluded.{payload_column},
+                           etag = excluded.etag,
+                           updated_at_ms = excluded.updated_at_ms"
+                    ),
+                    params![
+                        collection_id,
+                        assignment.projection_resource_id,
+                        payload,
+                        etag,
+                        i64::try_from(state.space_seq).unwrap_or(i64::MAX),
+                    ],
+                )?;
+                transaction.execute(
+                    "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![kind.route_prefix(), collection_id, assignment.projection_resource_id, etag],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn delete_resource(
@@ -970,23 +1047,22 @@ impl LocalCache {
         collection_id: &str,
         resource_id: &str,
     ) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        let deleted = transaction.execute(
-            &format!(
-                "DELETE FROM {} WHERE collection_id = ?1 AND resource_id = ?2",
-                kind.table_name()
-            ),
-            params![collection_id, resource_id],
-        )?;
-        if deleted == 1 {
-            transaction.execute(
-                "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
-                params![kind.route_prefix(), collection_id, resource_id],
+        self.write(|transaction| {
+            let deleted = transaction.execute(
+                &format!(
+                    "DELETE FROM {} WHERE collection_id = ?1 AND resource_id = ?2",
+                    kind.table_name()
+                ),
+                params![collection_id, resource_id],
             )?;
-        }
-        transaction.commit()?;
-        Ok(deleted == 1)
+            if deleted == 1 {
+                transaction.execute(
+                    "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, NULL, 1)",
+                    params![kind.route_prefix(), collection_id, resource_id],
+                )?;
+            }
+            Ok(deleted == 1)
+        })
     }
 
     #[cfg(feature = "local-bridge")]
@@ -995,12 +1071,14 @@ impl LocalCache {
         kind: DavResourceKind,
         collection_id: &str,
     ) -> Result<u64> {
-        let revision: Option<i64> = self.connect()?.query_row(
-            "SELECT MAX(revision) FROM dav_changes WHERE resource_kind = ?1 AND collection_id = ?2",
-            params![kind.route_prefix(), collection_id],
-            |row| row.get(0),
-        )?;
-        Ok(revision.unwrap_or(0).max(0) as u64)
+        self.read(|conn| {
+            let revision: Option<i64> = conn.query_row(
+                "SELECT MAX(revision) FROM dav_changes WHERE resource_kind = ?1 AND collection_id = ?2",
+                params![kind.route_prefix(), collection_id],
+                |row| row.get(0),
+            )?;
+            Ok(revision.unwrap_or(0).max(0) as u64)
+        })
     }
 
     #[cfg(feature = "local-bridge")]
@@ -1010,30 +1088,31 @@ impl LocalCache {
         collection_id: &str,
         revision: u64,
     ) -> Result<Vec<DavChange>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            r#"
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                r#"
             SELECT revision, resource_id, deleted
             FROM dav_changes
             WHERE resource_kind = ?1 AND collection_id = ?2 AND revision > ?3
             ORDER BY revision ASC
             "#,
-        )?;
-        let rows = statement.query_map(
-            params![kind.route_prefix(), collection_id, revision as i64],
-            |row| {
-                Ok(DavChange {
-                    revision: row.get::<_, i64>(0)?.max(0) as u64,
-                    resource_id: row.get(1)?,
-                    deleted: row.get::<_, i64>(2)? != 0,
-                })
-            },
-        )?;
-        let mut changes = Vec::new();
-        for row in rows {
-            changes.push(row?);
-        }
-        Ok(changes)
+            )?;
+            let rows = statement.query_map(
+                params![kind.route_prefix(), collection_id, revision as i64],
+                |row| {
+                    Ok(DavChange {
+                        revision: row.get::<_, i64>(0)?.max(0) as u64,
+                        resource_id: row.get(1)?,
+                        deleted: row.get::<_, i64>(2)? != 0,
+                    })
+                },
+            )?;
+            let mut changes = Vec::new();
+            for row in rows {
+                changes.push(row?);
+            }
+            Ok(changes)
+        })
     }
 
     pub(crate) fn queue_operation(
@@ -1042,15 +1121,14 @@ impl LocalCache {
         created_at_ms: i64,
     ) -> Result<()> {
         let encoded = rmp_serde::to_vec_named(envelope).context("encode operation outbox item")?;
-        let mut conn = self.connect()?;
-        let transaction = conn.transaction()?;
-        let queue_order: i64 = transaction.query_row(
-            "SELECT COALESCE(MAX(queue_order), 0) + 1 FROM operation_outbox",
-            [],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            r#"
+        self.write(|transaction| {
+            let queue_order: i64 = transaction.query_row(
+                "SELECT COALESCE(MAX(queue_order), 0) + 1 FROM operation_outbox",
+                [],
+                |row| row.get(0),
+            )?;
+            transaction.execute(
+                r#"
             INSERT INTO operation_outbox (
                 space_id, client_op_id, envelope, created_at_ms, queue_order
             ) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1058,36 +1136,40 @@ impl LocalCache {
                 envelope = excluded.envelope,
                 created_at_ms = excluded.created_at_ms
             "#,
-            params![
-                envelope.space_id.to_string(),
-                envelope.client_op_id.to_string(),
-                encoded,
-                created_at_ms,
-                queue_order
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
+                params![
+                    envelope.space_id.to_string(),
+                    envelope.client_op_id.to_string(),
+                    encoded,
+                    created_at_ms,
+                    queue_order
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn list_queued_operations(&self) -> Result<Vec<OperationEnvelopeV1>> {
-        let conn = self.connect()?;
-        let mut statement =
-            conn.prepare("SELECT envelope FROM operation_outbox ORDER BY queue_order ASC")?;
-        let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-        let mut operations = Vec::new();
-        for row in rows {
-            operations.push(rmp_serde::from_slice(&row?).context("decode operation outbox item")?);
-        }
-        Ok(operations)
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT envelope FROM operation_outbox ORDER BY queue_order ASC")?;
+            let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            let mut operations = Vec::new();
+            for row in rows {
+                operations
+                    .push(rmp_serde::from_slice(&row?).context("decode operation outbox item")?);
+            }
+            Ok(operations)
+        })
     }
 
     pub(crate) fn remove_queued_operation(&self, space_id: Uuid, client_op_id: Uuid) -> Result<()> {
-        self.connect()?.execute(
-            "DELETE FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
-            params![space_id.to_string(), client_op_id.to_string()],
-        )?;
-        Ok(())
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
+                params![space_id.to_string(), client_op_id.to_string()],
+            )?;
+            Ok(())
+        })
     }
 
     /// Persists an authenticated but unusable envelope so one poisoned entry
@@ -1104,8 +1186,9 @@ impl LocalCache {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
-        self.connect()?.execute(
-            r#"
+        self.write(|tx| {
+            tx.execute(
+                r#"
             INSERT INTO quarantined_operations (
                 space_id, client_op_id, space_seq, reason_code, envelope, quarantined_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1115,16 +1198,17 @@ impl LocalCache {
                 envelope = excluded.envelope,
                 quarantined_at_ms = excluded.quarantined_at_ms
             "#,
-            params![
-                envelope.space_id.to_string(),
-                envelope.client_op_id.to_string(),
-                i64::try_from(space_seq).unwrap_or(i64::MAX),
-                reason_code,
-                encoded,
-                i64::try_from(quarantined_at_ms).unwrap_or(i64::MAX),
-            ],
-        )?;
-        Ok(())
+                params![
+                    envelope.space_id.to_string(),
+                    envelope.client_op_id.to_string(),
+                    i64::try_from(space_seq).unwrap_or(i64::MAX),
+                    reason_code,
+                    encoded,
+                    i64::try_from(quarantined_at_ms).unwrap_or(i64::MAX),
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn quarantined_stream_ids(
@@ -1132,26 +1216,27 @@ impl LocalCache {
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<Uuid>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
+        self.read(|conn| {
+            let mut statement = conn.prepare(
             "SELECT envelope FROM quarantined_operations WHERE space_id = ?1 AND space_seq <= ?2",
         )?;
-        let envelopes = statement.query_map(
-            params![
-                space_id.to_string(),
-                i64::try_from(through_space_seq).unwrap_or(i64::MAX)
-            ],
-            |row| row.get::<_, Vec<u8>>(0),
-        )?;
-        let mut streams = std::collections::HashSet::new();
-        for encoded in envelopes {
-            let envelope: OperationEnvelopeV1 =
-                rmp_serde::from_slice(&encoded?).context("decode quarantined envelope")?;
-            streams.insert(envelope.stream_id);
-        }
-        let mut streams = streams.into_iter().collect::<Vec<_>>();
-        streams.sort_unstable();
-        Ok(streams)
+            let envelopes = statement.query_map(
+                params![
+                    space_id.to_string(),
+                    i64::try_from(through_space_seq).unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?;
+            let mut streams = std::collections::HashSet::new();
+            for encoded in envelopes {
+                let envelope: OperationEnvelopeV1 =
+                    rmp_serde::from_slice(&encoded?).context("decode quarantined envelope")?;
+                streams.insert(envelope.stream_id);
+            }
+            let mut streams = streams.into_iter().collect::<Vec<_>>();
+            streams.sort_unstable();
+            Ok(streams)
+        })
     }
 
     pub(crate) fn quarantined_operations(
@@ -1159,12 +1244,12 @@ impl LocalCache {
         space_id: Uuid,
         reason_code: &str,
     ) -> Result<Vec<(OperationEnvelopeV1, u64)>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND reason_code = ?2 ORDER BY space_seq, client_op_id",
-        )?;
-        let rows = statement.query_map(params![space_id.to_string(), reason_code], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND reason_code = ?2 ORDER BY space_seq, client_op_id",
+            )?;
+            let rows = statement.query_map(params![space_id.to_string(), reason_code], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
         })?;
         rows.map(|row| {
             let (encoded, space_seq) = row?;
@@ -1173,6 +1258,7 @@ impl LocalCache {
             Ok((envelope, u64::try_from(space_seq)?))
         })
         .collect()
+        })
     }
 
     pub(crate) fn remove_quarantined_operation(
@@ -1180,23 +1266,26 @@ impl LocalCache {
         space_id: Uuid,
         client_op_id: Uuid,
     ) -> Result<()> {
-        self.connect()?.execute(
-            "DELETE FROM quarantined_operations WHERE space_id = ?1 AND client_op_id = ?2",
-            params![space_id.to_string(), client_op_id.to_string()],
-        )?;
-        Ok(())
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM quarantined_operations WHERE space_id = ?1 AND client_op_id = ?2",
+                params![space_id.to_string(), client_op_id.to_string()],
+            )?;
+            Ok(())
+        })
     }
 
     #[cfg(test)]
     fn quarantined_reason(&self, space_id: Uuid, client_op_id: Uuid) -> Result<Option<String>> {
-        self.connect()?
-            .query_row(
+        self.read(|conn| {
+            conn.query_row(
                 "SELECT reason_code FROM quarantined_operations WHERE space_id = ?1 AND client_op_id = ?2",
                 params![space_id.to_string(), client_op_id.to_string()],
                 |row| row.get(0),
             )
             .optional()
             .map_err(Into::into)
+        })
     }
 }
 
@@ -1347,7 +1436,10 @@ mod tests {
         local_bridge_runner::{DavResourceKind, LocalResource, UpsertOutcome},
         operation_envelope::{EnvelopeCipherSuite, EnvelopeKind},
     };
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        sync::Arc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn temp_db_path(name: &str) -> PathBuf {
         let mut path = std::env::temp_dir();
@@ -1757,6 +1849,165 @@ mod tests {
             .expect("missing folder must fail");
         assert!(error.downcast_ref::<CacheOpenError>().is_none());
         assert!(!format!("{error:#}").contains("cache_unreadable"));
+    }
+
+    fn remove_cache(path: &Path) {
+        for file in std::iter::once(path.to_path_buf()).chain(sidecars(path)) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn same_file_shares_one_connection() {
+        let folder = std::env::temp_dir().join(format!("kamori-shared-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(folder.join("nested")).unwrap();
+        let first = LocalCache::new(folder.join("cache.sqlite"), Some([1; 32])).expect("open");
+        // `Path` already ignores an inner `.`, so `..` is what proves that the
+        // folder is resolved and not only compared.
+        for spelling in ["./cache.sqlite", "nested/../cache.sqlite"] {
+            let second = LocalCache::new(folder.join(spelling), Some([1; 32])).expect("open again");
+            assert!(Arc::ptr_eq(first.shared(), second.shared()), "{spelling}");
+        }
+        let other = LocalCache::new(folder.join("other.sqlite"), Some([1; 32])).expect("other");
+        assert!(!Arc::ptr_eq(first.shared(), other.shared()));
+        drop((first, other));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn failed_write_is_rolled_back() {
+        let db_path = temp_db_path("failed_write");
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        let insert = "INSERT INTO sync_cursors (scope, last_seq_id) VALUES ('space:one', 5)";
+        let error = cache
+            .write(|tx| {
+                tx.execute(insert, [])?;
+                Err::<(), _>(anyhow::anyhow!("interrupted"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
+        assert_eq!(cache.load_last_seq("space:one").unwrap(), 0);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.write(|tx| -> Result<()> {
+                tx.execute(insert, [])?;
+                panic!("synthetic panic inside a write");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(cache.load_last_seq("space:one").unwrap(), 0);
+        cache.store_last_seq("space:one", 7).unwrap();
+        assert_eq!(cache.load_last_seq("space:one").unwrap(), 7);
+        drop(cache);
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn sqlite_errors_stay_downcastable() {
+        let db_path = temp_db_path("downcast");
+        let cache = LocalCache::new(db_path.clone(), None).expect("cache");
+        let sql = "INSERT INTO missing_table VALUES (1)";
+        let written = cache.write(|tx| Ok(tx.execute(sql, [])?)).unwrap_err();
+        assert!(written.downcast_ref::<rusqlite::Error>().is_some());
+        let read = cache
+            .read(|conn| Ok(conn.prepare(sql).map(drop)?))
+            .unwrap_err();
+        assert!(read.downcast_ref::<rusqlite::Error>().is_some());
+        drop(cache);
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn writes_survive_power_loss_settings() {
+        let db_path = temp_db_path("power_loss");
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("busy_timeout", 5000)] {
+            let value: i64 = cache
+                .read(|conn| Ok(conn.pragma_query_value(None, pragma, |row| row.get(0))?))
+                .unwrap();
+            assert_eq!(value, expected, "{pragma}");
+        }
+        drop(cache);
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn rejected_first_open_does_not_block_the_right_key() {
+        let db_path = temp_db_path("rejected_first_open");
+        drop(LocalCache::new(db_path.clone(), Some([1; 32])).expect("create"));
+        assert!(LocalCache::new(db_path.clone(), Some([2; 32])).is_err());
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("right key");
+        drop(cache);
+        // The last owner closed the connection, which removes the WAL files.
+        assert!(sidecars(&db_path).iter().all(|file| !file.exists()));
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn open_racing_with_the_last_close_succeeds() {
+        let db_path = temp_db_path("open_close_race");
+        std::thread::scope(|threads| {
+            for owner in 0..4 {
+                let db_path = &db_path;
+                threads.spawn(move || {
+                    for seq in 1..=50 {
+                        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("open");
+                        let scope = format!("space:{owner}");
+                        assert_eq!(cache.load_last_seq(&scope).unwrap(), seq - 1);
+                        cache.store_last_seq(&scope, seq).expect("store cursor");
+                    }
+                });
+            }
+        });
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn open_file_rejects_another_key() {
+        let db_path = temp_db_path("open_other_key");
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache");
+        cache.store_last_seq("space:one", 1).unwrap();
+        for other in [Some([2; 32]), None] {
+            let error = LocalCache::new(db_path.clone(), other)
+                .err()
+                .expect("another key must fail");
+            assert_unreadable(&error);
+            assert_eq!(cache.load_last_seq("space:one").unwrap(), 1);
+        }
+        cache.store_last_seq("space:one", 2).unwrap();
+        assert_eq!(cache.load_last_seq("space:one").unwrap(), 2);
+        drop(cache);
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_fail() {
+        let db_path = temp_db_path("concurrent_writers");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for writer in 0..8 {
+                let (db_path, start) = (&db_path, &start);
+                threads.spawn(move || {
+                    // The first opens race too, not only the writes.
+                    start.wait();
+                    let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("open");
+                    for seq in 1..=100 {
+                        cache
+                            .store_last_seq(&format!("space:{writer}"), seq)
+                            .expect("store cursor");
+                    }
+                });
+            }
+        });
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("reopen");
+        for writer in 0..8 {
+            assert_eq!(
+                cache.load_last_seq(&format!("space:{writer}")).unwrap(),
+                100
+            );
+        }
+        drop(cache);
+        remove_cache(&db_path);
     }
 
     #[test]

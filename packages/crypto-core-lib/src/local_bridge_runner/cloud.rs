@@ -229,7 +229,12 @@ impl CloudSyncClient {
         let Some(refresh_token) = self.tokens.read().await.refresh_token.clone() else {
             return Ok(false);
         };
-        let rotation_request_id = (self.rotation_attempt_source)(&refresh_token)
+        // Both cache calls wait for the shared connection, so they run off the
+        // async workers.
+        let attempt_source = self.rotation_attempt_source.clone();
+        let token = refresh_token.clone();
+        let rotation_request_id = tokio::task::spawn_blocking(move || attempt_source(&token))
+            .await?
             .context("persist refresh rotation attempt before request")?;
         let body = encode_msgpack(&CloudRefreshRequest {
             refresh_token: Some(refresh_token.clone()),
@@ -251,11 +256,19 @@ impl CloudSyncClient {
         let Some(new_refresh_token) = payload.refresh_token else {
             return Err(anyhow!("body refresh transport returned no refresh token"));
         };
-        (self.rotation_sink)(&refresh_token, &payload.access_token, &new_refresh_token)
-            .context("persist rotated credentials before request retry")?;
-        let mut tokens = self.tokens.write().await;
-        tokens.access_token = payload.access_token;
-        tokens.refresh_token = Some(new_refresh_token);
+        // The caller may be cancelled here. The blocking task still finishes, so
+        // memory never keeps a token the cache has already replaced: sending the
+        // old one again would look like token theft to the server.
+        let mut tokens = self.tokens.clone().write_owned().await;
+        let sink = self.rotation_sink.clone();
+        tokio::task::spawn_blocking(move || {
+            sink(&refresh_token, &payload.access_token, &new_refresh_token)?;
+            tokens.access_token = payload.access_token;
+            tokens.refresh_token = Some(new_refresh_token);
+            anyhow::Ok(())
+        })
+        .await?
+        .context("persist rotated credentials before request retry")?;
         Ok(true)
     }
 }
@@ -331,5 +344,70 @@ mod tls_tests {
     #[tokio::test]
     async fn cloud_factory_verifies_synthetic_ca_and_hostname() {
         crate::native_http::tests::assert_https_policy(super::cloud_http_client_builder).await;
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        sync::mpsc,
+    };
+
+    #[tokio::test]
+    async fn cancelled_caller_still_gets_the_rotated_token_into_memory() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(2).any(|bytes| bytes == b"T0") {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = encode_msgpack(&serde_json::json!({
+                "access_token": "A1",
+                "refresh_token": "T1",
+            }))
+            .unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        });
+
+        let (started, mut sink_started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        let client = CloudSyncClient::new(
+            endpoint,
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                started.send(())?;
+                released.lock().unwrap().recv()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let caller = tokio::spawn({
+            let client = client.clone();
+            async move { client.try_refresh_tokens().await }
+        });
+        sink_started.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
+        assert_eq!(client.current_access_token().await, "A1");
+        server.join().unwrap();
     }
 }
