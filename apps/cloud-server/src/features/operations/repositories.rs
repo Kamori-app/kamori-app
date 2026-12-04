@@ -4,6 +4,8 @@ use crypto_core_lib::operation_envelope::{EnvelopeCipherSuite, EnvelopeKind, Ope
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::features::common::SpaceRefusal;
+
 use super::dto::StoredOperation;
 
 // Conservative accounting for UUIDs, timestamps, row headers, and the two
@@ -20,7 +22,7 @@ pub(crate) enum AppendResult {
     Accepted(u64),
     Duplicate(u64),
     ConflictingDuplicate,
-    AccessDeniedOrStaleEpoch,
+    Refused(SpaceRefusal),
     StorageQuotaExceeded,
 }
 
@@ -66,6 +68,84 @@ pub(crate) async fn load_append_authorization(
     .transpose()
 }
 
+/// Everything about one caller, space and author device that decides a write.
+struct AppendState {
+    member_status: String,
+    role: String,
+    space_status: String,
+    current_key_epoch: i32,
+    device_status: Option<String>,
+    signing_public_key: Option<Vec<u8>>,
+}
+
+impl AppendState {
+    /// The refusals that do not depend on the operation itself, in the order
+    /// clients are told about them. `NoAccess` for a foreign device keeps an
+    /// outsider's answer identical whether or not the space exists.
+    fn check_membership(&self) -> Result<(), SpaceRefusal> {
+        if self.member_status != "active" {
+            return Err(SpaceRefusal::MembershipEnded);
+        }
+        if self.space_status != "active" {
+            return Err(SpaceRefusal::SpaceTrashed);
+        }
+        match self.device_status.as_deref() {
+            None => Err(SpaceRefusal::NoAccess),
+            Some("active") => Ok(()),
+            Some(_) => Err(SpaceRefusal::DeviceRevoked),
+        }
+    }
+}
+
+async fn load_append_state(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+    envelope: &OperationEnvelopeV1,
+) -> anyhow::Result<Option<AppendState>> {
+    let row = sqlx::query(
+        r#"
+        SELECT sm.status AS member_status, sm.role, s.status AS space_status,
+               s.current_key_epoch, d.status AS device_status, d.signing_public_key
+        FROM security_spaces s
+        JOIN security_space_members sm ON sm.space_id = s.id AND sm.user_id = $2
+        LEFT JOIN devices d ON d.id = $3 AND d.user_id = $2
+        WHERE s.id = $1
+        "#,
+    )
+    .bind(envelope.space_id)
+    .bind(user_id)
+    .bind(envelope.author_device_id)
+    .fetch_optional(executor)
+    .await?;
+    row.map(|row| {
+        Ok(AppendState {
+            member_status: row.try_get("member_status")?,
+            role: row.try_get("role")?,
+            space_status: row.try_get("space_status")?,
+            current_key_epoch: row.try_get("current_key_epoch")?,
+            device_status: row.try_get("device_status")?,
+            signing_public_key: row.try_get("signing_public_key")?,
+        })
+    })
+    .transpose()
+}
+
+/// Unlocked pre-check that yields the key to verify the signature with. Role
+/// and epoch are left to `append_operation`, because an exact retry of an
+/// accepted operation must survive both changing.
+pub(crate) async fn load_append_signing_key(
+    pool: &PgPool,
+    user_id: Uuid,
+    envelope: &OperationEnvelopeV1,
+) -> anyhow::Result<Result<Vec<u8>, SpaceRefusal>> {
+    let Some(state) = load_append_state(pool, user_id, envelope).await? else {
+        return Ok(Err(SpaceRefusal::NoAccess));
+    };
+    Ok(state
+        .check_membership()
+        .and_then(|()| state.signing_public_key.ok_or(SpaceRefusal::NoAccess)))
+}
+
 pub(crate) async fn append_operation(
     pool: &PgPool,
     user_id: Uuid,
@@ -85,15 +165,15 @@ pub(crate) async fn append_operation(
 
     // Acquire the strongest space lock before any account or device row. This
     // serializes distinct appends without competing SHARE-to-UPDATE upgrades.
-    let active_space: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM security_spaces WHERE id = $1 AND status = 'active' AND current_key_epoch = $2 FOR UPDATE",
-    )
-    .bind(envelope.space_id)
-    .bind(i32::try_from(envelope.key_epoch)?)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    if active_space.is_none() {
-        return Ok(AppendResult::AccessDeniedOrStaleEpoch);
+    // The row is taken by id alone: the refusal reason is decided below, once
+    // every lock is held.
+    let space_exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM security_spaces WHERE id = $1 FOR UPDATE")
+            .bind(envelope.space_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if space_exists.is_none() {
+        return Ok(AppendResult::Refused(SpaceRefusal::NoAccess));
     }
 
     // Account security mutations acquire the user before the device. Preserve
@@ -106,38 +186,32 @@ pub(crate) async fn append_operation(
     .execute(&mut *transaction)
     .await?;
 
-    // Duplicate retries remain sensitive to membership/device revocation and
-    // epoch rotation. Keep these locks through the final write or retry result.
-    let still_authorized = sqlx::query_scalar::<_, Uuid>(
-        r#"
-        SELECT d.id
-        FROM security_spaces s
-        JOIN security_space_members sm
-          ON sm.space_id = s.id
-         AND sm.user_id = $3
-         AND sm.status = 'active'
-         AND sm.role IN ('owner', 'editor')
-        JOIN devices d
-          ON d.id = $4
-         AND d.user_id = $3
-         AND d.status = 'active'
-        WHERE s.id = $1
-          AND s.status = 'active'
-          AND s.current_key_epoch = $2
-        FOR SHARE OF sm, d
-        "#,
+    // Keep the member and device locks through the final write or retry result.
+    sqlx::query(
+        "SELECT id FROM security_space_members WHERE space_id = $1 AND user_id = $2 FOR SHARE",
     )
     .bind(envelope.space_id)
-    .bind(i32::try_from(envelope.key_epoch)?)
     .bind(user_id)
-    .bind(envelope.author_device_id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    .is_some();
-    if !still_authorized {
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query("SELECT id FROM devices WHERE id = $1 AND user_id = $2 FOR SHARE")
+        .bind(envelope.author_device_id)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+
+    // Locks first, conditions second: membership, space, device, exact retry,
+    // role, epoch, quota.
+    let state = load_append_state(&mut *transaction, user_id, envelope).await?;
+    let refusal = match &state {
+        None => Some(SpaceRefusal::NoAccess),
+        Some(state) => state.check_membership().err(),
+    };
+    if let Some(refusal) = refusal {
         transaction.rollback().await?;
-        return Ok(AppendResult::AccessDeniedOrStaleEpoch);
+        return Ok(AppendResult::Refused(refusal));
     }
+    let state = state.expect("membership check passed");
 
     if let Some(existing) = select_by_client_id(&mut transaction, envelope).await? {
         let result = if existing.envelope == *envelope {
@@ -147,6 +221,15 @@ pub(crate) async fn append_operation(
         };
         transaction.commit().await?;
         return Ok(result);
+    }
+
+    if !matches!(state.role.as_str(), "owner" | "editor") {
+        transaction.rollback().await?;
+        return Ok(AppendResult::Refused(SpaceRefusal::ReadOnly));
+    }
+    if state.current_key_epoch != i32::try_from(envelope.key_epoch)? {
+        transaction.rollback().await?;
+        return Ok(AppendResult::Refused(SpaceRefusal::StaleEpoch));
     }
 
     let charged_bytes = i64::try_from(
@@ -179,42 +262,13 @@ pub(crate) async fn append_operation(
         return Ok(AppendResult::StorageQuotaExceeded);
     }
 
-    let next_sequence: Option<i64> = sqlx::query_scalar(
-        r#"
-        UPDATE security_spaces s
-        SET next_sequence = next_sequence + 1
-        WHERE s.id = $1
-          AND s.status = 'active'
-          AND s.current_key_epoch = $2
-          AND EXISTS (
-              SELECT 1
-              FROM security_space_members sm
-              WHERE sm.space_id = s.id
-                AND sm.user_id = $3
-                AND sm.status = 'active'
-                AND sm.role IN ('owner', 'editor')
-          )
-          AND EXISTS (
-              SELECT 1
-              FROM devices d
-              WHERE d.id = $4
-                AND d.user_id = $3
-                AND d.status = 'active'
-          )
-        RETURNING next_sequence
-        "#,
+    // Membership, role, device and epoch were checked under the locks above.
+    let next_sequence: i64 = sqlx::query_scalar(
+        "UPDATE security_spaces SET next_sequence = next_sequence + 1 WHERE id = $1 RETURNING next_sequence",
     )
     .bind(envelope.space_id)
-    .bind(i32::try_from(envelope.key_epoch)?)
-    .bind(user_id)
-    .bind(envelope.author_device_id)
-    .fetch_optional(&mut *transaction)
+    .fetch_one(&mut *transaction)
     .await?;
-
-    let Some(next_sequence) = next_sequence else {
-        transaction.rollback().await?;
-        return Ok(AppendResult::AccessDeniedOrStaleEpoch);
-    };
 
     let inserted: Option<i64> = sqlx::query_scalar(
         r#"
@@ -263,27 +317,14 @@ pub(crate) async fn list_operations(
     since: u64,
     limit: u16,
     max_page_bytes: u64,
-) -> anyhow::Result<Option<OperationPage>> {
+) -> anyhow::Result<Result<OperationPage, SpaceRefusal>> {
     let mut transaction = pool.begin().await?;
-    let history_start_seq: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT sm.history_start_seq
-        FROM security_space_members sm
-        JOIN security_spaces s ON s.id = sm.space_id
-        WHERE sm.space_id = $1
-          AND sm.user_id = $2
-          AND sm.status = 'active'
-          AND s.status = 'active'
-        FOR SHARE OF sm, s
-        "#,
-    )
-    .bind(space_id)
-    .bind(user_id)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let Some(history_start_seq) = history_start_seq else {
-        transaction.rollback().await?;
-        return Ok(None);
+    let history_start_seq = match lock_read_access(&mut transaction, user_id, space_id).await? {
+        Ok(history_start_seq) => history_start_seq,
+        Err(refusal) => {
+            transaction.rollback().await?;
+            return Ok(Err(refusal));
+        }
     };
     let effective_since = since.max(u64::try_from(history_start_seq)?);
 
@@ -323,10 +364,45 @@ pub(crate) async fn list_operations(
         .map(|row| operation_from_row(space_id, row))
         .collect::<anyhow::Result<Vec<_>>>()?;
     transaction.commit().await?;
-    Ok(Some(OperationPage {
+    Ok(Ok(OperationPage {
         operations,
         effective_since,
     }))
+}
+
+/// Share-locks the caller's membership and the space for a read and returns
+/// the first sequence the member may see.
+pub(crate) async fn lock_read_access(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    space_id: Uuid,
+) -> anyhow::Result<Result<i64, SpaceRefusal>> {
+    let row = sqlx::query(
+        r#"
+        SELECT sm.history_start_seq, sm.status AS member_status, s.status AS space_status
+        FROM security_space_members sm
+        JOIN security_spaces s ON s.id = sm.space_id
+        WHERE sm.space_id = $1
+          AND sm.user_id = $2
+        FOR SHARE OF sm, s
+        "#,
+    )
+    .bind(space_id)
+    .bind(user_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Err(SpaceRefusal::NoAccess));
+    };
+    let member_status: String = row.try_get("member_status")?;
+    let space_status: String = row.try_get("space_status")?;
+    if member_status != "active" {
+        return Ok(Err(SpaceRefusal::MembershipEnded));
+    }
+    if space_status != "active" {
+        return Ok(Err(SpaceRefusal::SpaceTrashed));
+    }
+    Ok(Ok(row.try_get("history_start_seq")?))
 }
 
 async fn select_by_client_id(

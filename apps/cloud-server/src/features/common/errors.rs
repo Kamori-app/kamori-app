@@ -61,6 +61,14 @@ pub fn conflict(message: &str) -> ApiError {
     )
 }
 
+/// Builds a 409 response for a client operation id reused with other bytes.
+pub(crate) fn operation_id_conflict(message: &str) -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        MsgPack(ErrorResponse::new("operation_id_conflict", message)),
+    )
+}
+
 /// Builds a 429 response for a strict storage or egress quota.
 pub fn quota_exceeded(message: &str) -> ApiError {
     (
@@ -75,6 +83,65 @@ pub fn not_found(message: &str) -> ApiError {
         StatusCode::NOT_FOUND,
         MsgPack(ErrorResponse::new("not_found", message)),
     )
+}
+
+/// Why a space operation was refused, so clients can tell a transient
+/// condition from one that needs a person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceRefusal {
+    /// The caller never belonged to the space, or it does not exist.
+    NoAccess,
+    MembershipEnded,
+    SpaceTrashed,
+    DeviceRevoked,
+    ReadOnly,
+    StaleEpoch,
+}
+
+/// Maps a refusal to its status and stable code. `NoAccess` keeps the write
+/// message of the endpoints that existed before refusal codes.
+pub(crate) fn refusal_error(refusal: SpaceRefusal) -> ApiError {
+    let (status, code, message) = match refusal {
+        SpaceRefusal::NoAccess => (
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "security-space write access denied",
+        ),
+        SpaceRefusal::MembershipEnded => (
+            StatusCode::FORBIDDEN,
+            "space_membership_ended",
+            "membership in this security-space has ended",
+        ),
+        SpaceRefusal::SpaceTrashed => (
+            StatusCode::FORBIDDEN,
+            "space_trashed",
+            "security-space is in the trash",
+        ),
+        SpaceRefusal::DeviceRevoked => (
+            StatusCode::FORBIDDEN,
+            "device_revoked",
+            "the authoring device has been revoked",
+        ),
+        SpaceRefusal::ReadOnly => (
+            StatusCode::FORBIDDEN,
+            "space_read_only",
+            "security-space is read-only for this member",
+        ),
+        SpaceRefusal::StaleEpoch => (
+            StatusCode::CONFLICT,
+            "stale_key_epoch",
+            "operation key epoch is stale",
+        ),
+    };
+    (status, MsgPack(ErrorResponse::new(code, message)))
+}
+
+/// Like `refusal_error`, with the read-side message for `NoAccess`.
+pub(crate) fn read_refusal_error(refusal: SpaceRefusal) -> ApiError {
+    match refusal {
+        SpaceRefusal::NoAccess => unauthorized("security-space read access denied"),
+        other => refusal_error(other),
+    }
 }
 
 /// Builds a 500 response from an error.

@@ -379,7 +379,7 @@ async fn final_multispace_account_delete_and_append_serialize() {
     );
     assert!(matches!(
         append.unwrap().expect("append must not deadlock"),
-        AppendResult::Accepted(_) | AppendResult::AccessDeniedOrStaleEpoch
+        AppendResult::Accepted(_) | AppendResult::Refused(_)
     ));
     assert!(deleted);
     assert_eq!(totals, (0, 0));

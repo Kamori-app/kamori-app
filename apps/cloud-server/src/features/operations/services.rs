@@ -5,7 +5,8 @@ use crypto_core_lib::operation_envelope::{EnvelopeKind, OperationEnvelopeV1};
 
 use crate::{
     features::common::{
-        ApiError, authorize_session, bad_request, conflict, internal_error, unauthorized,
+        ApiError, authorize_session, bad_request, internal_error, operation_id_conflict,
+        read_refusal_error, refusal_error,
     },
     platform::state::AppState,
 };
@@ -52,18 +53,14 @@ pub(crate) async fn append(
         runtime_limit("max_snapshot_bytes")?,
     )?;
 
-    let authorization = repositories::load_append_authorization(&state.pool, user_id, &envelope)
+    // Only the signature needs the pre-check. Role and epoch are judged under
+    // the locks, after an exact retry has been recognised.
+    let signing_public_key = repositories::load_append_signing_key(&state.pool, user_id, &envelope)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("security-space write access denied"))?;
-    if !authorization.can_write {
-        return Err(unauthorized("security-space is read-only for this member"));
-    }
-    if authorization.current_key_epoch != envelope.key_epoch {
-        return Err(conflict("operation key epoch is stale"));
-    }
+        .map_err(refusal_error)?;
     envelope
-        .verify(&authorization.signing_public_key)
+        .verify(&signing_public_key)
         .map_err(|_| bad_request("operation signature is invalid"))?;
 
     match repositories::append_operation(
@@ -86,12 +83,10 @@ pub(crate) async fn append(
             duplicate: true,
             space_seq,
         }),
-        AppendResult::ConflictingDuplicate => Err(conflict(
+        AppendResult::ConflictingDuplicate => Err(operation_id_conflict(
             "client_op_id was already used for different bytes",
         )),
-        AppendResult::AccessDeniedOrStaleEpoch => {
-            Err(conflict("write authorization or key epoch changed"))
-        }
+        AppendResult::Refused(reason) => Err(refusal_error(reason)),
         AppendResult::StorageQuotaExceeded => Err(crate::features::common::quota_exceeded(
             "encrypted operation storage quota exceeded",
         )),
@@ -125,7 +120,7 @@ pub(crate) async fn list(
         repositories::list_operations(&state.pool, user_id, space_id, since, limit, page_bytes)
             .await
             .map_err(internal_error)?
-            .ok_or_else(|| unauthorized("security-space read access denied"))?;
+            .map_err(read_refusal_error)?;
     let next_cursor = page
         .operations
         .last()

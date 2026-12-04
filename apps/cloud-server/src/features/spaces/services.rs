@@ -182,7 +182,7 @@ pub(crate) async fn list_devices(
     let devices = repositories::list_space_devices(&state.pool, actor_id, space_id)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("security-space read access denied"))?;
+        .map_err(crate::features::common::read_refusal_error)?;
     Ok(ListSpaceDevicesResponse { devices })
 }
 

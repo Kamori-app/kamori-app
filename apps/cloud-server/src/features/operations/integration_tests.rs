@@ -5,9 +5,24 @@ use ed25519_dalek::SigningKey;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use serde::Serialize;
+use tower::util::ServiceExt;
+
+use super::dto::AppendOperationRequest;
 use crate::features::ownership::{
     dto::OwnershipResourceKind,
     repositories::{AcceptOfferResult, CreateOfferResult, accept_offer, create_offer},
+};
+use crate::{
+    app::router::build_router,
+    features::common::{ErrorResponse, SpaceRefusal},
+    platform::{state::AppState, state_store::InMemoryStore, test_support::test_config},
 };
 
 use super::repositories::{
@@ -749,10 +764,31 @@ async fn operation_usage_migration_repairs_live_and_empty_accounts_after_newer_m
         .unwrap();
 }
 
+async fn remove_fixture(pool: &PgPool, workspace: Uuid, owner: Uuid) {
+    sqlx::query("DELETE FROM workspaces WHERE id=$1")
+        .bind(workspace)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn sequence_and_usage(pool: &PgPool, space: Uuid) -> (i64, i64) {
+    sqlx::query_as("SELECT next_sequence, operation_bytes FROM security_spaces WHERE id=$1")
+        .bind(space)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn duplicate_append_still_rejects_revoked_device_member_and_stale_epoch() {
+async fn retry_after_losing_access_is_refused_with_the_reason() {
     let pool = test_pool().await;
-    for changed in ["device", "member", "epoch"] {
+    for changed in ["device", "member"] {
         let owner = Uuid::new_v4();
         let (workspace, envelope) = operation_fixture(&pool, owner).await;
         assert!(matches!(
@@ -761,42 +797,410 @@ async fn duplicate_append_still_rejects_revoked_device_member_and_stale_epoch() 
                 .unwrap(),
             AppendResult::Accepted(1)
         ));
-        match changed {
-            "device" => {
-                sqlx::query("UPDATE devices SET status='revoked', revoked_at=now() WHERE id=$1")
-                    .bind(envelope.author_device_id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            }
-            "member" => {
-                sqlx::query("UPDATE security_space_members SET status='revoked', revoked_at=now() WHERE space_id=$1 AND user_id=$2").bind(envelope.space_id).bind(owner).execute(&pool).await.unwrap();
-            }
-            _ => {
-                sqlx::query("UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1")
-                    .bind(envelope.space_id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            }
+        let expected = if changed == "device" {
+            sqlx::query("UPDATE devices SET status='revoked', revoked_at=now() WHERE id=$1")
+                .bind(envelope.author_device_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            SpaceRefusal::DeviceRevoked
+        } else {
+            sqlx::query("UPDATE security_space_members SET status='revoked', revoked_at=now() WHERE space_id=$1 AND user_id=$2").bind(envelope.space_id).bind(owner).execute(&pool).await.unwrap();
+            SpaceRefusal::MembershipEnded
+        };
+        match append_operation(&pool, owner, &envelope, 1_000_000, 1_000_000)
+            .await
+            .unwrap()
+        {
+            AppendResult::Refused(reason) => assert_eq!(reason, expected),
+            _ => panic!("retry after {changed} change must be refused"),
         }
+        remove_fixture(&pool, workspace, owner).await;
+    }
+}
+
+#[tokio::test]
+async fn exact_retry_survives_rotation_and_role_change() {
+    let pool = test_pool().await;
+    for changed in ["epoch", "reader"] {
+        let owner = Uuid::new_v4();
+        let (workspace, envelope) = operation_fixture(&pool, owner).await;
         assert!(matches!(
             append_operation(&pool, owner, &envelope, 1_000_000, 1_000_000)
                 .await
                 .unwrap(),
-            AppendResult::AccessDeniedOrStaleEpoch
+            AppendResult::Accepted(1)
         ));
-        sqlx::query("DELETE FROM workspaces WHERE id=$1")
-            .bind(workspace)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM users WHERE id=$1")
+        let before = sequence_and_usage(&pool, envelope.space_id).await;
+        if changed == "epoch" {
+            sqlx::query("UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1")
+                .bind(envelope.space_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(
+                "UPDATE security_space_members SET role='reader' WHERE space_id=$1 AND user_id=$2",
+            )
+            .bind(envelope.space_id)
             .bind(owner)
             .execute(&pool)
             .await
             .unwrap();
+        }
+        assert!(
+            matches!(
+                append_operation(&pool, owner, &envelope, 1_000_000, 1_000_000)
+                    .await
+                    .unwrap(),
+                AppendResult::Duplicate(1)
+            ),
+            "exact retry must survive a {changed} change"
+        );
+        assert_eq!(sequence_and_usage(&pool, envelope.space_id).await, before);
+        remove_fixture(&pool, workspace, owner).await;
     }
+}
+
+#[tokio::test]
+async fn exact_retry_ignores_a_full_quota() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    assert!(matches!(
+        append_operation(&pool, owner, &envelope, 1_000_000, 1_000_000)
+            .await
+            .unwrap(),
+        AppendResult::Accepted(1)
+    ));
+    let (_, used) = sequence_and_usage(&pool, envelope.space_id).await;
+    let used = u64::try_from(used).unwrap();
+    assert!(matches!(
+        append_operation(&pool, owner, &envelope, used, used)
+            .await
+            .unwrap(),
+        AppendResult::Duplicate(1)
+    ));
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn same_id_with_other_bytes_conflicts_even_after_rotation() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    assert!(matches!(
+        append_operation(&pool, owner, &envelope, 1_000_000, 1_000_000)
+            .await
+            .unwrap(),
+        AppendResult::Accepted(1)
+    ));
+    sqlx::query("UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1")
+        .bind(envelope.space_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut other = envelope.clone();
+    other.ciphertext = vec![99];
+    other.sign(&SigningKey::from_bytes(&[17; 32]));
+    assert!(matches!(
+        append_operation(&pool, owner, &other, 1_000_000, 1_000_000)
+            .await
+            .unwrap(),
+        AppendResult::ConflictingDuplicate
+    ));
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn refusals_are_checked_in_the_documented_order() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let mut fresh = envelope.clone();
+    fresh.client_op_id = Uuid::new_v4();
+    fresh.sign(&SigningKey::from_bytes(&[17; 32]));
+    // Reader and stale epoch at once: the role is named first. A full quota
+    // is only reached when everything before it passes.
+    sqlx::query("UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1")
+        .bind(envelope.space_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE security_space_members SET role='reader' WHERE space_id=$1 AND user_id=$2")
+        .bind(envelope.space_id)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        append_operation(&pool, owner, &fresh, 0, 0).await.unwrap(),
+        AppendResult::Refused(SpaceRefusal::ReadOnly)
+    ));
+    sqlx::query("UPDATE security_space_members SET role='editor' WHERE space_id=$1 AND user_id=$2")
+        .bind(envelope.space_id)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        append_operation(&pool, owner, &fresh, 0, 0).await.unwrap(),
+        AppendResult::Refused(SpaceRefusal::StaleEpoch)
+    ));
+    sqlx::query("UPDATE security_spaces SET current_key_epoch=1 WHERE id=$1")
+        .bind(envelope.space_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        append_operation(&pool, owner, &fresh, 0, 0).await.unwrap(),
+        AppendResult::StorageQuotaExceeded
+    ));
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+struct Http {
+    app: axum::Router,
+    state: AppState,
+}
+
+async fn http(pool: &PgPool) -> Http {
+    let mut config = test_config();
+    config.database_url = required_test_database_url();
+    let store = Arc::new(InMemoryStore::new(Duration::from_secs(
+        config.valkey_ttl_seconds,
+    )));
+    let mut state = AppState::new(pool.clone(), config, store).expect("app state");
+    // Sessions here are minted directly; the revoked-session 401 has its own tests.
+    state.account_state_checks_enabled = false;
+    let app = build_router(state.clone()).expect("router");
+    Http { app, state }
+}
+
+impl Http {
+    async fn call(
+        &self,
+        user: Uuid,
+        request: axum::http::request::Builder,
+        body: Vec<u8>,
+    ) -> (StatusCode, String, String) {
+        let token = self
+            .state
+            .issue_access_token(user, &format!("oplog-{user}"), Uuid::new_v4())
+            .unwrap();
+        let request = request
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/msgpack")
+            .header(header::ACCEPT, "application/msgpack")
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        match rmp_serde::from_slice::<ErrorResponse>(&bytes) {
+            Ok(error) => (status, error.code, error.message),
+            Err(_) => (status, String::new(), String::new()),
+        }
+    }
+
+    async fn post(
+        &self,
+        user: Uuid,
+        envelope: &OperationEnvelopeV1,
+    ) -> (StatusCode, String, String) {
+        let mut body = Vec::new();
+        AppendOperationRequest {
+            envelope: envelope.clone(),
+        }
+        .serialize(
+            &mut rmp_serde::Serializer::new(&mut body)
+                .with_struct_map()
+                .with_human_readable(),
+        )
+        .unwrap();
+        self.call(
+            user,
+            Request::builder().method("POST").uri("/operations"),
+            body,
+        )
+        .await
+    }
+
+    async fn get(&self, user: Uuid, uri: String) -> (StatusCode, String, String) {
+        self.call(user, Request::builder().method("GET").uri(uri), Vec::new())
+            .await
+    }
+}
+
+/// A second user with an own active device, outside every space.
+async fn other_user(pool: &PgPool, key: [u8; 32]) -> (Uuid, Uuid, SigningKey) {
+    let user = Uuid::new_v4();
+    let device = Uuid::new_v4();
+    let signing_key = SigningKey::from_bytes(&key);
+    sqlx::query("INSERT INTO users (id, username, opaque_record, encrypted_master_key, public_key_bundle, recovery_verifier_hash) VALUES ($1, $2, $3, $4, $5, $6)")
+        .bind(user).bind(format!("oplog-{user}")).bind(vec![1_u8]).bind(vec![2_u8; 49]).bind(vec![3_u8]).bind(vec![9_u8; 32])
+        .execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform) VALUES ($1, $2, $3, $4, $5, 'web')")
+        .bind(device).bind(user).bind(signing_key.verifying_key().as_bytes().as_slice()).bind(vec![5_u8; 32]).bind(vec![6_u8])
+        .execute(pool).await.unwrap();
+    (user, device, signing_key)
+}
+
+async fn join(pool: &PgPool, space: Uuid, user: Uuid, role: &str, status: &str) {
+    sqlx::query("INSERT INTO security_space_members (id, space_id, user_id, role, status, key_epoch) VALUES ($1, $2, $3, $4, $5, 1)")
+        .bind(Uuid::new_v4()).bind(space).bind(user).bind(role).bind(status)
+        .execute(pool).await.unwrap();
+}
+
+fn authored(base: &OperationEnvelopeV1, device: Uuid, key: &SigningKey) -> OperationEnvelopeV1 {
+    let mut envelope = base.clone();
+    envelope.client_op_id = Uuid::new_v4();
+    envelope.author_device_id = device;
+    envelope.sign(key);
+    envelope
+}
+
+#[tokio::test]
+async fn refusals_have_their_own_codes() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(&pool, owner).await;
+    let space = base.space_id;
+    let owner_key = SigningKey::from_bytes(&[17; 32]);
+
+    let (reader, reader_device, reader_key) = other_user(&pool, [21; 32]).await;
+    join(&pool, space, reader, "reader", "active").await;
+    let reader_op = authored(&base, reader_device, &reader_key);
+    let (status, code, _) = api.post(reader, &reader_op).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "space_read_only"));
+
+    let (former, former_device, former_key) = other_user(&pool, [22; 32]).await;
+    join(&pool, space, former, "editor", "revoked").await;
+    let former_op = authored(&base, former_device, &former_key);
+    let (status, code, _) = api.post(former, &former_op).await;
+    assert_eq!(
+        (status.as_u16(), code.as_str()),
+        (403, "space_membership_ended")
+    );
+    let (status, code, _) = api
+        .get(former, format!("/operations?space_id={space}"))
+        .await;
+    assert_eq!(
+        (status.as_u16(), code.as_str()),
+        (403, "space_membership_ended")
+    );
+    let (status, code, _) = api.get(former, format!("/spaces/{space}/devices")).await;
+    assert_eq!(
+        (status.as_u16(), code.as_str()),
+        (403, "space_membership_ended")
+    );
+
+    // The owner's second device was revoked; the session that sends the
+    // request belongs to the user, not to that device.
+    let revoked_device = Uuid::new_v4();
+    let revoked_key = SigningKey::from_bytes(&[23; 32]);
+    sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform, status, revoked_at) VALUES ($1, $2, $3, $4, $5, 'web', 'revoked', now())")
+        .bind(revoked_device).bind(owner).bind(revoked_key.verifying_key().as_bytes().as_slice()).bind(vec![5_u8; 32]).bind(vec![6_u8])
+        .execute(&pool).await.unwrap();
+    let revoked_op = authored(&base, revoked_device, &revoked_key);
+    let (status, code, _) = api.post(owner, &revoked_op).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "device_revoked"));
+
+    let (outsider, outsider_device, outsider_key) = other_user(&pool, [24; 32]).await;
+    let outsider_op = authored(&base, outsider_device, &outsider_key);
+    let (status, code, _) = api.post(outsider, &outsider_op).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "forbidden"));
+
+    sqlx::query("UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1")
+        .bind(space)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale_op = authored(&base, base.author_device_id, &owner_key);
+    let (status, code, _) = api.post(owner, &stale_op).await;
+    assert_eq!((status.as_u16(), code.as_str()), (409, "stale_key_epoch"));
+
+    sqlx::query("UPDATE security_spaces SET status='deleted', deleted_at=now() WHERE id=$1")
+        .bind(space)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, code, _) = api.post(owner, &stale_op).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "space_trashed"));
+    let (status, code, _) = api
+        .get(owner, format!("/operations?space_id={space}"))
+        .await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "space_trashed"));
+    let (status, code, _) = api.get(owner, format!("/spaces/{space}/devices")).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "space_trashed"));
+
+    for user in [reader, former, outsider] {
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn outsider_cannot_probe_spaces() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(&pool, owner).await;
+    let (outsider, device, key) = other_user(&pool, [25; 32]).await;
+    let missing = Uuid::new_v4();
+
+    let existing_op = authored(&base, device, &key);
+    let mut missing_op = existing_op.clone();
+    missing_op.space_id = missing;
+    missing_op.sign(&key);
+    // A broken signature must not change the answer either.
+    let mut existing_unsigned = existing_op.clone();
+    existing_unsigned.signature = vec![0; 64];
+    let mut missing_unsigned = missing_op.clone();
+    missing_unsigned.signature = vec![0; 64];
+
+    let answers = [
+        api.post(outsider, &existing_op).await,
+        api.post(outsider, &missing_op).await,
+        api.post(outsider, &existing_unsigned).await,
+        api.post(outsider, &missing_unsigned).await,
+    ];
+    assert_eq!(answers[0].0, StatusCode::FORBIDDEN);
+    assert_eq!(answers[0].1, "forbidden");
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
+
+    let existing = api
+        .get(outsider, format!("/operations?space_id={}", base.space_id))
+        .await;
+    let absent = api
+        .get(outsider, format!("/operations?space_id={missing}"))
+        .await;
+    assert_eq!(existing.0, StatusCode::FORBIDDEN);
+    assert_eq!(existing.1, "forbidden");
+    assert_eq!(existing, absent);
+
+    let existing = api
+        .get(outsider, format!("/spaces/{}/devices", base.space_id))
+        .await;
+    let absent = api
+        .get(outsider, format!("/spaces/{missing}/devices"))
+        .await;
+    assert_eq!(existing.0, StatusCode::FORBIDDEN);
+    assert_eq!(existing.1, "forbidden");
+    assert_eq!(existing, absent);
+
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(outsider)
+        .execute(&pool)
+        .await
+        .unwrap();
+    remove_fixture(&pool, workspace, owner).await;
 }
 
 #[tokio::test]
