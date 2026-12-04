@@ -100,7 +100,7 @@ impl Server {
                     captured_bearers.lock().unwrap().push((line.clone(), token));
                 }
                 let refresh = line.contains("/auth/refresh");
-                let authorized = (refresh && !fail_refresh) || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
+                let authorized = (refresh && !fail_refresh) || line.contains("/auth/signin/") || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
                 let payload = if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
                     else if let Some((_, payload)) = responses.iter().find(|(part, _)| line.contains(part)) { payload.clone() }
                     else if line.contains("/devices") { serde_json::json!({"devices":[]}) }
@@ -1081,4 +1081,58 @@ async fn native_concurrent_callers_build_one_runner() {
     let (first, second) = tokio::join!(bridge::mobile_runner(), bridge::mobile_runner());
     assert!(first.unwrap().same_instance(&second.unwrap()));
     finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_second_sign_in_step_finishes_and_clears_the_pending_state() {
+    let lease = session().await;
+    let export_key = vec![5; 64];
+    let master_key = [6; 32];
+    let server = Server::with_responses(
+        false,
+        vec![(
+            "POST /auth/signin/totp",
+            serde_json::json!({
+                "access_token": "A1", "refresh_token": "T1", "totp_verified": true,
+                "totp_continuation_token": null, "device_enrollment_token": "E1",
+                "encrypted_master_key":
+                    crate::account_keys::wrap(&export_key, &master_key).unwrap(),
+                "public_key_bundle": [],
+            }),
+        )],
+    );
+    *state::MOBILE_PENDING_TOTP_LOGIN.lock().await = Some(state::MobilePendingTotpLogin {
+        username: "alice".into(),
+        continuation_token: "C1".into(),
+        export_key,
+    });
+
+    let login = tokio::time::timeout(
+        Duration::from_secs(10),
+        mobile_password_login(
+            lease.clone(),
+            server.endpoint.clone(),
+            "alice".into(),
+            "password".into(),
+            Some("123456".into()),
+        ),
+    )
+    .await
+    .expect("the second step must not hang")
+    .unwrap();
+    assert_eq!(login.username.as_deref(), Some("alice"));
+    assert_eq!(login.access_token.as_deref(), Some("A1"));
+    assert_eq!(login.account_master_key, Some(master_key));
+    assert!(state::MOBILE_PENDING_TOTP_LOGIN.lock().await.is_none());
+    assert_eq!(
+        mobile_export_refresh_token(lease.clone())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("T1")
+    );
+    let requests = server.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["continuation_token"], "C1");
+    assert_eq!(requests[0].1["totp_code"], "123456");
 }
