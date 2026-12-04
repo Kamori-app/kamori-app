@@ -260,6 +260,21 @@ pub async fn mobile_configure_sync(
     .await?
 }
 
+/// Deletes a local cache that the stored key cannot open. The file may hold edits
+/// that were never sent, so call this only after the user confirmed it.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_reset_unreadable_cache(
+    session: crate::frb_generated::RustOpaque<MobileSessionLease>,
+    sqlite_path: String,
+    sqlite_key: [u8; 32],
+) -> Result<(), String> {
+    with_mobile_session(
+        session,
+        bridge::mobile_reset_unreadable_cache_impl(sqlite_path, sqlite_key),
+    )
+    .await?
+}
+
 #[flutter_rust_bridge::frb]
 pub async fn mobile_sync_now(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,

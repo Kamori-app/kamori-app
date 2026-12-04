@@ -24,12 +24,12 @@ fn opens_key_package_sealed_by_hpke_0_14() {
     );
 }
 
-/// The fixture was created through `RefreshCredentialStore` with SQLCipher 4.10.0.
-/// Its pending rotation id proves that existing rows survive, not just the open.
+/// The fixture was created by an earlier release that passed a text passphrase.
+/// Old caches are not migrated, but the app must report them and never touch them.
 #[cfg(feature = "sync-runtime")]
 #[test]
-fn opens_cache_created_by_sqlcipher_4_10() {
-    use crypto_core_lib::local_bridge_runner::RefreshCredentialStore;
+fn old_cache_is_reported_and_left_unchanged() {
+    use crypto_core_lib::local_bridge_runner::{CacheOpenError, RefreshCredentialStore};
 
     let path = std::env::temp_dir().join(format!(
         "kamori-sqlcipher-compat-{}.sqlite3",
@@ -40,19 +40,15 @@ fn opens_cache_created_by_sqlcipher_4_10() {
         include_bytes!("fixtures/sqlcipher/cache-4.10.sqlite3"),
     )
     .unwrap();
-    let store = RefreshCredentialStore::open(
-        &path,
-        "synthetic-cache-key".into(),
-        "http://127.0.0.1:9",
-        "T0",
-        "alice",
-    )
-    .unwrap();
-    assert_eq!(
-        store.begin("T0").unwrap().to_string(),
-        "eeb9815a-0a7a-4753-b7f4-a4491234a267"
-    );
-    drop(store);
+    let before = std::fs::read(&path).unwrap();
+    let error = RefreshCredentialStore::open(&path, [7; 32], "http://127.0.0.1:9", "T0", "alice")
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(CacheOpenError::Unreadable)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     for suffix in ["", "-wal", "-shm"] {
         let mut file = path.clone().into_os_string();
         file.push(suffix);

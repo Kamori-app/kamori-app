@@ -6,6 +6,7 @@ import 'package:dav_bridge_mobile/src/rust/gen/frb_api/types.dart' as frb_types;
 import 'package:dav_bridge_mobile/src/rust/gen/frb_generated.dart' show RustLib;
 import 'package:dav_bridge_mobile/src/rust/gen/lib.dart' show U8Array32;
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_api.dart';
+import 'package:dav_bridge_mobile/src/services/mobile_cache_path.dart';
 
 /// Production bridge implementation backed by generated FRB bindings.
 ///
@@ -212,12 +213,28 @@ class FrbRustBridgeApi implements RustBridgeApi {
     await frb_api.mobileConfigureSync(
       session: _session,
       cloudBaseUrl: cloudBaseUrl,
-      sqlitePath: sqlitePath,
+      // Resolved here, on the only path shared by the app and background task,
+      // because the iOS container path can change across app updates.
+      sqlitePath: await resolveMobileCachePath(sqlitePath),
       accessToken: accessToken,
       sqliteKey: _asFixed32Bytes('sqliteKey', sqliteKey),
       device: device == null ? null : _toFrbDevice(device),
       username: username,
       freshSession: freshSession,
+    );
+  }
+
+  @override
+  Future<void> resetUnreadableCache({
+    required String sqlitePath,
+    required List<int> sqliteKey,
+  }) async {
+    await _ensureInitialized();
+    await frb_api.mobileResetUnreadableCache(
+      session: _session,
+      // The same file that configureSync opens.
+      sqlitePath: await resolveMobileCachePath(sqlitePath),
+      sqliteKey: _asFixed32Bytes('sqliteKey', sqliteKey),
     );
   }
 

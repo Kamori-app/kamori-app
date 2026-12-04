@@ -71,6 +71,15 @@ abstract class RustBridgeApi {
     bool freshSession = false,
   });
 
+  /// Deletes a local cache that [sqliteKey] cannot open; any other cache is refused.
+  ///
+  /// The cache may hold edits that were never sent: call this only after the user
+  /// confirmed it.
+  Future<void> resetUnreadableCache({
+    required String sqlitePath,
+    required List<int> sqliteKey,
+  });
+
   /// Triggers one explicit sync cycle and returns number of synced items.
   Future<int> syncNow();
 
