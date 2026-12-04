@@ -14,6 +14,15 @@ pub(super) fn mobile_http_client() -> Result<Client, String> {
         .map_err(|error| format!("failed to build HTTP client: {error}"))
 }
 
+/// Turns a non-success response into the shared typed error, keeping the status
+/// in the text for the callers that read it.
+async fn checked(response: reqwest::Response) -> Result<reqwest::Response, String> {
+    let status = response.status();
+    crate::local_bridge_runner::cloud::check_response(response)
+        .await
+        .map_err(|error| format!("{status}: {error}"))
+}
+
 pub(super) fn endpoint(base: &str, path: &str) -> String {
     format!(
         "{}/{}",
@@ -61,9 +70,8 @@ pub(super) async fn refresh_mobile_tokens(
         .body(body)
         .send()
         .await
-        .map_err(|error| error.to_string())?
-        .error_for_status()
         .map_err(|error| error.to_string())?;
+    let response = checked(response).await?;
     let refreshed: MobileRefreshResponse = decode_msgpack(response).await?;
     super::state::persist_mobile_rotated_credentials(
         refresh_token,
@@ -108,16 +116,13 @@ where
             .body(body)
             .send()
             .await
-            .map_err(|error| error.to_string())?
-            .error_for_status()
             .map_err(|error| error.to_string())?;
+        let retried = checked(retried).await?;
         let payload: T = decode_msgpack(retried).await?;
         return Ok((payload, Some((new_access_token, new_refresh_token))));
     }
 
-    let response = response
-        .error_for_status()
-        .map_err(|error| error.to_string())?;
+    let response = checked(response).await?;
     let payload: T = decode_msgpack(response).await?;
     Ok((payload, None))
 }
@@ -151,24 +156,16 @@ where
             .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
             .send()
             .await
-            .map_err(|error| error.to_string())?
-            .error_for_status()
             .map_err(|error| error.to_string())?;
+        let retried = checked(retried).await?;
         return Ok((
             decode_msgpack(retried).await?,
             Some((new_access_token, new_refresh_token)),
         ));
     }
 
-    Ok((
-        decode_msgpack(
-            response
-                .error_for_status()
-                .map_err(|error| error.to_string())?,
-        )
-        .await?,
-        None,
-    ))
+    let response = checked(response).await?;
+    Ok((decode_msgpack(response).await?, None))
 }
 
 pub(super) async fn delete_msgpack_with_auth_refresh<T>(
@@ -200,24 +197,16 @@ where
             .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
             .send()
             .await
-            .map_err(|error| error.to_string())?
-            .error_for_status()
             .map_err(|error| error.to_string())?;
+        let retried = checked(retried).await?;
         return Ok((
             decode_msgpack(retried).await?,
             Some((new_access_token, new_refresh_token)),
         ));
     }
 
-    Ok((
-        decode_msgpack(
-            response
-                .error_for_status()
-                .map_err(|error| error.to_string())?,
-        )
-        .await?,
-        None,
-    ))
+    let response = checked(response).await?;
+    Ok((decode_msgpack(response).await?, None))
 }
 
 fn mobile_http_client_builder() -> reqwest::ClientBuilder {
@@ -231,5 +220,28 @@ mod tls_tests {
     #[tokio::test]
     async fn mobile_factory_verifies_synthetic_ca_and_hostname() {
         crate::native_http::tests::assert_https_policy(super::mobile_http_client_builder).await;
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use crate::local_bridge_runner::cloud::test_server::{Reply, Server};
+
+    #[tokio::test]
+    async fn direct_transport_reads_the_error_code_like_the_sync_client() {
+        let server = Server::start(|request| match request.path.as_str() {
+            "/refused" => Reply::kamori_error(403, "space_trashed"),
+            "/portal" => Reply::new(403, "text/html", b"<html>wifi</html>".to_vec()),
+            _ => Reply::kamori_error(401, "unauthenticated"),
+        });
+        let get = |path: &'static str| {
+            get_msgpack_with_auth_refresh::<serde_json::Value>(&server.endpoint, path, "A0", None)
+        };
+        let refused = get("/refused").await.unwrap_err();
+        assert!(refused.contains("403 Forbidden") && refused.contains("space_trashed"));
+        let portal = get("/portal").await.unwrap_err();
+        assert!(portal.contains("temporarily unavailable"), "{portal}");
+        assert!(!portal.contains("refused"), "{portal}");
     }
 }

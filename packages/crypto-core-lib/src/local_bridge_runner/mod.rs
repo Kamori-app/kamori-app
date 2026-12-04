@@ -2,7 +2,7 @@
 
 mod apply;
 mod cache;
-mod cloud;
+pub(crate) mod cloud;
 #[cfg(feature = "local-bridge")]
 mod dav;
 #[cfg(test)]
