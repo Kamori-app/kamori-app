@@ -57,7 +57,7 @@ pub enum HoldState {
 }
 
 impl HoldState {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Blocked => "blocked",
             Self::WaitingForKeys => "waiting_for_keys",

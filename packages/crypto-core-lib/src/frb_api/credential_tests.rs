@@ -994,6 +994,61 @@ async fn native_operations_reuse_one_runner() {
 }
 
 #[tokio::test]
+async fn native_statuses_are_read_from_the_cache_without_a_network() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = Uuid::new_v4();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "Buy milk"))
+        .await
+        .unwrap();
+    let requests_before = server.requests.lock().unwrap().len();
+
+    let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+    let [status] = statuses.as_slice() else {
+        panic!("one space expected: {statuses:?}");
+    };
+    assert_eq!(status.space_id, space.to_string());
+    assert!(status.available);
+    assert_eq!(status.synced_at_ms, None);
+    assert_eq!(status.stopped, None);
+    assert_eq!((status.pending, status.blocked, status.waiting_for_keys), (1, 0, 0));
+    assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
+    mobile_release_blocked_edits(lease.clone(), space.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        mobile_discard_blocked_edit(lease.clone(), space.to_string(), Uuid::new_v4().to_string())
+            .await
+            .unwrap_or(0),
+        0
+    );
+    mobile_release_blocked_edits(lease.clone(), "not-a-uuid".into())
+        .await
+        .unwrap_err();
+    assert_eq!(server.requests.lock().unwrap().len(), requests_before);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
 async fn native_rotation_during_sync_updates_credentials_without_a_new_runner() {
     let lease = session().await;
     let server = Server::new();
@@ -1170,8 +1225,10 @@ async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
     };
     // Nothing is sent before the space was received with the new key.
     assert!(sealed().is_empty());
-    // This server has no answer to an upload.
-    mobile_sync_now(lease.clone()).await.unwrap_err();
+    // This server has no answer to an upload: a space that stops is no error of the
+    // sync, and the pass is to be repeated.
+    let sync = mobile_sync_now(lease.clone()).await.unwrap();
+    assert!(sync.retry_later);
     assert_eq!(sealed(), [2]);
     assert!(live_runner().await.same_instance(&runner));
     drop(runner);
@@ -1320,7 +1377,7 @@ async fn native_invite_ignores_other_stopped_spaces() {
         let lease = lease.clone();
         async move { mobile_create_invite_code(lease, space_id.to_string(), key, 60).await }
     };
-    mobile_sync_now(lease.clone()).await.unwrap_err();
+    assert!(mobile_sync_now(lease.clone()).await.unwrap().retry_later);
 
     let error = invite(broken).await.unwrap_err();
     assert!(error.contains("temporarily unavailable"), "{error}");

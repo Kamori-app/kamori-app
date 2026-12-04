@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -949277697;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1155318780;
 
 // Section: executor
 
@@ -527,6 +527,49 @@ fn wire__crate__frb_api__mobile_delete_pim_item_impl(
         },
     )
 }
+fn wire__crate__frb_api__mobile_discard_blocked_edit_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mobile_discard_blocked_edit",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
+            let api_space_id = <String>::sse_decode(&mut deserializer);
+            let api_operation_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::frb_api::mobile_discard_blocked_edit(
+                            api_session,
+                            api_space_id,
+                            api_operation_id,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__frb_api__mobile_export_refresh_rotation_request_id_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -630,6 +673,42 @@ fn wire__crate__frb_api__mobile_generate_device_secrets_impl(
                     let output_ok = Ok::<_, ()>(crate::frb_api::mobile_generate_device_secrets())?;
                     std::result::Result::Ok(output_ok)
                 })())
+            }
+        },
+    )
+}
+fn wire__crate__frb_api__mobile_held_edits_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mobile_held_edits",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::frb_api::mobile_held_edits(api_session).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -968,6 +1047,45 @@ fn wire__crate__frb_api__mobile_register_collection_key_impl(
         },
     )
 }
+fn wire__crate__frb_api__mobile_release_blocked_edits_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mobile_release_blocked_edits",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
+            let api_space_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::frb_api::mobile_release_blocked_edits(api_session, api_space_id)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__frb_api__mobile_reset_unreadable_cache_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1081,6 +1199,42 @@ fn wire__crate__frb_api__mobile_send_pending_impl(
                 transform_result_sse::<_, String>(
                     (move || async move {
                         let output_ok = crate::frb_api::mobile_send_pending().await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__frb_api__mobile_space_statuses_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mobile_space_statuses",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::frb_api::mobile_space_statuses(api_session).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1359,6 +1513,20 @@ impl SseDecode for Vec<crate::frb_api::types::MobileCollection> {
     }
 }
 
+impl SseDecode for Vec<crate::frb_api::types::MobileHeldEdit> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::frb_api::types::MobileHeldEdit>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::frb_api::types::MobileLabeledValue> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1427,6 +1595,20 @@ impl SseDecode for Vec<crate::frb_api::types::MobileRecurrenceOverride> {
     }
 }
 
+impl SseDecode for Vec<crate::frb_api::types::MobileSpaceStatus> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::frb_api::types::MobileSpaceStatus>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<u8> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1473,6 +1655,28 @@ impl SseDecode for crate::frb_api::types::MobileDeviceSecrets {
             signing_private_key: var_signingPrivateKey,
             hpke_private_key: var_hpkePrivateKey,
             hpke_public_key: var_hpkePublicKey,
+        };
+    }
+}
+
+impl SseDecode for crate::frb_api::types::MobileHeldEdit {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_spaceId = <String>::sse_decode(deserializer);
+        let mut var_operationId = <String>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_deletesItem = <bool>::sse_decode(deserializer);
+        let mut var_state = <String>::sse_decode(deserializer);
+        let mut var_reasonCode = <String>::sse_decode(deserializer);
+        let mut var_dependents = <u32>::sse_decode(deserializer);
+        return crate::frb_api::types::MobileHeldEdit {
+            space_id: var_spaceId,
+            operation_id: var_operationId,
+            title: var_title,
+            deletes_item: var_deletesItem,
+            state: var_state,
+            reason_code: var_reasonCode,
+            dependents: var_dependents,
         };
     }
 }
@@ -1794,6 +1998,28 @@ impl SseDecode for crate::frb_api::types::MobileRedeemedInvite {
     }
 }
 
+impl SseDecode for crate::frb_api::types::MobileSpaceStatus {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_spaceId = <String>::sse_decode(deserializer);
+        let mut var_available = <bool>::sse_decode(deserializer);
+        let mut var_syncedAtMs = <Option<i64>>::sse_decode(deserializer);
+        let mut var_stopped = <Option<String>>::sse_decode(deserializer);
+        let mut var_pending = <u32>::sse_decode(deserializer);
+        let mut var_blocked = <u32>::sse_decode(deserializer);
+        let mut var_waitingForKeys = <u32>::sse_decode(deserializer);
+        return crate::frb_api::types::MobileSpaceStatus {
+            space_id: var_spaceId,
+            available: var_available,
+            synced_at_ms: var_syncedAtMs,
+            stopped: var_stopped,
+            pending: var_pending,
+            blocked: var_blocked,
+            waiting_for_keys: var_waitingForKeys,
+        };
+    }
+}
+
 impl SseDecode for crate::frb_api::types::MobileSyncConfig {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1808,6 +2034,18 @@ impl SseDecode for crate::frb_api::types::MobileSyncConfig {
             sqlite_path: var_sqlitePath,
             access_token: var_accessToken,
             sqlite_key: var_sqliteKey,
+        };
+    }
+}
+
+impl SseDecode for crate::frb_api::types::MobileSyncResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_applied = <u64>::sse_decode(deserializer);
+        let mut var_retryLater = <bool>::sse_decode(deserializer);
+        return crate::frb_api::types::MobileSyncResult {
+            applied: var_applied,
+            retry_later: var_retryLater,
         };
     }
 }
@@ -1980,80 +2218,94 @@ fn pde_ffi_dispatcher_primary_impl(
             wire__crate__frb_api__mobile_create_invite_code_impl(port, ptr, rust_vec_len, data_len)
         }
         12 => wire__crate__frb_api__mobile_delete_pim_item_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__frb_api__mobile_export_refresh_rotation_request_id_impl(
+        13 => wire__crate__frb_api__mobile_discard_blocked_edit_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        14 => wire__crate__frb_api__mobile_export_refresh_token_impl(
+        14 => wire__crate__frb_api__mobile_export_refresh_rotation_request_id_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        15 => wire__crate__frb_api__mobile_generate_device_secrets_impl(
+        15 => wire__crate__frb_api__mobile_export_refresh_token_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        16 => wire__crate__frb_api__mobile_import_refresh_token_impl(
+        16 => wire__crate__frb_api__mobile_generate_device_secrets_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        17 => wire__crate__frb_api__mobile_list_pim_items_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__frb_api__mobile_move_collection_to_trash_impl(
+        17 => wire__crate__frb_api__mobile_held_edits_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__frb_api__mobile_import_refresh_token_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        20 => wire__crate__frb_api__mobile_password_login_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__frb_api__mobile_provision_device_and_spaces_impl(
+        19 => wire__crate__frb_api__mobile_list_pim_items_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__frb_api__mobile_move_collection_to_trash_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        22 => {
+        22 => wire__crate__frb_api__mobile_password_login_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__frb_api__mobile_provision_device_and_spaces_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        24 => {
             wire__crate__frb_api__mobile_redeem_invite_code_impl(port, ptr, rust_vec_len, data_len)
         }
-        23 => wire__crate__frb_api__mobile_register_collection_key_impl(
+        25 => wire__crate__frb_api__mobile_register_collection_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        24 => wire__crate__frb_api__mobile_reset_unreadable_cache_impl(
+        26 => wire__crate__frb_api__mobile_release_blocked_edits_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        25 => wire__crate__frb_api__mobile_revoke_refresh_session_impl(
+        27 => wire__crate__frb_api__mobile_reset_unreadable_cache_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        26 => wire__crate__frb_api__mobile_send_pending_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__frb_api__mobile_sync_now_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__frb_api__types__mobile_sync_runtime_default_impl(
+        28 => wire__crate__frb_api__mobile_revoke_refresh_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        29 => wire__crate__frb_api__mobile_unregister_collection_key_impl(
+        29 => wire__crate__frb_api__mobile_send_pending_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__frb_api__mobile_space_statuses_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__frb_api__mobile_sync_now_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__frb_api__types__mobile_sync_runtime_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        30 => wire__crate__frb_api__mobile_upsert_pim_item_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__frb_api__mobile_unregister_collection_key_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        34 => wire__crate__frb_api__mobile_upsert_pim_item_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2066,7 +2318,7 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        19 => wire__crate__frb_api__mobile_new_session_lease_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__frb_api__mobile_new_session_lease_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2200,6 +2452,32 @@ impl flutter_rust_bridge::IntoIntoDart<crate::frb_api::types::MobileDeviceSecret
     for crate::frb_api::types::MobileDeviceSecrets
 {
     fn into_into_dart(self) -> crate::frb_api::types::MobileDeviceSecrets {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileHeldEdit {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.space_id.into_into_dart().into_dart(),
+            self.operation_id.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.deletes_item.into_into_dart().into_dart(),
+            self.state.into_into_dart().into_dart(),
+            self.reason_code.into_into_dart().into_dart(),
+            self.dependents.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::frb_api::types::MobileHeldEdit
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::frb_api::types::MobileHeldEdit>
+    for crate::frb_api::types::MobileHeldEdit
+{
+    fn into_into_dart(self) -> crate::frb_api::types::MobileHeldEdit {
         self
     }
 }
@@ -2503,6 +2781,32 @@ impl flutter_rust_bridge::IntoIntoDart<crate::frb_api::types::MobileRedeemedInvi
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileSpaceStatus {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.space_id.into_into_dart().into_dart(),
+            self.available.into_into_dart().into_dart(),
+            self.synced_at_ms.into_into_dart().into_dart(),
+            self.stopped.into_into_dart().into_dart(),
+            self.pending.into_into_dart().into_dart(),
+            self.blocked.into_into_dart().into_dart(),
+            self.waiting_for_keys.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::frb_api::types::MobileSpaceStatus
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::frb_api::types::MobileSpaceStatus>
+    for crate::frb_api::types::MobileSpaceStatus
+{
+    fn into_into_dart(self) -> crate::frb_api::types::MobileSpaceStatus {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileSyncConfig {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -2523,6 +2827,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::frb_api::types::MobileSyncConfig>
     for crate::frb_api::types::MobileSyncConfig
 {
     fn into_into_dart(self) -> crate::frb_api::types::MobileSyncConfig {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileSyncResult {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.applied.into_into_dart().into_dart(),
+            self.retry_later.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::frb_api::types::MobileSyncResult
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::frb_api::types::MobileSyncResult>
+    for crate::frb_api::types::MobileSyncResult
+{
+    fn into_into_dart(self) -> crate::frb_api::types::MobileSyncResult {
         self
     }
 }
@@ -2643,6 +2968,16 @@ impl SseEncode for Vec<crate::frb_api::types::MobileCollection> {
     }
 }
 
+impl SseEncode for Vec<crate::frb_api::types::MobileHeldEdit> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::frb_api::types::MobileHeldEdit>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::frb_api::types::MobileLabeledValue> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2693,6 +3028,16 @@ impl SseEncode for Vec<crate::frb_api::types::MobileRecurrenceOverride> {
     }
 }
 
+impl SseEncode for Vec<crate::frb_api::types::MobileSpaceStatus> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::frb_api::types::MobileSpaceStatus>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<u8> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2723,6 +3068,19 @@ impl SseEncode for crate::frb_api::types::MobileDeviceSecrets {
         <[u8; 32]>::sse_encode(self.signing_private_key, serializer);
         <[u8; 32]>::sse_encode(self.hpke_private_key, serializer);
         <[u8; 32]>::sse_encode(self.hpke_public_key, serializer);
+    }
+}
+
+impl SseEncode for crate::frb_api::types::MobileHeldEdit {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.space_id, serializer);
+        <String>::sse_encode(self.operation_id, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <bool>::sse_encode(self.deletes_item, serializer);
+        <String>::sse_encode(self.state, serializer);
+        <String>::sse_encode(self.reason_code, serializer);
+        <u32>::sse_encode(self.dependents, serializer);
     }
 }
 
@@ -2904,6 +3262,19 @@ impl SseEncode for crate::frb_api::types::MobileRedeemedInvite {
     }
 }
 
+impl SseEncode for crate::frb_api::types::MobileSpaceStatus {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.space_id, serializer);
+        <bool>::sse_encode(self.available, serializer);
+        <Option<i64>>::sse_encode(self.synced_at_ms, serializer);
+        <Option<String>>::sse_encode(self.stopped, serializer);
+        <u32>::sse_encode(self.pending, serializer);
+        <u32>::sse_encode(self.blocked, serializer);
+        <u32>::sse_encode(self.waiting_for_keys, serializer);
+    }
+}
+
 impl SseEncode for crate::frb_api::types::MobileSyncConfig {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2912,6 +3283,14 @@ impl SseEncode for crate::frb_api::types::MobileSyncConfig {
         <String>::sse_encode(self.sqlite_path, serializer);
         <String>::sse_encode(self.access_token, serializer);
         <[u8; 32]>::sse_encode(self.sqlite_key, serializer);
+    }
+}
+
+impl SseEncode for crate::frb_api::types::MobileSyncResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.applied, serializer);
+        <bool>::sse_encode(self.retry_later, serializer);
     }
 }
 

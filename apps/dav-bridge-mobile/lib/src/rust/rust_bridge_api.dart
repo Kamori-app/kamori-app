@@ -84,8 +84,24 @@ abstract class RustBridgeApi {
     required List<int> sqliteKey,
   });
 
-  /// Triggers one explicit sync cycle and returns number of synced items.
-  Future<int> syncNow();
+  /// Triggers one explicit sync cycle. A space that stops is not an error: its reason is
+  /// in [spaceStatuses]. An ended session is still thrown.
+  Future<SyncResult> syncNow();
+
+  /// Reads the state of every space from the local cache, without a network.
+  Future<List<SpaceStatus>> spaceStatuses();
+
+  /// Reads the edits that are not being sent from the local cache.
+  Future<List<HeldEdit>> heldEdits();
+
+  /// Puts the blocked edits of a space back in the queue. Sending is a separate call.
+  Future<void> releaseBlockedEdits({required String spaceId});
+
+  /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+  Future<int> discardBlockedEdit({
+    required String spaceId,
+    required String operationId,
+  });
 
   /// Sends the saved edits. Runs without the session lease, so that nobody waits for it.
   ///

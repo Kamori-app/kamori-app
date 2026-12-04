@@ -80,6 +80,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<MobileCollection> dco_decode_list_mobile_collection(dynamic raw);
 
   @protected
+  List<MobileHeldEdit> dco_decode_list_mobile_held_edit(dynamic raw);
+
+  @protected
   List<MobileLabeledValue> dco_decode_list_mobile_labeled_value(dynamic raw);
 
   @protected
@@ -96,6 +99,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       dynamic raw);
 
   @protected
+  List<MobileSpaceStatus> dco_decode_list_mobile_space_status(dynamic raw);
+
+  @protected
   List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
 
   @protected
@@ -106,6 +112,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MobileDeviceSecrets dco_decode_mobile_device_secrets(dynamic raw);
+
+  @protected
+  MobileHeldEdit dco_decode_mobile_held_edit(dynamic raw);
 
   @protected
   MobileIssuedInviteCode dco_decode_mobile_issued_invite_code(dynamic raw);
@@ -138,7 +147,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MobileRedeemedInvite dco_decode_mobile_redeemed_invite(dynamic raw);
 
   @protected
+  MobileSpaceStatus dco_decode_mobile_space_status(dynamic raw);
+
+  @protected
   MobileSyncConfig dco_decode_mobile_sync_config(dynamic raw);
+
+  @protected
+  MobileSyncResult dco_decode_mobile_sync_result(dynamic raw);
 
   @protected
   MobileSyncRuntime dco_decode_mobile_sync_runtime(dynamic raw);
@@ -245,6 +260,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       SseDeserializer deserializer);
 
   @protected
+  List<MobileHeldEdit> sse_decode_list_mobile_held_edit(
+      SseDeserializer deserializer);
+
+  @protected
   List<MobileLabeledValue> sse_decode_list_mobile_labeled_value(
       SseDeserializer deserializer);
 
@@ -265,6 +284,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       SseDeserializer deserializer);
 
   @protected
+  List<MobileSpaceStatus> sse_decode_list_mobile_space_status(
+      SseDeserializer deserializer);
+
+  @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
 
   @protected
@@ -276,6 +299,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   MobileDeviceSecrets sse_decode_mobile_device_secrets(
       SseDeserializer deserializer);
+
+  @protected
+  MobileHeldEdit sse_decode_mobile_held_edit(SseDeserializer deserializer);
 
   @protected
   MobileIssuedInviteCode sse_decode_mobile_issued_invite_code(
@@ -316,7 +342,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       SseDeserializer deserializer);
 
   @protected
+  MobileSpaceStatus sse_decode_mobile_space_status(
+      SseDeserializer deserializer);
+
+  @protected
   MobileSyncConfig sse_decode_mobile_sync_config(SseDeserializer deserializer);
+
+  @protected
+  MobileSyncResult sse_decode_mobile_sync_result(SseDeserializer deserializer);
 
   @protected
   MobileSyncRuntime sse_decode_mobile_sync_runtime(
@@ -428,6 +461,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       List<MobileCollection> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_mobile_held_edit(
+      List<MobileHeldEdit> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_mobile_labeled_value(
       List<MobileLabeledValue> self, SseSerializer serializer);
 
@@ -448,6 +485,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       List<MobileRecurrenceOverride> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_mobile_space_status(
+      List<MobileSpaceStatus> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
 
   @protected
@@ -461,6 +502,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_mobile_device_secrets(
       MobileDeviceSecrets self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_mobile_held_edit(
+      MobileHeldEdit self, SseSerializer serializer);
 
   @protected
   void sse_encode_mobile_issued_invite_code(
@@ -502,8 +547,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       MobileRedeemedInvite self, SseSerializer serializer);
 
   @protected
+  void sse_encode_mobile_space_status(
+      MobileSpaceStatus self, SseSerializer serializer);
+
+  @protected
   void sse_encode_mobile_sync_config(
       MobileSyncConfig self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_mobile_sync_result(
+      MobileSyncResult self, SseSerializer serializer);
 
   @protected
   void sse_encode_mobile_sync_runtime(

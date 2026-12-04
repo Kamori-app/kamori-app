@@ -134,6 +134,8 @@ class BridgeController extends Notifier<BridgeState> {
           } else {
             await _persistRuntimeRefreshToken();
           }
+          // The pass may have refused or accepted edits that the screen shows.
+          await _reloadSpaceStates();
           return ref.mounted;
         });
         if (canGoOn && isSignedIn) _sendAgain = true;
@@ -200,6 +202,7 @@ class BridgeController extends Notifier<BridgeState> {
         );
       }
       await _reloadPimItems();
+      await _reloadSpaceStates();
       await _loadProjectionSettings();
       await _projectSystemCopies(state.pimItems);
       if (state.backgroundSyncEnabled) {
@@ -213,6 +216,8 @@ class BridgeController extends Notifier<BridgeState> {
         clearUsername: true,
         collections: const <CollectionEntry>[],
         pimItems: const <PimItem>[],
+        spaceStatuses: const <SpaceStatus>[],
+        heldEdits: const <HeldEdit>[],
         cacheUnreadable: cacheUnreadable ? true : null,
         error: 'Failed to restore secure session: $error',
         // The sign-in screen has its own message for an unreadable cache.
@@ -295,6 +300,7 @@ class BridgeController extends Notifier<BridgeState> {
       await _persistRuntimeRefreshToken();
       await _completeAuthenticatedLogin(login);
       await _configureSyncForActiveSession();
+      await _reloadSpaceStates();
       await _loadProjectionSettings();
       if (state.backgroundSyncEnabled) {
         await _scheduleBackgroundSync();
@@ -398,6 +404,8 @@ class BridgeController extends Notifier<BridgeState> {
         clearUsername: true,
         collections: const <CollectionEntry>[],
         pimItems: const <PimItem>[],
+        spaceStatuses: const <SpaceStatus>[],
+        heldEdits: const <HeldEdit>[],
         syncedItemsTotal: 0,
         clearLastSyncAt: true,
         calendarProjectionCollectionIds: const <String>{},
@@ -427,13 +435,19 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       await _reconcileProvisioning();
-      final synced = await _rustBridge.syncNow();
+      final result = await _rustBridge.syncNow();
       final pimItems = await _rustBridge.listPimItems();
       await _persistRuntimeRefreshToken();
+      await _reloadSpaceStates();
+      // A stopped space is shown at the space and is no error. If none of them got an
+      // answer, nothing was synced, and the time of the last sync stays.
+      final gaveUp = result.retryLater &&
+          state.spaceStatuses.isNotEmpty &&
+          state.spaceStatuses.every((status) => status.stopped != null);
       state = state.copyWith(
         isBusy: false,
-        syncedItemsTotal: state.syncedItemsTotal + synced,
-        lastSyncAt: _now(),
+        syncedItemsTotal: state.syncedItemsTotal + result.applied,
+        lastSyncAt: gaveUp ? null : _now(),
         pimItems: pimItems,
       );
       await _projectSystemCopies(pimItems);
@@ -450,6 +464,63 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       state = state.copyWith(error: 'Failed to load organizer items: $error');
     }
+  }
+
+  /// Reads the state of every space and the held edits from the local cache. It needs
+  /// no network, and a failure leaves what the screen shows.
+  Future<void> _reloadSpaceStates() async {
+    if (!ref.mounted) return;
+    try {
+      final statuses = await _rustBridge.spaceStatuses();
+      final held = await _rustBridge.heldEdits();
+      if (!ref.mounted) return;
+      state = state.copyWith(spaceStatuses: statuses, heldEdits: held);
+    } catch (error) {
+      debugPrint('the state of the spaces could not be read: $error');
+    }
+  }
+
+  /// Puts the blocked edits of a space back in the queue and sends them.
+  Future<void> releaseBlockedEdits(String spaceId) =>
+      _withSession(() => _releaseBlockedEditsUnlocked(spaceId));
+
+  Future<void> _releaseBlockedEditsUnlocked(String spaceId) async {
+    state = state.copyWith(clearError: true);
+    try {
+      await _hydrateRefreshTokenIntoRuntime();
+      await _rustBridge.releaseBlockedEdits(spaceId: spaceId);
+      _sendInBackground();
+    } catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: 'Failed to retry the edits: $error');
+    }
+    await _reloadSpaceStates();
+  }
+
+  /// Deletes a blocked edit from this phone, with the edits made from it.
+  Future<void> discardBlockedEdit(HeldEdit edit) =>
+      _withSession(() => _discardBlockedEditUnlocked(edit));
+
+  Future<void> _discardBlockedEditUnlocked(HeldEdit edit) async {
+    state = state.copyWith(clearError: true);
+    try {
+      await _rustBridge.discardBlockedEdit(
+        spaceId: edit.spaceId,
+        operationId: edit.operationId,
+      );
+    } catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: 'Failed to delete the edit: $error');
+    }
+    // The items change with the deleted edits, also after an error.
+    try {
+      await _reloadPimItems();
+      await _projectSystemCopies(state.pimItems);
+    } catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: 'Failed to load organizer items: $error');
+    }
+    await _reloadSpaceStates();
   }
 
   void clearError() {
@@ -1195,6 +1266,7 @@ class BridgeController extends Notifier<BridgeState> {
     );
     if (!ref.mounted) return;
     final current = await _rustBridge.exportRefreshToken();
+    if (!ref.mounted) return;
     if (current != null && current != credential.refreshToken) {
       await _persistRuntimeRefreshToken();
     }

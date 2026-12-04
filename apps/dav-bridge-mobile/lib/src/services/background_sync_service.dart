@@ -98,7 +98,7 @@ Future<bool> runBackgroundSync({
         cmk: collection.cmk,
       );
     }
-    await bridge.syncNow();
+    final result = await bridge.syncNow();
     final currentSnapshot = await runtimeStorage.read();
     if (currentSnapshot == null ||
         currentSnapshot.cloudBaseUrl != snapshot.cloudBaseUrl ||
@@ -144,7 +144,9 @@ Future<bool> runBackgroundSync({
       debugPrint('background projection will retry: $error');
       debugPrintStack(stackTrace: stackTrace);
     }
-    return true;
+    // False asks the system to try again later. A blocked edit does not: only a person
+    // can resolve it, and the system's retries would not change anything.
+    return !result.retryLater;
   } catch (error, stackTrace) {
     debugPrint('background sync failed: $error');
     debugPrintStack(stackTrace: stackTrace);

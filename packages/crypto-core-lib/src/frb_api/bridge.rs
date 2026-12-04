@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     local_bridge_runner::{
-        DavResourceKind, LocalBridgeConfig, LocalBridgeRunner, MaterializedPimBranch,
+        DavResourceKind, LocalBridgeConfig, LocalBridgeRunner, MaterializedPimBranch, SyncStopReason,
     },
     pim::{PimResourceKind, PimValue},
 };
@@ -13,8 +13,9 @@ use super::{
         MOBILE_RUNNER, MOBILE_RUNTIME_LEASE, MOBILE_SYNC_STARTS,
     },
     types::{
-        MobileDeviceSecrets, MobileLabeledValue, MobilePimDraft, MobilePimItem, MobilePimTemporal,
-        MobilePostalAddress, MobileRecurrenceOverride, MobileSyncConfig,
+        MobileDeviceSecrets, MobileHeldEdit, MobileLabeledValue, MobilePimDraft, MobilePimItem,
+        MobilePimTemporal, MobilePostalAddress, MobileRecurrenceOverride, MobileSpaceStatus,
+        MobileSyncConfig, MobileSyncResult,
     },
 };
 
@@ -210,7 +211,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     .map_err(|error| format!("{error:#}"))
 }
 
-pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
+pub(super) async fn mobile_sync_now_impl() -> Result<MobileSyncResult, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     if MOBILE_COLLECTION_KEYS.lock().await.is_empty() {
         return Err("no collection keys are registered for sync".to_string());
@@ -218,14 +219,100 @@ pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
     let runner = mobile_runner().await?;
     let reports = runner.sync_spaces().await;
     persist_runner_refresh_token().await?;
-    let mut applied = 0_u64;
+    let mut result = MobileSyncResult {
+        applied: 0,
+        retry_later: false,
+    };
     for report in reports.into_values() {
-        if let Some(stop) = report.stopped {
-            return Err(stop.message);
+        result.applied = result.applied.saturating_add(report.applied);
+        match report.stopped {
+            // The sign-in has to be repeated: the app handles that as an error.
+            Some(stop) if stop.reason == SyncStopReason::SessionEnded => {
+                return Err(stop.message);
+            }
+            Some(stop) => {
+                result.retry_later |= matches!(
+                    stop.reason,
+                    SyncStopReason::Offline
+                        | SyncStopReason::RateLimited
+                        | SyncStopReason::Unavailable
+                );
+            }
+            None => {}
         }
-        applied = applied.saturating_add(report.applied);
     }
-    Ok(applied)
+    Ok(result)
+}
+
+pub(super) async fn mobile_space_statuses_impl() -> Result<Vec<MobileSpaceStatus>, String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let statuses = mobile_runner()
+        .await?
+        .space_statuses()
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(statuses
+        .into_iter()
+        .map(|status| MobileSpaceStatus {
+            space_id: status.space_id.to_string(),
+            available: status.available,
+            synced_at_ms: status.synced_at_ms,
+            stopped: status.stopped.map(|reason| reason.as_str().to_string()),
+            pending: status.pending,
+            blocked: status.blocked,
+            waiting_for_keys: status.waiting_for_keys,
+        })
+        .collect())
+}
+
+pub(super) async fn mobile_held_edits_impl() -> Result<Vec<MobileHeldEdit>, String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let edits = mobile_runner()
+        .await?
+        .held_edits()
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(edits
+        .into_iter()
+        .map(|edit| MobileHeldEdit {
+            space_id: edit.space_id.to_string(),
+            operation_id: edit.operation_id.to_string(),
+            title: edit.title,
+            deletes_item: edit.deletes_item,
+            state: edit.state.as_str().to_string(),
+            reason_code: edit.reason_code,
+            dependents: edit.dependents,
+        })
+        .collect())
+}
+
+pub(super) async fn mobile_release_blocked_edits_impl(space_id: String) -> Result<(), String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let space_id = parse_space_id(&space_id)?;
+    mobile_runner()
+        .await?
+        .release_blocked_edits(space_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+pub(super) async fn mobile_discard_blocked_edit_impl(
+    space_id: String,
+    operation_id: String,
+) -> Result<u32, String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let space_id = parse_space_id(&space_id)?;
+    let operation_id = uuid::Uuid::parse_str(&operation_id)
+        .map_err(|error| format!("invalid operation id: {error}"))?;
+    mobile_runner()
+        .await?
+        .discard_blocked_edit(space_id, operation_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn parse_space_id(space_id: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(space_id).map_err(|error| format!("invalid security-space id: {error}"))
 }
 
 /// The error of a pass that has to be repeated at once. The app knows it by this text.

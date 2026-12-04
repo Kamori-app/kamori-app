@@ -255,8 +255,8 @@ impl SyncStopReason {
         Self::Storage,
     ];
 
-    /// The form the cache stores.
-    pub(super) fn as_str(self) -> &'static str {
+    /// The form the cache and the app use.
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Offline => "offline",
             Self::RateLimited => "rate_limited",

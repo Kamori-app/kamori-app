@@ -104,6 +104,105 @@ class CollectionEntry {
   final String role;
 }
 
+/// Why a space could not be synced completely.
+enum SyncStopReason {
+  offline('offline'),
+  rateLimited('rate_limited'),
+  unavailable('unavailable'),
+  sessionEnded('session_ended'),
+  accessLost('access_lost'),
+  spaceTrashed('space_trashed'),
+  missingKey('missing_key'),
+  invalidHistory('invalid_history'),
+  storage('storage');
+
+  const SyncStopReason(this.wireName);
+
+  final String wireName;
+
+  static SyncStopReason fromWireName(String value) => values.firstWhere(
+        (reason) => reason.wireName == value,
+        // A reason of a newer core still shows as a stop.
+        orElse: () => SyncStopReason.unavailable,
+      );
+}
+
+/// What one full sync pass did. A space that stopped is shown at the space.
+class SyncResult {
+  const SyncResult({required this.applied, required this.retryLater});
+
+  final int applied;
+
+  /// The stop is temporary: offline, rate limited or an unavailable server.
+  final bool retryLater;
+}
+
+/// What is known about a space without asking the server.
+class SpaceStatus {
+  const SpaceStatus({
+    required this.spaceId,
+    required this.available,
+    required this.stopped,
+    required this.pending,
+    required this.blocked,
+    required this.waitingForKeys,
+    this.syncedAt,
+  });
+
+  final String spaceId;
+
+  /// False if the key of the space is gone and only unsent edits are left.
+  final bool available;
+
+  /// When everything the server had was last received.
+  final DateTime? syncedAt;
+  final SyncStopReason? stopped;
+  final int pending;
+  final int blocked;
+  final int waitingForKeys;
+
+  int get queued => pending + blocked + waitingForKeys;
+}
+
+enum HeldEditState {
+  blocked('blocked'),
+  waitingForKeys('waiting_for_keys');
+
+  const HeldEditState(this.wireName);
+
+  final String wireName;
+
+  static HeldEditState fromWireName(String value) => values.firstWhere(
+        (state) => state.wireName == value,
+        orElse: () => HeldEditState.blocked,
+      );
+}
+
+/// A saved edit that is not being sent. Edits made from it are only counted.
+class HeldEdit {
+  const HeldEdit({
+    required this.spaceId,
+    required this.operationId,
+    required this.title,
+    required this.deletesItem,
+    required this.state,
+    required this.reasonCode,
+    required this.dependents,
+  });
+
+  final String spaceId;
+  final String operationId;
+
+  /// Empty if it is not known any more.
+  final String title;
+  final bool deletesItem;
+  final HeldEditState state;
+  final String reasonCode;
+
+  /// How many other edits are deleted together with this one.
+  final int dependents;
+}
+
 enum PimItemKind {
   calendarEvent('calendar_event'),
   task('task'),

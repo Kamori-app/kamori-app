@@ -8,7 +8,7 @@ import '../lib.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `MobileCreateInviteCodeRequest`, `MobileCreateInviteCodeResponse`, `MobileCreateSpaceRequest`, `MobileCreateSpaceResponse`, `MobileDeviceKeyPackage`, `MobileDeviceSummary`, `MobileListRecoveryKeyPackagesResponse`, `MobileListSpaceDevicesResponse`, `MobileListSpaceMembersResponse`, `MobileListSpacesResponse`, `MobileLogoutRequest`, `MobileLogoutResponse`, `MobileMemberRecoveryKeyPackage`, `MobilePutDeviceKeyPackageRequest`, `MobilePutRecoveryKeyPackageRequest`, `MobileRecoverySpaceKeyPackage`, `MobileRedeemInviteCodeRequest`, `MobileRedeemInviteCodeResponse`, `MobileRefreshRequest`, `MobileRefreshResponse`, `MobileRegisterDeviceRequest`, `MobileRegisterDeviceResponse`, `MobileRotateSpaceKeyRequest`, `MobileRotateSpaceKeyResponse`, `MobileSigninFinishRequest`, `MobileSigninFinishResponse`, `MobileSigninStartRequest`, `MobileSigninStartResponse`, `MobileSigninTotpRequest`, `MobileSpaceDeviceSummary`, `MobileSpaceLifecycleResponse`, `MobileSpaceMemberSummary`, `MobileSpaceSummary`, `MobileStoredResponse`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class MobileCollection {
   final String collectionId;
@@ -82,6 +82,54 @@ class MobileDeviceSecrets {
           signingPrivateKey == other.signingPrivateKey &&
           hpkePrivateKey == other.hpkePrivateKey &&
           hpkePublicKey == other.hpkePublicKey;
+}
+
+/// An edit that is not being sent. Only the root of a chain is listed.
+class MobileHeldEdit {
+  final String spaceId;
+  final String operationId;
+
+  /// Empty if it is not known any more.
+  final String title;
+  final bool deletesItem;
+
+  /// `blocked` or `waiting_for_keys`.
+  final String state;
+  final String reasonCode;
+  final int dependents;
+
+  const MobileHeldEdit({
+    required this.spaceId,
+    required this.operationId,
+    required this.title,
+    required this.deletesItem,
+    required this.state,
+    required this.reasonCode,
+    required this.dependents,
+  });
+
+  @override
+  int get hashCode =>
+      spaceId.hashCode ^
+      operationId.hashCode ^
+      title.hashCode ^
+      deletesItem.hashCode ^
+      state.hashCode ^
+      reasonCode.hashCode ^
+      dependents.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobileHeldEdit &&
+          runtimeType == other.runtimeType &&
+          spaceId == other.spaceId &&
+          operationId == other.operationId &&
+          title == other.title &&
+          deletesItem == other.deletesItem &&
+          state == other.state &&
+          reasonCode == other.reasonCode &&
+          dependents == other.dependents;
 }
 
 class MobileIssuedInviteCode {
@@ -665,6 +713,54 @@ class MobileRedeemedInvite {
           collectionKey == other.collectionKey;
 }
 
+/// What is known about one space without asking the server.
+class MobileSpaceStatus {
+  final String spaceId;
+
+  /// False if its key is gone and only unsent edits are left.
+  final bool available;
+  final PlatformInt64? syncedAtMs;
+
+  /// Snake-case stop reason, for example `offline` or `missing_key`.
+  final String? stopped;
+  final int pending;
+  final int blocked;
+  final int waitingForKeys;
+
+  const MobileSpaceStatus({
+    required this.spaceId,
+    required this.available,
+    this.syncedAtMs,
+    this.stopped,
+    required this.pending,
+    required this.blocked,
+    required this.waitingForKeys,
+  });
+
+  @override
+  int get hashCode =>
+      spaceId.hashCode ^
+      available.hashCode ^
+      syncedAtMs.hashCode ^
+      stopped.hashCode ^
+      pending.hashCode ^
+      blocked.hashCode ^
+      waitingForKeys.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobileSpaceStatus &&
+          runtimeType == other.runtimeType &&
+          spaceId == other.spaceId &&
+          available == other.available &&
+          syncedAtMs == other.syncedAtMs &&
+          stopped == other.stopped &&
+          pending == other.pending &&
+          blocked == other.blocked &&
+          waitingForKeys == other.waitingForKeys;
+}
+
 class MobileSyncConfig {
   final String username;
   final String cloudBaseUrl;
@@ -698,6 +794,29 @@ class MobileSyncConfig {
           sqlitePath == other.sqlitePath &&
           accessToken == other.accessToken &&
           sqliteKey == other.sqliteKey;
+}
+
+/// Result of a full sync pass. A space that stopped is no failure of the pass: its
+/// reason is in [`MobileSpaceStatus`]. `retry_later` asks for another pass soon.
+class MobileSyncResult {
+  final BigInt applied;
+  final bool retryLater;
+
+  const MobileSyncResult({
+    required this.applied,
+    required this.retryLater,
+  });
+
+  @override
+  int get hashCode => applied.hashCode ^ retryLater.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MobileSyncResult &&
+          runtimeType == other.runtimeType &&
+          applied == other.applied &&
+          retryLater == other.retryLater;
 }
 
 class MobileSyncRuntime {

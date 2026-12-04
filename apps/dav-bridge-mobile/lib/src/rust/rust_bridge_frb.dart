@@ -238,14 +238,81 @@ class FrbRustBridgeApi implements RustBridgeApi {
     );
   }
 
-  /// Triggers one sync cycle and returns number of applied events.
+  /// Triggers one sync cycle and returns the applied events and whether to retry.
   @override
-  Future<int> syncNow() async {
+  Future<SyncResult> syncNow() async {
     await _ensureInitialized();
     final synced = await frb_api.mobileSyncNow(
       session: _session,
     );
-    return synced.toInt();
+    return SyncResult(
+      applied: synced.applied.toInt(),
+      retryLater: synced.retryLater,
+    );
+  }
+
+  @override
+  Future<List<SpaceStatus>> spaceStatuses() async {
+    await _ensureInitialized();
+    final statuses = await frb_api.mobileSpaceStatuses(session: _session);
+    return statuses
+        .map(
+          (status) => SpaceStatus(
+            spaceId: status.spaceId,
+            available: status.available,
+            syncedAt: status.syncedAtMs == null
+                ? null
+                : DateTime.fromMillisecondsSinceEpoch(
+                    status.syncedAtMs!.toInt(),
+                  ),
+            stopped: status.stopped == null
+                ? null
+                : SyncStopReason.fromWireName(status.stopped!),
+            pending: status.pending,
+            blocked: status.blocked,
+            waitingForKeys: status.waitingForKeys,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<List<HeldEdit>> heldEdits() async {
+    await _ensureInitialized();
+    final edits = await frb_api.mobileHeldEdits(session: _session);
+    return edits
+        .map(
+          (edit) => HeldEdit(
+            spaceId: edit.spaceId,
+            operationId: edit.operationId,
+            title: edit.title,
+            deletesItem: edit.deletesItem,
+            state: HeldEditState.fromWireName(edit.state),
+            reasonCode: edit.reasonCode,
+            dependents: edit.dependents,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<void> releaseBlockedEdits({required String spaceId}) async {
+    await _ensureInitialized();
+    await frb_api.mobileReleaseBlockedEdits(
+        session: _session, spaceId: spaceId);
+  }
+
+  @override
+  Future<int> discardBlockedEdit({
+    required String spaceId,
+    required String operationId,
+  }) async {
+    await _ensureInitialized();
+    return frb_api.mobileDiscardBlockedEdit(
+      session: _session,
+      spaceId: spaceId,
+      operationId: operationId,
+    );
   }
 
   @override
