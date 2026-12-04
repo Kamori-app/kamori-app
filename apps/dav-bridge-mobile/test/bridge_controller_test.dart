@@ -156,6 +156,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
 
   int syncResult = 1;
   int registerCollectionKeyCalls = 0;
+  final List<({String id, int epoch, int start})> registered = [];
   int unregisterCollectionKeyCalls = 0;
   int moveCollectionToTrashCalls = 0;
   int configureCalls = 0;
@@ -362,6 +363,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required List<int> cmk,
   }) async {
     registerCollectionKeyCalls += 1;
+    registered.add((id: collectionId, epoch: keyEpoch, start: syncStartSeq));
   }
 
   @override
@@ -1264,6 +1266,93 @@ void main() {
       final state = container.read(bridgeControllerProvider);
       expect(state.syncedItemsTotal, 3);
       expect(state.lastSyncAt, now);
+    });
+
+    group('a space whose new key is missing', () {
+      const id = '1a2b3c4d-0000-4000-8000-000000000001';
+
+      Future<
+          ({
+            ProviderContainer container,
+            _FakeRustBridgeApi bridge,
+            _FakeSyncRuntimeStorage runtime,
+          })> signedIn(List<CollectionEntry> first) async {
+        final bridge = _FakeRustBridgeApi()..provisionedCollections = first;
+        final runtime = _FakeSyncRuntimeStorage();
+        final container = createContainer(
+          bridge: bridge,
+          syncRuntimeStorage: runtime,
+        );
+        addTearDown(container.dispose);
+        await container
+            .read(bridgeControllerProvider.notifier)
+            .loginWithPassword(username: 'alice', password: 'secret');
+        return (container: container, bridge: bridge, runtime: runtime);
+      }
+
+      test('keeps the stored name when Rust returns none and persists it',
+          () async {
+        final app = await signedIn([
+          CollectionEntry(
+              id: id, name: 'Family', cmk: List.filled(32, 1), keyEpoch: 1),
+        ]);
+        app.bridge.provisionedCollections = [
+          CollectionEntry(
+            id: id,
+            name: '',
+            cmk: List.filled(32, 1),
+            historyStartSeq: 2,
+            currentStateStartSeq: 2,
+          ),
+        ];
+        await app.container.read(bridgeControllerProvider.notifier).syncNow();
+
+        expect(
+          app.container.read(bridgeControllerProvider).collections.single.name,
+          'Family',
+        );
+        expect(app.runtime.snapshot?.collections.single.name, 'Family');
+      });
+
+      test('shows the placeholder for an unknown space without a name',
+          () async {
+        final app = await signedIn([
+          CollectionEntry(id: id, name: '', cmk: List.filled(32, 1)),
+        ]);
+
+        expect(
+          app.container.read(bridgeControllerProvider).collections.single.name,
+          'Space 1a2b3c4d',
+        );
+        expect(app.runtime.snapshot?.collections.single.name, 'Space 1a2b3c4d');
+      });
+
+      test('registers and saves the start of the record', () async {
+        final app = await signedIn([
+          CollectionEntry(
+            id: id,
+            name: 'Family',
+            cmk: List.filled(32, 1),
+            historyStartSeq: 50,
+            currentStateStartSeq: 50,
+          ),
+        ]);
+        app.bridge.provisionedCollections = [
+          CollectionEntry(
+            id: id,
+            name: '',
+            cmk: List.filled(32, 1),
+            historyStartSeq: 2,
+            currentStateStartSeq: 2,
+          ),
+        ];
+        app.bridge.registered.clear();
+        await app.container.read(bridgeControllerProvider.notifier).syncNow();
+
+        expect(app.bridge.registered.last, (id: id, epoch: 1, start: 2));
+        final saved = app.runtime.snapshot!.collections.single;
+        expect((saved.historyStartSeq, saved.currentStateStartSeq), (2, 2));
+      });
     });
 
     test('createCollection uses server-backed bridge result', () async {

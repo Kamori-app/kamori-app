@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -992,9 +994,34 @@ class BridgeController extends Notifier<BridgeState> {
       isAuthenticated: true,
       accessToken: provisioned.accessToken,
       username: username,
-      collections: provisioned.collections,
+      collections: _withKnownNames(provisioned.collections),
     );
     await _persistRuntimeRefreshToken();
+  }
+
+  /// Rust returns an empty name for a space whose new metadata it cannot open yet.
+  /// The name the app already has stays; a space it has never seen gets the same
+  /// placeholder Rust uses.
+  List<CollectionEntry> _withKnownNames(List<CollectionEntry> provisioned) {
+    return provisioned.map((collection) {
+      if (collection.name.isNotEmpty) return collection;
+      var name =
+          'Space ${collection.id.substring(0, math.min(8, collection.id.length))}';
+      for (final known in state.collections) {
+        if (known.id == collection.id && known.name.isNotEmpty) {
+          name = known.name;
+        }
+      }
+      return CollectionEntry(
+        id: collection.id,
+        name: name,
+        cmk: collection.cmk,
+        keyEpoch: collection.keyEpoch,
+        historyStartSeq: collection.historyStartSeq,
+        currentStateStartSeq: collection.currentStateStartSeq,
+        role: collection.role,
+      );
+    }).toList(growable: false);
   }
 
   /// Rehydrates the account key into the Rust process before operations that
@@ -1029,19 +1056,19 @@ class BridgeController extends Notifier<BridgeState> {
       deviceEnrollmentToken: null,
       existingDevice: vault.device,
     );
+    final available = _withKnownNames(provisioned.collections);
     final collectionsById = <String, CollectionEntry>{
       for (final collection in state.collections) collection.id: collection,
-      for (final collection in provisioned.collections)
-        collection.id: collection,
+      for (final collection in available) collection.id: collection,
     };
     state = state.copyWith(
       accessToken: provisioned.accessToken,
-      collections: provisioned.collections.isEmpty
+      collections: available.isEmpty
           ? const <CollectionEntry>[]
           : collectionsById.values
               .where(
-                (collection) => provisioned.collections.any(
-                  (available) => available.id == collection.id,
+                (collection) => available.any(
+                  (candidate) => candidate.id == collection.id,
                 ),
               )
               .toList(growable: false),

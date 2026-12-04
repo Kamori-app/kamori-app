@@ -264,13 +264,21 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             };
             tracing::warn!(space_id = %id, key_epoch = space.key_epoch, "kept the previous key of a space without a usable key package");
             let sync_start = previous_starts.get(&id).copied().unwrap_or(0);
+            // Both start fields carry the old start: the app registers the larger one, and
+            // the new epoch's start would skip history the old key can still read. The new
+            // metadata is sealed with the new key, so an empty name means "keep yours".
+            let name = secret_vault::decrypt(&key, &space.encrypted_metadata)
+                .ok()
+                .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok())
+                .and_then(|metadata| metadata.name)
+                .unwrap_or_default();
             collections.push(MobileCollection {
                 collection_id: id.clone(),
-                name: space_name(&key),
+                name,
                 role: space.role,
                 key_epoch,
-                history_start_seq: space.history_start_seq,
-                current_state_start_seq: space.current_state_start_seq,
+                history_start_seq: sync_start,
+                current_state_start_seq: sync_start,
                 collection_key: key,
             });
             runtime_keys.insert(id.clone(), (key_epoch, key));

@@ -1794,6 +1794,10 @@ mod key_package_tests {
         recovery: Vec<MobileRecoverySpaceKeyPackage>,
         /// Status for the device package upload of a space; 200 when absent.
         device_upload: HashMap<Uuid, u16>,
+        /// The same for the recovery package upload.
+        recovery_upload: HashMap<Uuid, u16>,
+        /// Every `/operations` request line path, with its query.
+        operations: Vec<String>,
         /// 401 for this bearer on everything but the refresh itself.
         expired_bearer: Option<&'static str>,
     }
@@ -1808,7 +1812,7 @@ mod key_package_tests {
         let cloud = Arc::new(Mutex::new(Cloud::default()));
         let shared = cloud.clone();
         let server = CloudServer::start(move |request| {
-            let cloud = shared.lock().unwrap();
+            let mut cloud = shared.lock().unwrap();
             let path = request.path.as_str();
             if path == "/auth/refresh" {
                 return Reply::msgpack(
@@ -1820,6 +1824,10 @@ mod key_package_tests {
                 return Reply::kamori_error(401, "unauthenticated");
             }
             let msgpack = |bytes| Reply::new(200, "application/msgpack", bytes);
+            if path.starts_with("/operations") {
+                cloud.operations.push(path.to_string());
+                return Reply::msgpack(200, &serde_json::json!({"operations": [], "next_cursor": 0}));
+            }
             if path == "/spaces" {
                 return msgpack(
                     encode_msgpack(&MobileListSpacesResponse {
@@ -1836,17 +1844,24 @@ mod key_package_tests {
                     .unwrap(),
                 );
             }
-            if let Some(id) = path
-                .strip_prefix("/spaces/")
-                .and_then(|rest| rest.strip_suffix("/device-key-packages"))
-            {
-                match cloud.device_upload.get(&id.parse::<Uuid>().unwrap()) {
+            let upload = |suffix: &str, answers: &HashMap<Uuid, u16>| {
+                let id = path.strip_prefix("/spaces/")?.strip_suffix(suffix)?;
+                answers.get(&id.parse::<Uuid>().unwrap()).copied()
+            };
+            for status in [
+                upload("/device-key-packages", &cloud.device_upload),
+                upload("/recovery-key-package", &cloud.recovery_upload),
+            ] {
+                match status.as_ref() {
                     Some(503) => return Reply::new(503, "text/plain", b"down".to_vec()),
                     Some(status) if *status != 200 => {
                         return Reply::kamori_error(*status, "forbidden");
                     }
                     _ => {}
                 }
+            }
+            if path.ends_with("/devices") {
+                return Reply::msgpack(200, &serde_json::json!({"devices": []}));
             }
             Reply::msgpack(200, &serde_json::json!({"stored": true}))
         });
@@ -2001,6 +2016,10 @@ mod key_package_tests {
         }
         let kept = records[&ids[1].to_string()];
         assert_eq!((kept.key_epoch, kept.collection_key), (1, keys[1]));
+        // Dart registers a record at its start fields; the new epoch's start must not leak in.
+        assert_eq!((kept.history_start_seq, kept.current_state_start_seq), (2, 2));
+        // The new metadata cannot be opened with the old key; Dart keeps the name it has.
+        assert_eq!(kept.name, "");
         let (runtime_keys, starts) = kept_keys().await;
         assert_eq!(runtime_keys[&ids[1].to_string()], (1, keys[1]));
         assert_eq!(runtime_keys[&ids[0].to_string()], (2, new[0]));
@@ -2060,6 +2079,30 @@ mod key_package_tests {
         assert_eq!(kept_keys().await.0[&id.to_string()], (1, key));
 
         world.cloud.lock().unwrap().device_upload.clear();
+        world.provision(&lease).await.unwrap();
+        assert_eq!(world.server.count(&upload), 2);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn refused_recovery_key_package_upload_keeps_the_space_and_is_repeated() {
+        let lease = clean_session().await;
+        let world = world();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        world.serve(
+            vec![world.space(id, 1, 4, &key, Some(world.device_package(&key, 1)))],
+            Vec::new(),
+        );
+        world.cloud.lock().unwrap().recovery_upload.insert(id, 403);
+        let upload = format!("/spaces/{id}/recovery-key-package");
+
+        let result = world.provision(&lease).await.unwrap();
+        assert_eq!(result.collections[0].collection_key, key);
+        assert_eq!(world.server.count(&upload), 1);
+        assert_eq!(kept_keys().await.0[&id.to_string()], (1, key));
+
+        world.cloud.lock().unwrap().recovery_upload.clear();
         world.provision(&lease).await.unwrap();
         assert_eq!(world.server.count(&upload), 2);
         drop(lease);
@@ -2177,9 +2220,29 @@ mod key_package_tests {
             ],
             Vec::new(),
         );
-        world.provision(&lease).await.unwrap();
+        let result = world.provision(&lease).await.unwrap();
 
+        // Register the record the way the app does, then sync.
+        let kept = by_id(&result)[&ids[1].to_string()].clone();
+        let start = kept.history_start_seq.max(kept.current_state_start_seq);
+        assert_eq!(start, 2);
+        mobile_register_collection_key(
+            lease.clone(),
+            kept.collection_id.clone(),
+            kept.key_epoch,
+            start,
+            kept.collection_key,
+        )
+        .await
+        .unwrap();
         assert_eq!(runner.space_cursor(ids[1]).await.unwrap(), 2);
+        mobile_sync_now(lease.clone()).await.unwrap();
+        let requested = world.cloud.lock().unwrap().operations.clone();
+        let own: Vec<_> = requested
+            .iter()
+            .filter(|path| path.contains(&ids[1].to_string()))
+            .collect();
+        assert!(!own.is_empty() && own.iter().all(|path| path.contains("since=2&")), "{requested:?}");
         runner.unregister_collection_key(ids[1].to_string()).await.unwrap();
         // The space that is no longer listed leaves the runner.
         runner.unregister_collection_key(ids[2].to_string()).await.unwrap_err();

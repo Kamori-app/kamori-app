@@ -287,10 +287,12 @@ async fn provision_device_and_spaces(
     let records =
         reconcile_space_records(base, access_token, master_key, &secrets, runner, &previous)
             .await?;
+    // Keychain steps that can fail come first, so a failure leaves the old state whole.
+    let dav_credentials = load_or_create_dav_credentials(base, username)?;
+    store_session_username_secure(base, username)?;
     *state.collections.write().await = records;
     *state.device_identity.write().await = Some(secrets.bridge_identity());
-    *state.dav_credentials.write().await = Some(load_or_create_dav_credentials(base, username)?);
-    store_session_username_secure(base, username)?;
+    *state.dav_credentials.write().await = Some(dav_credentials);
     state.set_username(Some(username.to_string())).await;
     Ok(())
 }
@@ -1384,7 +1386,7 @@ mod tests {
     fn cloud(
         spaces: Vec<SpaceSummary>,
         recovery: Vec<RecoverySpaceKeyPackage>,
-        uploads: Vec<(Uuid, &'static str)>,
+        uploads: Vec<(String, &'static str)>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let spaces = encode_msgpack(&ListSpacesResponse { spaces }).unwrap();
         let recovery =
@@ -1396,8 +1398,8 @@ mod tests {
             if path == "/spaces/recovery-key-packages" {
                 return ("200 OK", recovery.clone());
             }
-            for (id, status) in &uploads {
-                if path == format!("/spaces/{id}/device-key-packages") {
+            for (upload, status) in &uploads {
+                if path == upload {
                     return match *status {
                         "403 Forbidden" => (
                             *status,
@@ -1533,7 +1535,7 @@ mod tests {
         let (base, seen) = cloud(
             vec![f.space(id, 1, 4, &key, None)],
             vec![f.recovery(id, 1, &key)],
-            vec![(id, "403 Forbidden")],
+            vec![(format!("/spaces/{id}/device-key-packages"), "403 Forbidden")],
         );
         let upload = format!("POST /spaces/{id}/device-key-packages");
         on_both_paths(&base, |runner| {
@@ -1580,6 +1582,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_recovery_key_package_upload_keeps_the_space() {
+        let f = Fixture::new();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        let upload = format!("/spaces/{id}/recovery-key-package");
+        let (base, seen) = cloud(
+            vec![f.space(id, 1, 4, &key, Some(f.device_package(&key, 1)))],
+            Vec::new(),
+            vec![(upload.clone(), "403 Forbidden")],
+        );
+        let upload = format!("POST {upload}");
+        on_both_paths(&base, |runner| {
+            let (f, base, seen, upload) = (&f, base.clone(), seen.clone(), upload.clone());
+            async move {
+                let before = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                for _ in 0..2 {
+                    let records = reconcile_space_records(
+                        &base,
+                        "access",
+                        &f.master,
+                        &f.secrets,
+                        runner.as_ref(),
+                        &Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(records[&id.to_string()].cmk, key);
+                }
+                let after = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                assert_eq!(after - before, 2);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn temporary_key_package_failure_changes_no_keys() {
         let f = Fixture::new();
         let ids = [Uuid::new_v4(), Uuid::new_v4()];
@@ -1599,7 +1647,7 @@ mod tests {
                     f.space(ids[1], 2, 20, &new[1], None),
                 ],
                 vec![f.recovery(ids[1], 2, &new[1])],
-                vec![(ids[1], failure)],
+                vec![(format!("/spaces/{}/device-key-packages", ids[1]), failure)],
             );
             on_both_paths(&base, |runner| {
                 let (f, previous, base) = (&f, &previous, base.clone());
