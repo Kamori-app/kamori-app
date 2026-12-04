@@ -562,12 +562,9 @@ impl LocalBridgeRunner {
         covers_through_space_seq: u64,
     ) -> Result<Vec<OperationEnvelopeV1>> {
         anyhow::ensure!(new_key_epoch > 0, "new key epoch must be positive");
-        let identity = self
-            .state
-            .device_identity
-            .read()
-            .await
-            .clone()
+        let identity = self.state.device_identity.read().await;
+        let identity = identity
+            .as_ref()
             .ok_or_else(|| anyhow!("approved device identity is required for snapshots"))?;
         anyhow::ensure!(
             self.state
@@ -583,7 +580,7 @@ impl LocalBridgeRunner {
                 new_key_epoch,
                 new_space_key,
                 covers_through_space_seq,
-                &identity,
+                identity,
             )
             .await
     }
@@ -894,17 +891,13 @@ impl LocalBridgeState {
         expected_head_operation_id: Option<Uuid>,
     ) -> Result<Uuid> {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
-        let identity = self
-            .device_identity
-            .read()
+        let (author_device_id, signing_key) = self
+            .operation_signer()
             .await
-            .clone()
             .ok_or_else(|| anyhow!("this device has not been approved for encrypted writes"))?;
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
         validate_projection_resource_id(resource_kind, &projection_resource_id)?;
-        let author_device_id = identity.device_id;
-        let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
         let client_op_id = self
             .write_cache(move |tx| {
                 let collection_id = space_id.to_string();
@@ -995,17 +988,13 @@ impl LocalBridgeState {
         expected_head_operation_id: Option<Uuid>,
     ) -> Result<Uuid> {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
-        let identity = self
-            .device_identity
-            .read()
+        let (author_device_id, signing_key) = self
+            .operation_signer()
             .await
-            .clone()
             .ok_or_else(|| anyhow!("this device has not been approved for encrypted writes"))?;
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
         validate_projection_resource_id(resource_kind, &projection_resource_id)?;
-        let author_device_id = identity.device_id;
-        let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
         let client_op_id = self
             .write_cache(move |tx| {
                 let collection_id = space_id.to_string();
@@ -1085,14 +1074,10 @@ impl LocalBridgeState {
         } = request;
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
-        let identity = self
-            .device_identity
-            .read()
+        let (author_device_id, signing_key) = self
+            .operation_signer()
             .await
-            .clone()
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
-        let author_device_id = identity.device_id;
-        let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
         let response_etag = compute_etag(payload.as_bytes());
         let written_collection_id = collection_id.clone();
         let (client_op_id, outcome) = self
@@ -1232,14 +1217,10 @@ impl LocalBridgeState {
     ) -> Result<bool> {
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
-        let identity = self
-            .device_identity
-            .read()
+        let (author_device_id, signing_key) = self
+            .operation_signer()
             .await
-            .clone()
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
-        let author_device_id = identity.device_id;
-        let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
         self.write_cache(move |tx| {
             let existing = cache::get_resource(tx, kind, &collection_id, &resource_id)?
                 .ok_or(DavWriteError::NotFound)?;
@@ -1296,6 +1277,16 @@ impl LocalBridgeState {
         .await?;
         let _ = self.flush_outbox(space_id).await;
         Ok(true)
+    }
+
+    /// Builds the signer in place, so the raw private key is not copied per edit.
+    async fn operation_signer(&self) -> Option<(Uuid, SigningKey)> {
+        self.device_identity.read().await.as_ref().map(|identity| {
+            (
+                identity.device_id,
+                SigningKey::from_bytes(&identity.signing_private_key),
+            )
+        })
     }
 
     async fn current_space_key(&self, space_id: Uuid) -> Result<(u32, [u8; 32])> {

@@ -505,6 +505,40 @@ mod rotation_tests {
     }
 
     #[tokio::test]
+    async fn cancelled_adoption_still_reaches_memory() {
+        let (started, mut sink_started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        let client = CloudSyncClient::new(
+            "http://127.0.0.1:9".into(),
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                started.send(())?;
+                released.lock().unwrap().recv()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let caller = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into())
+                    .await
+            }
+        });
+        sink_started.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
+        assert_eq!(client.current_access_token().await, "A1");
+    }
+
+    #[tokio::test]
     async fn a_replaced_token_gets_no_new_attempt() {
         let (client, _) = recording_client();
         assert_eq!(
