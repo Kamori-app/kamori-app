@@ -1174,6 +1174,65 @@ async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
 }
 
 #[tokio::test]
+async fn native_redeemed_invite_gives_the_live_runner_the_key_of_the_new_space() {
+    let lease = session().await;
+    let space = Uuid::new_v4();
+    let key = [8; 32];
+    let code = "ABCD-EFGH-JKLM-NPQR";
+    let server = Server::with_responses(
+        false,
+        vec![
+            (
+                "POST /invite-codes/redeem ",
+                serde_json::json!({
+                    "space_id": space, "role": "editor", "key_epoch": 3,
+                    "history_start_seq": 2, "current_state_start_seq": 5,
+                    "encrypted_key_package":
+                        invites::wrap_collection_key_with_invite_code(key, code).unwrap(),
+                    "encrypted_note": null,
+                }),
+            ),
+            ("/device-key-packages ", serde_json::json!({"stored": true})),
+            ("/recovery-key-package ", serde_json::json!({"stored": true})),
+        ],
+    );
+    let path = path();
+    restore(&lease, &server, &path).await;
+    // Redeeming needs a device and the account master key.
+    provision(&lease, &server).await;
+    let runner = live_runner().await;
+
+    let redeemed = mobile_redeem_invite_code(lease.clone(), code.into())
+        .await
+        .unwrap();
+    assert_eq!(redeemed.collection_id, space.to_string());
+    assert_eq!(redeemed.collection_key, key);
+    mobile_sync_now(lease.clone()).await.unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "In the shared space"))
+        .await
+        .unwrap();
+    let requests = server.requests.lock().unwrap().clone();
+    let read: Vec<_> = requests
+        .iter()
+        .filter(|(line, _)| line.starts_with("GET /operations?"))
+        .map(|(line, _)| line.as_str())
+        .collect();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert!(read[0].contains(&space.to_string()), "{read:?}");
+    // Nothing before this position can be decrypted with the new key.
+    assert!(read[0].contains("since=5&"), "{read:?}");
+    let sealed: Vec<_> = requests
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /operations"))
+        .map(|(_, body)| body["key_epoch"].clone())
+        .collect();
+    assert_eq!(sealed, [3]);
+    assert!(live_runner().await.same_instance(&runner));
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
 async fn native_failed_invite_keeps_the_pair_rotated_by_its_sync() {
     let lease = session().await;
     // T0 is replaced while the sync runs, then the sync itself fails.

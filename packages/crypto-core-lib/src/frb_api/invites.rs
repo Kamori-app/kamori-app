@@ -78,7 +78,7 @@ fn derive_invite_key(invite_code: &str) -> Result<[u8; 32], String> {
     Ok(domain_separated_hash(INVITE_KEY_DOMAIN, &normalized))
 }
 
-fn wrap_collection_key_with_invite_code(
+pub(super) fn wrap_collection_key_with_invite_code(
     collection_key: [u8; 32],
     invite_code: &str,
 ) -> Result<Vec<u8>, String> {
