@@ -121,6 +121,19 @@ pub(crate) fn request_failure(error: reqwest::Error, what: &str) -> anyhow::Erro
         .context(text)
 }
 
+/// Sends one request and types its failure like the runner does, for callers that
+/// have no runner yet. Only the status and the cause stay in the text, not the URL.
+pub async fn send_checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_failure(error, "request"))?;
+    let status = response.status();
+    check_response(response)
+        .await
+        .map_err(|error| with_operation(error, &status.to_string()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CloudStoredOperation {
     pub(crate) space_seq: u64,

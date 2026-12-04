@@ -8,11 +8,13 @@ use crate::{
 };
 use crypto_core_lib::{
     CryptoEngine, EncryptedDeviceBootstrap, EncryptedGroupKey, account_keys,
-    local_bridge_runner::LocalBridgeRunner, secret_vault,
+    local_bridge_runner::{CloudError, LocalBridgeRunner, send_checked},
+    secret_vault,
 };
 use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
 use rand_core::OsRng;
 use tauri::State;
+use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -210,25 +212,26 @@ async fn execute_totp_continuation(
     decode_msgpack(response).await
 }
 
+/// Failures carry `CloudError` in the chain on both paths, so callers can tell a
+/// refusal of the server from a temporary failure.
 async fn authenticated_get_msgpack<T: serde::de::DeserializeOwned>(
     runner: Option<&LocalBridgeRunner>,
     base: &str,
     access_token: &str,
     path: &str,
-) -> Result<T, String> {
+) -> anyhow::Result<T> {
     if let Some(runner) = runner {
-        return decode_msgpack_bytes(&runner.cloud_get_msgpack(path).await.map_err(to_ui_error)?);
+        return decode_msgpack_bytes(&runner.cloud_get_msgpack(path).await?)
+            .map_err(anyhow::Error::msg);
     }
-    let response = reqwest::Client::new()
-        .get(endpoint(base, path))
-        .bearer_auth(access_token)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
-    decode_msgpack(response).await
+    let response = send_checked(
+        reqwest::Client::new()
+            .get(endpoint(base, path))
+            .bearer_auth(access_token)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE),
+    )
+    .await?;
+    decode_msgpack(response).await.map_err(anyhow::Error::msg)
 }
 
 async fn authenticated_post_msgpack(
@@ -237,25 +240,20 @@ async fn authenticated_post_msgpack(
     access_token: &str,
     path: &str,
     body: Vec<u8>,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
     if let Some(runner) = runner {
-        runner
-            .cloud_post_msgpack(path, body)
-            .await
-            .map_err(to_ui_error)?;
+        runner.cloud_post_msgpack(path, body).await?;
         return Ok(());
     }
-    reqwest::Client::new()
-        .post(endpoint(base, path))
-        .bearer_auth(access_token)
-        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .body(body)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
+    send_checked(
+        reqwest::Client::new()
+            .post(endpoint(base, path))
+            .bearer_auth(access_token)
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+            .body(body),
+    )
+    .await?;
     Ok(())
 }
 
@@ -280,10 +278,15 @@ async fn provision_device_and_spaces(
             encrypted_name,
             platform: "desktop",
         })?;
-        authenticated_post_msgpack(runner, base, access_token, "/devices", register_body).await?;
+        authenticated_post_msgpack(runner, base, access_token, "/devices", register_body)
+            .await
+            .map_err(to_ui_error)?;
     }
 
-    let records = reconcile_space_records(base, access_token, master_key, &secrets, runner).await?;
+    let previous = state.collections.read().await.clone();
+    let records =
+        reconcile_space_records(base, access_token, master_key, &secrets, runner, &previous)
+            .await?;
     *state.collections.write().await = records;
     *state.device_identity.write().await = Some(secrets.bridge_identity());
     *state.dav_credentials.write().await = Some(load_or_create_dav_credentials(base, username)?);
@@ -300,12 +303,16 @@ async fn reconcile_space_records(
     master_key: &[u8; 32],
     secrets: &DesktopDeviceSecrets,
     runner: Option<&LocalBridgeRunner>,
+    previous: &std::collections::HashMap<String, CollectionRecord>,
 ) -> Result<std::collections::HashMap<String, CollectionRecord>, String> {
     let spaces: ListSpacesResponse =
-        authenticated_get_msgpack(runner, base, access_token, "/spaces").await?;
+        authenticated_get_msgpack(runner, base, access_token, "/spaces")
+            .await
+            .map_err(to_ui_error)?;
     let recovery_packages: ListRecoveryKeyPackagesResponse =
         authenticated_get_msgpack(runner, base, access_token, "/spaces/recovery-key-packages")
-            .await?;
+            .await
+            .map_err(to_ui_error)?;
     let recovery_packages = recovery_packages
         .packages
         .into_iter()
@@ -318,31 +325,20 @@ async fn reconcile_space_records(
         .collect::<std::collections::HashMap<_, _>>();
     let mut records = std::collections::HashMap::new();
     for space in spaces.spaces {
-        let device_package = space.device_key_packages.iter().find(|package| {
-            package.device_id == secrets.device_id && package.key_epoch == space.key_epoch
-        });
-        let key = if let Some(package) = device_package {
-            let encrypted: EncryptedGroupKey =
-                rmp_serde::from_slice(&package.encrypted_key_package).map_err(to_ui_error)?;
-            crypto_core_lib::CryptoEngine::decrypt_group_key_from_peer(
-                &encrypted,
-                &secrets.hpke_private_key,
-            )
-            .map_err(to_ui_error)?
-        } else if let Some(package) = recovery_packages.get(&(space.space_id, space.key_epoch)) {
-            let encrypted: EncryptedGroupKey =
-                rmp_serde::from_slice(package).map_err(to_ui_error)?;
-            let recovery_identity =
-                crypto_core_lib::CryptoEngine::derive_account_recovery_keypair(master_key);
-            crypto_core_lib::CryptoEngine::decrypt_group_key_from_peer(
-                &encrypted,
-                &recovery_identity.private_key,
-            )
-            .map_err(to_ui_error)?
-        } else {
+        let Some((key, from_device_package)) =
+            usable_space_key(&space, secrets, &recovery_packages, master_key)
+        else {
+            // One space without a readable package must not end the update of the others.
+            let id = space.space_id.to_string();
+            if let Some(record) = previous.get(&id) {
+                warn!(space_id = %id, key_epoch = space.key_epoch, "kept the previous key of a space without a usable key package");
+                records.insert(id, record.clone());
+            } else {
+                warn!(space_id = %id, key_epoch = space.key_epoch, "skipped a space without a usable key package");
+            }
             continue;
         };
-        if device_package.is_none() {
+        if !from_device_package {
             let encrypted = crypto_core_lib::CryptoEngine::encrypt_group_key_for_peer(
                 &key,
                 &secrets.hpke_public_key,
@@ -356,27 +352,29 @@ async fn reconcile_space_records(
                         .map_err(to_ui_error)?,
                 },
             })?;
-            authenticated_post_msgpack(
+            let uploaded = authenticated_post_msgpack(
                 runner,
                 base,
                 access_token,
                 &format!("/spaces/{}/device-key-packages", space.space_id),
                 body,
             )
-            .await?;
+            .await;
+            tolerate_refusal(uploaded, space.space_id, "device")?;
         }
         let recovery_body = encode_msgpack(&PutRecoveryKeyPackageRequest {
             key_epoch: space.key_epoch,
             encrypted_key_package: wrap_recovery_space_key(master_key, &key)?,
         })?;
-        authenticated_post_msgpack(
+        let uploaded = authenticated_post_msgpack(
             runner,
             base,
             access_token,
             &format!("/spaces/{}/recovery-key-package", space.space_id),
             recovery_body,
         )
-        .await?;
+        .await;
+        tolerate_refusal(uploaded, space.space_id, "recovery")?;
         let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
             .ok()
             .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok());
@@ -396,6 +394,53 @@ async fn reconcile_space_records(
         );
     }
     Ok(records)
+}
+
+/// The current key of a space and whether this device's own package gave it. A
+/// missing, undecodable or undecryptable package is `None`, never an error.
+fn usable_space_key(
+    space: &SpaceSummary,
+    secrets: &DesktopDeviceSecrets,
+    recovery_packages: &std::collections::HashMap<(Uuid, u32), Vec<u8>>,
+    master_key: &[u8; 32],
+) -> Option<([u8; 32], bool)> {
+    let from_device = space
+        .device_key_packages
+        .iter()
+        .find(|package| {
+            package.device_id == secrets.device_id && package.key_epoch == space.key_epoch
+        })
+        .and_then(|package| {
+            let encrypted: EncryptedGroupKey =
+                rmp_serde::from_slice(&package.encrypted_key_package).ok()?;
+            CryptoEngine::decrypt_group_key_from_peer(&encrypted, &secrets.hpke_private_key).ok()
+        });
+    if let Some(key) = from_device {
+        return Some((key, true));
+    }
+    let encrypted: EncryptedGroupKey =
+        rmp_serde::from_slice(recovery_packages.get(&(space.space_id, space.key_epoch))?).ok()?;
+    let identity = CryptoEngine::derive_account_recovery_keypair(master_key);
+    CryptoEngine::decrypt_group_key_from_peer(&encrypted, &identity.private_key)
+        .ok()
+        .map(|key| (key, false))
+}
+
+/// A refusal to store one key package leaves the key usable and is retried at the
+/// next update; any other failure is temporary and ends the update.
+fn tolerate_refusal(result: anyhow::Result<()>, space_id: Uuid, what: &str) -> Result<(), String> {
+    match result {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<CloudError>(),
+                Some(CloudError::Refused { .. })
+            ) =>
+        {
+            warn!(%space_id, what, "the server refused to store a key package; trying again at the next update");
+            Ok(())
+        }
+        other => other.map_err(to_ui_error),
+    }
 }
 
 pub(super) async fn reconcile_device_and_spaces(
@@ -1192,8 +1237,15 @@ mod tests {
                 std::env::temp_dir().join(format!("kamori-reconcile-{}.sqlite3", Uuid::new_v4()));
             let runner =
                 LocalBridgeRunner::new(LocalBridgeConfig::new(&path, &base, "access")).unwrap();
-            let records =
-                reconcile_space_records(&base, "access", &master, &secrets, Some(&runner)).await;
+            let records = reconcile_space_records(
+                &base,
+                "access",
+                &master,
+                &secrets,
+                Some(&runner),
+                &Default::default(),
+            )
+            .await;
             if authorized_current_epoch {
                 let records = records.unwrap();
                 let record = &records[&space_id.to_string()];
@@ -1202,14 +1254,370 @@ mod tests {
                 assert_eq!(record.key_epoch, 2);
                 assert_eq!(record.sync_start_seq, 23);
             } else {
+                // The old-epoch key must not unlock the space; without a previous
+                // record it is left out and the update itself succeeds.
                 assert!(
-                    records.is_err(),
+                    records.unwrap().is_empty(),
                     "an old epoch device key must not repair unavailable current recovery material"
                 );
             }
             server.join().unwrap();
             drop(runner);
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Answers every request from `answer(method, path)` until the process ends and
+    /// records the request lines.
+    fn route_server(
+        answer: impl Fn(&str, &str) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let answer = std::sync::Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (answer, recorded) = (answer.clone(), recorded.clone());
+                std::thread::spawn(move || {
+                    let (headers, _) = read_request(&mut stream);
+                    let line = headers.lines().next().unwrap().to_string();
+                    let mut parts = line.split(' ');
+                    let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                    recorded.lock().unwrap().push(format!("{method} {path}"));
+                    let (status, body) = answer(method, path);
+                    respond(&mut stream, status, &body);
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    struct Fixture {
+        master: [u8; 32],
+        secrets: DesktopDeviceSecrets,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let identity = CryptoEngine::generate_x25519_keypair();
+            Self {
+                master: [21; 32],
+                secrets: DesktopDeviceSecrets {
+                    device_id: Uuid::new_v4(),
+                    hpke_private_key: identity.private_key,
+                    hpke_public_key: identity.public_key,
+                    signing_private_key: [42; 32],
+                },
+            }
+        }
+
+        fn device_package(&self, key: &[u8; 32], epoch: u32) -> DeviceKeyPackage {
+            DeviceKeyPackage {
+                device_id: self.secrets.device_id,
+                key_epoch: epoch,
+                encrypted_key_package: rmp_serde::to_vec_named(
+                    &CryptoEngine::encrypt_group_key_for_peer(key, &self.secrets.hpke_public_key)
+                        .unwrap(),
+                )
+                .unwrap(),
+            }
+        }
+
+        fn space(
+            &self,
+            id: Uuid,
+            epoch: u32,
+            start: u64,
+            key: &[u8; 32],
+            package: Option<DeviceKeyPackage>,
+        ) -> SpaceSummary {
+            SpaceSummary {
+                space_id: id,
+                key_epoch: epoch,
+                history_start_seq: start,
+                current_state_start_seq: 0,
+                encrypted_metadata: secret_vault::encrypt(
+                    key,
+                    &rmp_serde::to_vec_named(
+                        &serde_json::json!({"name": format!("Space {start}")}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                device_key_packages: package.into_iter().collect(),
+            }
+        }
+
+        fn damaged(&self, epoch: u32) -> DeviceKeyPackage {
+            DeviceKeyPackage {
+                device_id: self.secrets.device_id,
+                key_epoch: epoch,
+                encrypted_key_package: vec![1, 2, 3],
+            }
+        }
+
+        fn recovery(&self, id: Uuid, epoch: u32, key: &[u8; 32]) -> RecoverySpaceKeyPackage {
+            RecoverySpaceKeyPackage {
+                space_id: id,
+                key_epoch: epoch,
+                encrypted_key_package: wrap_recovery_space_key(&self.master, key).unwrap(),
+            }
+        }
+    }
+
+    fn record(id: Uuid, name: &str, key: [u8; 32], epoch: u32, start: u64) -> CollectionRecord {
+        CollectionRecord {
+            id: id.to_string(),
+            name: name.into(),
+            cmk: key,
+            key_epoch: epoch,
+            sync_start_seq: start,
+            synced_items: 4,
+        }
+    }
+
+    /// The server's side of one update: what `/spaces` lists and how the device
+    /// package upload of each space is answered (200 when absent).
+    fn cloud(
+        spaces: Vec<SpaceSummary>,
+        recovery: Vec<RecoverySpaceKeyPackage>,
+        uploads: Vec<(Uuid, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let spaces = encode_msgpack(&ListSpacesResponse { spaces }).unwrap();
+        let recovery =
+            encode_msgpack(&ListRecoveryKeyPackagesResponse { packages: recovery }).unwrap();
+        route_server(move |_, path| {
+            if path == "/spaces" {
+                return ("200 OK", spaces.clone());
+            }
+            if path == "/spaces/recovery-key-packages" {
+                return ("200 OK", recovery.clone());
+            }
+            for (id, status) in &uploads {
+                if path == format!("/spaces/{id}/device-key-packages") {
+                    return match *status {
+                        "403 Forbidden" => (
+                            *status,
+                            rmp_serde::to_vec_named(
+                                &serde_json::json!({"code": "forbidden", "message": "m", "request_id": "r"}),
+                            )
+                            .unwrap(),
+                        ),
+                        // A captive portal's refusal is no answer of the server.
+                        "403 Portal" => ("403 Forbidden", b"<html>wifi</html>".to_vec()),
+                        _ => (*status, b"down".to_vec()),
+                    };
+                }
+            }
+            (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({"stored": true})).unwrap(),
+            )
+        })
+    }
+
+    /// Runs `check` once with a runner and once with the plain client.
+    async fn on_both_paths<F, Fut>(base: &str, check: F)
+    where
+        F: Fn(Option<LocalBridgeRunner>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let path = std::env::temp_dir().join(format!("kamori-keypkg-{}.sqlite3", Uuid::new_v4()));
+        check(None).await;
+        check(Some(
+            LocalBridgeRunner::new(LocalBridgeConfig::new(&path, base, "access")).unwrap(),
+        ))
+        .await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn one_damaged_key_package_keeps_the_other_spaces() {
+        let f = Fixture::new();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let keys = [[11; 32], [12; 32], [13; 32]];
+        let (base, _) = cloud(
+            vec![
+                f.space(ids[0], 2, 10, &keys[0], Some(f.device_package(&keys[0], 2))),
+                f.space(ids[1], 2, 50, &keys[1], Some(f.damaged(2))),
+                f.space(ids[2], 2, 30, &keys[2], Some(f.device_package(&keys[2], 2))),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let previous = (0..3)
+            .map(|i| {
+                (
+                    ids[i].to_string(),
+                    record(ids[i], "Old", [i as u8 + 1; 32], 1, 3),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        on_both_paths(&base, |runner| {
+            let (f, previous, base) = (&f, &previous, base.clone());
+            async move {
+                let records = reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    previous,
+                )
+                .await
+                .unwrap();
+                assert_eq!(records.len(), 3);
+                for i in [0, 2] {
+                    let record = &records[&ids[i].to_string()];
+                    assert_eq!((record.key_epoch, record.cmk), (2, keys[i]));
+                }
+                let kept = &records[&ids[1].to_string()];
+                assert_eq!(
+                    (kept.key_epoch, kept.cmk, kept.sync_start_seq),
+                    (1, [2; 32], 3)
+                );
+                assert_eq!((kept.name.as_str(), kept.synced_items), ("Old", 4));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_key_package_keeps_the_previous_record_or_skips_the_space() {
+        let f = Fixture::new();
+        let (kept, fresh, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (base, _) = cloud(
+            vec![
+                f.space(kept, 2, 50, &[22; 32], None),
+                f.space(fresh, 1, 7, &[44; 32], None),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let previous = std::collections::HashMap::from([
+            (kept.to_string(), record(kept, "Old", [2; 32], 1, 3)),
+            (gone.to_string(), record(gone, "Gone", [3; 32], 1, 3)),
+        ]);
+        on_both_paths(&base, |runner| {
+            let (f, previous, base) = (&f, &previous, base.clone());
+            async move {
+                let records = reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    previous,
+                )
+                .await
+                .unwrap();
+                assert_eq!(records.len(), 1);
+                let record = &records[&kept.to_string()];
+                assert_eq!(
+                    (record.key_epoch, record.cmk, record.sync_start_seq),
+                    (1, [2; 32], 3)
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refused_key_package_upload_keeps_the_space() {
+        let f = Fixture::new();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        let (base, seen) = cloud(
+            vec![f.space(id, 1, 4, &key, None)],
+            vec![f.recovery(id, 1, &key)],
+            vec![(id, "403 Forbidden")],
+        );
+        let upload = format!("POST /spaces/{id}/device-key-packages");
+        on_both_paths(&base, |runner| {
+            let (f, base, seen, upload) = (&f, base.clone(), seen.clone(), upload.clone());
+            async move {
+                let before = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                let records = reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(records[&id.to_string()].cmk, key);
+                // The next update sends the package again.
+                reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+                let after = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                assert_eq!(after - before, 2);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn temporary_key_package_failure_changes_no_keys() {
+        let f = Fixture::new();
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let new = [[11; 32], [12; 32]];
+        let previous = (0..2)
+            .map(|i| {
+                (
+                    ids[i].to_string(),
+                    record(ids[i], "Old", [i as u8 + 1; 32], 1, 3),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        for failure in ["503 Service Unavailable", "403 Portal"] {
+            let (base, _) = cloud(
+                vec![
+                    f.space(ids[0], 2, 10, &new[0], Some(f.device_package(&new[0], 2))),
+                    f.space(ids[1], 2, 20, &new[1], None),
+                ],
+                vec![f.recovery(ids[1], 2, &new[1])],
+                vec![(ids[1], failure)],
+            );
+            on_both_paths(&base, |runner| {
+                let (f, previous, base) = (&f, &previous, base.clone());
+                async move {
+                    let result = reconcile_space_records(
+                        &base,
+                        "access",
+                        &f.master,
+                        &f.secrets,
+                        runner.as_ref(),
+                        previous,
+                    )
+                    .await;
+                    // The caller replaces nothing when this is an error.
+                    assert!(result.is_err(), "{failure}");
+                }
+            })
+            .await;
         }
     }
 

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    CryptoEngine, EncryptedGroupKey, local_bridge_runner::LocalDeviceIdentity, secret_vault,
+    CryptoEngine, EncryptedGroupKey,
+    local_bridge_runner::{CloudError, LocalDeviceIdentity},
+    secret_vault,
 };
 
 use super::{
@@ -19,7 +21,7 @@ use super::{
     types::{
         MobileCollection, MobileCreateSpaceRequest, MobileCreateSpaceResponse,
         MobileDeviceKeyPackage, MobileDeviceSecrets, MobileListRecoveryKeyPackagesResponse,
-        MobileListSpacesResponse, MobileProvisionResult, MobilePutDeviceKeyPackageRequest,
+        MobileListSpacesResponse, MobileProvisionResult, MobileSpaceSummary, MobilePutDeviceKeyPackageRequest,
         MobilePutRecoveryKeyPackageRequest, MobileRegisterDeviceRequest,
         MobileRegisterDeviceResponse, MobileSpaceLifecycleResponse, MobileStoredResponse,
     },
@@ -75,6 +77,56 @@ fn unwrap_recovery_space_key(
     let identity = CryptoEngine::derive_account_recovery_keypair(account_master_key);
     CryptoEngine::decrypt_group_key_from_peer(&encrypted, &identity.private_key)
         .map_err(|error| error.to_string())
+}
+
+/// The current key of a space and whether this device's own package gave it.
+/// A missing, undecodable or undecryptable package is `None`, never an error: one
+/// space must not stop the update of the others.
+fn usable_space_key(
+    space: &MobileSpaceSummary,
+    device_id: Uuid,
+    device: &MobileDeviceSecrets,
+    recovery_packages: &std::collections::HashMap<(Uuid, u32), Vec<u8>>,
+    account_master_key: &[u8; 32],
+) -> Option<([u8; 32], bool)> {
+    let from_device = space
+        .device_key_packages
+        .iter()
+        .find(|package| package.device_id == device_id && package.key_epoch == space.key_epoch)
+        .and_then(|package| {
+            let encrypted: EncryptedGroupKey =
+                rmp_serde::from_slice(&package.encrypted_key_package).ok()?;
+            CryptoEngine::decrypt_group_key_from_peer(&encrypted, &device.hpke_private_key).ok()
+        });
+    if let Some(key) = from_device {
+        return Some((key, true));
+    }
+    let package = recovery_packages.get(&(space.space_id, space.key_epoch))?;
+    unwrap_recovery_space_key(account_master_key, package)
+        .ok()
+        .map(|key| (key, false))
+}
+
+/// A refusal to store one key package leaves the key usable and is retried at the
+/// next update; any other failure is temporary and ends the update.
+fn tolerate_refusal<T>(
+    result: anyhow::Result<(T, Option<(String, String)>)>,
+    space_id: Uuid,
+    what: &str,
+) -> Result<Option<(String, String)>, String> {
+    match result {
+        Ok((_, rotated)) => Ok(rotated),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<CloudError>(),
+                Some(CloudError::Refused { .. })
+            ) =>
+        {
+            tracing::warn!(%space_id, what, "the server refused to store a key package; trying again at the next update");
+            Ok(None)
+        }
+        Err(error) => Err(ui_error(error)),
+    }
 }
 
 pub(super) async fn mobile_provision_device_and_spaces_impl(
@@ -184,26 +236,48 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
         })
         .collect::<std::collections::HashMap<_, _>>();
 
+    let previous_keys = MOBILE_COLLECTION_KEYS.lock().await.clone();
+    let previous_starts = MOBILE_SYNC_STARTS.lock().await.clone();
     let mut collections = Vec::new();
     let mut runtime_keys = std::collections::HashMap::new();
     let mut sync_starts = std::collections::HashMap::new();
     for space in spaces.spaces {
-        let device_package = space.device_key_packages.iter().find(|package| {
-            package.device_id == device_id && package.key_epoch == space.key_epoch
-        });
-        let key = if let Some(package) = device_package {
-            let encrypted: EncryptedGroupKey =
-                rmp_serde::from_slice(&package.encrypted_key_package)
-                    .map_err(|error| format!("invalid device key package: {error}"))?;
-            CryptoEngine::decrypt_group_key_from_peer(&encrypted, &device.hpke_private_key)
-                .map_err(|error| format!("failed to unwrap security-space key: {error}"))?
-        } else if let Some(package) = recovery_packages.get(&(space.space_id, space.key_epoch)) {
-            unwrap_recovery_space_key(&account_master_key, package)
-                .map_err(|error| format!("failed to unwrap recovery key package: {error}"))?
-        } else {
+        let space_name = |key: &[u8; 32]| {
+            secret_vault::decrypt(key, &space.encrypted_metadata)
+                .ok()
+                .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok())
+                .and_then(|metadata| metadata.name)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("Space {}", &space.space_id.to_string()[..8]))
+        };
+        let Some((key, from_device_package)) = usable_space_key(
+            &space,
+            device_id,
+            &device,
+            &recovery_packages,
+            &account_master_key,
+        ) else {
+            let id = space.space_id.to_string();
+            let Some((key_epoch, key)) = previous_keys.get(&id).copied() else {
+                tracing::warn!(space_id = %id, key_epoch = space.key_epoch, "skipped a space without a usable key package");
+                continue;
+            };
+            tracing::warn!(space_id = %id, key_epoch = space.key_epoch, "kept the previous key of a space without a usable key package");
+            let sync_start = previous_starts.get(&id).copied().unwrap_or(0);
+            collections.push(MobileCollection {
+                collection_id: id.clone(),
+                name: space_name(&key),
+                role: space.role,
+                key_epoch,
+                history_start_seq: space.history_start_seq,
+                current_state_start_seq: space.current_state_start_seq,
+                collection_key: key,
+            });
+            runtime_keys.insert(id.clone(), (key_epoch, key));
+            sync_starts.insert(id, sync_start);
             continue;
         };
-        if device_package.is_none() {
+        if !from_device_package {
             let encrypted =
                 CryptoEngine::encrypt_group_key_for_peer(&key, &device.hpke_public_key)
                     .map_err(|error| error.to_string())?;
@@ -216,16 +290,17 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 },
             })?;
             let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-            let (_stored, rotated): (MobileStoredResponse, Option<(String, String)>) =
-                post_msgpack_with_auth_refresh(
-                    &cloud_base_url,
-                    &format!("/spaces/{}/device-key-packages", space.space_id),
-                    body,
-                    &current_access_token,
-                    refresh_token.as_deref(),
-                )
-                .await.map_err(ui_error)?;
-            if let Some((new_access_token, _)) = rotated {
+            let uploaded = post_msgpack_with_auth_refresh::<MobileStoredResponse>(
+                &cloud_base_url,
+                &format!("/spaces/{}/device-key-packages", space.space_id),
+                body,
+                &current_access_token,
+                refresh_token.as_deref(),
+            )
+            .await;
+            if let Some((new_access_token, _)) =
+                tolerate_refusal(uploaded, space.space_id, "device")?
+            {
                 current_access_token = new_access_token;
             }
         }
@@ -234,25 +309,19 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             encrypted_key_package: wrap_recovery_space_key(&account_master_key, &key)?,
         })?;
         let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-        let (_stored, rotated): (MobileStoredResponse, Option<(String, String)>) =
-            post_msgpack_with_auth_refresh(
-                &cloud_base_url,
-                &format!("/spaces/{}/recovery-key-package", space.space_id),
-                recovery_body,
-                &current_access_token,
-                refresh_token.as_deref(),
-            )
-            .await.map_err(ui_error)?;
-        if let Some((new_access_token, _)) = rotated {
+        let uploaded = post_msgpack_with_auth_refresh::<MobileStoredResponse>(
+            &cloud_base_url,
+            &format!("/spaces/{}/recovery-key-package", space.space_id),
+            recovery_body,
+            &current_access_token,
+            refresh_token.as_deref(),
+        )
+        .await;
+        if let Some((new_access_token, _)) = tolerate_refusal(uploaded, space.space_id, "recovery")?
+        {
             current_access_token = new_access_token;
         }
-        let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
-            .ok()
-            .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok());
-        let name = metadata
-            .and_then(|metadata| metadata.name)
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| format!("Space {}", &space.space_id.to_string()[..8]));
+        let name = space_name(&key);
         runtime_keys.insert(space.space_id.to_string(), (space.key_epoch, key));
         sync_starts.insert(
             space.space_id.to_string(),

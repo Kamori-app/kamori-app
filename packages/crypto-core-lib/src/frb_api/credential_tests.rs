@@ -1773,3 +1773,417 @@ async fn native_title_edit_keeps_a_floating_due_date() {
     assert!(payload.contains("DUE:20260828T120000\r\n"), "{payload}");
     finish(lease, &path).await;
 }
+
+mod key_package_tests {
+    use super::*;
+    use crate::local_bridge_runner::cloud::test_server::{Reply, Server as CloudServer};
+    use crate::{CryptoEngine, secret_vault};
+    use std::collections::HashMap;
+    use transport::encode_msgpack;
+    use types::{
+        MobileCollection, MobileDeviceKeyPackage, MobileDeviceSecrets, MobileListRecoveryKeyPackagesResponse,
+        MobileListSpacesResponse, MobileRecoverySpaceKeyPackage, MobileSpaceSummary,
+    };
+
+    const MASTER: [u8; 32] = [9; 32];
+
+    /// What the synthetic server answers; tests change it between updates.
+    #[derive(Default)]
+    struct Cloud {
+        spaces: Vec<MobileSpaceSummary>,
+        recovery: Vec<MobileRecoverySpaceKeyPackage>,
+        /// Status for the device package upload of a space; 200 when absent.
+        device_upload: HashMap<Uuid, u16>,
+        /// 401 for this bearer on everything but the refresh itself.
+        expired_bearer: Option<&'static str>,
+    }
+
+    struct World {
+        cloud: Arc<Mutex<Cloud>>,
+        server: CloudServer,
+        device: MobileDeviceSecrets,
+    }
+
+    fn world() -> World {
+        let cloud = Arc::new(Mutex::new(Cloud::default()));
+        let shared = cloud.clone();
+        let server = CloudServer::start(move |request| {
+            let cloud = shared.lock().unwrap();
+            let path = request.path.as_str();
+            if path == "/auth/refresh" {
+                return Reply::msgpack(
+                    200,
+                    &serde_json::json!({"access_token": "A1", "refresh_token": "T1"}),
+                );
+            }
+            if cloud.expired_bearer.is_some() && request.bearer.as_deref() == cloud.expired_bearer {
+                return Reply::kamori_error(401, "unauthenticated");
+            }
+            let msgpack = |bytes| Reply::new(200, "application/msgpack", bytes);
+            if path == "/spaces" {
+                return msgpack(
+                    encode_msgpack(&MobileListSpacesResponse {
+                        spaces: cloud.spaces.clone(),
+                    })
+                    .unwrap(),
+                );
+            }
+            if path == "/spaces/recovery-key-packages" {
+                return msgpack(
+                    encode_msgpack(&MobileListRecoveryKeyPackagesResponse {
+                        packages: cloud.recovery.clone(),
+                    })
+                    .unwrap(),
+                );
+            }
+            if let Some(id) = path
+                .strip_prefix("/spaces/")
+                .and_then(|rest| rest.strip_suffix("/device-key-packages"))
+            {
+                match cloud.device_upload.get(&id.parse::<Uuid>().unwrap()) {
+                    Some(503) => return Reply::new(503, "text/plain", b"down".to_vec()),
+                    Some(status) if *status != 200 => {
+                        return Reply::kamori_error(*status, "forbidden");
+                    }
+                    _ => {}
+                }
+            }
+            Reply::msgpack(200, &serde_json::json!({"stored": true}))
+        });
+        World {
+            cloud,
+            server,
+            device: mobile_generate_device_secrets(),
+        }
+    }
+
+    impl World {
+        fn device_package(&self, key: &[u8; 32], epoch: u32) -> MobileDeviceKeyPackage {
+            let encrypted =
+                CryptoEngine::encrypt_group_key_for_peer(key, &self.device.hpke_public_key)
+                    .unwrap();
+            MobileDeviceKeyPackage {
+                device_id: Uuid::parse_str(&self.device.device_id).unwrap(),
+                key_epoch: epoch,
+                encrypted_key_package: rmp_serde::to_vec_named(&encrypted).unwrap(),
+            }
+        }
+
+        /// A space whose current key is `key`; the device package is the one the
+        /// caller passes (or none).
+        fn space(
+            &self,
+            id: Uuid,
+            epoch: u32,
+            start: u64,
+            key: &[u8; 32],
+            package: Option<MobileDeviceKeyPackage>,
+        ) -> MobileSpaceSummary {
+            let name = serde_json::json!({"name": format!("Space {start}")});
+            MobileSpaceSummary {
+                space_id: id,
+                workspace_id: Uuid::new_v4(),
+                role: "owner".into(),
+                key_epoch: epoch,
+                history_start_seq: start,
+                current_state_start_seq: 0,
+                encrypted_metadata: secret_vault::encrypt(
+                    key,
+                    &rmp_serde::to_vec_named(&name).unwrap(),
+                )
+                .unwrap(),
+                device_key_packages: package.into_iter().collect(),
+                created_at_unix_ms: 0,
+            }
+        }
+
+        fn recovery(&self, id: Uuid, epoch: u32, key: &[u8; 32]) -> MobileRecoverySpaceKeyPackage {
+            MobileRecoverySpaceKeyPackage {
+                space_id: id,
+                key_epoch: epoch,
+                encrypted_key_package: devices::wrap_recovery_space_key(&MASTER, key).unwrap(),
+            }
+        }
+
+        fn serve(&self, spaces: Vec<MobileSpaceSummary>, recovery: Vec<MobileRecoverySpaceKeyPackage>) {
+            let mut cloud = self.cloud.lock().unwrap();
+            cloud.spaces = spaces;
+            cloud.recovery = recovery;
+        }
+
+        async fn provision(
+            &self,
+            lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+        ) -> Result<MobileProvisionResult, String> {
+            mobile_provision_device_and_spaces(
+                lease.clone(),
+                self.server.endpoint.clone(),
+                "A0".into(),
+                MASTER,
+                "android".into(),
+                None,
+                Some(self.device.clone()),
+            )
+            .await
+        }
+    }
+
+    async fn clean_session() -> crate::frb_generated::RustOpaque<MobileSessionLease> {
+        let lease = session().await;
+        state::MOBILE_SYNC_STARTS.lock().await.clear();
+        lease
+    }
+
+    async fn kept_keys() -> (state::MobileCollectionKeys, HashMap<String, u64>) {
+        (
+            state::MOBILE_COLLECTION_KEYS.lock().await.clone(),
+            state::MOBILE_SYNC_STARTS.lock().await.clone(),
+        )
+    }
+
+    fn by_id(result: &MobileProvisionResult) -> HashMap<String, &MobileCollection> {
+        result
+            .collections
+            .iter()
+            .map(|collection| (collection.collection_id.clone(), collection))
+            .collect()
+    }
+
+    /// Three spaces at epoch 1 with usable device packages.
+    async fn three_spaces(
+        world: &World,
+        lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    ) -> ([Uuid; 3], [[u8; 32]; 3]) {
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let keys = [[1; 32], [2; 32], [3; 32]];
+        let spaces = (0..3)
+            .map(|i| {
+                let package = world.device_package(&keys[i], 1);
+                world.space(ids[i], 1, i as u64 + 1, &keys[i], Some(package))
+            })
+            .collect();
+        world.serve(spaces, Vec::new());
+        assert_eq!(world.provision(lease).await.unwrap().collections.len(), 3);
+        (ids, keys)
+    }
+
+    #[tokio::test]
+    async fn one_damaged_key_package_keeps_the_other_spaces() {
+        let lease = clean_session().await;
+        let world = world();
+        let (ids, keys) = three_spaces(&world, &lease).await;
+
+        // The first and the third move to epoch 2; the second one's package is garbage.
+        let new = [[11; 32], [12; 32], [13; 32]];
+        let spaces = vec![
+            world.space(ids[0], 2, 10, &new[0], Some(world.device_package(&new[0], 2))),
+            world.space(
+                ids[1],
+                2,
+                50,
+                &new[1],
+                Some(MobileDeviceKeyPackage {
+                    device_id: Uuid::parse_str(&world.device.device_id).unwrap(),
+                    key_epoch: 2,
+                    encrypted_key_package: vec![1, 2, 3],
+                }),
+            ),
+            world.space(ids[2], 2, 30, &new[2], Some(world.device_package(&new[2], 2))),
+        ];
+        world.serve(spaces, Vec::new());
+        let result = world.provision(&lease).await.unwrap();
+
+        let records = by_id(&result);
+        assert_eq!(records.len(), 3);
+        for i in [0, 2] {
+            let record = records[&ids[i].to_string()];
+            assert_eq!((record.key_epoch, record.collection_key), (2, new[i]));
+        }
+        let kept = records[&ids[1].to_string()];
+        assert_eq!((kept.key_epoch, kept.collection_key), (1, keys[1]));
+        let (runtime_keys, starts) = kept_keys().await;
+        assert_eq!(runtime_keys[&ids[1].to_string()], (1, keys[1]));
+        assert_eq!(runtime_keys[&ids[0].to_string()], (2, new[0]));
+        assert_eq!(starts[&ids[1].to_string()], 2);
+        assert_eq!(starts[&ids[2].to_string()], 30);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn missing_key_package_keeps_the_previous_record_or_skips_the_space() {
+        let lease = clean_session().await;
+        let world = world();
+        let (ids, keys) = three_spaces(&world, &lease).await;
+
+        // The second space moved on without a package for this device; a new space has none either;
+        // the first is no longer listed.
+        let fresh = Uuid::new_v4();
+        world.serve(
+            vec![
+                world.space(ids[1], 2, 50, &[22; 32], None),
+                world.space(fresh, 1, 7, &[44; 32], None),
+            ],
+            Vec::new(),
+        );
+        let result = world.provision(&lease).await.unwrap();
+
+        let records = by_id(&result);
+        assert_eq!(records.len(), 1);
+        let kept = records[&ids[1].to_string()];
+        assert_eq!((kept.key_epoch, kept.collection_key), (1, keys[1]));
+        let (runtime_keys, starts) = kept_keys().await;
+        assert_eq!(runtime_keys.len(), 1);
+        assert_eq!(runtime_keys[&ids[1].to_string()], (1, keys[1]));
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[&ids[1].to_string()], 2);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn refused_key_package_upload_keeps_the_space_and_is_repeated() {
+        let lease = clean_session().await;
+        let world = world();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        // Only the recovery package exists, so the device package is uploaded.
+        world.serve(
+            vec![world.space(id, 1, 4, &key, None)],
+            vec![world.recovery(id, 1, &key)],
+        );
+        world.cloud.lock().unwrap().device_upload.insert(id, 403);
+        let upload = format!("/spaces/{id}/device-key-packages");
+
+        let result = world.provision(&lease).await.unwrap();
+        assert_eq!(result.collections.len(), 1);
+        assert_eq!(result.collections[0].collection_key, key);
+        assert_eq!(world.server.count(&upload), 1);
+        assert_eq!(kept_keys().await.0[&id.to_string()], (1, key));
+
+        world.cloud.lock().unwrap().device_upload.clear();
+        world.provision(&lease).await.unwrap();
+        assert_eq!(world.server.count(&upload), 2);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn temporary_key_package_failure_changes_no_keys() {
+        let lease = clean_session().await;
+        let world = world();
+        let (ids, _) = three_spaces(&world, &lease).await;
+        let before = kept_keys().await;
+        let listed_before = before.0.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+
+        // The first space has new keys; the second needs an upload that the server cannot take.
+        let new = [[11; 32], [12; 32]];
+        world.serve(
+            vec![
+                world.space(ids[0], 2, 10, &new[0], Some(world.device_package(&new[0], 2))),
+                world.space(ids[1], 2, 20, &new[1], None),
+            ],
+            vec![world.recovery(ids[1], 2, &new[1])],
+        );
+        world.cloud.lock().unwrap().device_upload.insert(ids[1], 503);
+        let error = world.provision(&lease).await.unwrap_err();
+
+        assert!(error.contains("unavailable"), "{error}");
+        let after = kept_keys().await;
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1, before.1);
+        assert_eq!(after.0.keys().cloned().collect::<std::collections::BTreeSet<_>>(), listed_before);
+        drop(lease);
+    }
+
+    async fn configure_live(
+        lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+        world: &World,
+        path: &str,
+    ) -> LocalBridgeRunner {
+        mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        mobile_configure_sync(
+            lease.clone(),
+            world.server.endpoint.clone(),
+            path.into(),
+            "A0".into(),
+            [7; 32],
+            Some(world.device.clone()),
+            "alice".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        live_runner().await
+    }
+
+    #[tokio::test]
+    async fn failed_key_package_update_keeps_the_rotated_pair_and_no_keys() {
+        let lease = clean_session().await;
+        let world = world();
+        let path = path();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        world.serve(
+            vec![world.space(id, 1, 4, &key, None)],
+            vec![world.recovery(id, 1, &key)],
+        );
+        {
+            let mut cloud = world.cloud.lock().unwrap();
+            cloud.expired_bearer = Some("A0");
+            cloud.device_upload.insert(id, 503);
+        }
+        let runner = configure_live(&lease, &world, &path).await;
+
+        // The token is rotated by the first request; the upload then fails.
+        world.provision(&lease).await.unwrap_err();
+
+        assert_eq!(
+            mobile_export_refresh_token(lease.clone()).await.unwrap().as_deref(),
+            Some("T1")
+        );
+        assert_eq!(runner.current_refresh_token().await.as_deref(), Some("T1"));
+        assert!(kept_keys().await.0.is_empty());
+        runner.unregister_collection_key(id.to_string()).await.unwrap_err();
+        drop(runner);
+        finish(lease, &path).await;
+    }
+
+    #[tokio::test]
+    async fn kept_key_package_record_keeps_the_runner_key_and_start() {
+        let lease = clean_session().await;
+        let world = world();
+        let path = path();
+        let runner = configure_live(&lease, &world, &path).await;
+        let (ids, keys) = three_spaces(&world, &lease).await;
+        assert_eq!(runner.space_cursor(ids[1]).await.unwrap(), 2);
+
+        // The second space moves to epoch 2 with a start far past the old one, but its
+        // package cannot be read.
+        let new = [12; 32];
+        world.serve(
+            vec![
+                world.space(ids[0], 1, 1, &keys[0], Some(world.device_package(&keys[0], 1))),
+                world.space(
+                    ids[1],
+                    2,
+                    50,
+                    &new,
+                    Some(MobileDeviceKeyPackage {
+                        device_id: Uuid::parse_str(&world.device.device_id).unwrap(),
+                        key_epoch: 2,
+                        encrypted_key_package: vec![9],
+                    }),
+                ),
+            ],
+            Vec::new(),
+        );
+        world.provision(&lease).await.unwrap();
+
+        assert_eq!(runner.space_cursor(ids[1]).await.unwrap(), 2);
+        runner.unregister_collection_key(ids[1].to_string()).await.unwrap();
+        // The space that is no longer listed leaves the runner.
+        runner.unregister_collection_key(ids[2].to_string()).await.unwrap_err();
+        drop(runner);
+        finish(lease, &path).await;
+    }
+}
