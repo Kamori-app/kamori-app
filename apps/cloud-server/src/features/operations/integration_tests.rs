@@ -19,6 +19,9 @@ use crate::features::ownership::{
     dto::OwnershipResourceKind,
     repositories::{AcceptOfferResult, CreateOfferResult, accept_offer, create_offer},
 };
+use crate::features::spaces::dto::{
+    DeviceKeyPackage, MemberRecoveryKeyPackage, RotateSpaceKeyRequest,
+};
 use crate::{
     app::router::build_router,
     features::common::{ErrorResponse, SpaceRefusal},
@@ -1059,6 +1062,73 @@ fn authored(base: &OperationEnvelopeV1, device: Uuid, key: &SigningKey) -> Opera
     envelope.author_device_id = device;
     envelope.sign(key);
     envelope
+}
+
+/// A snapshot replaces the history on every device, so only a key rotation, which
+/// the owner makes for all items at once, may store one.
+#[tokio::test]
+async fn snapshots_are_accepted_only_from_key_rotation() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(&pool, owner).await;
+    let space = base.space_id;
+    let key = SigningKey::from_bytes(&[17; 32]);
+    let log = || async {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT space_seq, envelope_kind FROM operation_log WHERE space_id = $1 ORDER BY space_seq",
+        )
+        .bind(space)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(api.post(owner, &base).await.0, StatusCode::OK);
+
+    let mut snapshot = authored(&base, base.author_device_id, &key);
+    snapshot.envelope_kind = EnvelopeKind::Snapshot;
+    snapshot.sign(&key);
+    let (status, code, _) = api.post(owner, &snapshot).await;
+    assert_eq!((status.as_u16(), code.as_str()), (400, "invalid_request"));
+    assert_eq!(log().await, [(1, "operation".to_string())]);
+
+    snapshot.key_epoch = 2;
+    snapshot.sign(&key);
+    let mut body = Vec::new();
+    RotateSpaceKeyRequest {
+        rotation_id: Uuid::new_v4(),
+        expected_key_epoch: 1,
+        new_key_epoch: 2,
+        base_space_seq: 1,
+        new_encrypted_metadata: vec![1],
+        remaining_device_packages: vec![DeviceKeyPackage {
+            device_id: base.author_device_id,
+            key_epoch: 2,
+            encrypted_key_package: vec![1],
+        }],
+        remaining_recovery_packages: vec![MemberRecoveryKeyPackage {
+            user_id: owner,
+            key_epoch: 2,
+            encrypted_key_package: vec![2; 49],
+        }],
+        snapshots: vec![snapshot],
+        quarantined_streams: Vec::new(),
+    }
+    .serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )
+    .unwrap();
+    let uri = format!("/spaces/{space}/rotate-key");
+    let request = Request::builder().method("POST").uri(uri);
+    let (status, _, message) = api.call(owner, request, body).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+    assert_eq!(
+        log().await,
+        [(1, "operation".to_string()), (2, "snapshot".to_string())]
+    );
+    remove_fixture(&pool, workspace, owner).await;
 }
 
 #[tokio::test]

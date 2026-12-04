@@ -29,7 +29,6 @@ pub(crate) async fn append(
         state,
         &[
             ("max_operation_bytes", state.config.max_operation_bytes),
-            ("max_snapshot_bytes", state.config.max_snapshot_bytes),
             (
                 "space_operation_storage_bytes",
                 state.config.space_operation_storage_bytes,
@@ -47,11 +46,7 @@ pub(crate) async fn append(
             .copied()
             .ok_or_else(|| internal_error("operation limit is missing"))
     };
-    validate_envelope(
-        &envelope,
-        runtime_limit("max_operation_bytes")?,
-        runtime_limit("max_snapshot_bytes")?,
-    )?;
+    validate_envelope(&envelope, runtime_limit("max_operation_bytes")?)?;
 
     // Only the signature needs the pre-check. Role and epoch are judged under
     // the locks, after an exact retry has been recognised.
@@ -131,11 +126,14 @@ pub(crate) async fn list(
     })
 }
 
-fn validate_envelope(
-    envelope: &OperationEnvelopeV1,
-    operation_max_bytes: u64,
-    snapshot_max_bytes: u64,
-) -> Result<(), ApiError> {
+fn validate_envelope(envelope: &OperationEnvelopeV1, max_bytes: u64) -> Result<(), ApiError> {
+    // A snapshot replaces the history of an item on every device. Only the owner may
+    // do that, and for all items at once.
+    if envelope.envelope_kind == EnvelopeKind::Snapshot {
+        return Err(bad_request(
+            "snapshots are accepted only as part of a key rotation",
+        ));
+    }
     if envelope.space_id.is_nil()
         || envelope.stream_id.is_nil()
         || envelope.client_op_id.is_nil()
@@ -154,10 +152,6 @@ fn validate_envelope(
     if envelope.signature.len() != 64 {
         return Err(bad_request("operation signature must be 64 bytes"));
     }
-    let max_bytes = match envelope.envelope_kind {
-        EnvelopeKind::Snapshot => snapshot_max_bytes,
-        EnvelopeKind::Operation | EnvelopeKind::Control => operation_max_bytes,
-    };
     if envelope.ciphertext.is_empty() || envelope.ciphertext.len() as u64 > max_bytes {
         return Err(bad_request("operation ciphertext has invalid size"));
     }
@@ -171,10 +165,9 @@ mod tests {
 
     use super::*;
     const TEST_OPERATION_MAX_BYTES: u64 = 1024 * 1024;
-    const TEST_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
     fn validate(envelope: &OperationEnvelopeV1) -> Result<(), ApiError> {
-        validate_envelope(envelope, TEST_OPERATION_MAX_BYTES, TEST_SNAPSHOT_MAX_BYTES)
+        validate_envelope(envelope, TEST_OPERATION_MAX_BYTES)
     }
 
     fn valid_envelope() -> OperationEnvelopeV1 {
