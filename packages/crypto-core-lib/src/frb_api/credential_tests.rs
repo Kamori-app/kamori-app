@@ -1136,3 +1136,120 @@ async fn native_second_sign_in_step_finishes_and_clears_the_pending_state() {
     assert_eq!(requests[0].1["continuation_token"], "C1");
     assert_eq!(requests[0].1["totp_code"], "123456");
 }
+
+/// What the app does before most operations, with whatever the OS store holds.
+async fn import(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    token: &str,
+) -> Result<(), String> {
+    mobile_import_refresh_token(lease.clone(), token.into(), Uuid::new_v4().to_string()).await
+}
+
+async fn configured_access_token() -> String {
+    let runtime = state::MOBILE_BRIDGE_RUNTIME.lock().await;
+    runtime.last_config.as_ref().unwrap().access_token.clone()
+}
+
+#[tokio::test]
+async fn native_import_of_the_current_token_keeps_the_runner_and_its_attempt() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let stored = restore(&lease, &server, &path).await;
+    let runner = live_runner().await;
+
+    import(&lease, "T0").await.unwrap();
+    assert!(live_runner().await.same_instance(&runner));
+    let exported = assert_exported_credentials(&lease, &server, &path, "T0").await;
+    assert_eq!(exported, stored.to_string());
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_import_of_the_predecessor_keeps_the_runner_and_its_current_token() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+    let runner = live_runner().await;
+    // The runner rotates alone, so the import also has to bring the globals up to date.
+    runner.cloud_get_msgpack("/spaces").await.unwrap();
+
+    import(&lease, "T0").await.unwrap();
+    assert!(live_runner().await.same_instance(&runner));
+    let attempt = assert_exported_credentials(&lease, &server, &path, "T1").await;
+    assert_eq!(configured_access_token().await, "A1");
+
+    import(&lease, "T0").await.unwrap();
+    assert!(live_runner().await.same_instance(&runner));
+    assert_eq!(
+        assert_exported_credentials(&lease, &server, &path, "T1").await,
+        attempt
+    );
+    assert_eq!(refreshes(&server).len(), 1);
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_import_of_an_unrelated_token_drops_the_runner() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+
+    let error = import(&lease, "U0").await.unwrap_err();
+    assert!(error.contains("Fresh sign-in required"), "{error}");
+    assert!(state::MOBILE_RUNNER.lock().await.is_none());
+    assert!(server.requests.lock().unwrap().is_empty());
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_import_rebuilds_a_runner_the_cache_has_moved_past() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    restore(&lease, &server, &path).await;
+    let runner = live_runner().await;
+    RefreshCredentialStore::open(&path, [7; 32], &server.endpoint, "T0", "alice")
+        .unwrap()
+        .commit("T0", "A1", "T1")
+        .unwrap();
+
+    import(&lease, "T0").await.unwrap();
+    assert!(!live_runner().await.same_instance(&runner));
+    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    assert_eq!(configured_access_token().await, "A1");
+    assert!(refreshes(&server).is_empty());
+    drop(runner);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_imports_between_operations_keep_one_runner() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = Uuid::new_v4().to_string();
+    restore(&lease, &server, &path).await;
+    provision(&lease, &server).await;
+    mobile_register_collection_key(lease.clone(), space.clone(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    let runner = live_runner().await;
+
+    import(&lease, "T1").await.unwrap();
+    mobile_sync_now(lease.clone()).await.unwrap();
+    import(&lease, "T1").await.unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space, "Buy milk"))
+        .await
+        .unwrap();
+    assert!(live_runner().await.same_instance(&runner));
+    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    // The only one is the rotation made by provisioning.
+    assert_eq!(refreshes(&server).len(), 1);
+    drop(runner);
+    finish(lease, &path).await;
+}

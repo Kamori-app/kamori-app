@@ -186,6 +186,16 @@ pub(super) async fn mobile_import_refresh_token_impl(
         .map_err(|error| format!("invalid refresh rotation request id: {error}"))?;
     let _lease = super::state::MOBILE_RUNTIME_LEASE.lock().await;
     let mut live = super::state::MOBILE_RUNNER.lock().await;
+    // The app imports before most operations. The OS copy may be one rotation
+    // behind and its attempt id may be stale, so a runner of that line decides.
+    if let Some(runner) = live.as_ref()
+        && runner
+            .continues_from(&refresh_token)
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return super::state::copy_runner_credentials(runner).await;
+    }
     import_mobile_refresh_credential(refresh_token, rotation_request_id).await;
     live.take();
     if super::state::MOBILE_BRIDGE_RUNTIME

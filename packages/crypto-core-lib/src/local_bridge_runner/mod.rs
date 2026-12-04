@@ -420,6 +420,22 @@ impl LocalBridgeRunner {
         self.state.cloud.begin_rotation(refresh).await
     }
 
+    /// Tells whether `refresh` is the runner's current token or, by the same rule as
+    /// [`RefreshCredentialStore::recover`], its direct predecessor. False if the
+    /// cache has moved past this runner.
+    pub async fn continues_from(&self, refresh: &str) -> Result<bool> {
+        let Some(current) = self.current_refresh_token().await else {
+            return Ok(false);
+        };
+        let cache = self.state.cache.clone();
+        let supplied = refresh.to_string();
+        let stored =
+            tokio::task::spawn_blocking(move || cache.recover_rotated_credentials(Some(&supplied)))
+                .await??;
+        // Nothing is stored before the first rotation of a session.
+        Ok(stored.map_or(refresh == current, |(_, token)| token == current))
+    }
+
     /// Replaces the identity that signs operations created from now on.
     pub async fn set_device_identity(&self, identity: LocalDeviceIdentity) {
         *self.state.device_identity.write().await = Some(identity);
