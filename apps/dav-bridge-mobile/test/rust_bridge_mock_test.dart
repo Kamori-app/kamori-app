@@ -71,10 +71,36 @@ void main() {
       final status = (await bridge.spaceStatuses()).single;
       expect((status.available, status.blocked), (false, 1));
       expect(await bridge.heldEdits(), [edit]);
+      // Without a key there is nothing to send.
+      await expectLater(
+        bridge.releaseBlockedEdits(spaceId: 'gone'),
+        throwsStateError,
+      );
+      expect(await bridge.heldEdits(), [edit]);
       expect(
         await bridge.discardBlockedEdit(spaceId: 'gone', operationId: 'op'),
         3,
       );
+      expect(await bridge.heldEdits(), isEmpty);
+    });
+
+    test('release sends again and keeps what the server refuses', () async {
+      final bridge = MockRustBridgeApi();
+      final space = (await bridge.createCollection(name: 'Family')).id;
+      final edit = HeldEdit(
+        spaceId: space,
+        operationId: 'op',
+        title: 'Buy milk',
+        deletesItem: false,
+        state: HeldEditState.blocked,
+        reasonCode: 'space_read_only',
+        dependents: 0,
+      );
+      bridge.holdEdit(edit);
+      await bridge.releaseBlockedEdits(spaceId: space);
+      expect(await bridge.heldEdits(), [edit]);
+      bridge.serverAcceptsReleasedEdits = true;
+      await bridge.releaseBlockedEdits(spaceId: space);
       expect(await bridge.heldEdits(), isEmpty);
     });
 

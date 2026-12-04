@@ -9,7 +9,8 @@ use crate::{
 
 use super::{
     state::{
-        MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS, MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN,
+        MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS, MOBILE_DEVICE_SECRETS, MOBILE_LISTED_SPACES,
+        MOBILE_REFRESH_TOKEN,
         MOBILE_RUNNER, MOBILE_RUNTIME_LEASE, MOBILE_SYNC_STARTS,
     },
     types::{
@@ -107,6 +108,12 @@ pub(super) async fn ensure_runner(
             .unwrap_or(0);
         runner
             .register_collection_key_epoch_from(collection_id, key_epoch, cmk, sync_start_seq)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(listed) = MOBILE_LISTED_SPACES.lock().await.clone() {
+        runner
+            .hold_edits_of_missing_spaces(&listed)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -219,6 +226,14 @@ pub(super) async fn mobile_sync_now_impl() -> Result<MobileSyncResult, String> {
     let runner = mobile_runner().await?;
     let reports = runner.sync_spaces().await;
     persist_runner_refresh_token().await?;
+    sync_result(reports)
+}
+
+/// An ended session is an error, because the sign-in has to be repeated. Any other stop
+/// is shown at its space, and only a temporary one asks for another pass.
+pub(super) fn sync_result(
+    reports: std::collections::BTreeMap<uuid::Uuid, crate::local_bridge_runner::SpaceSyncReport>,
+) -> Result<MobileSyncResult, String> {
     let mut result = MobileSyncResult {
         applied: 0,
         retry_later: false,
@@ -226,7 +241,6 @@ pub(super) async fn mobile_sync_now_impl() -> Result<MobileSyncResult, String> {
     for report in reports.into_values() {
         result.applied = result.applied.saturating_add(report.applied);
         match report.stopped {
-            // The sign-in has to be repeated: the app handles that as an error.
             Some(stop) if stop.reason == SyncStopReason::SessionEnded => {
                 return Err(stop.message);
             }
@@ -845,6 +859,13 @@ pub(super) async fn install_collection_key(
         .lock()
         .await
         .insert(collection_id.clone(), sync_start_seq);
+    // A space that was created or redeemed since the list is as good as listed.
+    if let (Some(listed), Ok(space_id)) = (
+        MOBILE_LISTED_SPACES.lock().await.as_mut(),
+        uuid::Uuid::parse_str(&collection_id),
+    ) {
+        listed.insert(space_id);
+    }
     let runner = { MOBILE_RUNNER.lock().await.clone() };
     if let Some(runner) = runner {
         runner

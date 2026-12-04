@@ -267,12 +267,22 @@ class MockRustBridgeApi implements RustBridgeApi {
   Future<List<HeldEdit>> heldEdits() async =>
       List<HeldEdit>.unmodifiable(_held);
 
+  /// What the pretend server answers to an edit that is sent again.
+  bool serverAcceptsReleasedEdits = false;
+
   @override
   Future<void> releaseBlockedEdits({required String spaceId}) async {
-    // The mock has no server, so everything that is sent again is accepted.
-    _held.removeWhere(
-      (edit) => edit.spaceId == spaceId && edit.state == HeldEditState.blocked,
-    );
+    // As in the core: a space without a key sends nothing, so it is refused.
+    if (!_collectionKeys.containsKey(spaceId)) {
+      throw StateError('the space has no key on this device');
+    }
+    // The core releases and sends. An edit that is refused again is held again.
+    if (serverAcceptsReleasedEdits) {
+      _held.removeWhere(
+        (edit) =>
+            edit.spaceId == spaceId && edit.state == HeldEditState.blocked,
+      );
+    }
   }
 
   @override

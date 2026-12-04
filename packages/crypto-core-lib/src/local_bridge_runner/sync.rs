@@ -121,38 +121,70 @@ impl LocalBridgeRunner {
         let _all_ended = self.state.passes.write().await;
     }
 
-    /// The registered spaces and those that only have unsent edits left.
+    /// The registered spaces and those that only have unsent edits left. Only edits that
+    /// this device signed count: the cache is shared by every account of the phone.
     pub async fn space_statuses(&self) -> Result<Vec<SpaceStatus>> {
         let registered = self.state.registered_spaces().await;
+        let author = self.own_device_id().await;
         self.state
-            .read_cache(move |conn| cache::space_statuses(conn, &registered))
+            .read_cache(move |conn| cache::space_statuses(conn, &registered, author))
             .await
     }
 
-    /// The edits that the server refused, oldest first. Edits made from them are
-    /// counted in `dependents`.
+    /// The edits that the server refused and that this device signed, oldest first.
+    /// Edits made from them are counted in `dependents`.
     pub async fn held_edits(&self) -> Result<Vec<HeldEdit>> {
-        self.state.read_cache(outbox::held_edits).await
+        let author = self.own_device_id().await;
+        self.state
+            .read_cache(move |conn| outbox::held_edits(conn, author))
+            .await
     }
 
-    /// Puts every blocked edit of a space back in the queue, whatever the reason was.
-    /// The next pass sends them without waiting any longer.
-    pub async fn release_blocked_edits(&self, space_id: Uuid) -> Result<()> {
+    /// Holds the unheld edits of this device in spaces that the server's list does not
+    /// contain, so that they can be seen, deleted, or sent if the space comes back.
+    /// Repeating it changes nothing.
+    pub async fn hold_edits_of_missing_spaces(&self, listed: &BTreeSet<Uuid>) -> Result<()> {
+        let Some(author) = self.own_device_id().await else {
+            return Ok(());
+        };
+        let listed = listed.clone();
         let _sending = self.state.outbox_flush_lock.lock().await;
         self.state
-            .write_cache(move |tx| outbox::release_blocked(tx, space_id))
+            .write_cache(move |tx| outbox::hold_unlisted(tx, &listed, author))
             .await
     }
 
-    /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+    /// Puts every blocked edit of a space that this device signed back in the queue,
+    /// whatever the reason was. The next pass sends them without waiting any longer.
+    /// A space without a key sends nothing, so it is refused.
+    pub async fn release_blocked_edits(&self, space_id: Uuid) -> Result<()> {
+        let author = self.own_device_id().await.context("no device identity")?;
+        anyhow::ensure!(
+            self.state.registered_spaces().await.contains(&space_id),
+            "the space has no key on this device"
+        );
+        let _sending = self.state.outbox_flush_lock.lock().await;
+        self.state
+            .write_cache(move |tx| outbox::release_blocked(tx, space_id, Some(author)))
+            .await
+    }
+
+    /// Gives up a blocked edit of this device and the edits made from it. Returns how
+    /// many were lost.
     pub async fn discard_blocked_edit(&self, space_id: Uuid, operation_id: Uuid) -> Result<u32> {
+        let author = self.own_device_id().await.context("no device identity")?;
         // The edit must not be on its way to the server at the same time.
         let _sending = self.state.outbox_flush_lock.lock().await;
         let discarded = self
             .state
-            .write_cache(move |tx| outbox::discard(tx, space_id, operation_id))
+            .write_cache(move |tx| outbox::discard(tx, space_id, operation_id, Some(author)))
             .await?;
         Ok(u32::try_from(discarded.len())?)
+    }
+
+    async fn own_device_id(&self) -> Option<Uuid> {
+        let identity = self.state.device_identity.read().await;
+        identity.as_ref().map(|identity| identity.device_id)
     }
 }
 
@@ -481,7 +513,7 @@ impl LocalBridgeState {
 
     /// The report says the same, so a failure here only shortens what a restart knows.
     /// That the runner itself was stopped says nothing about the space.
-    async fn store_stop(&self, space_id: Uuid, stop: &SyncStop) {
+    pub(super) async fn store_stop(&self, space_id: Uuid, stop: &SyncStop) {
         if self.cloud.is_stopped() {
             return;
         }

@@ -236,6 +236,11 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
         })
         .collect::<std::collections::HashMap<_, _>>();
 
+    let listed_spaces = spaces
+        .spaces
+        .iter()
+        .map(|space| space.space_id)
+        .collect::<std::collections::BTreeSet<_>>();
     let previous_keys = MOBILE_COLLECTION_KEYS.lock().await.clone();
     let previous_starts = MOBILE_SYNC_STARTS.lock().await.clone();
     let mut collections = Vec::new();
@@ -351,6 +356,7 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
         std::mem::replace(&mut *MOBILE_COLLECTION_KEYS.lock().await, runtime_keys.clone());
     *MOBILE_SYNC_STARTS.lock().await = sync_starts.clone();
     *MOBILE_DEVICE_SECRETS.lock().await = Some(device.clone());
+    *super::state::MOBILE_LISTED_SPACES.lock().await = Some(listed_spaces.clone());
     *MOBILE_ACCOUNT_MASTER_KEY.lock().await = Some(account_master_key);
     if let Some(runner) = live.as_ref() {
         runner
@@ -369,6 +375,11 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 .await
                 .map_err(|error| error.to_string())?;
         }
+        // After the keys of the lost spaces are gone: what they have not sent is held.
+        runner
+            .hold_edits_of_missing_spaces(&listed_spaces)
+            .await
+            .map_err(|error| error.to_string())?;
     }
     drop(live);
 

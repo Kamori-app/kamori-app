@@ -405,7 +405,7 @@ class _CollectionsCard extends StatelessWidget {
         statuses.where((status) => status.spaceId == id).firstOrNull;
     final known = {for (final collection in collections) collection.id};
     final gone = statuses
-        .where((status) => !status.available && !known.contains(status.spaceId))
+        .where((status) => !known.contains(status.spaceId))
         .toList(growable: false);
     return Card(
       child: Padding(

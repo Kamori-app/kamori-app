@@ -1177,6 +1177,63 @@ void main() {
       expect(printed, isEmpty);
     });
 
+    test('a save that waits to be sent shows as not sent at once', () async {
+      bridge.statuses = [
+        SpaceStatus(
+          spaceId: spaceId,
+          available: true,
+          stopped: null,
+          pending: 1,
+          blocked: 0,
+          waitingForKeys: 0,
+        ),
+      ];
+      final answer = Completer<void>();
+      bridge.onSend = (_) => answer.future;
+      await save('Edit');
+      await settle();
+
+      // The pass is still waiting for the server.
+      expect(bridge.running, 1);
+      expect(
+        container.read(bridgeControllerProvider).spaceStatuses.single.pending,
+        1,
+      );
+      answer.complete();
+      await settle();
+    });
+
+    test('states are read after a pass also if the token cannot be stored',
+        () async {
+      bridge.onSend = (_) async {
+        bridge.rotate();
+        tokens.failWrites = true;
+        bridge.held = [
+          HeldEdit(
+            spaceId: spaceId,
+            operationId: '00000000-0000-4000-8000-0000000000a1',
+            title: 'Refused',
+            deletesItem: false,
+            state: HeldEditState.blocked,
+            reasonCode: 'space_read_only',
+            dependents: 0,
+          ),
+        ];
+      };
+      final printed = <String?>[];
+      final original = debugPrint;
+      debugPrint = (message, {wrapWidth}) => printed.add(message);
+      addTearDown(() => debugPrint = original);
+      await save('Edit');
+      await settle();
+
+      expect(printed.join(), contains('could not be stored'));
+      expect(
+        container.read(bridgeControllerProvider).heldEdits.single.title,
+        'Refused',
+      );
+    });
+
     test('offline sign-out remembers the token that sending got', () async {
       final answer = Completer<void>();
       bridge.onSend = (_) => answer.future;
@@ -1847,6 +1904,10 @@ void main() {
           ..statuses = [status(space, blocked: 1)]
           ..held = [edit()]
           ..failProvisioning = true;
+        var readsBeforeProvisioning = -1;
+        bridge.beforeProvision = () async {
+          readsBeforeProvisioning = bridge.statusReads;
+        };
         final restored = createContainer(
           bridge: bridge,
           refreshTokenStorage: _FakeRefreshTokenStorage()
@@ -1882,10 +1943,49 @@ void main() {
             .restorePersistedSession();
 
         final result = restored.read(bridgeControllerProvider);
+        // Once before the network was asked, and once after it failed.
+        expect(readsBeforeProvisioning, greaterThan(0));
+        expect(bridge.statusReads, greaterThan(readsBeforeProvisioning));
         expect(result.isAuthenticated, isTrue);
         expect(result.error, contains('Offline data is available'));
         expect(result.spaceStatuses.single.blocked, 1);
         expect(result.heldEdits.single.operationId, operation);
+      });
+
+      test('a failed sync reads the states again', () async {
+        bridge
+          ..onSync = (() async => throw StateError('server broke'))
+          ..statuses = [status(space, stopped: SyncStopReason.unavailable)];
+        await controller.syncNow();
+
+        expect(state().error, contains('server broke'));
+        expect(
+            state().spaceStatuses.single.stopped, SyncStopReason.unavailable);
+      });
+
+      test('resume, trash, a new space and a redeemed invite read them again',
+          () async {
+        Future<void> expectsRead(String what, Future<void> Function() act,
+            {bool trash = false}) async {
+          final marker = status(other, blocked: what.length);
+          bridge.statuses = [marker];
+          await act();
+          expect(state().spaceStatuses, [marker], reason: what);
+        }
+
+        await expectsRead(
+          'resume',
+          () => controller.handleLifecycleState(AppLifecycleState.resumed),
+        );
+        await expectsRead('new space', () => controller.createCollection('B'));
+        await expectsRead(
+          'invite',
+          () async => await controller.redeemInviteCode('ABCD-EFGH-JKLM-NPQR'),
+        );
+        await expectsRead(
+          'trash',
+          () => controller.deleteCollection(state().collections.first.id),
+        );
       });
 
       test('a status that cannot be read does not sign the user out', () async {

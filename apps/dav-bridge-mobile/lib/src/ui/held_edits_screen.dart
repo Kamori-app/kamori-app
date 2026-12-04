@@ -9,6 +9,23 @@ import 'package:dav_bridge_mobile/src/state/bridge_controller.dart';
 String stopReasonText(BuildContext context, SyncStopReason reason) =>
     context.strings.text('stopReason.${reason.wireName}');
 
+/// What other people wrote as the title of an item, safe to put into a sentence: white
+/// space collapsed, cut to a length that fits, and set apart in its own text direction
+/// so that it cannot reorder the words around it. Their own isolate and direction marks
+/// are dropped, or one of them could close ours.
+String safeTitle(String title, String untitled, {int limit = 100}) {
+  final clean = title
+      .replaceAll(RegExp('[\u202a-\u202e\u2066-\u2069]'), '')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (clean.isEmpty) return untitled;
+  final runes = clean.runes.toList();
+  final cut = runes.length > limit
+      ? '${String.fromCharCodes(runes.take(limit)).trimRight()}…'
+      : clean;
+  return '\u2068$cut\u2069';
+}
+
 /// The edits of one space that are not being sent, with what the user can do about them.
 class HeldEditsScreen extends ConsumerStatefulWidget {
   const HeldEditsScreen({super.key, required this.spaceId});
@@ -34,8 +51,7 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
 
   Future<void> _confirmDelete(HeldEdit edit) async {
     final strings = context.strings;
-    final title =
-        edit.title.isEmpty ? strings.text('heldEditUntitled') : edit.title;
+    final title = safeTitle(edit.title, strings.text('heldEditUntitled'));
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -91,7 +107,9 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
             .where((collection) => collection.id == widget.spaceId)
             .firstOrNull
             ?.name;
-    final canRetry = edits.any((edit) => edit.state == HeldEditState.blocked);
+    // Nothing is sent for a space without a key, so there is nothing to retry.
+    final canRetry = name != null &&
+        edits.any((edit) => edit.state == HeldEditState.blocked);
 
     return Scaffold(
       appBar: AppBar(title: Text(strings.text('heldEditsTitle'))),
@@ -131,7 +149,14 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
               ),
             ],
             const SizedBox(height: 8),
-            if (edits.isEmpty)
+            if ((status?.pending ?? 0) > 0)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  strings.format('spaceNotSent', {'n': status!.pending}),
+                ),
+              ),
+            if (edits.isEmpty && (status?.pending ?? 0) == 0)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Text(strings.text('heldEditsEmpty')),
@@ -173,9 +198,7 @@ class _HeldEditCard extends StatelessWidget {
           children: [
             // Other people's words: plain text, never more than two lines.
             Text(
-              edit.title.isEmpty
-                  ? strings.text('heldEditUntitled')
-                  : edit.title,
+              safeTitle(edit.title, strings.text('heldEditUntitled')),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontWeight: FontWeight.w600),

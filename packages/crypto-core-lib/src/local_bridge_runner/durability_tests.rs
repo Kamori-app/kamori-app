@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const KEY: CacheKey = [0x5a; 32];
+pub(super) const KEY: CacheKey = [0x5a; 32];
 const SPACE: Uuid = Uuid::from_u128(41);
 const RESOURCE: Uuid = Uuid::from_u128(42);
 const ATTEMPT: Uuid = Uuid::from_u128(43);
@@ -1922,7 +1922,10 @@ async fn edit_from_another_device_confirms_the_edit_it_was_made_from() {
     assert!(version(&runner, E).unwrap().space_seq > 0);
 
     hold_edit(&runner, F);
-    let discarded = runner.state.cache.write(|tx| outbox::discard(tx, SPACE, F));
+    let discarded = runner
+        .state
+        .cache
+        .write(|tx| outbox::discard(tx, SPACE, F, None));
     assert_eq!(discarded.unwrap(), [F]);
     assert_eq!(
         visible_titles(&runner).await,

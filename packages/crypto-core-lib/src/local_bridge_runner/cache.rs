@@ -469,6 +469,8 @@ impl LocalCache {
         );
         self.write(|tx| {
             tx.execute("DELETE FROM refresh_rotation_attempt", [])?;
+            // The new session is the answer to this stop. Other reasons are still true.
+            tx.execute("UPDATE space_sync_status SET stopped_reason = NULL WHERE stopped_reason = 'session_ended'", [])?;
             tx.execute("INSERT INTO runtime_credentials (id, access_token, refresh_token, previous_refresh_hash) VALUES (1, ?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, previous_refresh_hash = excluded.previous_refresh_hash", params![access, refresh, Sha256::digest(refresh.as_bytes()).as_slice()])?;
             tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
             Ok(())
@@ -1121,6 +1123,7 @@ pub(super) fn load_synced_epoch(conn: &Connection, space_id: Uuid) -> Result<Opt
 pub(super) fn space_statuses(
     conn: &Connection,
     registered: &BTreeSet<Uuid>,
+    author: Option<Uuid>,
 ) -> Result<Vec<SpaceStatus>> {
     let unknown = |space_id: Uuid| SpaceStatus {
         space_id,
@@ -1135,27 +1138,31 @@ pub(super) fn space_statuses(
         .iter()
         .map(|space_id| (*space_id, unknown(*space_id)))
         .collect::<BTreeMap<_, _>>();
+    // Edits of other accounts on this phone are not ours to count.
     let mut statement = conn.prepare(
         r#"
-        SELECT queued.space_id, held.state, count(*)
+        SELECT queued.space_id, held.state, queued.envelope
         FROM operation_outbox queued
         LEFT JOIN outbox_holds held
           ON held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
-        GROUP BY queued.space_id, held.state
         "#,
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
+        let envelope: OperationEnvelopeV1 = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(2)?)
+            .context("decode operation outbox item")?;
+        if Some(envelope.author_device_id) != author {
+            continue;
+        }
         let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
         let status = statuses
             .entry(space_id)
             .or_insert_with(|| unknown(space_id));
-        let count = match row.get::<_, Option<HoldState>>(1)? {
-            None => &mut status.pending,
-            Some(HoldState::Blocked) => &mut status.blocked,
-            Some(HoldState::WaitingForKeys) => &mut status.waiting_for_keys,
-        };
-        *count = row.get(2)?;
+        match row.get::<_, Option<HoldState>>(1)? {
+            None => status.pending += 1,
+            Some(HoldState::Blocked) => status.blocked += 1,
+            Some(HoldState::WaitingForKeys) => status.waiting_for_keys += 1,
+        }
     }
     let mut statement =
         conn.prepare("SELECT space_id, synced_at_ms, stopped_reason FROM space_sync_status")?;

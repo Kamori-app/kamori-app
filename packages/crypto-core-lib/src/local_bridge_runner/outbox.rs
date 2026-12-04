@@ -280,12 +280,96 @@ pub(super) fn pause_reason(
     Ok(())
 }
 
-/// Frees every blocked edit of a space. Those that wait for keys stay held.
-pub(super) fn release_blocked(tx: &Connection, space_id: Uuid) -> Result<()> {
-    tx.execute(
-        "DELETE FROM outbox_holds WHERE space_id = ?1 AND state = ?2",
-        params![space_id.to_string(), HoldState::Blocked.as_str()],
+/// Frees the blocked edits of a space that `author` signed, or all of them without an
+/// author. Those that wait for keys stay held.
+pub(super) fn release_blocked(tx: &Connection, space_id: Uuid, author: Option<Uuid>) -> Result<()> {
+    let mut roots = tx.prepare(
+        "SELECT DISTINCT root_op_id FROM outbox_holds WHERE space_id = ?1 AND state = ?2",
     )?;
+    let roots = roots
+        .query_map(
+            params![space_id.to_string(), HoldState::Blocked.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for root in roots {
+        let root_id = uuid_column(0, &root)?;
+        if author.is_some() && queued_author(tx, space_id, root_id)? != author {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM outbox_holds WHERE space_id = ?1 AND root_op_id = ?2 AND state = ?3",
+            params![space_id.to_string(), root, HoldState::Blocked.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The device that signed a queued edit.
+pub(super) fn queued_author(
+    conn: &Connection,
+    space_id: Uuid,
+    operation_id: Uuid,
+) -> Result<Option<Uuid>> {
+    let encoded: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT envelope FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
+            params![space_id.to_string(), operation_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|encoded| {
+            let envelope: OperationEnvelopeV1 =
+                rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
+            Ok(envelope.author_device_id)
+        })
+        .transpose()
+}
+
+/// Holds the edits of `author` that no hold covers yet, in spaces that the server did
+/// not list. They are blocked as `forbidden`, which the automatic retry sends at once
+/// if the space comes back, and which the user can delete meanwhile.
+pub(super) fn hold_unlisted(
+    tx: &Connection,
+    listed: &std::collections::BTreeSet<Uuid>,
+    author: Uuid,
+) -> Result<()> {
+    let mut statement = tx.prepare(
+        r#"
+        SELECT queued.space_id, queued.client_op_id, queued.envelope FROM operation_outbox queued
+        WHERE NOT EXISTS (
+            SELECT 1 FROM outbox_holds held
+            WHERE held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        ) AND NOT EXISTS (
+            SELECT 1 FROM operation_states state
+            JOIN operation_outbox parent
+              ON parent.space_id = state.collection_id
+             AND parent.client_op_id = state.parent_operation_id
+            WHERE state.collection_id = queued.space_id
+              AND state.client_op_id = queued.client_op_id
+        )
+        ORDER BY queued.queue_order
+        "#,
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (space_id, operation_id, encoded) in rows {
+        let space_id = uuid_column(0, &space_id)?;
+        let envelope: OperationEnvelopeV1 =
+            rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
+        if envelope.author_device_id == author && !listed.contains(&space_id) {
+            let root = uuid_column(1, &operation_id)?;
+            hold(tx, space_id, root, HoldState::Blocked, "forbidden", 0)?;
+        }
+    }
     Ok(())
 }
 
@@ -409,8 +493,17 @@ fn queued_key_epoch(conn: &Connection, space_id: Uuid, operation_id: Uuid) -> Re
 
 /// Gives up a blocked edit and its queued descendants, and shows what is left of the
 /// item. Returns the edits that are lost. This is the only way to lose an unsent one.
-pub(super) fn discard(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Result<Vec<Uuid>> {
+pub(super) fn discard(
+    tx: &Connection,
+    space_id: Uuid,
+    operation_id: Uuid,
+    author: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
     let collection_id = space_id.to_string();
+    anyhow::ensure!(
+        author.is_none() || queued_author(tx, space_id, operation_id)? == author,
+        "the edit is not blocked and was not discarded"
+    );
     let blocked: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM outbox_holds WHERE space_id = ?1 AND client_op_id = ?2 AND state = ?3)",
         params![
@@ -468,7 +561,10 @@ fn is_confirmed(conn: &Connection, collection_id: &str, operation_id: Uuid) -> R
 }
 
 /// The refused edits of all spaces, oldest first, without those that only depend on one.
-pub(super) fn held_edits(conn: &Connection) -> Result<Vec<HeldEdit>> {
+pub(super) fn held_edits(conn: &Connection, author: Option<Uuid>) -> Result<Vec<HeldEdit>> {
+    let Some(author) = author else {
+        return Ok(Vec::new());
+    };
     let mut statement = conn.prepare(
         r#"
         SELECT held.space_id, held.client_op_id, held.state, held.reason_code
@@ -485,6 +581,9 @@ pub(super) fn held_edits(conn: &Connection) -> Result<Vec<HeldEdit>> {
         let collection_id: String = row.get(0)?;
         let space_id = uuid_column(0, &collection_id)?;
         let operation_id = uuid_column(1, &row.get::<_, String>(1)?)?;
+        if queued_author(conn, space_id, operation_id)? != Some(author) {
+            continue;
+        }
         let mut dependents = 0;
         for id in queued_chain(conn, space_id, operation_id)? {
             let is_dependent = id != operation_id && !is_confirmed(conn, &collection_id, id)?;
@@ -1072,7 +1171,7 @@ mod tests {
 
         let elsewhere = Uuid::from_u128(99);
         test.write(|tx| release_reason(tx, elsewhere, "quota_exceeded"));
-        test.write(|tx| release_blocked(tx, elsewhere));
+        test.write(|tx| release_blocked(tx, elsewhere, None));
         assert_eq!(test.holds().len(), 4);
 
         test.write(|tx| release_reason(tx, SPACE, "quota_exceeded"));
@@ -1083,7 +1182,7 @@ mod tests {
         );
         assert_eq!(test.next(), Some(A));
 
-        test.write(|tx| release_blocked(tx, SPACE));
+        test.write(|tx| release_blocked(tx, SPACE, None));
         assert_eq!(test.holds(), [waiting]);
         assert_eq!(test.queued(), [A, B, C, D]);
         test.remove();
@@ -1107,13 +1206,13 @@ mod tests {
         ] {
             test.interrupt(statement);
             test.cache
-                .write(|tx| discard(tx, SPACE, A))
+                .write(|tx| discard(tx, SPACE, A, None))
                 .expect_err(statement);
             assert_eq!(test.everything(), before, "{statement}");
             test.resume();
         }
 
-        let mut removed = test.write(|tx| discard(tx, SPACE, A));
+        let mut removed = test.write(|tx| discard(tx, SPACE, A, None));
         removed.sort_unstable();
         assert_eq!(removed, [A, B]);
         assert_eq!(
@@ -1141,7 +1240,7 @@ mod tests {
         test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
         test.edit(ITEM, B, Some(A), Some("b"));
         test.block(A);
-        assert_eq!(test.write(|tx| discard(tx, SPACE, B)), [B]);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, B, None)), [B]);
         assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);
         assert_eq!(test.head(ITEM), Some(A));
         assert_eq!(test.queued(), [A]);
@@ -1156,7 +1255,7 @@ mod tests {
         test.edit(ITEM, B, Some(A), Some("b"));
         test.block(A);
         let revision = test.dav_revision();
-        assert_eq!(test.write(|tx| discard(tx, SPACE, A)).len(), 2);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None)).len(), 2);
         assert!(test.visible().is_empty());
         assert_eq!(test.head(ITEM), None);
         assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(true));
@@ -1172,7 +1271,7 @@ mod tests {
         test.block(A);
         assert!(test.visible().is_empty());
         let revision = test.dav_revision();
-        assert_eq!(test.write(|tx| discard(tx, SPACE, A)), [A]);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None)), [A]);
         assert_eq!(test.visible(), [(name(ITEM), "confirmed".to_string())]);
         assert_eq!(test.head(ITEM), Some(CONFIRMED));
         assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(false));
@@ -1195,7 +1294,7 @@ mod tests {
             assert_eq!(test.visible().len(), 2);
 
             test.block(local);
-            assert_eq!(test.write(|tx| discard(tx, SPACE, local)), [local]);
+            assert_eq!(test.write(|tx| discard(tx, SPACE, local, None)), [local]);
             assert_eq!(test.visible(), [(name(ITEM), "remote".to_string())]);
             assert_eq!(test.head(ITEM), Some(remote));
             assert_eq!(test.rows("SELECT * FROM resource_heads").len(), 1);
@@ -1217,7 +1316,7 @@ mod tests {
             )?)
         });
         test.block(A);
-        assert_eq!(test.write(|tx| discard(tx, SPACE, A)), [B]);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None)), [B]);
         assert!(test.queued().is_empty());
         assert_eq!(test.space_seq(A), Some(5));
         assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);
@@ -1235,7 +1334,7 @@ mod tests {
         for operation_id in [A, B, CONFIRMED, C] {
             let error = test
                 .cache
-                .write(|tx| discard(tx, SPACE, operation_id))
+                .write(|tx| discard(tx, SPACE, operation_id, None))
                 .unwrap_err();
             assert!(error.to_string().contains("not blocked"), "{error}");
             assert_eq!(test.everything(), before);

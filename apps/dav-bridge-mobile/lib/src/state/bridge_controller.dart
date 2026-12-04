@@ -128,14 +128,18 @@ class BridgeController extends Notifier<BridgeState> {
         // fall behind by two, so no other pass starts before this is done.
         final isSignedIn = await _withSession(() async {
           if (!ref.mounted || !state.isAuthenticated) return false;
-          if (canGoOn) {
-            // A sign-out that failed has left a stopped runtime, which an import replaces.
-            await _hydrateRefreshTokenIntoRuntime();
-          } else {
-            await _persistRuntimeRefreshToken();
+          try {
+            if (canGoOn) {
+              // A sign-out that failed has left a stopped runtime, which an import replaces.
+              await _hydrateRefreshTokenIntoRuntime();
+            } else {
+              await _persistRuntimeRefreshToken();
+            }
+          } finally {
+            // The pass may have refused or accepted edits that the screen shows, also if
+            // the token could not be stored.
+            await _reloadSpaceStates();
           }
-          // The pass may have refused or accepted edits that the screen shows.
-          await _reloadSpaceStates();
           return ref.mounted;
         });
         if (canGoOn && isSignedIn) _sendAgain = true;
@@ -189,6 +193,8 @@ class BridgeController extends Notifier<BridgeState> {
       );
       await _hydrateRefreshTokenIntoRuntime();
       await _configureSyncForActiveSession();
+      // Before the network, which may take long or fail: the cache says it already.
+      await _reloadSpaceStates();
       try {
         await _reconcileProvisioning();
       } catch (error) {
@@ -453,6 +459,8 @@ class BridgeController extends Notifier<BridgeState> {
       await _projectSystemCopies(pimItems);
     } catch (error) {
       state = state.copyWith(isBusy: false, error: 'Sync failed: $error');
+      // Spaces may have stopped or been held before the failure.
+      await _reloadSpaceStates();
     }
   }
 
@@ -541,6 +549,9 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       final item = await _rustBridge.upsertPimItem(draft: draft);
+      // The edit waits now, and the pass that sends it can take long. Read first: the
+      // pass runs on its own and may end the controller meanwhile.
+      await _reloadSpaceStates();
       _sendInBackground();
       final items = [...state.pimItems]
         ..removeWhere(
@@ -579,6 +590,7 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       await _rustBridge.deletePimItem(item: item);
+      await _reloadSpaceStates();
       _sendInBackground();
       state = state.copyWith(
         isBusy: false,
@@ -629,6 +641,7 @@ class BridgeController extends Notifier<BridgeState> {
         collections: <CollectionEntry>[...state.collections, collection],
       );
       await _persistSyncRuntime();
+      await _reloadSpaceStates();
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
@@ -696,6 +709,7 @@ class BridgeController extends Notifier<BridgeState> {
         clearError: projectionWarning == null,
       );
       await _persistSyncRuntime();
+      await _reloadSpaceStates();
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
@@ -817,6 +831,7 @@ class BridgeController extends Notifier<BridgeState> {
 
       state = state.copyWith(isBusy: false, collections: current);
       await _persistSyncRuntime();
+      await _reloadSpaceStates();
       return redeemed;
     } catch (error) {
       state = state.copyWith(
@@ -1003,6 +1018,8 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (_) {
       // best-effort lifecycle resume
     }
+    // The list of spaces may have changed, with edits held for the ones that left.
+    await _reloadSpaceStates();
   }
 
   /// Configures sync and re-registers all in-memory collection keys.

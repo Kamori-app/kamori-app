@@ -142,6 +142,7 @@ async fn session() -> crate::frb_generated::RustOpaque<MobileSessionLease> {
     state::MOBILE_BRIDGE_RUNTIME.lock().await.last_config = None;
     state::MOBILE_COLLECTION_KEYS.lock().await.clear();
     state::MOBILE_DEVICE_SECRETS.lock().await.take();
+    *state::MOBILE_LISTED_SPACES.lock().await = None;
     state::set_mobile_refresh_token(None).await;
     lease
 }
@@ -1035,17 +1036,86 @@ async fn native_statuses_are_read_from_the_cache_without_a_network() {
     mobile_release_blocked_edits(lease.clone(), space.to_string())
         .await
         .unwrap();
-    assert_eq!(
-        mobile_discard_blocked_edit(lease.clone(), space.to_string(), Uuid::new_v4().to_string())
-            .await
-            .unwrap_or(0),
-        0
-    );
+    let error = mobile_discard_blocked_edit(
+        lease.clone(),
+        space.to_string(),
+        Uuid::new_v4().to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("not blocked"), "{error}");
     mobile_release_blocked_edits(lease.clone(), "not-a-uuid".into())
         .await
         .unwrap_err();
     assert_eq!(server.requests.lock().unwrap().len(), requests_before);
     finish(lease, &path).await;
+}
+
+/// An edit made offline in a space that the server no longer lists is held by the
+/// provisioning, whether a runner is live at that moment or built later.
+#[tokio::test]
+async fn native_provisioning_holds_the_edits_of_a_space_that_left_the_list() {
+    for live in [true, false] {
+        let lease = session().await;
+        let server = Server::new();
+        let path = path();
+        let space = Uuid::new_v4();
+        let device = mobile_generate_device_secrets();
+        mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        mobile_configure_sync(
+            lease.clone(),
+            server.endpoint.clone(),
+            path.clone(),
+            "A1".into(),
+            [7; 32],
+            Some(device.clone()),
+            "alice".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, [8; 32])
+            .await
+            .unwrap();
+        mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "Offline"))
+            .await
+            .unwrap();
+        if !live {
+            state::MOBILE_RUNNER.lock().await.take();
+        }
+        // The server lists no space.
+        mobile_provision_device_and_spaces(
+            lease.clone(),
+            server.endpoint.clone(),
+            "A1".into(),
+            [9; 32],
+            "android".into(),
+            None,
+            Some(device),
+        )
+        .await
+        .unwrap();
+
+        let held = mobile_held_edits(lease.clone()).await.unwrap();
+        let [edit] = held.as_slice() else {
+            panic!("live={live}: one held edit expected: {held:?}");
+        };
+        assert_eq!((edit.state.as_str(), edit.reason_code.as_str()), ("blocked", "forbidden"));
+        let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+        assert_eq!((statuses[0].available, statuses[0].blocked), (false, 1));
+        // A second list changes nothing, and the edit can be deleted.
+        let again = mobile_held_edits(lease.clone()).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            mobile_discard_blocked_edit(lease.clone(), space.to_string(), edit.operation_id.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        finish(lease, &path).await;
+    }
 }
 
 #[tokio::test]
@@ -2347,6 +2417,8 @@ mod sending_tests {
         /// So many uploads fail before any is accepted or held back.
         failing_uploads: usize,
         sign_out_fails: bool,
+        /// Uploads are refused with this code.
+        refusal: Option<&'static str>,
     }
 
     struct Cloud {
@@ -2363,6 +2435,9 @@ mod sending_tests {
     fn answer(state: &Mutex<CloudState>, request: &Request) -> Reply {
         if request.path == "/operations" {
             let mut state = state.lock().unwrap();
+            if let Some(code) = state.refusal {
+                return Reply::kamori_error(403, code);
+            }
             if state.failing_uploads > 0 {
                 state.failing_uploads -= 1;
                 return Reply::kamori_error(503, "unavailable");
@@ -2535,6 +2610,60 @@ mod sending_tests {
         gate.open();
         soon(sending).await.unwrap().unwrap();
         assert_eq!(cloud.state().uploads, 3);
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_held_edit_is_listed_counted_and_deleted() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.state().refusal = Some("space_read_only");
+        let first = soon(mobile_upsert_pim_item(
+            lease.clone(),
+            task(&cloud.space, "Refused"),
+        ))
+        .await
+        .unwrap();
+        let mut again = task(&cloud.space, "Made from it");
+        again.resource_id = Some(first.resource_id.clone());
+        again.projection_id = Some(first.projection_id.clone());
+        again.head_operation_id = Some(first.head_operation_id.clone());
+        soon(mobile_upsert_pim_item(lease.clone(), again)).await.unwrap();
+        soon(mobile_send_pending()).await.unwrap();
+
+        let held = mobile_held_edits(lease.clone()).await.unwrap();
+        let [edit] = held.as_slice() else {
+            panic!("one root expected: {held:?}");
+        };
+        assert_eq!(edit.space_id, cloud.space);
+        assert_eq!(edit.operation_id, first.head_operation_id);
+        assert_eq!(edit.title, "Refused");
+        assert_eq!(edit.state, "blocked");
+        assert_eq!(edit.reason_code, "space_read_only");
+        assert_eq!((edit.deletes_item, edit.dependents), (false, 1));
+        let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+        assert_eq!(statuses[0].blocked, 2);
+        let nothing = mobile_discard_blocked_edit(
+            lease.clone(),
+            cloud.space.clone(),
+            Uuid::new_v4().to_string(),
+        )
+        .await;
+        assert!(nothing.is_err());
+
+        let lost = mobile_discard_blocked_edit(
+            lease.clone(),
+            cloud.space.clone(),
+            edit.operation_id.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lost, 2);
+        assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
+        let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+        assert_eq!((statuses[0].blocked, statuses[0].pending), (0, 0));
+        assert!(mobile_list_pim_items(lease.clone()).await.unwrap().is_empty());
         assert_eq!(cloud.count("operation_outbox"), 0);
         finish(lease, &cloud.path).await;
     }
@@ -2828,5 +2957,52 @@ mod sending_tests {
         assert_eq!(cloud.count("operation_outbox"), 0);
         cloud.assert_one_attempt_per_token();
         finish(lease, &cloud.path).await;
+    }
+}
+
+mod sync_result_tests {
+    use super::bridge::sync_result;
+    use crate::local_bridge_runner::{SpaceSyncReport, SyncStop, SyncStopReason};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    fn reports(stops: &[Option<SyncStopReason>]) -> BTreeMap<Uuid, SpaceSyncReport> {
+        stops
+            .iter()
+            .enumerate()
+            .map(|(number, reason)| {
+                let stopped = reason.map(|reason| SyncStop {
+                    reason,
+                    message: "stopped".into(),
+                });
+                let report = SpaceSyncReport {
+                    applied: 2,
+                    stopped,
+                    send_again: false,
+                };
+                (Uuid::from_u128(number as u128), report)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_temporary_stop_asks_for_another_pass() {
+        use SyncStopReason::*;
+        for reason in [AccessLost, SpaceTrashed, MissingKey, InvalidHistory, Storage] {
+            let result = sync_result(reports(&[None, Some(reason)])).unwrap();
+            assert!(!result.retry_later, "{reason:?}");
+            assert_eq!(result.applied, 4);
+        }
+        for reason in [Offline, RateLimited, Unavailable] {
+            let result = sync_result(reports(&[None, Some(reason)])).unwrap();
+            assert!(result.retry_later, "{reason:?}");
+        }
+        assert!(!sync_result(reports(&[None, None])).unwrap().retry_later);
+    }
+
+    #[test]
+    fn an_ended_session_is_still_an_error() {
+        let result = sync_result(reports(&[None, Some(SyncStopReason::SessionEnded)]));
+        assert_eq!(result.unwrap_err(), "stopped");
     }
 }

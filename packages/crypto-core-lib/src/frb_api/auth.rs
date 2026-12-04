@@ -243,6 +243,7 @@ pub(super) async fn mobile_clear_refresh_token_impl() {
     }
     drop(collection_keys);
     super::state::MOBILE_SYNC_STARTS.lock().await.clear();
+    *super::state::MOBILE_LISTED_SPACES.lock().await = None;
     if let Some(mut device) = super::state::MOBILE_DEVICE_SECRETS.lock().await.take() {
         device.device_id.zeroize();
         device.signing_private_key.zeroize();

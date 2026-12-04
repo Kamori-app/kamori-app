@@ -233,6 +233,23 @@ void main() {
       await tester.tap(find.text('Blocked: 1'));
       await tester.pumpAndSettle();
       expect(find.byType(HeldEditsScreen), findsOneWidget);
+      // The list has the way back.
+      expect(find.byType(BackButton), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byType(HeldEditsScreen), findsNothing);
+      expect(find.byType(DashboardScreen), findsOneWidget);
+    });
+
+    testWidgets('a space that disappeared keeps its row', (tester) async {
+      // Still registered in the core, but gone from the list of spaces.
+      await _dashboard(
+        tester,
+        [_status(id: _gone, blocked: 1)],
+        'en',
+      );
+      expect(find.text('Space unavailable'), findsOneWidget);
+      expect(find.text('1 edit'), findsOneWidget);
     });
   });
 
@@ -292,7 +309,7 @@ void main() {
         (tester) async {
       await _pump(tester, blocked, const HeldEditsScreen(spaceId: _space),
           language: 'ru');
-      expect(find.text('Buy milk'), findsOneWidget);
+      expect(find.text('\u2068Buy milk\u2069'), findsOneWidget);
       expect(find.textContaining('Изменение'), findsOneWidget);
       expect(find.textContaining('Удаление'), findsOneWidget);
       expect(
@@ -489,6 +506,74 @@ void main() {
         const HeldEditsScreen(spaceId: _space),
       );
       expect(find.textContaining('storage busy'), findsOneWidget);
+    });
+
+    testWidgets('an unavailable space has no retry, only deletion',
+        (tester) async {
+      await _pump(
+        tester,
+        _state(
+          statuses: [_status(id: _gone, available: false, blocked: 1)],
+          held: [_edit(space: _gone)],
+        ),
+        const HeldEditsScreen(spaceId: _gone),
+      );
+      expect(find.text('Space unavailable'), findsOneWidget);
+      expect(find.text('Retry'), findsNothing);
+      expect(find.text('Delete edit'), findsOneWidget);
+    });
+
+    testWidgets('waiting edits are not hidden behind an empty list',
+        (tester) async {
+      await _pump(
+        tester,
+        _state(statuses: [_status(pending: 2)]),
+        const HeldEditsScreen(spaceId: _space),
+      );
+      expect(find.text('Not sent: 2'), findsOneWidget);
+      expect(find.text('No edits are held'), findsNothing);
+    });
+
+    testWidgets('a title of 500 characters does not push the warning away',
+        (tester) async {
+      final title = List.generate(100, (n) => 'word$n\nnext line').join(' ');
+      expect(title.length, greaterThan(500));
+      await _pump(
+        tester,
+        _state(
+          statuses: [_status(blocked: 1)],
+          held: [_edit(title: title, dependents: 2)],
+        ),
+        const HeldEditsScreen(spaceId: _space),
+        language: 'ru',
+      );
+      await tester.tap(find.text('Удалить правку'));
+      await tester.pumpAndSettle();
+      final height =
+          tester.view.physicalSize.height / tester.view.devicePixelRatio;
+      for (final text in ['только с этого телефона', 'ещё 2 правки']) {
+        final rect = tester.getRect(find.textContaining(text));
+        expect(rect.bottom, lessThanOrEqualTo(height), reason: text);
+      }
+    });
+
+    testWidgets('a long title ends with an ellipsis in the list',
+        (tester) async {
+      await _pump(
+        tester,
+        _state(
+          statuses: [_status(blocked: 1)],
+          held: [_edit(title: 'long ' * 200)],
+        ),
+        const HeldEditsScreen(spaceId: _space),
+      );
+      expect(find.textContaining(RegExp('…\u2069\$')), findsOneWidget);
+    });
+
+    test('a title cannot reorder the words around it', () {
+      final shown = safeTitle('a\u202eb\u2069 c\n\n d', 'Untitled');
+      expect(shown, '\u2068ab c d\u2069');
+      expect(safeTitle('  \n ', 'Untitled'), 'Untitled');
     });
 
     testWidgets('says so when nothing is held', (tester) async {

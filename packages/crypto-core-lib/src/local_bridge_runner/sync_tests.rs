@@ -1,5 +1,6 @@
 //! The sync cycle against an HTTP server that keeps a log per space.
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Mutex as StdMutex,
@@ -428,6 +429,19 @@ impl Device {
         let Self { runner, path } = self;
         drop(runner);
         let runner = LocalBridgeRunner::new(config(path.clone(), endpoint, "T0")).unwrap();
+        Self { runner, path }
+    }
+
+    /// Opens the same cache file as another account's device, which has its own signer.
+    fn restart_as(self, endpoint: &str, device_id: u128) -> Self {
+        let Self { runner, path } = self;
+        drop(runner);
+        let config =
+            config(path.clone(), endpoint, "T0").with_device_identity(LocalDeviceIdentity {
+                device_id: Uuid::from_u128(device_id),
+                signing_private_key: [9; 32],
+            });
+        let runner = LocalBridgeRunner::new(config).unwrap();
         Self { runner, path }
     }
 
@@ -2226,4 +2240,215 @@ async fn until_idle(device: &Device) {
         }
     })
     .await;
+}
+
+const BOB: u128 = 77;
+
+#[tokio::test]
+async fn another_account_sees_and_deletes_nothing_of_the_first_ones_edits() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    for space_id in [FIRST, SECOND] {
+        device.register(space_id, 1).await;
+    }
+    let blocked = device.edit(FIRST, ITEM, "Alice's secret").await;
+    cloud
+        .state()
+        .writes
+        .insert(blocked, refusal(403, "space_read_only"));
+    device.sync_fully(NOW).await;
+    device.edit(SECOND, ITEM, "Alice's queue").await;
+    let queue = device.queued();
+    let alice = (
+        device.runner.space_statuses().await.unwrap(),
+        device.held().await,
+    );
+    assert_eq!(alice.1.len(), 1);
+
+    let bob = device.restart_as(&cloud.server.endpoint, BOB);
+    // Bob has no key for either space: no row, no title, no count.
+    assert!(bob.runner.space_statuses().await.unwrap().is_empty());
+    assert!(bob.held().await.is_empty());
+    // A space that Bob shares shows nothing of Alice's edits either.
+    bob.register(FIRST, 1).await;
+    bob.register(SECOND, 1).await;
+    for space_id in [FIRST, SECOND] {
+        assert_eq!(bob.counts(space_id).await, (0, 0, 0));
+    }
+    assert!(bob.held().await.is_empty());
+    assert!(
+        bob.runner
+            .discard_blocked_edit(FIRST, blocked)
+            .await
+            .is_err()
+    );
+    bob.runner.release_blocked_edits(FIRST).await.unwrap();
+    assert_eq!(bob.queued(), queue);
+
+    let alice_again = bob.restart_as(&cloud.server.endpoint, 44);
+    alice_again.register(FIRST, 1).await;
+    alice_again.register(SECOND, 1).await;
+    assert_eq!(alice_again.held().await, alice.1);
+    assert_eq!(alice_again.runner.space_statuses().await.unwrap(), alice.0);
+    alice_again.remove();
+}
+
+#[tokio::test]
+async fn a_runner_without_a_device_sees_no_edits_and_no_lost_spaces() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Refused").await;
+    cloud
+        .state()
+        .writes
+        .insert(edit, refusal(403, "space_read_only"));
+    device.sync_fully(NOW).await;
+    device
+        .runner
+        .unregister_collection_key(FIRST.to_string())
+        .await
+        .unwrap();
+    let Device { runner, path } = device;
+    drop(runner);
+    let bare = LocalBridgeConfig::new(path.clone(), cloud.server.endpoint.clone(), "A0")
+        .with_sqlite_key(super::durability_tests::KEY);
+    let runner = LocalBridgeRunner::new(bare).unwrap();
+    assert!(runner.space_statuses().await.unwrap().is_empty());
+    assert!(runner.held_edits().await.unwrap().is_empty());
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn release_of_a_space_without_a_key_is_refused_and_changes_nothing() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Refused").await;
+    cloud
+        .state()
+        .writes
+        .insert(edit, refusal(403, "space_membership_ended"));
+    device.sync_fully(NOW).await;
+    device
+        .runner
+        .unregister_collection_key(FIRST.to_string())
+        .await
+        .unwrap();
+    let before = device.held().await;
+
+    assert!(device.runner.release_blocked_edits(FIRST).await.is_err());
+    assert_eq!(device.held().await, before);
+    assert_eq!(device.counts(FIRST).await, (0, 1, 0));
+    device.remove();
+}
+
+#[tokio::test]
+async fn offline_edit_of_a_space_that_left_the_list_is_held_and_can_come_back() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    for space_id in [FIRST, SECOND] {
+        device.register(space_id, 1).await;
+    }
+    let lost = device.edit(FIRST, ITEM, "Offline").await;
+    let child = device.edit(FIRST, ITEM, "Offline again").await;
+    let kept = device.edit(SECOND, ITEM, "Listed").await;
+    for space_id in [FIRST] {
+        device
+            .runner
+            .unregister_collection_key(space_id.to_string())
+            .await
+            .unwrap();
+    }
+    // The listed space is not touched, even if its key is missing.
+    device
+        .runner
+        .hold_edits_of_missing_spaces(&BTreeSet::from([SECOND]))
+        .await
+        .unwrap();
+    device
+        .runner
+        .hold_edits_of_missing_spaces(&BTreeSet::from([SECOND]))
+        .await
+        .unwrap();
+
+    let held = device.held().await;
+    assert_eq!(held.len(), 1);
+    let edit = &held[0];
+    assert_eq!((edit.operation_id, edit.state), (lost, HoldState::Blocked));
+    assert_eq!(
+        (edit.reason_code.as_str(), edit.dependents),
+        ("forbidden", 1)
+    );
+    let status = device.status(FIRST).await;
+    assert_eq!((status.available, status.blocked), (false, 2));
+    assert_eq!(device.counts(SECOND).await, (1, 0, 0));
+
+    // The space comes back: the automatic retry sends the chain at once.
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), [lost, child, kept]);
+    device.remove();
+}
+
+#[tokio::test]
+async fn offline_edit_of_a_space_that_left_the_list_can_be_deleted() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let lost = device.edit(FIRST, ITEM, "Offline").await;
+    device
+        .runner
+        .unregister_collection_key(FIRST.to_string())
+        .await
+        .unwrap();
+    device
+        .runner
+        .hold_edits_of_missing_spaces(&BTreeSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        device
+            .runner
+            .discard_blocked_edit(FIRST, lost)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(device.runner.space_statuses().await.unwrap().is_empty());
+    device.remove();
+}
+
+#[tokio::test]
+async fn a_fresh_session_clears_only_the_ended_session() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.register(SECOND, 1).await;
+    for (space_id, reason) in [
+        (FIRST, SyncStopReason::SessionEnded),
+        (SECOND, SyncStopReason::MissingKey),
+    ] {
+        let stop = SyncStop {
+            reason,
+            message: String::new(),
+        };
+        device.runner.state.store_stop(space_id, &stop).await;
+    }
+    let key = super::durability_tests::KEY;
+    RefreshCredentialStore::start_session(
+        &device.path,
+        key,
+        &cloud.server.endpoint,
+        "alice",
+        "A1",
+        "T1",
+    )
+    .unwrap();
+    assert_eq!(device.status(FIRST).await.stopped, None);
+    assert_eq!(
+        device.status(SECOND).await.stopped,
+        Some(SyncStopReason::MissingKey)
+    );
+    device.remove();
 }
