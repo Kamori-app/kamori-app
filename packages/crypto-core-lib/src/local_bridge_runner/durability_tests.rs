@@ -55,10 +55,7 @@ async fn crash_child() {
                 SPACE,
                 RESOURCE,
                 PimResourceKind::Task,
-                BTreeMap::from([(
-                    "title".into(),
-                    PimValue::Text("Committed before SIGKILL".into()),
-                )]),
+                BTreeMap::from([("title".into(), PimValue::Text("Confirmed".into()))]),
             )
             .await
             .unwrap();
@@ -74,6 +71,18 @@ async fn crash_child() {
             .await
             .unwrap();
         assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 73);
+        // The log confirmed the first edit. The second one stays queued.
+        assert!(
+            runner
+                .state
+                .cache
+                .list_queued_operations()
+                .unwrap()
+                .is_empty()
+        );
+        upsert_title(&runner, "Committed before SIGKILL")
+            .await
+            .unwrap();
         println!("committed:{mode}");
         std::io::stdout().flush().unwrap();
         loop {
@@ -251,8 +260,8 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
     crash_after_commit(&path, &endpoint, "pending");
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        4,
-        "one upload, device directory and two cursor pages"
+        5,
+        "two uploads, device directory and two cursor pages"
     );
     assert_ne!(&std::fs::read(&path).unwrap()[..16], b"SQLite format 3\0");
     let plaintext = sqlite::open_connection(&path).unwrap();
@@ -308,7 +317,7 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
     );
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        4,
+        5,
         "unsupported secure-store token must emit zero additional requests"
     );
     let store = RefreshCredentialStore::open(&path, KEY, &endpoint, "T1", "alice").unwrap();
@@ -587,6 +596,131 @@ async fn concurrent_local_edits_form_one_chain() {
         assert_eq!(upsert.dependencies, Vec::from_iter(parent));
         parent = Some(envelope.client_op_id);
     }
+    remove_cache(runner, path);
+}
+
+/// Reads one request to `POST /operations`, answers it and returns the edit's id.
+fn answer_append(listener: &TcpListener, status: &str, space_seq: u64) -> Uuid {
+    #[derive(Deserialize)]
+    struct Append {
+        envelope: OperationEnvelopeV1,
+    }
+    #[derive(Serialize)]
+    struct Appended {
+        accepted: bool,
+        duplicate: bool,
+        space_seq: u64,
+    }
+    let (mut socket, _) = listener.accept().unwrap();
+    let mut request = BufReader::new(socket.try_clone().unwrap());
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    request.read_exact(&mut body).unwrap();
+    let append = Append::deserialize(
+        &mut rmp_serde::Deserializer::new(body.as_slice()).with_human_readable(),
+    )
+    .unwrap();
+    let body = msgpack(&Appended {
+        accepted: true,
+        duplicate: false,
+        space_seq,
+    });
+    write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/msgpack\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+    socket.write_all(&body).unwrap();
+    append.envelope.client_op_id
+}
+
+#[tokio::test]
+async fn held_edits_do_not_stop_the_outbox() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        [("503 Service Unavailable", 0), ("200 OK", 5)]
+            .map(|(status, space_seq)| answer_append(&listener, status, space_seq))
+    });
+    let path = std::env::temp_dir().join(format!("kamori-held-{}.sqlite3", Uuid::new_v4()));
+    let runner = LocalBridgeRunner::new(config(path.clone(), &endpoint, "T0")).unwrap();
+    runner
+        .register_collection_key_epoch_from(SPACE.to_string(), 1, [9; 32], 0)
+        .await
+        .unwrap();
+    let refused = upsert_title(&runner, "Refused").await.unwrap();
+    hold_edit(&runner, refused);
+    let dependent = upsert_title(&runner, "Dependent").await.unwrap();
+    let independent = runner
+        .upsert_pim_item(
+            SPACE,
+            A,
+            PimResourceKind::Task,
+            BTreeMap::from([("title".into(), PimValue::Text("Independent".into()))]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.join().unwrap(), [refused, independent]);
+    // Nothing is left to send, so the closed server is not asked.
+    runner.state.flush_outbox(SPACE).await.unwrap();
+
+    let queued = runner.state.cache.list_queued_operations().unwrap();
+    let queued = queued.iter().map(|envelope| envelope.client_op_id);
+    assert!(queued.eq([refused, dependent]));
+    let sent = runner
+        .state
+        .cache
+        .load_operation_state(&SPACE.to_string(), independent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.space_seq, 5);
+    remove_cache(runner, path);
+}
+
+fn hold_edit(runner: &LocalBridgeRunner, operation_id: Uuid) {
+    runner
+        .state
+        .cache
+        .write(|tx| {
+            let state = outbox::HoldState::Blocked;
+            outbox::hold(tx, SPACE, operation_id, state, "space_read_only", 1)
+        })
+        .unwrap();
+}
+
+/// The edit is stored and held, which a DAV client must not see as a failure.
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn dav_write_on_a_held_item_is_stored() {
+    let (runner, path) = offline_runner().await;
+    let refused = upsert_title(&runner, "Original").await.unwrap();
+    hold_edit(&runner, refused);
+    let put = runner
+        .state
+        .put_resource_and_push(DavPutRequest {
+            kind: DavResourceKind::Calendar,
+            collection_id: SPACE.to_string(),
+            resource_id: format!("{RESOURCE}.ics"),
+            payload: visible_payloads(&runner).await[0].replace("Original", "Replaced"),
+            updated_at_ms: 1,
+            if_match: Some(DavIfMatch::Any),
+            require_absence: false,
+        })
+        .await
+        .unwrap();
+    assert!(!put.cloud_pushed);
+    assert_eq!(put.cloud_space_seq, None);
+    assert!(visible_payloads(&runner).await[0].contains("SUMMARY:Replaced"));
+    assert_eq!(
+        runner.state.cache.list_queued_operations().unwrap().len(),
+        2
+    );
     remove_cache(runner, path);
 }
 

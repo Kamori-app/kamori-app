@@ -177,6 +177,20 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order
             ON operation_outbox (queue_order);
 
+        -- An edit without a row here simply waits to be sent. `root_op_id` is the
+        -- edit the server refused; the others depend on it.
+        CREATE TABLE IF NOT EXISTS outbox_holds (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            root_op_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('blocked', 'waiting_for_keys')),
+            reason_code TEXT NOT NULL,
+            tried_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id),
+            FOREIGN KEY (space_id, client_op_id)
+                REFERENCES operation_outbox (space_id, client_op_id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS quarantined_operations (
             space_id TEXT NOT NULL,
             client_op_id TEXT NOT NULL,
@@ -735,15 +749,6 @@ impl LocalCache {
         self.read(|conn| load_operation_state(conn, collection_id, client_op_id))
     }
 
-    pub(crate) fn acknowledge_operation(
-        &self,
-        collection_id: &str,
-        client_op_id: Uuid,
-        space_seq: u64,
-    ) -> Result<()> {
-        self.write(|tx| acknowledge_operation(tx, collection_id, client_op_id, space_seq))
-    }
-
     pub(crate) fn list_materialized_head_states(
         &self,
         collection_id: &str,
@@ -821,6 +826,7 @@ impl LocalCache {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn list_queued_operations(&self) -> Result<Vec<OperationEnvelopeV1>> {
         self.read(|conn| {
             let mut statement =
@@ -832,16 +838,6 @@ impl LocalCache {
                     .push(rmp_serde::from_slice(&row?).context("decode operation outbox item")?);
             }
             Ok(operations)
-        })
-    }
-
-    pub(crate) fn remove_queued_operation(&self, space_id: Uuid, client_op_id: Uuid) -> Result<()> {
-        self.write(|tx| {
-            tx.execute(
-                "DELETE FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
-                params![space_id.to_string(), client_op_id.to_string()],
-            )?;
-            Ok(())
         })
     }
 
@@ -1472,7 +1468,7 @@ fn record_dav_change(conn: &Connection, resource: &LocalResource, deleted: bool)
 mod tests {
     use super::*;
     use crate::{
-        local_bridge_runner::{DavResourceKind, LocalResource, UpsertOutcome},
+        local_bridge_runner::{DavResourceKind, LocalResource, UpsertOutcome, outbox},
         operation_envelope::{EnvelopeCipherSuite, EnvelopeKind},
     };
     use std::{
@@ -2477,10 +2473,10 @@ mod tests {
             .expect("store same operation id in another space");
 
         cache
-            .acknowledge_operation("space", client_op_id, 42)
+            .write(|tx| acknowledge_operation(tx, "space", client_op_id, 42))
             .expect("acknowledge operation");
         cache
-            .acknowledge_operation("space", client_op_id, 7)
+            .write(|tx| acknowledge_operation(tx, "space", client_op_id, 7))
             .expect("ignore stale acknowledgement");
 
         let stored = cache
@@ -2519,7 +2515,7 @@ mod tests {
         assert!(queued.iter().any(|item| item.space_id == second.space_id));
 
         cache
-            .remove_queued_operation(first.space_id, client_op_id)
+            .write(|tx| outbox::confirm(tx, first.space_id, client_op_id, 1))
             .expect("remove only first space item");
         let remaining = cache
             .list_queued_operations()

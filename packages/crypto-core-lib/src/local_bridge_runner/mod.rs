@@ -7,6 +7,7 @@ pub(crate) mod cloud;
 mod dav;
 #[cfg(test)]
 mod durability_tests;
+mod outbox;
 pub(crate) mod sqlite;
 mod types;
 
@@ -823,19 +824,6 @@ impl LocalBridgeState {
         .await?
     }
 
-    async fn acknowledge_operation(
-        &self,
-        collection_id: String,
-        operation_id: Uuid,
-        space_seq: u64,
-    ) -> Result<()> {
-        let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.acknowledge_operation(&collection_id, operation_id, space_seq)
-        })
-        .await?
-    }
-
     async fn build_rotation_snapshots(
         &self,
         space_id: Uuid,
@@ -1211,11 +1199,9 @@ impl LocalBridgeState {
                     .load_operation_state(written_collection_id, client_op_id)
                     .await?
                     .ok_or_else(|| anyhow!("flushed DAV operation state is missing"))?;
-                anyhow::ensure!(
-                    acknowledged.space_seq > 0,
-                    "flushed DAV operation was not acknowledged"
-                );
-                (Some(acknowledged.space_seq), true)
+                // The edit is still unsent if it is held with the one before it.
+                let space_seq = Some(acknowledged.space_seq).filter(|seq| *seq > 0);
+                (space_seq, space_seq.is_some())
             }
             Err(error) => {
                 warn!(?error, %client_op_id, "DAV write retained in encrypted outbox");
@@ -1321,31 +1307,25 @@ impl LocalBridgeState {
             .ok_or_else(|| anyhow!("missing current key for security space {space_id}"))
     }
 
-    async fn remove_queued_operation(&self, space_id: Uuid, operation_id: Uuid) -> Result<()> {
-        let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.remove_queued_operation(space_id, operation_id))
-            .await?
-    }
-
+    /// Sends the queued edits of a space and stops at the first error. `Ok` does not
+    /// mean an empty queue: held edits stay in it.
     async fn flush_outbox(&self, space_id: Uuid) -> Result<()> {
         let _flush_guard = self.outbox_flush_lock.lock().await;
-        let cache = self.cache.clone();
-        let queued = tokio::task::spawn_blocking(move || cache.list_queued_operations()).await??;
-        for envelope in queued
-            .into_iter()
-            .filter(|envelope| envelope.space_id == space_id)
-        {
+        loop {
+            let cache = self.cache.clone();
+            let next = tokio::task::spawn_blocking(move || {
+                cache.read(|conn| outbox::next_sendable(conn, space_id))
+            })
+            .await??;
+            let Some(envelope) = next else {
+                return Ok(());
+            };
             let space_seq = self.cloud.append_operation(&envelope).await?;
-            self.acknowledge_operation(
-                envelope.space_id.to_string(),
-                envelope.client_op_id,
-                space_seq,
-            )
+            self.write_cache(move |tx| {
+                outbox::confirm(tx, space_id, envelope.client_op_id, space_seq)
+            })
             .await?;
-            self.remove_queued_operation(envelope.space_id, envelope.client_op_id)
-                .await?;
         }
-        Ok(())
     }
 }
 

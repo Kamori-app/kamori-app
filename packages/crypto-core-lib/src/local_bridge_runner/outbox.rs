@@ -1,0 +1,1047 @@
+//! The queue of local edits and what is known about the ones the server refused.
+//!
+//! An edit depends on the version it was made from, so a refused edit is held
+//! together with every queued edit that descends from it, and independent edits
+//! still go out. Everything here runs inside the caller's transaction.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use super::cache::{
+    acknowledge_operation, delete_resource, load_operation_state, reconcile_pim_stream,
+};
+use crate::operation_envelope::OperationEnvelopeV1;
+
+/// The edit `?2` of space `?1` and its queued descendants. It is empty if the edit
+/// itself is no longer queued. The join order is fixed because the queue is short
+/// and a space's history is not.
+const QUEUED_CHAIN: &str = r#"
+    WITH RECURSIVE chain (client_op_id) AS (
+        SELECT client_op_id FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2
+        UNION
+        SELECT queued.client_op_id
+        FROM chain
+        CROSS JOIN operation_outbox queued ON queued.space_id = ?1
+        CROSS JOIN operation_states state
+            ON state.collection_id = queued.space_id
+           AND state.client_op_id = queued.client_op_id
+        WHERE state.parent_operation_id = chain.client_op_id
+    )
+"#;
+
+/// Why a queued edit is not being sent. An edit without a hold waits for its turn.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
+#[derive(Clone, Copy, Debug)]
+pub enum HoldState {
+    /// The server refused it.
+    Blocked,
+    /// It was encrypted with a key that the server no longer accepts.
+    WaitingForKeys,
+}
+
+impl HoldState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::WaitingForKeys => "waiting_for_keys",
+        }
+    }
+}
+
+/// The oldest edit that is not held. Its ancestors are older, and it would be held
+/// with any of them, so they have all left the queue.
+pub(super) fn next_sendable(
+    conn: &Connection,
+    space_id: Uuid,
+) -> Result<Option<OperationEnvelopeV1>> {
+    let encoded: Option<Vec<u8>> = conn
+        .query_row(
+            r#"
+            SELECT envelope FROM operation_outbox queued
+            WHERE space_id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM outbox_holds held
+                WHERE held.space_id = queued.space_id
+                  AND held.client_op_id = queued.client_op_id
+            )
+            ORDER BY queue_order LIMIT 1
+            "#,
+            [space_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|encoded| rmp_serde::from_slice(&encoded).context("decode operation outbox item"))
+        .transpose()
+}
+
+/// Holds an edit together with its queued descendants. Does nothing if the edit has
+/// left the queue: the server has it then, and its descendants can be sent.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
+pub(super) fn hold(
+    tx: &Connection,
+    space_id: Uuid,
+    root: Uuid,
+    state: HoldState,
+    reason: &str,
+    now_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            r#"
+            {QUEUED_CHAIN}
+            INSERT INTO outbox_holds (
+                space_id, client_op_id, root_op_id, state, reason_code, tried_at_ms
+            )
+            SELECT ?1, client_op_id, ?2, ?3, ?4, ?5 FROM chain WHERE true
+            ON CONFLICT(space_id, client_op_id) DO UPDATE SET
+                root_op_id = excluded.root_op_id,
+                state = excluded.state,
+                reason_code = excluded.reason_code,
+                tried_at_ms = excluded.tried_at_ms
+            "#
+        ),
+        params![
+            space_id.to_string(),
+            root.to_string(),
+            state.as_str(),
+            reason,
+            now_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// Gives a new edit the hold of the version it was made from, if there is one.
+pub(super) fn inherit_hold(
+    tx: &Connection,
+    space_id: Uuid,
+    operation_id: Uuid,
+    parent: Uuid,
+) -> Result<()> {
+    tx.execute(
+        r#"
+        INSERT INTO outbox_holds (
+            space_id, client_op_id, root_op_id, state, reason_code, tried_at_ms
+        )
+        SELECT space_id, ?2, root_op_id, state, reason_code, tried_at_ms
+        FROM outbox_holds WHERE space_id = ?1 AND client_op_id = ?3
+        "#,
+        params![
+            space_id.to_string(),
+            operation_id.to_string(),
+            parent.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Frees the edits of a space that are held for `reason`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
+pub(super) fn release_reason(tx: &Connection, space_id: Uuid, reason: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM outbox_holds WHERE space_id = ?1 AND reason_code = ?2",
+        params![space_id.to_string(), reason],
+    )?;
+    Ok(())
+}
+
+/// Frees every blocked edit of a space. Those that wait for keys stay held.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
+pub(super) fn release_blocked(tx: &Connection, space_id: Uuid) -> Result<()> {
+    tx.execute(
+        "DELETE FROM outbox_holds WHERE space_id = ?1 AND state = ?2",
+        params![space_id.to_string(), HoldState::Blocked.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Records that the server has an edit at `space_seq`: the edit leaves the queue and
+/// the ones held because of it are free. The answer to an upload and the log both
+/// report this, in any order, so every part may already be done.
+pub(super) fn confirm(
+    tx: &Connection,
+    space_id: Uuid,
+    operation_id: Uuid,
+    space_seq: u64,
+) -> Result<()> {
+    acknowledge_operation(tx, &space_id.to_string(), operation_id, space_seq)?;
+    remove_queued(tx, space_id, operation_id)?;
+    tx.execute(
+        "DELETE FROM outbox_holds WHERE space_id = ?1 AND root_op_id = ?2",
+        params![space_id.to_string(), operation_id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Gives up a blocked edit and its queued descendants, and shows what is left of the
+/// item. Returns the removed edits. This is the only way an unsent edit is lost.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
+pub(super) fn discard(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Result<Vec<Uuid>> {
+    let collection_id = space_id.to_string();
+    let blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox_holds WHERE space_id = ?1 AND client_op_id = ?2 AND state = ?3)",
+        params![
+            collection_id,
+            operation_id.to_string(),
+            HoldState::Blocked.as_str()
+        ],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(blocked, "the edit is not blocked and was not discarded");
+
+    let removed = tx
+        .prepare(&format!("{QUEUED_CHAIN} SELECT client_op_id FROM chain"))?
+        .query_map(params![collection_id, operation_id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })?
+        .map(|id| Uuid::parse_str(&id?).context("invalid queued operation id"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut item = None;
+    for id in &removed {
+        remove_queued(tx, space_id, *id)?;
+        let Some(version) = load_operation_state(tx, &collection_id, *id)? else {
+            continue;
+        };
+        // The rebuild only knows the names of the versions that remain, so it would
+        // leave the row of a removed conflict copy or of a new item behind.
+        let name = &version.materialized_resource_id;
+        delete_resource(tx, version.kind, &collection_id, name)?;
+        tx.execute(
+            "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
+            params![collection_id, name],
+        )?;
+        // Stage 2A could leave an edit in the queue after the server confirmed it.
+        tx.execute(
+            "DELETE FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2 AND space_seq = 0",
+            params![collection_id, id.to_string()],
+        )?;
+        item = Some(version);
+    }
+    if let Some(item) = item {
+        reconcile_pim_stream(
+            tx,
+            &collection_id,
+            item.stream_id,
+            &item.logical_resource_id,
+            item.kind,
+        )?;
+    }
+    Ok(removed)
+}
+
+/// The foreign key removes the edit's hold as well.
+fn remove_queued(tx: &Connection, space_id: Uuid, operation_id: Uuid) -> Result<()> {
+    tx.execute(
+        "DELETE FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
+        params![space_id.to_string(), operation_id.to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rusqlite::types::Value;
+
+    use super::*;
+    use crate::{
+        local_bridge_runner::{
+            DavResourceKind,
+            apply::{apply_operation, apply_snapshot, commit_local_operation},
+            cache::{
+                CachedOperationState, LocalCache, load_operation_state, load_resource_head,
+                open_keyed, queue_operation, reconcile_pim_stream, upsert_operation_state,
+            },
+        },
+        operation_envelope::{EnvelopeCipherSuite, EnvelopeKind},
+        pim::{PimDeleteV1, PimOperationV1, PimResourceKind, PimSnapshotBranchV2, PimSnapshotV2},
+    };
+
+    const SPACE: Uuid = Uuid::from_u128(1);
+    const ITEM: Uuid = Uuid::from_u128(2);
+    const OTHER_ITEM: Uuid = Uuid::from_u128(3);
+    const CONFIRMED: Uuid = Uuid::from_u128(9);
+    const A: Uuid = Uuid::from_u128(0xa);
+    const B: Uuid = Uuid::from_u128(0xb);
+    const C: Uuid = Uuid::from_u128(0xc);
+    const D: Uuid = Uuid::from_u128(0xd);
+
+    struct TestCache {
+        cache: LocalCache,
+        path: PathBuf,
+    }
+
+    impl TestCache {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("kamori-outbox-{}.sqlite3", Uuid::new_v4()));
+            Self {
+                cache: LocalCache::new(path.clone(), None).unwrap(),
+                path,
+            }
+        }
+
+        /// An item the server already has.
+        fn with_confirmed_item() -> Self {
+            let test = Self::new();
+            let mut confirmed = version(ITEM, CONFIRMED, None, Some("confirmed"));
+            confirmed.space_seq = 7;
+            test.write(|tx| {
+                upsert_operation_state(tx, &confirmed)?;
+                reconcile_pim_stream(
+                    tx,
+                    &confirmed.collection_id,
+                    ITEM,
+                    &confirmed.logical_resource_id,
+                    confirmed.kind,
+                )
+            });
+            test
+        }
+
+        fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> T {
+            self.cache.write(|tx| f(tx)).unwrap()
+        }
+
+        fn try_edit(
+            &self,
+            stream_id: Uuid,
+            operation_id: Uuid,
+            parent: Option<Uuid>,
+            text: Option<&str>,
+        ) -> Result<()> {
+            let state = version(stream_id, operation_id, parent, text);
+            self.cache.write(|tx| {
+                commit_local_operation(tx, &envelope(stream_id, operation_id), &state, 1)
+            })
+        }
+
+        /// A local edit of an item. Without `text` it deletes the item.
+        fn edit(
+            &self,
+            stream_id: Uuid,
+            operation_id: Uuid,
+            parent: Option<Uuid>,
+            text: Option<&str>,
+        ) {
+            self.try_edit(stream_id, operation_id, parent, text)
+                .unwrap();
+        }
+
+        fn hold(&self, root: Uuid, state: HoldState, reason: &str) {
+            self.write(|tx| hold(tx, SPACE, root, state, reason, 100));
+        }
+
+        fn block(&self, root: Uuid) {
+            self.hold(root, HoldState::Blocked, "space_read_only");
+        }
+
+        fn next(&self) -> Option<Uuid> {
+            self.cache
+                .read(|conn| next_sendable(conn, SPACE))
+                .unwrap()
+                .map(|envelope| envelope.client_op_id)
+        }
+
+        fn queued(&self) -> Vec<Uuid> {
+            self.cache
+                .list_queued_operations()
+                .unwrap()
+                .into_iter()
+                .map(|envelope| envelope.client_op_id)
+                .collect()
+        }
+
+        fn space_seq(&self, operation_id: Uuid) -> Option<u64> {
+            self.cache
+                .read(|conn| load_operation_state(conn, &SPACE.to_string(), operation_id))
+                .unwrap()
+                .map(|state| state.space_seq)
+        }
+
+        fn visible(&self) -> Vec<(String, String)> {
+            self.cache
+                .list_resources(DavResourceKind::Calendar, &SPACE.to_string())
+                .unwrap()
+                .into_iter()
+                .map(|resource| (resource.resource_id, resource.payload))
+                .collect()
+        }
+
+        fn head(&self, stream_id: Uuid) -> Option<Uuid> {
+            self.cache
+                .read(|conn| load_resource_head(conn, &SPACE.to_string(), &name(stream_id)))
+                .unwrap()
+        }
+
+        fn rows(&self, query: &str) -> Vec<Vec<Value>> {
+            self.cache
+                .read(|conn| {
+                    let mut statement = conn.prepare(query)?;
+                    let columns = statement.column_count();
+                    let rows = statement.query_map([], |row| {
+                        (0..columns).map(|column| row.get(column)).collect()
+                    })?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        }
+
+        /// Every hold as edit, refused edit, state, reason and time.
+        fn holds(&self) -> Vec<HoldRow> {
+            self.cache
+                .read(|conn| {
+                    let mut statement = conn.prepare(
+                        "SELECT client_op_id, root_op_id, state, reason_code, tried_at_ms
+                         FROM outbox_holds ORDER BY client_op_id",
+                    )?;
+                    let rows = statement.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?.parse().unwrap(),
+                            row.get::<_, String>(1)?.parse().unwrap(),
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        }
+
+        fn everything(&self) -> Vec<Vec<Vec<Value>>> {
+            [
+                "operation_outbox",
+                "outbox_holds",
+                "operation_states",
+                "resource_heads",
+                "calendars",
+                "dav_changes",
+            ]
+            .map(|table| self.rows(&format!("SELECT * FROM {table} ORDER BY rowid")))
+            .into()
+        }
+
+        /// The newest entry of the DAV change log for an item: is it a deletion?
+        fn last_change_is_deletion(&self, stream_id: Uuid, after: i64) -> Option<bool> {
+            self.rows(&format!(
+                "SELECT deleted FROM dav_changes WHERE resource_id = '{}' AND revision > {after}
+                 ORDER BY revision DESC LIMIT 1",
+                name(stream_id)
+            ))
+            .first()
+            .map(|row| row[0] == Value::Integer(1))
+        }
+
+        fn dav_revision(&self) -> i64 {
+            match self.rows("SELECT COALESCE(MAX(revision), 0) FROM dav_changes")[0][0] {
+                Value::Integer(revision) => revision,
+                _ => unreachable!(),
+            }
+        }
+
+        /// Makes `statement` (for example `DELETE ON calendars`) fail.
+        fn interrupt(&self, statement: &str) {
+            self.write(|tx| {
+                Ok(tx.execute_batch(&format!(
+                    "CREATE TRIGGER interrupted BEFORE {statement}
+                     BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
+                ))?)
+            });
+        }
+
+        fn resume(&self) {
+            self.write(|tx| Ok(tx.execute_batch("DROP TRIGGER interrupted")?));
+        }
+
+        fn remove(self) {
+            drop(self.cache);
+            std::fs::remove_file(self.path).unwrap();
+        }
+    }
+
+    fn name(stream_id: Uuid) -> String {
+        format!("{stream_id}.ics")
+    }
+
+    fn version(
+        stream_id: Uuid,
+        operation_id: Uuid,
+        parent: Option<Uuid>,
+        text: Option<&str>,
+    ) -> CachedOperationState {
+        CachedOperationState {
+            client_op_id: operation_id,
+            space_seq: 0,
+            collection_id: SPACE.to_string(),
+            stream_id,
+            logical_resource_id: name(stream_id),
+            materialized_resource_id: name(stream_id),
+            kind: DavResourceKind::Calendar,
+            payload: text.map(Into::into),
+            deleted: text.is_none(),
+            parent_operation_id: parent,
+            seed_projection_resource_id: None,
+        }
+    }
+
+    fn envelope(stream_id: Uuid, operation_id: Uuid) -> OperationEnvelopeV1 {
+        OperationEnvelopeV1 {
+            space_id: SPACE,
+            stream_id,
+            client_op_id: operation_id,
+            author_device_id: Uuid::from_u128(4),
+            key_epoch: 1,
+            envelope_kind: EnvelopeKind::Operation,
+            cipher_suite: EnvelopeCipherSuite::Xchacha20Poly1305,
+            nonce: vec![1; 24],
+            ciphertext: vec![2; 16],
+            signature: vec![3; 64],
+        }
+    }
+
+    type HoldRow = (Uuid, Uuid, String, String, i64);
+
+    fn held(operation_id: Uuid, root: Uuid, state: &str, reason: &str) -> HoldRow {
+        (operation_id, root, state.into(), reason.into(), 100)
+    }
+
+    #[test]
+    fn edits_are_sent_in_queue_order() {
+        let test = TestCache::new();
+        // The ids sort the other way round.
+        test.edit(ITEM, C, None, Some("first"));
+        test.edit(ITEM, B, Some(C), Some("second"));
+        test.edit(OTHER_ITEM, A, None, Some("third"));
+        for (position, operation_id) in [C, B, A].into_iter().enumerate() {
+            assert_eq!(test.next(), Some(operation_id));
+            test.write(|tx| confirm(tx, SPACE, operation_id, position as u64 + 1));
+        }
+        assert_eq!(test.next(), None);
+        test.remove();
+    }
+
+    #[test]
+    fn holding_an_edit_holds_its_descendants() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(ITEM, C, Some(B), Some("c"));
+        test.edit(OTHER_ITEM, D, None, Some("d"));
+        assert_eq!(test.next(), Some(A));
+
+        test.hold(A, HoldState::Blocked, "quota_exceeded");
+        assert_eq!(
+            test.holds(),
+            [A, B, C].map(|id| held(id, A, "blocked", "quota_exceeded"))
+        );
+        assert_eq!(test.next(), Some(D));
+        assert_eq!(test.queued(), [A, B, C, D]);
+
+        // A later refusal of the same edit replaces the first one.
+        test.hold(A, HoldState::WaitingForKeys, "stale_key_epoch");
+        assert_eq!(
+            test.holds(),
+            [A, B, C].map(|id| held(id, A, "waiting_for_keys", "stale_key_epoch"))
+        );
+        test.remove();
+    }
+
+    /// The refusal can arrive after the log has already delivered the edit.
+    #[test]
+    fn holding_an_edit_that_left_the_outbox_changes_nothing() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.write(|tx| confirm(tx, SPACE, A, 5));
+        test.block(A);
+        assert!(test.holds().is_empty());
+        assert_eq!(test.next(), Some(B));
+        test.remove();
+    }
+
+    #[test]
+    fn new_edit_on_a_held_item_is_held_at_once() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.block(A);
+        let before = test.everything();
+
+        test.interrupt("INSERT ON outbox_holds");
+        test.try_edit(ITEM, B, Some(A), Some("b")).unwrap_err();
+        assert_eq!(test.everything(), before);
+        test.resume();
+
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(ITEM, C, Some(B), Some("c"));
+        assert_eq!(
+            test.holds(),
+            [A, B, C].map(|id| held(id, A, "blocked", "space_read_only"))
+        );
+        assert_eq!(test.next(), None);
+        // An edit of another item is not affected.
+        test.edit(OTHER_ITEM, D, None, Some("d"));
+        assert_eq!(test.next(), Some(D));
+        test.remove();
+    }
+
+    #[test]
+    fn confirming_an_edit_removes_it_and_frees_its_descendants() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(OTHER_ITEM, D, None, Some("d"));
+        test.block(A);
+        test.block(D);
+        let before = test.everything();
+
+        for statement in [
+            "UPDATE ON operation_states",
+            "DELETE ON operation_outbox",
+            "DELETE ON outbox_holds",
+        ] {
+            test.interrupt(statement);
+            test.cache
+                .write(|tx| confirm(tx, SPACE, A, 5))
+                .expect_err(statement);
+            assert_eq!(test.everything(), before, "{statement}");
+            test.resume();
+        }
+
+        test.write(|tx| confirm(tx, SPACE, A, 5));
+        assert_eq!(test.queued(), [B, D]);
+        assert_eq!(test.space_seq(A), Some(5));
+        assert_eq!(test.space_seq(B), Some(0));
+        // Only the edits that waited for this one are free.
+        assert_eq!(test.holds(), [held(D, D, "blocked", "space_read_only")]);
+        assert_eq!(test.next(), Some(B));
+        test.remove();
+    }
+
+    #[test]
+    fn confirming_twice_or_without_a_version_is_harmless() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.write(|tx| confirm(tx, SPACE, A, 5));
+        let before = test.everything();
+        test.write(|tx| confirm(tx, SPACE, A, 5));
+        test.write(|tx| confirm(tx, SPACE, A, 3));
+        test.write(|tx| confirm(tx, SPACE, B, 6));
+        assert_eq!(test.everything(), before);
+
+        test.write(|tx| queue_operation(tx, &envelope(ITEM, C), 1));
+        test.write(|tx| confirm(tx, SPACE, C, 7));
+        assert!(test.queued().is_empty());
+        test.remove();
+    }
+
+    /// The answer to the upload was lost, and the edit comes back with the log.
+    #[test]
+    fn edits_that_come_back_from_the_log_leave_the_outbox() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(OTHER_ITEM, C, None, Some("c"));
+        test.edit(OTHER_ITEM, D, Some(C), Some("d"));
+        test.block(A);
+        test.block(C);
+
+        let operation = PimOperationV1::Delete(PimDeleteV1 {
+            schema_version: 1,
+            resource_kind: PimResourceKind::Task,
+            resource_id: ITEM,
+            dependencies: Vec::new(),
+            projection_resource_id: None,
+        });
+        test.write(|tx| apply_operation(tx, SPACE, 5, &envelope(ITEM, A), operation));
+        assert_eq!(test.queued(), [B, C, D]);
+        assert_eq!(test.space_seq(A), Some(5));
+        assert_eq!(test.next(), Some(B));
+
+        let snapshot = PimSnapshotV2 {
+            schema_version: PimSnapshotV2::SCHEMA_VERSION,
+            covers_through_space_seq: 6,
+            resource_kind: PimResourceKind::Task,
+            resource_id: OTHER_ITEM,
+            branches: vec![PimSnapshotBranchV2 {
+                projection_resource_id: name(OTHER_ITEM),
+                head_operation_id: C,
+                deleted: false,
+                materialized_projection: b"c".to_vec(),
+            }],
+        };
+        let sealed = envelope(OTHER_ITEM, Uuid::from_u128(0xff));
+        test.write(|tx| apply_snapshot(tx, SPACE, 7, &sealed, snapshot));
+        assert_eq!(test.queued(), [B, D]);
+        assert_eq!(test.space_seq(C), Some(6));
+        assert!(test.holds().is_empty());
+        assert_eq!(
+            test.visible(),
+            [
+                (name(ITEM), "b".to_string()),
+                (name(OTHER_ITEM), "d".to_string())
+            ]
+        );
+        test.remove();
+    }
+
+    #[test]
+    fn a_hold_disappears_with_its_edit() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.block(A);
+        assert_eq!(test.holds().len(), 1);
+        test.write(|tx| Ok(tx.execute("DELETE FROM operation_outbox", [])?));
+        assert!(test.holds().is_empty());
+        test.remove();
+    }
+
+    #[test]
+    fn releasing_frees_only_the_chosen_holds() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(OTHER_ITEM, C, None, Some("c"));
+        test.edit(Uuid::from_u128(5), D, None, Some("d"));
+        test.hold(A, HoldState::Blocked, "quota_exceeded");
+        test.hold(C, HoldState::Blocked, "space_read_only");
+        test.hold(D, HoldState::WaitingForKeys, "stale_key_epoch");
+
+        let elsewhere = Uuid::from_u128(99);
+        test.write(|tx| release_reason(tx, elsewhere, "quota_exceeded"));
+        test.write(|tx| release_blocked(tx, elsewhere));
+        assert_eq!(test.holds().len(), 4);
+
+        test.write(|tx| release_reason(tx, SPACE, "quota_exceeded"));
+        let waiting = held(D, D, "waiting_for_keys", "stale_key_epoch");
+        assert_eq!(
+            test.holds(),
+            [held(C, C, "blocked", "space_read_only"), waiting.clone()]
+        );
+        assert_eq!(test.next(), Some(A));
+
+        test.write(|tx| release_blocked(tx, SPACE));
+        assert_eq!(test.holds(), [waiting]);
+        assert_eq!(test.queued(), [A, B, C, D]);
+        test.remove();
+    }
+
+    #[test]
+    fn discard_restores_the_confirmed_version() {
+        let test = TestCache::with_confirmed_item();
+        test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.edit(OTHER_ITEM, D, None, Some("d"));
+        test.block(A);
+        assert_eq!(test.visible()[0].1, "b");
+        let revision = test.dav_revision();
+        let before = test.everything();
+
+        for statement in [
+            "DELETE ON operation_outbox",
+            "DELETE ON operation_states",
+            "INSERT ON calendars",
+        ] {
+            test.interrupt(statement);
+            test.cache
+                .write(|tx| discard(tx, SPACE, A))
+                .expect_err(statement);
+            assert_eq!(test.everything(), before, "{statement}");
+            test.resume();
+        }
+
+        let mut removed = test.write(|tx| discard(tx, SPACE, A));
+        removed.sort_unstable();
+        assert_eq!(removed, [A, B]);
+        assert_eq!(
+            test.visible(),
+            [
+                (name(ITEM), "confirmed".to_string()),
+                (name(OTHER_ITEM), "d".to_string())
+            ]
+        );
+        assert_eq!(test.head(ITEM), Some(CONFIRMED));
+        assert_eq!(test.space_seq(CONFIRMED), Some(7));
+        assert_eq!((test.space_seq(A), test.space_seq(B)), (None, None));
+        assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(false));
+        assert_eq!(test.last_change_is_deletion(OTHER_ITEM, revision), None);
+        assert_eq!((test.queued(), test.holds()), (vec![D], vec![]));
+
+        test.edit(ITEM, C, Some(CONFIRMED), Some("c"));
+        assert_eq!(test.visible()[0].1, "c");
+        test.remove();
+    }
+
+    #[test]
+    fn discard_of_a_descendant_keeps_the_edit_before_it() {
+        let test = TestCache::with_confirmed_item();
+        test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.block(A);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, B)), [B]);
+        assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);
+        assert_eq!(test.head(ITEM), Some(A));
+        assert_eq!(test.queued(), [A]);
+        assert_eq!(test.holds(), [held(A, A, "blocked", "space_read_only")]);
+        test.remove();
+    }
+
+    #[test]
+    fn discard_of_a_never_sent_item_removes_it() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.block(A);
+        let revision = test.dav_revision();
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A)).len(), 2);
+        assert!(test.visible().is_empty());
+        assert_eq!(test.head(ITEM), None);
+        assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(true));
+        assert_eq!(test.rows("SELECT * FROM operation_states").len(), 0);
+        assert!(test.queued().is_empty());
+        test.remove();
+    }
+
+    #[test]
+    fn discard_of_a_deletion_brings_the_item_back() {
+        let test = TestCache::with_confirmed_item();
+        test.edit(ITEM, A, Some(CONFIRMED), None);
+        test.block(A);
+        assert!(test.visible().is_empty());
+        let revision = test.dav_revision();
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A)), [A]);
+        assert_eq!(test.visible(), [(name(ITEM), "confirmed".to_string())]);
+        assert_eq!(test.head(ITEM), Some(CONFIRMED));
+        assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(false));
+        test.remove();
+    }
+
+    /// Whichever of the two versions has the item's own name, the one from the
+    /// other device stays and has it afterwards.
+    #[test]
+    fn discard_of_a_conflicting_edit_leaves_only_the_other_version() {
+        for (local, remote) in [(A, B), (B, A)] {
+            let test = TestCache::with_confirmed_item();
+            test.edit(ITEM, local, Some(CONFIRMED), Some("local"));
+            let mut state = version(ITEM, remote, Some(CONFIRMED), Some("remote"));
+            state.space_seq = 8;
+            test.write(|tx| {
+                upsert_operation_state(tx, &state)?;
+                reconcile_pim_stream(tx, &SPACE.to_string(), ITEM, &name(ITEM), state.kind)
+            });
+            assert_eq!(test.visible().len(), 2);
+
+            test.block(local);
+            assert_eq!(test.write(|tx| discard(tx, SPACE, local)), [local]);
+            assert_eq!(test.visible(), [(name(ITEM), "remote".to_string())]);
+            assert_eq!(test.head(ITEM), Some(remote));
+            assert_eq!(test.rows("SELECT * FROM resource_heads").len(), 1);
+            test.remove();
+        }
+    }
+
+    /// Stage 2A confirmed an edit and removed it from the queue in two steps, so
+    /// the queue may still hold an edit that the server has.
+    #[test]
+    fn discard_never_removes_a_confirmed_version() {
+        let test = TestCache::new();
+        test.edit(ITEM, A, None, Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE operation_states SET space_seq = 5 WHERE client_op_id = ?1",
+                [A.to_string()],
+            )?)
+        });
+        test.block(A);
+        test.write(|tx| discard(tx, SPACE, A));
+        assert!(test.queued().is_empty());
+        assert_eq!(test.space_seq(A), Some(5));
+        assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);
+        assert_eq!(test.head(ITEM), Some(A));
+        test.remove();
+    }
+
+    #[test]
+    fn discard_refuses_edits_that_are_not_blocked() {
+        let test = TestCache::with_confirmed_item();
+        test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
+        test.edit(OTHER_ITEM, B, None, Some("b"));
+        test.hold(B, HoldState::WaitingForKeys, "stale_key_epoch");
+        let before = test.everything();
+        for operation_id in [A, B, CONFIRMED, C] {
+            let error = test
+                .cache
+                .write(|tx| discard(tx, SPACE, operation_id))
+                .unwrap_err();
+            assert!(error.to_string().contains("not blocked"), "{error}");
+            assert_eq!(test.everything(), before);
+        }
+        test.remove();
+    }
+
+    /// The schema of stage 2A, as it was in commit `bcda844`.
+    const STAGE_2A_SCHEMA: &str = r#"
+        CREATE TABLE IF NOT EXISTS contacts (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            vcard TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS calendars (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            ical TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS notes (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            note_text TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_seq_id INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_cursors (
+            scope TEXT PRIMARY KEY,
+            last_seq_id INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS resource_heads (
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            PRIMARY KEY (collection_id, resource_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS operation_states (
+            collection_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            stream_id TEXT NOT NULL,
+            logical_resource_id TEXT NOT NULL,
+            materialized_resource_id TEXT NOT NULL,
+            resource_kind TEXT NOT NULL,
+            payload TEXT,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            space_seq INTEGER NOT NULL DEFAULT 0,
+            parent_operation_id TEXT,
+            seed_projection_resource_id TEXT,
+            PRIMARY KEY (collection_id, client_op_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operation_states_resource
+            ON operation_states (collection_id, logical_resource_id);
+
+        CREATE INDEX IF NOT EXISTS idx_operation_states_stream
+            ON operation_states (collection_id, stream_id);
+
+        CREATE TABLE IF NOT EXISTS operation_outbox (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            envelope BLOB NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            queue_order INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order
+            ON operation_outbox (queue_order);
+
+        CREATE TABLE IF NOT EXISTS quarantined_operations (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            space_seq INTEGER NOT NULL,
+            reason_code TEXT NOT NULL,
+            envelope BLOB NOT NULL,
+            quarantined_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS dav_changes (
+            revision INTEGER PRIMARY KEY AUTOINCREMENT,
+            resource_kind TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            etag TEXT,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_dav_changes_collection_revision
+            ON dav_changes (resource_kind, collection_id, revision);
+
+        CREATE TABLE IF NOT EXISTS runtime_credentials (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            access_token TEXT NOT NULL,
+            refresh_token TEXT NOT NULL,
+            previous_refresh_hash BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS refresh_credential_scope (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            endpoint TEXT NOT NULL,
+            account TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS refresh_rotation_attempt (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            refresh_token_hash BLOB NOT NULL,
+            rotation_request_id TEXT NOT NULL
+        );
+
+        INSERT OR IGNORE INTO sync_state (id, last_seq_id) VALUES (1, 0);
+        INSERT INTO sync_cursors (scope, last_seq_id)
+        SELECT 'workspace:personal', last_seq_id
+        FROM sync_state
+        WHERE id = 1
+        ON CONFLICT(scope) DO NOTHING;
+    "#;
+
+    #[test]
+    fn cache_from_stage_2a_keeps_its_outbox() {
+        let path = std::env::temp_dir().join(format!("kamori-outbox-{}.sqlite3", Uuid::new_v4()));
+        let key = Some([0x5a; 32]);
+        let queued = envelope(ITEM, A);
+        let conn = open_keyed(&path, key.as_ref()).unwrap();
+        conn.execute_batch(STAGE_2A_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms, queue_order)
+             VALUES (?1, ?2, ?3, 1, 1)",
+            rusqlite::params![
+                SPACE.to_string(),
+                A.to_string(),
+                rmp_serde::to_vec_named(&queued).unwrap()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let test = TestCache {
+            cache: LocalCache::new(path.clone(), key).unwrap(),
+            path,
+        };
+        assert_eq!(
+            test.cache.read(|conn| next_sendable(conn, SPACE)).unwrap(),
+            Some(queued)
+        );
+        test.block(A);
+        assert_eq!(test.next(), None);
+        assert_eq!(test.holds().len(), 1);
+        test.write(|tx| confirm(tx, SPACE, A, 5));
+        assert_eq!((test.queued(), test.holds()), (vec![], vec![]));
+        test.remove();
+    }
+}

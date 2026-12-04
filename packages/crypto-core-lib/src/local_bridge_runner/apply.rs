@@ -13,14 +13,13 @@ use uuid::Uuid;
 use super::{
     LocalResource,
     cache::{
-        CachedOperationState, acknowledge_operation, advance_last_seq, delete_resource,
-        load_last_seq, load_operation_state, load_resource_head, quarantine_operation,
-        quarantined_operations, queue_operation, reconcile_pim_stream,
-        remove_quarantined_operation, store_resource_head, upsert_authoritative,
-        upsert_operation_state,
+        CachedOperationState, advance_last_seq, delete_resource, load_last_seq,
+        load_operation_state, load_resource_head, quarantine_operation, quarantined_operations,
+        queue_operation, reconcile_pim_stream, remove_quarantined_operation, store_resource_head,
+        upsert_authoritative, upsert_operation_state,
     },
     cloud::CloudOperationsPage,
-    compute_etag, dav_kind, dav_resource_id, default_resource_id, operation_resource_id,
+    compute_etag, dav_kind, dav_resource_id, default_resource_id, operation_resource_id, outbox,
     sync_scope,
 };
 use crate::{
@@ -251,6 +250,9 @@ pub(super) fn commit_local_operation(
     created_at_ms: i64,
 ) -> Result<()> {
     queue_operation(tx, envelope, created_at_ms)?;
+    if let Some(parent) = state.parent_operation_id {
+        outbox::inherit_hold(tx, envelope.space_id, envelope.client_op_id, parent)?;
+    }
     store_and_reconcile(tx, state)
 }
 
@@ -269,7 +271,7 @@ pub(super) fn apply_operation(
     );
     let collection_id = space_id.to_string();
     if let Some(known) = load_operation_state(tx, &collection_id, envelope.client_op_id)? {
-        acknowledge_operation(tx, &collection_id, known.client_op_id, space_seq)?;
+        outbox::confirm(tx, space_id, known.client_op_id, space_seq)?;
         return reconcile(tx, &known);
     }
     let (resource_kind, resource_id, dependencies) = match &operation {
@@ -348,9 +350,9 @@ pub(super) fn apply_snapshot(
     let stream_id = envelope.stream_id;
     for branch in snapshot.branches {
         if load_operation_state(tx, &collection_id, branch.head_operation_id)?.is_some() {
-            acknowledge_operation(
+            outbox::confirm(
                 tx,
-                &collection_id,
+                space_id,
                 branch.head_operation_id,
                 snapshot.covers_through_space_seq,
             )?;
