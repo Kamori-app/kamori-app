@@ -291,7 +291,7 @@ class _PimEditorSheet extends StatefulWidget {
   final List<CollectionEntry> spaces;
   final bool kindLocked;
   final bool editingSeries;
-  final Future<bool> Function(PimDraft) onSave;
+  final Future<PimSaveResult> Function(PimDraft) onSave;
 
   @override
   State<_PimEditorSheet> createState() => _PimEditorSheetState();
@@ -959,7 +959,7 @@ class _PimEditorSheetState extends State<_PimEditorSheet> {
       _error = null;
     });
     final initial = widget.initial;
-    final saved = await widget.onSave(PimDraft(
+    final result = await widget.onSave(PimDraft(
       spaceId: _spaceId,
       resourceId: initial.resourceId,
       projectionId: initial.projectionId,
@@ -1017,12 +1017,16 @@ class _PimEditorSheetState extends State<_PimEditorSheet> {
       favorite: _favorite,
     ));
     if (!mounted) return;
-    if (saved) {
+    if (result == PimSaveResult.saved) {
       Navigator.pop(context);
     } else {
       setState(() {
         _saving = false;
-        _error = context.strings.text('saveFailed');
+        _error = context.strings.text(
+          result == PimSaveResult.eventEndRequired
+              ? 'validEventRange'
+              : 'saveFailed',
+        );
       });
     }
   }

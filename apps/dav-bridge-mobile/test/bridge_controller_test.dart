@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:dav_bridge_mobile/src/i18n/app_localizations.dart';
 import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_api.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_mock.dart';
@@ -17,6 +18,7 @@ import 'package:dav_bridge_mobile/src/services/system_projection_service.dart';
 import 'package:dav_bridge_mobile/src/services/token_storage_service.dart';
 import 'package:dav_bridge_mobile/src/state/bridge_controller.dart';
 import 'package:dav_bridge_mobile/src/state/bridge_state.dart';
+import 'package:dav_bridge_mobile/src/ui/pim_screen.dart';
 
 class _FakeRustBridgeApi implements RustBridgeApi {
   @override
@@ -291,8 +293,13 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     return materializedItems;
   }
 
+  Object? upsertError;
+  PimDraft? upsertedDraft;
+
   @override
   Future<PimItem> upsertPimItem({required PimDraft draft}) async {
+    upsertedDraft = draft;
+    if (upsertError case final error?) throw error;
     final logicalId =
         draft.resourceId ?? '00000000-0000-4000-8000-000000000020';
     return PimItem(
@@ -541,6 +548,18 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   Future<void> projectEnabled(List<PimItem> items) async {
     projectCalls += 1;
   }
+}
+
+// The mock's lease queue is static. Its futures belong to the zone of the test that
+// created them, so a widget test with its fake clock would wait for them forever.
+class _WidgetTestBridge extends _FakeRustBridgeApi {
+  @override
+  Future<SessionLease> acquireSessionLease() async => _NoLease();
+}
+
+class _NoLease implements SessionLease {
+  @override
+  void release() {}
 }
 
 void main() {
@@ -1013,7 +1032,8 @@ void main() {
         await controller().restorePersistedSession();
         await controller().resetLocalCache();
 
-        expect(bridge.cacheResets.single.path, '.kamori/restored-cache.sqlite3');
+        expect(
+            bridge.cacheResets.single.path, '.kamori/restored-cache.sqlite3');
         expect(bridge.cacheResets.single.key, cacheKeys.stored);
         expect(state().cacheUnreadable, isFalse);
         expect(state().isAuthenticated, isFalse);
@@ -1267,6 +1287,75 @@ void main() {
       await controller.deletePimItem(state.pimItems.single);
       state = container.read(bridgeControllerProvider);
       expect(state.pimItems, isEmpty);
+    });
+
+    testWidgets('the editor asks for an end that the core could not read',
+        (tester) async {
+      tester.view.physicalSize = const Size(900, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = _WidgetTestBridge();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      bridge.materializedItems = [
+        PimItem(
+          spaceId:
+              container.read(bridgeControllerProvider).collections.first.id,
+          resourceId: 'event',
+          projectionId: 'event.ics',
+          headOperationId: 'head',
+          kind: PimItemKind.calendarEvent,
+          title: 'Planning',
+          completed: false,
+          startsAt: const PimTemporal(kind: 'utc', utc: '20200901T080000Z'),
+        ),
+      ];
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+            localizationsDelegates: [AppLocalizations.delegate],
+            home: PimScreen()),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Planning'));
+      await tester.pumpAndSettle();
+
+      final save = find.text('Save');
+      Future<void> tapSave() async {
+        await tester.ensureVisible(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+      }
+
+      // FRB delivers the Rust error as text, possibly with words before it.
+      bridge.upsertError =
+          StateError('rust: event_end_required: choose an end');
+      await tapSave();
+      expect(find.text('Choose a start and an end later than the start.'),
+          findsOneWidget);
+      expect(find.textContaining('event_end_required'), findsNothing);
+      expect(save, findsOneWidget);
+      expect(bridge.upsertedDraft?.endsAt, isNull);
+
+      // The draft is still open, so choosing the end is enough.
+      bridge.upsertError = null;
+      final pickEnd = find.descendant(
+          of: find.widgetWithText(ListTile, 'Ends'),
+          matching: find.byIcon(Icons.edit_calendar_outlined));
+      await tester.ensureVisible(pickEnd);
+      await tester.tap(pickEnd);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      await tapSave();
+      expect(save, findsNothing);
+      expect(bridge.upsertedDraft?.endsAt, isNotNull);
     });
 
     test('system projection is explicit and preserves the removal choice',

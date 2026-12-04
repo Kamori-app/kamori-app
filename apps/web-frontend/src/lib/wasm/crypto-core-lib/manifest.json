@@ -39,9 +39,9 @@
     "packages/crypto-core-lib/src/crypto.rs": "739ddc259980b7dcbac37ff77525ce83c2fed71a9bfc892eb1e7161291c3b274",
     "packages/crypto-core-lib/src/frb_api.rs": "47d1434cf04990eaafe712e057776e35f1b4e7ade63830e82f96967b8bf01895",
     "packages/crypto-core-lib/src/frb_api/auth.rs": "fd51e053665fae0c351db10afbe453fd2795dd2d8d5ec0535738701b43003c6f",
-    "packages/crypto-core-lib/src/frb_api/bridge.rs": "ed9748c4e4b4f54f430ab395e6d355720abad9af21f0286fca8a43ea86c26d9f",
+    "packages/crypto-core-lib/src/frb_api/bridge.rs": "ae3c589c233ec93d74252edfadd216cb42299e31130b0d90dca0eb51ee48db2e",
     "packages/crypto-core-lib/src/frb_api/bridge_corpus_tests.rs": "4d345bfb9936532ec18cbce57f12b43bc531a95e931c943903c4bc7f207e36ca",
-    "packages/crypto-core-lib/src/frb_api/credential_tests.rs": "32dca23c17a1a3b5a21f2e403203c9fcd2c82ecebe9f3fd1e5ba03e58ad0c1d7",
+    "packages/crypto-core-lib/src/frb_api/credential_tests.rs": "a6a5b0464f253faba0796b8b51aa0331b5bed0026439b5a6d5b065b104b12694",
     "packages/crypto-core-lib/src/frb_api/crypto_exports.rs": "a817d0576e2f5f01616d297461d25bc70d8615fd1cbe2065243621871cce210d",
     "packages/crypto-core-lib/src/frb_api/devices.rs": "483e4123e63bb8fe00d8870e2aa07e298e34ccaf41a955dd151689da7d1b17d2",
     "packages/crypto-core-lib/src/frb_api/invites.rs": "dcce91894462a1362b78bd8e8d618836925d2cbfd68f5c512ce74ef96396c473",
@@ -60,7 +60,7 @@
     "packages/crypto-core-lib/src/local_bridge_runner/types.rs": "f82d5e28ea62f61768203d1254af3bbb5efc26a896f9353fbee7d8427f8cff87",
     "packages/crypto-core-lib/src/native_http.rs": "05c7ddb580220ab5c85e29898f05fe20f1bf826d34f559fbb318f0c74fb46401",
     "packages/crypto-core-lib/src/operation_envelope.rs": "8500ac9aa3828fd53da2628229532b9b73190eb2f302340220836efdc1d299de",
-    "packages/crypto-core-lib/src/pim.rs": "bf84fe557b855088a481db21b496affbf0433e1d724f0911e1767150a03305ac",
+    "packages/crypto-core-lib/src/pim.rs": "3134ac7298a5cb9e801efe4dbc0ad3486c5c1d7ce752818ecc9c45840f87bc73",
     "packages/crypto-core-lib/src/recovery.rs": "93bfa1b239ef107ccf070f8999016bb1bba9dc139e8d13bb82aa554a9e0ad276",
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
@@ -71,7 +71,7 @@
   "outputs": {
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "4c52500b1bebb49c8222b40e9ac4a73da93a8535bfb532b13adcd7905de7dcd3",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "351ec508a2ec8ab42881d29a151f1629382796266f0dc9a45d71d1a5f669eac4",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "feeb8412306b417589477007569de425429869ca42447f8075a0bc9513a2eeb7",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "555991e777b6239a7ebbd875e06be04ac5ecfc168ba833228d8dfaf84011f40d",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "8b854b6a1e2b18542b262c864cb259496d2198364b125606554abc40956dfb2a"
   }
 }

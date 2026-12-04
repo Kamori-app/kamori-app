@@ -53,6 +53,15 @@ final cancelPeriodicSyncProvider = Provider<Future<void> Function()>((ref) {
 /// Injectable clock provider to make time-dependent code deterministic in tests.
 final nowProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 
+enum PimSaveResult {
+  saved,
+  failed,
+
+  /// The event got a new start, but its stored end cannot be read and the draft has
+  /// none. Nothing was written.
+  eventEndRequired,
+}
+
 /// Root state provider for bridge UI/state actions.
 final bridgeControllerProvider =
     NotifierProvider<BridgeController, BridgeState>(BridgeController.new);
@@ -387,15 +396,15 @@ class BridgeController extends Notifier<BridgeState> {
     state = state.copyWith(clearError: true);
   }
 
-  Future<bool> savePimItem(PimDraft draft) =>
+  Future<PimSaveResult> savePimItem(PimDraft draft) =>
       _withSession(() => _savePimItemUnlocked(draft));
 
-  Future<bool> _savePimItemUnlocked(PimDraft draft) async {
+  Future<PimSaveResult> _savePimItemUnlocked(PimDraft draft) async {
     if (!_canWriteSpace(draft.spaceId)) {
       state = state.copyWith(
         error: 'This space is read-only. Ask an owner for editor access.',
       );
-      return false;
+      return PimSaveResult.failed;
     }
     state = state.copyWith(isBusy: true, clearError: true);
     try {
@@ -412,11 +421,16 @@ class BridgeController extends Notifier<BridgeState> {
       items.sort((left, right) => left.title.compareTo(right.title));
       state = state.copyWith(isBusy: false, pimItems: items);
       await _projectSystemCopies(items);
-      return true;
+      return PimSaveResult.saved;
     } catch (error) {
+      // The editor has its own message for this one.
+      if ('$error'.contains('event_end_required:')) {
+        state = state.copyWith(isBusy: false);
+        return PimSaveResult.eventEndRequired;
+      }
       state =
           state.copyWith(isBusy: false, error: 'Failed to save item: $error');
-      return false;
+      return PimSaveResult.failed;
     }
   }
 

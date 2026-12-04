@@ -570,7 +570,7 @@ pub(super) async fn mobile_upsert_pim_item_impl(
         return Err("title must contain 1 to 500 characters".to_string());
     }
     let runner = mobile_runner().await?;
-    let existing_fields = if let Some(projection_id) = draft.projection_id.as_deref() {
+    let existing = if let Some(projection_id) = draft.projection_id.as_deref() {
         runner
             .list_materialized_pim_branches(space_id)
             .await
@@ -578,7 +578,11 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             .into_iter()
             .find(|branch| branch.projection_resource_id == projection_id)
             .and_then(|branch| branch.payload)
-            .map(|payload| crate::pim::projection_fields(&payload, kind))
+            .map(|payload| {
+                let fields = crate::pim::projection_fields(&payload, kind)?;
+                let has_end = crate::pim::projection_property(&payload, kind, "DTEND")?.is_some();
+                anyhow::Ok((fields, has_end))
+            })
             .transpose()
             .map_err(|error| error.to_string())?
     } else {
@@ -610,7 +614,7 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             ),
         );
     }
-    if let Some(existing_fields) = existing_fields.as_ref() {
+    if let Some((existing_fields, has_end)) = existing.as_ref() {
         fields.retain(|name, value| {
             name == "dtstamp"
                 || match existing_fields.get(name) {
@@ -618,6 +622,18 @@ pub(super) async fn mobile_upsert_pim_item_impl(
                     None => !matches!(value, PimValue::Null),
                 }
         });
+        // The end line is there but cannot be read, so the editor did not show it. It
+        // belongs to the old start: neither keep it with a new one nor drop it silently.
+        if kind == PimResourceKind::CalendarEvent
+            && *has_end
+            && !existing_fields.contains_key("ends_at")
+            && fields.contains_key("starts_at")
+            && draft.ends_at.is_none()
+        {
+            return Err(
+                "event_end_required: the stored end cannot be read, choose a new one".to_string(),
+            );
+        }
     }
     let result = match (draft.projection_id.as_ref(), expected_head) {
         (Some(projection_id), Some(expected_head)) => runner

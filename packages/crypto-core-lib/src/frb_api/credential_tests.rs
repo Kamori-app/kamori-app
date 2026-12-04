@@ -1,5 +1,5 @@
 // Real SQLCipher and native FRB orchestration; only HTTP is synthetic.
-use super::*;
+use super::{types::MobilePimTemporal, *};
 use crate::local_bridge_runner::{LocalBridgeConfig, LocalBridgeRunner, RefreshCredentialStore};
 use std::{
     io::{Read, Write},
@@ -1405,5 +1405,175 @@ async fn native_imports_between_operations_keep_one_runner() {
     // The only one is the rotation made by provisioning.
     assert_eq!(refreshes(&server).len(), 1);
     drop(runner);
+    finish(lease, &path).await;
+}
+
+/// The stored text of the only calendar item and the number of unsent operations.
+fn stored_calendar(path: &str) -> (String, u32) {
+    let conn = encrypted_cache(path);
+    (
+        conn.query_row("SELECT ical FROM calendars", [], |row| row.get(0))
+            .unwrap(),
+        conn.query_row("SELECT COUNT(*) FROM operation_outbox", [], |row| {
+            row.get(0)
+        })
+        .unwrap(),
+    )
+}
+
+/// Saves `draft` as the only item, then puts `foreign` in place of `written`, as if
+/// another client had written that line.
+async fn item_from_another_client(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    path: &str,
+    draft: MobilePimDraft,
+    written: &str,
+    foreign: &str,
+) -> MobilePimItem {
+    mobile_upsert_pim_item(lease.clone(), draft).await.unwrap();
+    let conn = encrypted_cache(path);
+    for (table, column) in [("calendars", "ical"), ("operation_states", "payload")] {
+        conn.execute(
+            &format!("UPDATE {table} SET {column} = replace({column}, ?1, ?2)"),
+            [written, foreign],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    assert!(stored_calendar(path).0.contains(foreign));
+    mobile_list_pim_items(lease.clone())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+}
+
+/// What the editor sends when the user changes only the title.
+fn renamed(item: &MobilePimItem, title: &str) -> MobilePimDraft {
+    MobilePimDraft {
+        resource_id: Some(item.resource_id.clone()),
+        projection_id: Some(item.projection_id.clone()),
+        head_operation_id: Some(item.head_operation_id.clone()),
+        resource_kind: item.resource_kind.clone(),
+        starts_at: item.starts_at.clone(),
+        ends_at: item.ends_at.clone(),
+        due_at: item.due_at.clone(),
+        ..task(&item.space_id, title)
+    }
+}
+
+fn utc(value: &str) -> Option<MobilePimTemporal> {
+    Some(MobilePimTemporal {
+        kind: "utc".into(),
+        date: None,
+        utc: Some(value.into()),
+        local: None,
+        timezone: None,
+    })
+}
+
+async fn configure_writable_space(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+    path: &str,
+) -> String {
+    let space = Uuid::new_v4().to_string();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.into(),
+        "A1".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.clone(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    space
+}
+
+#[tokio::test]
+async fn native_moving_an_event_with_an_unreadable_end_asks_for_the_end() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = configure_writable_space(&lease, &server, &path).await;
+    let item = item_from_another_client(
+        &lease,
+        &path,
+        MobilePimDraft {
+            resource_kind: "calendar_event".into(),
+            starts_at: utc("20260828T120000Z"),
+            ends_at: utc("20260828T130000Z"),
+            ..task(&space, "Planning")
+        },
+        "DTEND:20260828T130000Z\r\n",
+        "DTEND:20260828T130000\r\n",
+    )
+    .await;
+    assert!(item.ends_at.is_none());
+
+    // Without a new start the end stays as the other client wrote it.
+    let item = mobile_upsert_pim_item(lease.clone(), renamed(&item, "Review"))
+        .await
+        .unwrap();
+    let before = stored_calendar(&path);
+    assert!(before.0.contains("SUMMARY:Review\r\n"), "{}", before.0);
+    assert!(before.0.contains("DTEND:20260828T130000\r\n"), "{}", before.0);
+
+    let mut moved = renamed(&item, "Moved");
+    moved.starts_at = utc("20260901T080000Z");
+    let error = mobile_upsert_pim_item(lease.clone(), moved.clone())
+        .await
+        .unwrap_err();
+    assert!(error.contains("event_end_required:"), "{error}");
+    assert_eq!(stored_calendar(&path), before);
+    let listed = mobile_list_pim_items(lease.clone()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "Review");
+    assert_eq!(listed[0].head_operation_id, item.head_operation_id);
+
+    moved.ends_at = utc("20260901T090000Z");
+    let saved = mobile_upsert_pim_item(lease.clone(), moved).await.unwrap();
+    assert_eq!(saved.ends_at.unwrap().utc.as_deref(), Some("20260901T090000Z"));
+    let after = stored_calendar(&path);
+    assert!(after.0.contains("DTSTART:20260901T080000Z\r\n"), "{}", after.0);
+    assert_eq!(after.0.matches("DTEND").count(), 1, "{}", after.0);
+    assert_eq!(after.1, before.1 + 1);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_title_edit_keeps_a_floating_due_date() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = configure_writable_space(&lease, &server, &path).await;
+    let item = item_from_another_client(
+        &lease,
+        &path,
+        MobilePimDraft {
+            due_at: utc("20260828T120000Z"),
+            ..task(&space, "Pay rent")
+        },
+        "DUE:20260828T120000Z\r\n",
+        "DUE:20260828T120000\r\n",
+    )
+    .await;
+
+    // The phone cannot read a floating time, so its editor has no due date to send.
+    let mut draft = renamed(&item, "Pay the rent");
+    draft.due_at = None;
+    mobile_upsert_pim_item(lease.clone(), draft).await.unwrap();
+    let (payload, _) = stored_calendar(&path);
+    assert!(payload.contains("SUMMARY:Pay the rent\r\n"), "{payload}");
+    assert!(payload.contains("DUE:20260828T120000\r\n"), "{payload}");
     finish(lease, &path).await;
 }
