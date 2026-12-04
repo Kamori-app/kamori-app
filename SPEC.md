@@ -138,6 +138,31 @@ size, nonce, and signature. PostgreSQL transactionally allocates a monotonic
 per-space `space_seq`. Identical retries return the original sequence;
 reusing a `client_op_id` for different bytes is rejected.
 
+`POST /operations` checks in a fixed order and answers each refusal with its
+own `code` in the usual `{code, message, request_id}` body:
+
+1. Session, then envelope shape and size: `invalid_request` (400),
+   `payload_too_large` (413). A snapshot envelope is refused here with
+   `invalid_request`: snapshots are accepted only as part of a key rotation.
+2. Before the signature is verified: a user who is not and never was a member,
+   an unknown space and a device of another account all get `forbidden` (403),
+   so an outsider learns nothing about the space. Then `space_membership_ended`
+   (403), `space_trashed` (403) and `device_revoked` (403). A bad signature is
+   `invalid_request`.
+3. Under the space lock the same checks run again, then an exact retry: the
+   original `space_seq` is returned (`duplicate: true`) even if the role, the
+   epoch or the quota has changed since, as long as membership, space and
+   device are still active; other bytes under the same `client_op_id` are
+   `operation_id_conflict` (409).
+4. Then the write role: `space_read_only` (403); the epoch: `stale_key_epoch`
+   (409); the log quota of the space and its owner: `quota_exceeded` (429).
+
+Only new `code` values were added, so a client that reads the status and
+`message` keeps working. A 429 with `rate_limited` comes from the request
+limiter, not from a space. Older servers answered a changed role, a stale epoch
+and a reused id alike with `conflict`; clients treat that code as a blocked edit
+that they retry themselves.
+
 `space_seq` is a catch-up cursor, not CRDT causality or a client timestamp.
 The server cannot parse operation plaintext. Current clients emit versioned
 field-oriented PIM upsert/delete payloads. The stable operation envelope type
@@ -149,6 +174,22 @@ stream that could not be decoded must instead be listed as quarantined so it
 cannot permanently block revocation. Unsupported mandatory key-control
 envelopes still stop sync. General background compaction remains deferred; the
 hosted beta retains its operation log instead of promising a 90-day window.
+
+A rotation snapshot is built only from versions the server has confirmed, so
+queued, blocked and never-sent edits do not hinder a rotation and are not part
+of any snapshot. An item that the device knows only in part (an operation of it
+is in quarantine, or part of the log was skipped after the last snapshot of the
+item) is listed as quarantined instead of being sent: its partial state would
+otherwise erase newer versions on other devices. The server requires every
+stream of the log to be either a snapshot or listed, so a device that never
+saw one of the listed streams (for example one that joined after such a
+rotation) cannot rotate the space until a device that knows the stream does;
+the server answers `invalid_request`. Applying a snapshot keeps the
+unsent edits of the same item next to it as a visible conflict copy, and an
+edit made with a key at or after the snapshot's epoch on a version the snapshot
+replaced waits for new keys, because devices without the old history could not
+apply it. A snapshot that cannot be read stops its space (`InvalidHistory`) and
+not the others.
 
 Future encrypted documents may introduce a benchmarked CRDT payload codec
 without changing this envelope or tying durable history to MLS messages.
@@ -166,12 +207,51 @@ without changing this envelope or tying durable history to MLS messages.
 - Desktop uses `.kamori/local-cache.sqlite3`, protected by a key held in the
   operating-system credential store.
 
-Local writes are materialized immediately and queued before upload. A cloud
-ack of the same operation is idempotent. Causally valid cloud operations
+Local writes are materialized immediately and queued before upload; on the
+phone and in the DAV bridge saving ends after the local write, and the edits
+are sent afterwards without making the caller wait (a save still waits while a
+full sync holds the session). A cloud ack of the same operation is idempotent. Causally valid cloud operations
 replace local provisional projections even though wall-clock time and server
 sequence are different units. Concurrent upserts with an unobserved head are
 materialized as visibly marked conflict copies. The MVP does not claim a full
 field-by-field conflict editor or CRDT convergence for PIM data.
+
+Each queued edit is in one of three states. An edit without a hold waits for
+its turn. A blocked edit was refused by the server for a reason in the table
+above, and a `waiting_for_keys` edit was refused with `stale_key_epoch`. A hold
+covers the refused edit and every queued edit made from it, because the server
+would accept a child that other devices cannot apply; independent edits of the
+same space still go out. Edits are sent per space, so a space that stops (no
+key, damaged history, server error) does not stop the others. A lost network,
+`rate_limited` or an ended session ends the whole pass, because every other
+space would meet the same obstacle. A response that is not a Kamori error body,
+at any status, is treated as temporary and leaves the queue unchanged.
+
+Pending edits are sent before retries of refused ones, and nothing is sent
+before the space was received completely with its current key, because an edit
+made from a replaced version would be accepted by the server and rejected by
+other devices. A blocked edit with a reason that can go away by itself
+(`space_read_only`, `space_membership_ended`, `space_trashed`, `forbidden`,
+`quota_exceeded`, `conflict`) is retried during a full sync: the oldest edit of
+each reason, at most once per 15 minutes per space and reason. When the server
+accepts it, all holds of that reason in the space are released, so a returned
+role, a restored space and a raised limit need no separate detection. A reason
+that needs a person (`device_revoked`, `operation_id_conflict`, `invalid_request`,
+`payload_too_large`) is retried only by hand, and a `waiting_for_keys` edit
+waits until its device re-encrypts it (stage 4) or the user deletes it. On the
+phone the user can delete any held edit (which also deletes the edits made from
+it) and retry the space, which releases all its blocked edits at once; retrying
+is not offered for a space without a key on this device. A sending pass is repeated at once only if it was stopped because
+the runner was replaced, a new key arrived during it, or the one-rotation token
+limit ended it after at least one edit was sent; any other failure leaves the
+edit queued until the next save, sync or background sync.
+
+An edit belongs to the device identity that signed it. The cache of a phone is
+shared by every account that signs in there, so the phone lists, counts and
+deletes only the edits of its own device identity; edits of another account stay
+in the queue and reappear when that account signs in again. Edits of a space
+that the server no longer lists are held as `forbidden`, so they stay visible and
+deletable, and go out again if the space returns.
 
 Membership history entitlement and current-state recovery are separate
 cursors. Clients never move a persisted cursor backwards. A device holding
