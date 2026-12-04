@@ -4,7 +4,7 @@ use super::types::DavChange;
 use super::types::{CacheKey, CacheOpenError};
 use super::{DavResourceKind, LocalResource, UpsertOutcome};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, config::DbConfig, params};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -42,8 +42,9 @@ fn normalize_sync_scope(scope: &str) -> &str {
 }
 
 /// Opens the database and applies the key, then proves the key by reading the
-/// schema. Nothing is written before that read succeeds, so a file that cannot be
-/// opened stays byte-for-byte unchanged.
+/// schema. Nothing is written before that read succeeds, and a leftover WAL is
+/// not checkpointed when the connection closes, so a file that cannot be opened
+/// stays byte-for-byte unchanged.
 ///
 /// Only SQLite's "not a database" answer means unreadable; missing folders, I/O
 /// errors, permissions or a busy file keep their own text. The returned error is
@@ -51,11 +52,20 @@ fn normalize_sync_scope(scope: &str) -> &str {
 pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
     let conn =
         open_connection(path).with_context(|| format!("open sqlite db at {}", path.display()))?;
+    // Closing a connection checkpoints a leftover WAL into the main file and
+    // deletes it, even when the key was wrong. Keep that off until the key is
+    // proven, so a rejected open changes neither file.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .context("keep the wal untouched until the key is verified")?;
     if let Some(key) = key {
         // The literal form `x'<hex>'` is a ready key: SQLCipher skips PBKDF2.
-        let mut pragma = Zeroizing::new(String::with_capacity(64 + 16));
+        // Every buffer holding the key is zeroized, and the pragma is sized up
+        // front so that no push reallocates and frees a copy of the key.
+        let mut encoded = Zeroizing::new([0_u8; 64]);
+        hex::encode_to_slice(key, &mut *encoded).expect("64 hex digits fit 32 bytes");
+        let mut pragma = Zeroizing::new(String::with_capacity(128));
         pragma.push_str("PRAGMA key = \"x'");
-        pragma.push_str(&hex::encode(key));
+        pragma.push_str(std::str::from_utf8(&*encoded).expect("hex digits are ASCII"));
         pragma.push_str("'\";");
         conn.execute_batch(&pragma).context("apply sqlcipher key")?;
         let _ = conn.pragma_update(None, "cipher_memory_security", 1_i64);
@@ -63,7 +73,11 @@ pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connecti
     match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     }) {
-        Ok(_) => Ok(conn),
+        Ok(_) => {
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+                .context("restore checkpoint on close")?;
+            Ok(conn)
+        }
         Err(rusqlite::Error::SqliteFailure(failure, _))
             if failure.code == rusqlite::ErrorCode::NotADatabase =>
         {
@@ -1665,6 +1679,72 @@ mod tests {
         assert_eq!(std::fs::read(&db_path).unwrap(), before);
         assert!(sidecars(&db_path).iter().all(|file| !file.exists()));
         let _ = std::fs::remove_file(db_path);
+    }
+
+    /// Builds what a killed process leaves behind: a main file plus a `-wal`
+    /// holding committed rows that were never checkpointed.
+    fn cache_with_leftover_wal(name: &str, key: CacheKey, with_shm: bool) -> PathBuf {
+        let live = temp_db_path(name);
+        let cache = LocalCache::new(live.clone(), Some(key)).expect("encrypted cache");
+        drop(cache);
+        let conn = open_keyed(&live, Some(&key)).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO contacts VALUES ('personal', 'wal.vcf', 'BEGIN:VCARD', 'e', 1)",
+            [],
+        )
+        .unwrap();
+        let copy = temp_db_path(&format!("{name}_copy"));
+        std::fs::copy(&live, &copy).unwrap();
+        std::fs::copy(
+            format!("{}-wal", live.display()),
+            format!("{}-wal", copy.display()),
+        )
+        .unwrap();
+        if with_shm {
+            std::fs::copy(
+                format!("{}-shm", live.display()),
+                format!("{}-shm", copy.display()),
+            )
+            .unwrap();
+        }
+        drop(conn);
+        for file in std::iter::once(live.clone()).chain(sidecars(&live)) {
+            let _ = std::fs::remove_file(file);
+        }
+        copy
+    }
+
+    #[test]
+    fn rejected_key_leaves_main_file_and_wal_unchanged() {
+        for (with_shm, supplied) in [(false, Some([2; 32])), (true, Some([2; 32])), (false, None)] {
+            let path = cache_with_leftover_wal("leftover_wal", [1; 32], with_shm);
+            let wal = PathBuf::from(format!("{}-wal", path.display()));
+            let main_before = std::fs::read(&path).unwrap();
+            let wal_before = std::fs::read(&wal).unwrap();
+            assert!(!wal_before.is_empty());
+
+            let error = LocalCache::new(path.clone(), supplied)
+                .err()
+                .expect("rejected key must fail");
+            assert_unreadable(&error);
+            assert_eq!(std::fs::read(&path).unwrap(), main_before);
+            assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+
+            // The rows that only lived in the WAL are still there for the right key.
+            let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("right key");
+            assert!(
+                cache
+                    .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
+                    .unwrap()
+                    .is_some()
+            );
+            drop(cache);
+            for file in std::iter::once(path.clone()).chain(sidecars(&path)) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
     }
 
     #[test]
