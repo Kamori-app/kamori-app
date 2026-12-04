@@ -3,7 +3,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
 use crate::local_bridge_runner::cloud::{
-    CloudError, check_response, decode_msgpack as decode_msgpack_typed, request_failure,
+    CloudError, check_response, decode_msgpack as decode_msgpack_typed, refresh_failure, request_failure,
     with_operation,
 };
 
@@ -92,7 +92,11 @@ async fn rotate_tokens(
         .send()
         .await
         .map_err(|error| request_failure(error, "auth refresh"))?;
-    let refreshed: MobileRefreshResponse = decode_msgpack_typed(checked(response).await?).await?;
+    let status = response.status();
+    let response = check_response(response)
+        .await
+        .map_err(|error| with_operation(refresh_failure(error), &status.to_string()))?;
+    let refreshed: MobileRefreshResponse = decode_msgpack_typed(response).await?;
     super::state::persist_mobile_rotated_credentials(
         refresh_token,
         &refreshed.access_token,
@@ -286,6 +290,49 @@ mod error_tests {
             attempt
         );
         super::super::state::set_mobile_refresh_token(None).await;
+    }
+
+    /// The refusal is about the refresh, not about what the caller asked for.
+    #[tokio::test]
+    async fn direct_transport_treats_a_refused_refresh_as_temporary() {
+        let _lease = lease().await;
+        for (status, code) in [(400, "invalid_request"), (403, "forbidden")] {
+            let server = Server::start(move |request| match request.path.as_str() {
+                "/auth/refresh" => Reply::kamori_error(status, code),
+                _ => Reply::kamori_error(401, "unauthenticated"),
+            });
+            super::super::state::set_mobile_refresh_token(Some("T0".into())).await;
+            let attempt = super::super::state::mobile_refresh_rotation_request_id("T0").await.unwrap();
+            let get = get_msgpack_with_auth_refresh::<Answer>(
+                &server.endpoint, "/spaces", "A0", Some("T0"),
+            )
+            .await
+            .unwrap_err();
+            let post = post_msgpack_with_auth_refresh::<Answer>(
+                &server.endpoint, "/devices", vec![1], "A0", Some("T0"),
+            )
+            .await
+            .unwrap_err();
+            for error in [get, post] {
+                assert!(
+                    matches!(
+                        error.downcast_ref::<CloudError>(),
+                        Some(CloudError::Unavailable)
+                    ),
+                    "{status}: {error:?}"
+                );
+            }
+            assert_eq!(server.count("/auth/refresh"), 2);
+            assert_eq!(
+                super::super::state::MOBILE_REFRESH_TOKEN.lock().await.as_deref(),
+                Some("T0")
+            );
+            assert_eq!(
+                super::super::state::mobile_refresh_rotation_request_id("T0").await.unwrap(),
+                attempt
+            );
+            super::super::state::set_mobile_refresh_token(None).await;
+        }
     }
 
     #[tokio::test]

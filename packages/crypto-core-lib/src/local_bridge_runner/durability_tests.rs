@@ -67,7 +67,7 @@ async fn crash_child() {
         );
         // Pull through the real verifier/materializer without retrying the
         // deliberately unavailable upload, retaining the local durable outbox.
-        runner.state.receive(SPACE, 1, &mut 0).await.unwrap();
+        runner.state.receive(SPACE, &mut 0).await.unwrap();
         assert_eq!(runner.space_cursor(SPACE).await.unwrap(), 73);
         // The log confirmed the first edit. The second one stays queued.
         assert!(
@@ -696,7 +696,7 @@ async fn held_edits_do_not_stop_the_outbox() {
         .unwrap();
     assert_eq!(server.join().unwrap(), [refused, independent]);
     // Nothing is left to send, so the closed server is not asked.
-    let sent = runner.state.flush_outbox(SPACE, 1, false).await;
+    let sent = runner.state.flush_outbox(SPACE, false).await;
     assert_eq!(sent.unwrap(), 0);
 
     let queued = runner.state.cache.list_queued_operations().unwrap();
@@ -1164,7 +1164,7 @@ async fn stopped_sync_reports_the_reason_after_saving_the_prefix() {
         .register_collection_key_epoch_from(SPACE.to_string(), 1, [9; 32], 0)
         .await
         .unwrap();
-    let stop = runner.state.receive(SPACE, 1, &mut 0).await.unwrap_err();
+    let stop = runner.state.receive(SPACE, &mut 0).await.unwrap_err();
     assert_eq!(stop.reason, SyncStopReason::MissingKey);
     assert_eq!(
         stop.message,

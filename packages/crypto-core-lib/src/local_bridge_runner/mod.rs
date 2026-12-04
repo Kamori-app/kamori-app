@@ -224,6 +224,7 @@ impl LocalBridgeRunner {
                 device_identity: RwLock::new(device_identity),
                 outbox_flush_lock: Mutex::new(()),
                 sync_cycle_lock: Mutex::new(()),
+                clock: sync::Clock::default(),
                 #[cfg(feature = "local-bridge")]
                 dav_credentials: dav_username.zip(dav_password),
             }),
@@ -661,6 +662,7 @@ pub(crate) struct LocalBridgeState {
     device_identity: RwLock<Option<LocalDeviceIdentity>>,
     outbox_flush_lock: Mutex<()>,
     sync_cycle_lock: Mutex<()>,
+    clock: sync::Clock,
     #[cfg(feature = "local-bridge")]
     dav_credentials: Option<(String, String)>,
 }
@@ -935,7 +937,7 @@ impl LocalBridgeState {
                 Ok(client_op_id)
             })
             .await?;
-        let _ = self.flush_outbox(space_id, now_unix_ms(), false).await;
+        let _ = self.flush_outbox(space_id, false).await;
         Ok(client_op_id)
     }
 
@@ -1017,7 +1019,7 @@ impl LocalBridgeState {
                 Ok(client_op_id)
             })
             .await?;
-        let _ = self.flush_outbox(space_id, now_unix_ms(), false).await;
+        let _ = self.flush_outbox(space_id, false).await;
         Ok(client_op_id)
     }
 
@@ -1142,7 +1144,7 @@ impl LocalBridgeState {
                 Ok((client_op_id, outcome))
             })
             .await?;
-        let pushed = self.flush_outbox(space_id, now_unix_ms(), false).await;
+        let pushed = self.flush_outbox(space_id, false).await;
         let (cloud_space_seq, cloud_pushed) = match pushed {
             Ok(_) => {
                 let acknowledged = self
@@ -1236,7 +1238,7 @@ impl LocalBridgeState {
             )
         })
         .await?;
-        let _ = self.flush_outbox(space_id, now_unix_ms(), false).await;
+        let _ = self.flush_outbox(space_id, false).await;
         Ok(true)
     }
 

@@ -51,6 +51,12 @@ struct CloudState {
     /// Answers given instead of accepting an edit.
     writes: HashMap<Uuid, Answer>,
     every_write: Option<Answer>,
+    /// The answer to a token refresh. Without one the session has ended.
+    refresh: Option<Answer>,
+    /// The attempt ids of all token refreshes.
+    refresh_ids: Vec<String>,
+    /// Requests to this path are refused until the access token is replaced.
+    expired_at: Option<&'static str>,
     /// `GET` with the space and `POST` with the edit, as far as `/operations` goes.
     requests: Vec<(&'static str, Uuid)>,
     /// Runs while the next read of the log waits for its answer.
@@ -170,6 +176,23 @@ fn ok(value: &impl Serialize) -> Reply {
 
 fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
     if request.path == "/auth/refresh" {
+        let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
+        let mut state = state.lock().unwrap();
+        let id = body["rotation_request_id"].as_str().unwrap();
+        state.refresh_ids.push(id.into());
+        return match &state.refresh {
+            Some(answer) => answer(),
+            None => Reply::kamori_error(401, "unauthenticated"),
+        };
+    }
+    let expired_at = state.lock().unwrap().expired_at;
+    let is_expired =
+        |path| request.path.starts_with(path) && request.bearer.as_deref() == Some("A0");
+    // An upload has no query, so its path has to match completely.
+    if expired_at.is_some_and(|path| match path {
+        "/operations" => request.path == path && is_expired(path),
+        _ => is_expired(path),
+    }) {
         return Reply::kamori_error(401, "unauthenticated");
     }
     if request.path == "/operations" {
@@ -301,8 +324,13 @@ impl Device {
             .unwrap()
     }
 
+    fn set_clock(&self, now_ms: i64) {
+        set_clock(&self.runner, now_ms);
+    }
+
     async fn sync(&self, now_ms: i64) -> BTreeMap<Uuid, SpaceSyncReport> {
-        self.runner.sync_spaces_at(now_ms).await
+        self.set_clock(now_ms);
+        self.runner.sync_spaces().await
     }
 
     /// Syncs and expects that no space stops.
@@ -360,6 +388,10 @@ impl Device {
     fn remove(self) {
         remove_cache(self.runner, self.path);
     }
+}
+
+fn set_clock(runner: &LocalBridgeRunner, now_ms: i64) {
+    *runner.state.clock.fixed.lock().unwrap() = Some(now_ms);
 }
 
 fn reasons(reports: &BTreeMap<Uuid, SpaceSyncReport>) -> Vec<Option<SyncStopReason>> {
@@ -790,6 +822,153 @@ async fn interrupted_retry_is_repeated_in_the_next_cycle() {
     cloud.state().writes.clear();
     device.sync_fully(NOW + PAUSE + 1).await;
     assert!(device.queued().is_empty());
+    device.remove();
+}
+
+/// The access token expires and the server does not take the refresh. It has not
+/// judged the edit then, and it has not closed the space either.
+#[tokio::test]
+async fn refused_token_refresh_says_nothing_about_the_edit_or_the_space() {
+    for (status, code) in [(400, "invalid_request"), (403, "forbidden")] {
+        for expired_at in ["/operations", "/operations?", "/spaces/"] {
+            let case = format!("{status} for {expired_at}");
+            let cloud = Cloud::start();
+            let device = cloud.device();
+            device.register(FIRST, 1).await;
+            let edit = device.edit(FIRST, ITEM, "One").await;
+            let other = device.edit(FIRST, OTHER_ITEM, "Two").await;
+            cloud.state().expired_at = Some(expired_at);
+            cloud.state().refresh = Some(refusal(status, code));
+
+            for _ in 0..2 {
+                let reports = device.sync(NOW).await;
+                let unavailable = Some(SyncStopReason::Unavailable);
+                assert_eq!(reasons(&reports), [unavailable], "{case}");
+                assert!(device.held().await.is_empty(), "{case}");
+                assert_eq!(device.counts(FIRST).await, (2, 0, 0), "{case}");
+                let token = device.runner.current_refresh_token().await;
+                assert_eq!(token.as_deref(), Some("T0"), "{case}");
+            }
+            assert!(cloud.log(FIRST).is_empty(), "{case}");
+
+            let rotated = || {
+                let tokens = serde_json::json!({"access_token": "A1", "refresh_token": "T1"});
+                Reply::msgpack(200, &tokens)
+            };
+            cloud.state().refresh = Some(Arc::new(rotated));
+            device.sync_fully(NOW).await;
+            assert_eq!(cloud.log(FIRST), [edit, other], "{case}");
+            let token = device.runner.current_refresh_token().await;
+            assert_eq!(token.as_deref(), Some("T1"), "{case}");
+            // All three attempts were the same one for the server.
+            let ids = cloud.state().refresh_ids.clone();
+            assert_eq!(ids.len(), 3, "{case}");
+            assert!(ids.iter().all(|id| *id == ids[0]), "{case}");
+            device.remove();
+        }
+    }
+}
+
+/// A save is refused while the cycle is still receiving.
+#[tokio::test]
+async fn edit_refused_during_a_cycle_is_not_repeated_by_it() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    cloud.state().every_write = Some(refusal(403, "space_read_only"));
+    let (runner, runtime) = (device.runner.clone(), tokio::runtime::Handle::current());
+    cloud.state().during_next_read = Some(Box::new(move || {
+        blocking(&runtime, async {
+            set_clock(&runner, NOW + 5_000);
+            let fields = BTreeMap::from([("title".into(), PimValue::Text("Local".into()))]);
+            let kind = PimResourceKind::Task;
+            let edit = runner.upsert_pim_item(FIRST, ITEM, kind, fields).await;
+            edit.unwrap();
+        });
+    }));
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), device.queued());
+    assert_eq!(device.counts(FIRST).await, (0, 1, 0));
+    device.sync_fully(NOW + 5_000 + PAUSE - 1).await;
+    assert!(cloud.take_uploads().is_empty());
+    device.sync_fully(NOW + 5_000 + PAUSE).await;
+    assert_eq!(cloud.take_uploads(), device.queued());
+    device.remove();
+}
+
+/// The pause starts with the refusal, and not with the cycle that met it.
+#[tokio::test]
+async fn pause_after_a_long_cycle_is_complete() {
+    const LONG: i64 = 20 * 60 * 1000;
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(edit, read_only);
+    let runner = device.runner.clone();
+    cloud.state().during_next_read = Some(Box::new(move || set_clock(&runner, NOW + LONG)));
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+    let received_at = device.status(FIRST).await.synced_at_ms;
+
+    device.sync_fully(NOW + LONG + 60_000).await;
+    assert!(cloud.take_uploads().is_empty());
+    device.sync_fully(NOW + LONG + PAUSE).await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+    assert_eq!(received_at, Some(NOW + LONG));
+    device.remove();
+}
+
+/// Clocks are corrected by a few seconds all the time. That is no reason to repeat an
+/// edit, but a hold must not last for the day that a wrong clock was ahead either.
+#[tokio::test]
+async fn clock_that_is_set_back_neither_skips_nor_prolongs_the_pause() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    let read_only = refusal(403, "space_read_only");
+    cloud.state().writes.insert(edit, read_only);
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+
+    device.sync_fully(NOW - 5_000).await;
+    assert!(cloud.take_uploads().is_empty());
+
+    device.sync_fully(NOW - DAY).await;
+    device.sync_fully(NOW - DAY + PAUSE - 1).await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+    device.sync_fully(NOW - DAY + PAUSE).await;
+    assert_eq!(cloud.take_uploads(), [edit]);
+    device.remove();
+}
+
+/// New edits must not wait for the retry of an old one, however that ends.
+#[tokio::test]
+async fn failing_retry_does_not_keep_new_edits_from_being_sent() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let held = device.edit(FIRST, ITEM, "Held").await;
+    let quota = refusal(429, "quota_exceeded");
+    cloud.state().writes.insert(held, quota);
+    device.sync_fully(NOW).await;
+
+    cloud.state().writes.insert(held, foreign(503));
+    cloud.state().every_write = Some(foreign(503));
+    let new = device.edit(FIRST, OTHER_ITEM, "New").await;
+    cloud.state().every_write = None;
+    cloud.take_uploads();
+    for uploads in [vec![new, held], vec![held]] {
+        let reports = device.sync(NOW + PAUSE).await;
+        assert_eq!(cloud.take_uploads(), uploads);
+        assert_eq!(reasons(&reports), [Some(SyncStopReason::Unavailable)]);
+        assert_eq!(device.queued(), [held]);
+        assert_eq!(device.counts(FIRST).await, (0, 1, 0));
+    }
     device.remove();
 }
 

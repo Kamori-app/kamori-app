@@ -14,20 +14,27 @@ use super::{
 };
 use crate::operation_envelope::OperationEnvelopeV1;
 
+/// The wall clock, which tests can set.
+#[derive(Default)]
+pub(super) struct Clock {
+    #[cfg(test)]
+    pub(super) fixed: std::sync::Mutex<Option<i64>>,
+}
+
+impl Clock {
+    pub(super) fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now_ms) = *self.fixed.lock().unwrap() {
+            return now_ms;
+        }
+        now_unix_ms()
+    }
+}
+
 impl LocalBridgeRunner {
     /// Receives and sends the changes of every registered space. One that stops does
     /// not stop the others, unless none of them could get an answer either.
     pub async fn sync_spaces(&self) -> BTreeMap<Uuid, SpaceSyncReport> {
-        self.sync_spaces_at(now_unix_ms()).await
-    }
-
-    /// The same for one space, for callers that need nothing from the others.
-    pub async fn sync_space(&self, space_id: Uuid) -> SpaceSyncReport {
-        let _cycle = self.state.sync_cycle_lock.lock().await;
-        self.state.sync_space(space_id, now_unix_ms()).await
-    }
-
-    pub(super) async fn sync_spaces_at(&self, now_ms: i64) -> BTreeMap<Uuid, SpaceSyncReport> {
         let state = &self.state;
         let _cycle = state.sync_cycle_lock.lock().await;
         let mut reports = BTreeMap::new();
@@ -41,7 +48,7 @@ impl LocalBridgeRunner {
                         stopped: Some(stop.clone()),
                     }
                 }
-                None => state.sync_space(space_id, now_ms).await,
+                None => state.sync_space(space_id).await,
             };
             ended = ended.or_else(|| {
                 let stopped = report.stopped.clone();
@@ -50,6 +57,12 @@ impl LocalBridgeRunner {
             reports.insert(space_id, report);
         }
         reports
+    }
+
+    /// The same for one space, for callers that need nothing from the others.
+    pub async fn sync_space(&self, space_id: Uuid) -> SpaceSyncReport {
+        let _cycle = self.state.sync_cycle_lock.lock().await;
+        self.state.sync_space(space_id).await
     }
 
     /// The registered spaces and those that only have unsent edits left.
@@ -101,9 +114,9 @@ impl LocalBridgeState {
     }
 
     /// The caller holds `sync_cycle_lock`.
-    async fn sync_space(&self, space_id: Uuid, now_ms: i64) -> SpaceSyncReport {
+    async fn sync_space(&self, space_id: Uuid) -> SpaceSyncReport {
         let mut applied = 0;
-        let result = self.receive_and_send(space_id, now_ms, &mut applied).await;
+        let result = self.receive_and_send(space_id, &mut applied).await;
         let stopped = result.err();
         if let Some(stop) = &stopped {
             self.store_stop(space_id, stop).await;
@@ -111,17 +124,12 @@ impl LocalBridgeState {
         SpaceSyncReport { applied, stopped }
     }
 
-    async fn receive_and_send(
-        &self,
-        space_id: Uuid,
-        now_ms: i64,
-        applied: &mut u64,
-    ) -> Result<(), SyncStop> {
-        self.receive(space_id, now_ms, applied).await?;
-        let sent = self.flush_outbox(space_id, now_ms, true).await;
+    async fn receive_and_send(&self, space_id: Uuid, applied: &mut u64) -> Result<(), SyncStop> {
+        self.receive(space_id, applied).await?;
+        let sent = self.flush_outbox(space_id, true).await;
         if sent.map_err(stop)? > 0 {
             // A key rotation needs the exact end of the log, and these edits moved it.
-            self.receive(space_id, now_ms, applied).await?;
+            self.receive(space_id, applied).await?;
         }
         Ok(())
     }
@@ -133,12 +141,7 @@ impl LocalBridgeState {
     /// meanwhile. The newest one that was there before the last page was requested is
     /// stored as the key the space was received with: that page was asked for after
     /// its rotation, so the snapshots of the rotation have arrived.
-    pub(super) async fn receive(
-        &self,
-        space_id: Uuid,
-        now_ms: i64,
-        applied: &mut u64,
-    ) -> Result<(), SyncStop> {
+    pub(super) async fn receive(&self, space_id: Uuid, applied: &mut u64) -> Result<(), SyncStop> {
         let mut keys = self.space_keys(space_id).await?;
         let devices = self.cloud.fetch_space_devices(space_id).await;
         let directory = devices
@@ -153,7 +156,7 @@ impl LocalBridgeState {
             let page = self.cloud.fetch_operations(space_id, cursor).await;
             let page = page.map_err(stop)?;
             let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
-            let directory = directory.clone();
+            let (directory, now_ms) = (directory.clone(), self.clock.now_ms());
             let outcome = self
                 .write_cache(move |tx| {
                     let outcome = apply::apply_page(tx, space_id, &keys, &directory, &page)?;
@@ -190,27 +193,32 @@ impl LocalBridgeState {
     /// error means that the queue is unchanged from there on.
     ///
     /// `retry_held` also sends the oldest edit of every reason that may have gone away,
-    /// at most once per [`outbox::RETRY_PAUSE_MS`].
-    pub(super) async fn flush_outbox(
-        &self,
-        space_id: Uuid,
-        now_ms: i64,
-        retry_held: bool,
-    ) -> Result<u64> {
+    /// at most once per [`outbox::RETRY_PAUSE_MS`], and then what that released. The
+    /// retries come after the pending edits: one that never gets an answer would keep
+    /// them from being sent.
+    pub(super) async fn flush_outbox(&self, space_id: Uuid, retry_held: bool) -> Result<u64> {
         let _sending = self.outbox_flush_lock.lock().await;
-        let mut sent = 0;
+        let mut sent = self.send_pending_edits(space_id).await?;
         if retry_held {
             for reason in outbox::RETRIED_REASONS {
+                let now_ms = self.clock.now_ms();
                 let due =
                     move |conn: &Connection| outbox::due_retry(conn, space_id, reason, now_ms);
                 if let Some(edit) = self.pick_edit(space_id, due).await? {
-                    sent += u64::from(self.send_edit(edit, Some(reason), now_ms).await?);
+                    sent += u64::from(self.send_edit(edit, Some(reason)).await?);
                 }
             }
+            sent += self.send_pending_edits(space_id).await?;
         }
+        Ok(sent)
+    }
+
+    /// The caller holds `outbox_flush_lock`.
+    async fn send_pending_edits(&self, space_id: Uuid) -> Result<u64> {
+        let mut sent = 0;
         let next = move |conn: &Connection| outbox::next_sendable(conn, space_id);
         while let Some(edit) = self.pick_edit(space_id, next).await? {
-            sent += u64::from(self.send_edit(edit, None, now_ms).await?);
+            sent += u64::from(self.send_edit(edit, None).await?);
         }
         Ok(sent)
     }
@@ -241,7 +249,6 @@ impl LocalBridgeState {
         &self,
         edit: OperationEnvelopeV1,
         retried: Option<&'static str>,
-        now_ms: i64,
     ) -> Result<bool> {
         let (space_id, operation_id) = (edit.space_id, edit.client_op_id);
         let error = match self.cloud.append_operation(&edit).await {
@@ -262,7 +269,8 @@ impl LocalBridgeState {
             return Err(error);
         };
         warn!(%space_id, %operation_id, %code, "the server refused an edit");
-        let code = code.clone();
+        // The pause starts now: a cycle can take longer than the pause itself.
+        let (code, now_ms) = (code.clone(), self.clock.now_ms());
         self.write_cache(move |tx| {
             if let Some(reason) = retried {
                 outbox::pause_reason(tx, space_id, reason, now_ms)?;

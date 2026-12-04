@@ -41,6 +41,10 @@ pub(super) const RETRIED_REASONS: [&str; 6] = [
 /// How long a refused edit waits for the next automatic attempt.
 pub(super) const RETRY_PAUSE_MS: i64 = 15 * 60 * 1000;
 
+/// How far the clock may be set back without ending the pause. After a larger
+/// correction, waiting for the old time again could take very long.
+const CLOCK_TOLERANCE_MS: i64 = 60 * 1000;
+
 const STALE_KEY_EPOCH: &str = "stale_key_epoch";
 
 /// Why a queued edit is not being sent. An edit without a hold waits for its turn.
@@ -92,8 +96,8 @@ pub(super) fn due_retry(
         params![space_id.to_string(), reason],
         |row| row.get(0),
     )?;
-    // A time in the future comes from a clock that was wrong and does not count.
-    let is_due = |tried_at_ms| !(0..RETRY_PAUSE_MS).contains(&(now_ms - tried_at_ms));
+    let is_due =
+        |tried_at_ms| !(-CLOCK_TOLERANCE_MS..RETRY_PAUSE_MS).contains(&(now_ms - tried_at_ms));
     if !tried_at_ms.is_some_and(is_due) {
         return Ok(None);
     }

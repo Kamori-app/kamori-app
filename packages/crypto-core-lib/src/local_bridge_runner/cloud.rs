@@ -6,6 +6,7 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::operation_envelope::OperationEnvelopeV1;
@@ -91,6 +92,18 @@ pub(crate) async fn check_response(
         status: status.as_u16(),
         code: error.code,
     })
+}
+
+/// A refused token refresh is no answer to the request that needed the new token, so
+/// it must not be taken for a refusal of that. The refresh can be repeated as it is.
+pub(crate) fn refresh_failure(error: CloudError) -> CloudError {
+    match error {
+        CloudError::Refused { status, code } => {
+            warn!(status, %code, "the server refused the token refresh");
+            CloudError::Unavailable
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn with_operation(error: CloudError, operation: &str) -> anyhow::Error {
@@ -365,7 +378,7 @@ impl CloudSyncClient {
             .map_err(|error| request_failure(error, "auth refresh"))?;
         let response = check_response(response)
             .await
-            .map_err(|error| with_operation(error, "auth refresh"))?;
+            .map_err(|error| with_operation(refresh_failure(error), "auth refresh"))?;
         let payload: CloudRefreshResponse = decode_msgpack(response).await?;
         let Some(new_refresh_token) = payload.refresh_token else {
             return Err(anyhow::Error::from(CloudError::Unavailable)
