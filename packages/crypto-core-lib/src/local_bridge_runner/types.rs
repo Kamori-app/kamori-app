@@ -67,13 +67,27 @@ impl DavResourceKind {
     }
 }
 
+/// Raw SQLCipher key. A ready key skips the passphrase derivation on every open.
+pub type CacheKey = [u8; 32];
+
+/// The cache file exists but cannot be read with the supplied key.
+///
+/// FRB turns errors into strings with `to_string()`, which prints only the
+/// outermost anyhow layer. Keep this the root and outermost error on the whole
+/// path from opening the cache to the FRB return, or clients lose the marker.
+#[derive(Debug, thiserror::Error)]
+pub enum CacheOpenError {
+    #[error("cache_unreadable: the local cache cannot be opened with the stored key")]
+    Unreadable,
+}
+
 /// Configuration for [`super::LocalBridgeRunner`].
 #[derive(Clone, Debug)]
 pub struct LocalBridgeConfig {
     /// Path to the local SQLite cache file.
     pub sqlite_path: PathBuf,
     /// SQLCipher key for encrypting/decrypting the local cache file.
-    pub sqlite_key: Option<String>,
+    pub sqlite_key: Option<CacheKey>,
     /// Local bind address for the embedded HTTP server.
     pub bind_addr: SocketAddr,
     /// Base URL of the cloud server.
@@ -117,8 +131,8 @@ impl LocalBridgeConfig {
     }
 
     /// Sets SQLCipher key used for local cache encryption at rest.
-    pub fn with_sqlite_key(mut self, sqlite_key: impl Into<String>) -> Self {
-        self.sqlite_key = Some(sqlite_key.into());
+    pub fn with_sqlite_key(mut self, key: CacheKey) -> Self {
+        self.sqlite_key = Some(key);
         self
     }
 

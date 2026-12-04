@@ -32,7 +32,7 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
     if let Some(imported) = refresh_token.clone() {
         let store = crate::local_bridge_runner::RefreshCredentialStore::open(
             config.sqlite_path.clone(),
-            hex::encode(config.sqlite_key),
+            config.sqlite_key,
             &config.cloud_base_url,
             &imported,
             &config.username,
@@ -65,7 +65,7 @@ pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
         config.cloud_base_url,
         config.access_token,
     )
-    .with_sqlite_key(hex::encode(config.sqlite_key));
+    .with_sqlite_key(config.sqlite_key);
     if let Some(refresh_token) = refresh_token {
         local_config = local_config.with_refresh_token(refresh_token);
     }
@@ -145,7 +145,7 @@ pub(super) async fn mobile_configure_sync_impl(
             .ok_or_else(|| "fresh sign-in refresh credential is required".to_string())?;
         crate::local_bridge_runner::RefreshCredentialStore::start_session(
             sqlite_path.clone(),
-            hex::encode(sqlite_key),
+            sqlite_key,
             &cloud_base_url,
             &username,
             &access_token,

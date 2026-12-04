@@ -10,8 +10,8 @@ pub(crate) mod sqlite;
 mod types;
 
 pub use types::{
-    DavResourceKind, LocalBridgeConfig, LocalDeviceIdentity, LocalResource, MaterializedPimBranch,
-    UpsertOutcome,
+    CacheKey, CacheOpenError, DavResourceKind, LocalBridgeConfig, LocalDeviceIdentity,
+    LocalResource, MaterializedPimBranch, UpsertOutcome,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,14 +96,14 @@ pub struct RefreshCredentialStore {
 impl RefreshCredentialStore {
     pub fn open(
         path: impl Into<std::path::PathBuf>,
-        key: String,
+        key: CacheKey,
         endpoint: &str,
         trusted_token: &str,
         account: &str,
     ) -> Result<Self> {
         anyhow::ensure!(
-            !key.trim().is_empty() && !trusted_token.trim().is_empty(),
-            "encrypted cache key and trusted refresh token are required"
+            !trusted_token.trim().is_empty(),
+            "trusted refresh token is required"
         );
         let cache = LocalCache::new(path.into(), Some(key))?;
         anyhow::ensure!(
@@ -122,18 +122,15 @@ impl RefreshCredentialStore {
     /// PIM data and sync cursors are retained; credential replacement is atomic.
     pub fn start_session(
         path: impl Into<std::path::PathBuf>,
-        key: String,
+        key: CacheKey,
         endpoint: &str,
         account: &str,
         access: &str,
         refresh: &str,
     ) -> Result<Self> {
         anyhow::ensure!(
-            !key.trim().is_empty()
-                && !account.trim().is_empty()
-                && !access.trim().is_empty()
-                && !refresh.trim().is_empty(),
-            "fresh session credentials and encrypted cache key are required"
+            !account.trim().is_empty() && !access.trim().is_empty() && !refresh.trim().is_empty(),
+            "fresh session credentials are required"
         );
         let cache = LocalCache::new(path.into(), Some(key))?;
         cache.start_refresh_session(

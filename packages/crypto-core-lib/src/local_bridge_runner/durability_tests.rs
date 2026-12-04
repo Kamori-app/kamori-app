@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-const KEY: &str = "synthetic-crash-cache-key";
+const KEY: CacheKey = [0x5a; 32];
 const SPACE: Uuid = Uuid::from_u128(41);
 const RESOURCE: Uuid = Uuid::from_u128(42);
 const ATTEMPT: Uuid = Uuid::from_u128(43);
@@ -38,24 +38,12 @@ async fn crash_child() {
     let endpoint = std::env::var("KAMORI_DURABILITY_CHILD_ENDPOINT").unwrap();
     let mode = std::env::var("KAMORI_DURABILITY_CHILD_MODE").unwrap();
     if mode == "pending" {
-        let store = RefreshCredentialStore::start_session(
-            &path,
-            KEY.into(),
-            &endpoint,
-            "alice",
-            "A0",
-            "T0",
-        )
-        .unwrap();
+        let store =
+            RefreshCredentialStore::start_session(&path, KEY, &endpoint, "alice", "A0", "T0")
+                .unwrap();
         assert_eq!(store.begin_with_fallback("T0", ATTEMPT).unwrap(), ATTEMPT);
         // Keep the SQLCipher database open across the following committed writes.
-        let connection = sqlite::open_connection(&path).unwrap();
-        connection.pragma_update(None, "key", KEY).unwrap();
-        connection
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
+        let _connection = cache::open_keyed(std::path::Path::new(&path), Some(&KEY)).unwrap();
         let runner = LocalBridgeRunner::new(config(PathBuf::from(&path), &endpoint, "T0")).unwrap();
         runner
             .register_collection_key_epoch_from(SPACE.to_string(), 1, [9; 32], 0)
@@ -91,8 +79,7 @@ async fn crash_child() {
             std::thread::park();
         }
     } else {
-        let store =
-            RefreshCredentialStore::open(&path, KEY.into(), &endpoint, "T0", "alice").unwrap();
+        let store = RefreshCredentialStore::open(&path, KEY, &endpoint, "T0", "alice").unwrap();
         assert_eq!(store.begin("T0").unwrap(), ATTEMPT);
         store.commit("T0", "A1", "T1").unwrap();
         store.commit("T1", "A2", "T2").unwrap();
@@ -275,16 +262,13 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
             .is_err()
     );
     drop(plaintext);
-    let store = RefreshCredentialStore::open(&path, KEY.into(), &endpoint, "T0", "alice").unwrap();
+    let store = RefreshCredentialStore::open(&path, KEY, &endpoint, "T0", "alice").unwrap();
     assert_eq!(
         store.begin_with_fallback("T0", Uuid::new_v4()).unwrap(),
         ATTEMPT
     );
-    assert!(RefreshCredentialStore::open(&path, KEY.into(), &endpoint, "T0", "bob").is_err());
-    assert!(
-        RefreshCredentialStore::open(&path, KEY.into(), "http://127.0.0.1:9", "T0", "alice")
-            .is_err()
-    );
+    assert!(RefreshCredentialStore::open(&path, KEY, &endpoint, "T0", "bob").is_err());
+    assert!(RefreshCredentialStore::open(&path, KEY, "http://127.0.0.1:9", "T0", "alice").is_err());
     let runner = LocalBridgeRunner::new(config(path.clone(), &endpoint, "T0")).unwrap();
     let resources = runner
         .list_cached_resources(SPACE, DavResourceKind::Calendar)
@@ -326,7 +310,7 @@ async fn encrypted_commits_survive_sigkill_and_reject_unsupported_old_credential
         4,
         "unsupported secure-store token must emit zero additional requests"
     );
-    let store = RefreshCredentialStore::open(&path, KEY.into(), &endpoint, "T1", "alice").unwrap();
+    let store = RefreshCredentialStore::open(&path, KEY, &endpoint, "T1", "alice").unwrap();
     assert_eq!(
         store.recover("T1").unwrap(),
         Some(("A2".into(), "T2".into()))

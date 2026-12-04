@@ -1,12 +1,14 @@
 use super::sqlite::open_connection;
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
+use super::types::{CacheKey, CacheOpenError};
 use super::{DavResourceKind, LocalResource, UpsertOutcome};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::operation_envelope::OperationEnvelopeV1;
 use crate::pim::{PimBranchAssignmentV1, PimBranchNodeV1, assign_pim_branches};
@@ -39,54 +41,56 @@ fn normalize_sync_scope(scope: &str) -> &str {
     }
 }
 
+/// Opens the database and applies the key, then proves the key by reading the
+/// schema. Nothing is written before that read succeeds, so a file that cannot be
+/// opened stays byte-for-byte unchanged.
+///
+/// Only SQLite's "not a database" answer means unreadable; missing folders, I/O
+/// errors, permissions or a busy file keep their own text. The returned error is
+/// not wrapped in context: callers must not hide `CacheOpenError` behind it.
+pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
+    let conn =
+        open_connection(path).with_context(|| format!("open sqlite db at {}", path.display()))?;
+    if let Some(key) = key {
+        // The literal form `x'<hex>'` is a ready key: SQLCipher skips PBKDF2.
+        let mut pragma = Zeroizing::new(String::with_capacity(64 + 16));
+        pragma.push_str("PRAGMA key = \"x'");
+        pragma.push_str(&hex::encode(key));
+        pragma.push_str("'\";");
+        conn.execute_batch(&pragma).context("apply sqlcipher key")?;
+        let _ = conn.pragma_update(None, "cipher_memory_security", 1_i64);
+    }
+    match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(_) => Ok(conn),
+        Err(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Err(CacheOpenError::Unreadable.into())
+        }
+        Err(error) => Err(error).context("read sqlite schema"),
+    }
+}
+
 /// SQLite cache access layer for decrypted DAV resources.
 #[derive(Clone)]
 pub(crate) struct LocalCache {
     db_path: PathBuf,
-    db_key: Option<String>,
+    db_key: Option<CacheKey>,
 }
 
 impl LocalCache {
     /// Creates cache handle and initializes schema.
-    pub(crate) fn new(db_path: PathBuf, db_key: Option<String>) -> Result<Self> {
-        let cache = Self {
-            db_path,
-            db_key: db_key.and_then(|value| {
-                let trimmed = value.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
-            }),
-        };
-
-        if let Err(error) = cache.init_schema() {
-            if cache.db_key.is_some()
-                && cache.db_path.exists()
-                && cache.is_sqlcipher_mismatch_error(&error)
-                && cache.can_open_as_plaintext_sqlite()
-            {
-                anyhow::bail!(
-                    "unencrypted legacy cache detected at {}; delete it and resync, or export it explicitly before continuing",
-                    cache.db_path.display()
-                );
-            }
-            return Err(error);
-        }
-
+    pub(crate) fn new(db_path: PathBuf, db_key: Option<CacheKey>) -> Result<Self> {
+        let cache = Self { db_path, db_key };
+        cache.init_schema()?;
         Ok(cache)
     }
 
     /// Opens a SQLite connection configured for local bridge workload.
     fn connect(&self) -> Result<Connection> {
-        let conn = open_connection(&self.db_path)
-            .with_context(|| format!("open sqlite db at {}", self.db_path.display()))?;
-        if let Some(key) = self.db_key.as_deref() {
-            conn.pragma_update(None, "key", key)
-                .context("apply sqlcipher key")?;
-            let _ = conn.pragma_update(None, "cipher_memory_security", 1_i64);
-        }
+        let conn = open_keyed(&self.db_path, self.db_key.as_ref())?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -95,21 +99,6 @@ impl LocalCache {
             "#,
         )?;
         Ok(conn)
-    }
-
-    /// Returns whether failure likely comes from SQLCipher key mismatch/opening mode mismatch.
-    fn is_sqlcipher_mismatch_error(&self, error: &anyhow::Error) -> bool {
-        let message = format!("{error:#}").to_ascii_lowercase();
-        message.contains("file is not a database") || message.contains("file is encrypted")
-    }
-
-    /// Verifies whether DB is still readable as plaintext SQLite without any key.
-    fn can_open_as_plaintext_sqlite(&self) -> bool {
-        open_connection(&self.db_path)
-            .and_then(|conn| {
-                conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
-            })
-            .is_ok()
     }
 
     /// Creates required local tables for contacts/calendars/notes and sync metadata.
@@ -188,6 +177,9 @@ impl LocalCache {
                 PRIMARY KEY (space_id, client_op_id)
             );
 
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order
+                ON operation_outbox (queue_order);
+
             CREATE TABLE IF NOT EXISTS quarantined_operations (
                 space_id TEXT NOT NULL,
                 client_op_id TEXT NOT NULL,
@@ -217,6 +209,12 @@ impl LocalCache {
                 previous_refresh_hash BLOB NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS refresh_credential_scope (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                endpoint TEXT NOT NULL,
+                account TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS refresh_rotation_attempt (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 refresh_token_hash BLOB NOT NULL,
@@ -230,50 +228,6 @@ impl LocalCache {
             WHERE id = 1
             ON CONFLICT(scope) DO NOTHING;
             "#,
-        )?;
-        ensure_column(
-            &conn,
-            "operation_states",
-            "stream_id",
-            "ALTER TABLE operation_states ADD COLUMN stream_id TEXT",
-        )?;
-        ensure_column(
-            &conn,
-            "operation_states",
-            "parent_operation_id",
-            "ALTER TABLE operation_states ADD COLUMN parent_operation_id TEXT",
-        )?;
-        ensure_column(
-            &conn,
-            "operation_states",
-            "seed_projection_resource_id",
-            "ALTER TABLE operation_states ADD COLUMN seed_projection_resource_id TEXT",
-        )?;
-        ensure_column(
-            &conn,
-            "operation_states",
-            "space_seq",
-            "ALTER TABLE operation_states ADD COLUMN space_seq INTEGER NOT NULL DEFAULT 0",
-        )?;
-        conn.execute(
-            "UPDATE operation_states SET stream_id = logical_resource_id WHERE stream_id IS NULL",
-            [],
-        )?;
-        migrate_operation_state_scope(&conn)?;
-        migrate_operation_outbox_scope(&conn)?;
-        ensure_column(
-            &conn,
-            "operation_outbox",
-            "queue_order",
-            "ALTER TABLE operation_outbox ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0",
-        )?;
-        conn.execute(
-            "UPDATE operation_outbox SET queue_order = rowid WHERE queue_order = 0",
-            [],
-        )?;
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order ON operation_outbox (queue_order)",
-            [],
         )?;
         Ok(())
     }
@@ -293,7 +247,6 @@ impl LocalCache {
         );
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        tx.execute("CREATE TABLE IF NOT EXISTS refresh_credential_scope (id INTEGER PRIMARY KEY CHECK (id = 1), endpoint TEXT NOT NULL, account TEXT)", [])?;
         tx.execute("DELETE FROM refresh_rotation_attempt", [])?;
         tx.execute("INSERT INTO runtime_credentials (id, access_token, refresh_token, previous_refresh_hash) VALUES (1, ?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, previous_refresh_hash = excluded.previous_refresh_hash", params![access, refresh, Sha256::digest(refresh.as_bytes()).as_slice()])?;
         tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
@@ -311,13 +264,6 @@ impl LocalCache {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        tx.execute("CREATE TABLE IF NOT EXISTS refresh_credential_scope (id INTEGER PRIMARY KEY CHECK (id = 1), endpoint TEXT NOT NULL, account TEXT)", [])?;
-        ensure_column(
-            &tx,
-            "refresh_credential_scope",
-            "account",
-            "ALTER TABLE refresh_credential_scope ADD COLUMN account TEXT",
-        )?;
         let scope: Option<(String, Option<String>)> = tx
             .query_row(
                 "SELECT endpoint, account FROM refresh_credential_scope WHERE id = 1",
@@ -502,8 +448,6 @@ impl LocalCache {
         let mut conn = self.connect()?;
         let transaction = conn.transaction()?;
         transaction.execute("DELETE FROM runtime_credentials WHERE id = 1", [])?;
-        // Scope may predate this method on legacy caches.
-        transaction.execute("CREATE TABLE IF NOT EXISTS refresh_credential_scope (id INTEGER PRIMARY KEY CHECK (id = 1), endpoint TEXT NOT NULL, account TEXT)", [])?;
         transaction.execute("DELETE FROM refresh_credential_scope WHERE id = 1", [])?;
         transaction.execute("DELETE FROM refresh_rotation_attempt WHERE id = 1", [])?;
         transaction.commit()?;
@@ -1317,140 +1261,6 @@ fn upsert_operation_state(conn: &Connection, state: &CachedOperationState) -> Re
     Ok(())
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, migration_sql: &str) -> Result<()> {
-    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(());
-        }
-    }
-    conn.execute(migration_sql, [])?;
-    Ok(())
-}
-
-fn migrate_operation_state_scope(conn: &Connection) -> Result<()> {
-    let mut statement = conn.prepare("PRAGMA table_info(operation_states)")?;
-    let primary_key_columns = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(_, position)| *position > 0)
-        .collect::<Vec<_>>();
-    if primary_key_columns.len() == 2
-        && primary_key_columns
-            .iter()
-            .any(|(name, _)| name == "collection_id")
-        && primary_key_columns
-            .iter()
-            .any(|(name, _)| name == "client_op_id")
-    {
-        return Ok(());
-    }
-    conn.execute_batch(
-        r#"
-        BEGIN IMMEDIATE;
-        ALTER TABLE operation_states RENAME TO operation_states_legacy;
-        CREATE TABLE operation_states (
-            collection_id TEXT NOT NULL,
-            client_op_id TEXT NOT NULL,
-            stream_id TEXT NOT NULL,
-            logical_resource_id TEXT NOT NULL,
-            materialized_resource_id TEXT NOT NULL,
-            resource_kind TEXT NOT NULL,
-            payload TEXT,
-            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
-            space_seq INTEGER NOT NULL DEFAULT 0,
-            parent_operation_id TEXT,
-            seed_projection_resource_id TEXT,
-            PRIMARY KEY (collection_id, client_op_id)
-        );
-        INSERT INTO operation_states (
-            collection_id, client_op_id, stream_id, logical_resource_id,
-            materialized_resource_id, resource_kind, payload, deleted, space_seq,
-            parent_operation_id, seed_projection_resource_id
-        )
-        SELECT collection_id, client_op_id, stream_id, logical_resource_id,
-               materialized_resource_id, resource_kind, payload, deleted, space_seq,
-               NULL, materialized_resource_id
-        FROM operation_states_legacy;
-        DROP TABLE operation_states_legacy;
-        CREATE INDEX idx_operation_states_resource
-            ON operation_states (collection_id, logical_resource_id);
-        COMMIT;
-        "#,
-    )?;
-    Ok(())
-}
-
-fn migrate_operation_outbox_scope(conn: &Connection) -> Result<()> {
-    let mut statement = conn.prepare("PRAGMA table_info(operation_outbox)")?;
-    let primary_key_columns = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(_, position)| *position > 0)
-        .collect::<Vec<_>>();
-    if primary_key_columns.len() == 2
-        && primary_key_columns
-            .iter()
-            .any(|(name, _)| name == "space_id")
-        && primary_key_columns
-            .iter()
-            .any(|(name, _)| name == "client_op_id")
-    {
-        return Ok(());
-    }
-
-    let legacy_rows = {
-        let mut statement = conn.prepare(
-            "SELECT envelope, created_at_ms FROM operation_outbox ORDER BY created_at_ms ASC",
-        )?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let transaction = conn.unchecked_transaction()?;
-    transaction.execute_batch(
-        r#"
-        ALTER TABLE operation_outbox RENAME TO operation_outbox_legacy;
-        CREATE TABLE operation_outbox (
-            space_id TEXT NOT NULL,
-            client_op_id TEXT NOT NULL,
-            envelope BLOB NOT NULL,
-            created_at_ms INTEGER NOT NULL,
-            PRIMARY KEY (space_id, client_op_id)
-        );
-        "#,
-    )?;
-    for (encoded, created_at_ms) in legacy_rows {
-        let envelope: OperationEnvelopeV1 =
-            rmp_serde::from_slice(&encoded).context("decode legacy operation outbox item")?;
-        transaction.execute(
-            r#"
-            INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms)
-            VALUES (?1, ?2, ?3, ?4)
-            "#,
-            params![
-                envelope.space_id.to_string(),
-                envelope.client_op_id.to_string(),
-                encoded,
-                created_at_ms
-            ],
-        )?;
-    }
-    transaction.execute("DROP TABLE operation_outbox_legacy", [])?;
-    transaction.commit()?;
-    Ok(())
-}
-
 fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperationState> {
     let kind: String = row.get(5)?;
     let kind = match kind.as_str() {
@@ -1547,7 +1357,7 @@ mod tests {
             } else {
                 "legacy-pending-scope"
             });
-            let cache = LocalCache::new(path.clone(), Some("synthetic-key".into())).unwrap();
+            let cache = LocalCache::new(path.clone(), Some([7; 32])).unwrap();
             let attempt = cache.begin_refresh_rotation("T0").unwrap();
             if committed {
                 cache.store_rotated_credentials("T0", "A1", "T1").unwrap();
@@ -1593,7 +1403,7 @@ mod tests {
     #[test]
     fn fresh_session_replaces_credentials_atomically_and_preserves_pim_and_cursors() {
         let path = temp_db_path("fresh-session");
-        let cache = LocalCache::new(path.clone(), Some("synthetic-key".into())).unwrap();
+        let cache = LocalCache::new(path.clone(), Some([7; 32])).unwrap();
         let resource = LocalResource {
             collection_id: "personal".into(),
             resource_id: "alice.vcf".into(),
@@ -1646,7 +1456,7 @@ mod tests {
     #[test]
     fn unattributed_frb_runtime_keeps_existing_fresh_login_and_endpoint_switch_behavior() {
         let path = temp_db_path("frb-unattributed-scope");
-        let cache = LocalCache::new(path.clone(), Some("synthetic-key".into())).unwrap();
+        let cache = LocalCache::new(path.clone(), Some([7; 32])).unwrap();
         cache.store_rotated_credentials("T0", "A1", "T1").unwrap();
         cache
             .bind_refresh_scope("https://first.example", "T0", None)
@@ -1743,8 +1553,7 @@ mod tests {
     #[test]
     fn rotated_credentials_recover_only_from_the_current_or_previous_token() {
         let db_path = temp_db_path("rotated_credentials");
-        let cache = LocalCache::new(db_path.clone(), Some("test-encryption-key".to_string()))
-            .expect("encrypted cache");
+        let cache = LocalCache::new(db_path.clone(), Some([9; 32])).expect("encrypted cache");
         cache
             .store_rotated_credentials("refresh-old", "access-new", "refresh-new")
             .expect("store rotation");
@@ -1777,8 +1586,7 @@ mod tests {
     #[test]
     fn refresh_rotation_attempt_is_random_stable_and_token_scoped() {
         let db_path = temp_db_path("refresh_rotation_attempt");
-        let cache = LocalCache::new(db_path.clone(), Some("test-encryption-key".to_string()))
-            .expect("encrypted cache");
+        let cache = LocalCache::new(db_path.clone(), Some([9; 32])).expect("encrypted cache");
         let first = cache
             .begin_refresh_rotation("refresh-old")
             .expect("begin rotation");
@@ -1802,18 +1610,102 @@ mod tests {
         let _ = std::fs::remove_file(db_path);
     }
 
+    fn assert_unreadable(error: &anyhow::Error) {
+        assert!(
+            matches!(error.downcast_ref(), Some(CacheOpenError::Unreadable)),
+            "expected Unreadable as the root error, got {error:#}"
+        );
+        // FRB prints only the outermost layer, so the marker must be in it.
+        assert!(error.to_string().starts_with("cache_unreadable:"));
+    }
+
+    fn sidecars(path: &std::path::Path) -> Vec<PathBuf> {
+        ["-wal", "-shm", "-journal", ".plain-backup"]
+            .iter()
+            .map(|suffix| PathBuf::from(format!("{}{suffix}", path.display())))
+            .collect()
+    }
+
+    #[test]
+    fn wrong_key_is_reported_and_leaves_the_file_unchanged() {
+        let db_path = temp_db_path("wrong_key");
+        drop(LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache"));
+        let before = std::fs::read(&db_path).unwrap();
+        let error = LocalCache::new(db_path.clone(), Some([2; 32]))
+            .err()
+            .expect("wrong key must fail");
+        assert_unreadable(&error);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+        assert!(sidecars(&db_path).iter().all(|file| !file.exists()));
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn encrypted_cache_without_a_key_is_reported_and_left_unchanged() {
+        let db_path = temp_db_path("missing_key");
+        drop(LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache"));
+        let before = std::fs::read(&db_path).unwrap();
+        let error = LocalCache::new(db_path.clone(), None)
+            .err()
+            .expect("missing key must fail");
+        assert_unreadable(&error);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+        let _ = std::fs::remove_file(db_path);
+    }
+
     #[test]
     fn plaintext_cache_is_rejected_without_creating_a_backup_copy() {
         let db_path = temp_db_path("plaintext_rejected");
-        LocalCache::new(db_path.clone(), None).expect("legacy plaintext cache");
-        let error = match LocalCache::new(db_path.clone(), Some("test-encryption-key".to_string()))
-        {
-            Ok(_) => panic!("plaintext cache must fail closed"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("unencrypted legacy cache"));
-        let backup = PathBuf::from(format!("{}.plain-backup", db_path.display()));
-        assert!(!backup.exists());
+        drop(LocalCache::new(db_path.clone(), None).expect("plaintext cache"));
+        let before = std::fs::read(&db_path).unwrap();
+        let error = LocalCache::new(db_path.clone(), Some([9; 32]))
+            .err()
+            .expect("plaintext cache must fail closed");
+        assert_unreadable(&error);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+        assert!(sidecars(&db_path).iter().all(|file| !file.exists()));
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn other_open_failures_are_not_reported_as_unreadable() {
+        let db_path = temp_db_path("missing_folder")
+            .join("nested")
+            .join("cache.sqlite3");
+        let error = LocalCache::new(db_path, Some([9; 32]))
+            .err()
+            .expect("missing folder must fail");
+        assert!(error.downcast_ref::<CacheOpenError>().is_none());
+        assert!(!format!("{error:#}").contains("cache_unreadable"));
+    }
+
+    #[test]
+    fn cache_uses_the_raw_key() {
+        let db_path = temp_db_path("raw_key");
+        let key = [0xab; 32];
+        let cache = LocalCache::new(db_path.clone(), Some(key)).expect("encrypted cache");
+        cache
+            .upsert_lww(&LocalResource {
+                collection_id: "personal".into(),
+                resource_id: "alice.vcf".into(),
+                kind: DavResourceKind::Contact,
+                payload: "BEGIN:VCARD".into(),
+                etag: "etag1".into(),
+                updated_at_ms: 1000,
+            })
+            .unwrap();
+        drop(cache);
+
+        // A raw key skips PBKDF2, so an independent connection must read the file
+        // with exactly the `x'<hex>'` form and nothing else.
+        let conn = open_connection(&db_path).unwrap();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex::encode(key)))
+            .unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM contacts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(conn);
         let _ = std::fs::remove_file(db_path);
     }
 
@@ -1996,75 +1888,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_operation_state_key_is_migrated_to_space_scope() {
-        let db_path = temp_db_path("operation_scope_migration");
-        let operation_id = Uuid::new_v4();
-        let stream_id = Uuid::new_v4();
-        let conn = open_connection(&db_path).expect("open legacy cache");
-        conn.execute_batch(
-            r#"
-            CREATE TABLE operation_states (
-                client_op_id TEXT PRIMARY KEY,
-                collection_id TEXT NOT NULL,
-                stream_id TEXT NOT NULL,
-                logical_resource_id TEXT NOT NULL,
-                materialized_resource_id TEXT NOT NULL,
-                resource_kind TEXT NOT NULL,
-                payload TEXT,
-                deleted INTEGER NOT NULL,
-                space_seq INTEGER NOT NULL DEFAULT 0
-            );
-            "#,
-        )
-        .expect("create legacy operation table");
-        conn.execute(
-            r#"
-            INSERT INTO operation_states (
-                client_op_id, collection_id, stream_id, logical_resource_id,
-                materialized_resource_id, resource_kind, payload, deleted, space_seq
-            ) VALUES (?1, 'space', ?2, 'task.ics', 'task.ics', 'caldav', NULL, 1, 12)
-            "#,
-            params![operation_id.to_string(), stream_id.to_string()],
-        )
-        .expect("insert legacy operation");
-        drop(conn);
-
-        let cache = LocalCache::new(db_path.clone(), None).expect("migrate cache");
-        let migrated = cache
-            .load_operation_state("space", operation_id)
-            .expect("load migrated operation")
-            .expect("migrated operation exists");
-        assert_eq!(migrated.space_seq, 12);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn legacy_outbox_is_preserved_and_scoped_per_space() {
-        let db_path = temp_db_path("outbox_scope_migration");
+    fn outbox_is_scoped_per_space() {
+        let db_path = temp_db_path("outbox_scope");
+        let cache = LocalCache::new(db_path.clone(), None).expect("cache");
         let client_op_id = Uuid::new_v4();
         let first = test_envelope(Uuid::new_v4(), client_op_id);
         let second = test_envelope(Uuid::new_v4(), client_op_id);
-        let encoded = rmp_serde::to_vec_named(&first).expect("encode legacy envelope");
-        let conn = open_connection(&db_path).expect("open legacy cache");
-        conn.execute_batch(
-            r#"
-            CREATE TABLE operation_outbox (
-                client_op_id TEXT PRIMARY KEY,
-                envelope BLOB NOT NULL,
-                created_at_ms INTEGER NOT NULL
-            );
-            "#,
-        )
-        .expect("create legacy outbox");
-        conn.execute(
-            "INSERT INTO operation_outbox (client_op_id, envelope, created_at_ms) VALUES (?1, ?2, 1)",
-            params![client_op_id.to_string(), encoded],
-        )
-        .expect("insert legacy envelope");
-        drop(conn);
-
-        let cache = LocalCache::new(db_path.clone(), None).expect("migrate cache");
+        cache.queue_operation(&first, 1).expect("queue first space");
         cache
             .queue_operation(&second, 2)
             .expect("queue same id in another space");

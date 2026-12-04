@@ -137,7 +137,7 @@ async fn native_restore_rejects_token_older_than_predecessor_before_network() {
     let path = path();
     let runner = LocalBridgeRunner::new(
         LocalBridgeConfig::new(path.clone(), server.endpoint.clone(), "A0")
-            .with_sqlite_key(hex::encode([7; 32]))
+            .with_sqlite_key([7; 32])
             .with_refresh_token("T0"),
     )
     .unwrap();
@@ -161,7 +161,7 @@ async fn native_restore_rejects_token_older_than_predecessor_before_network() {
     assert!(server.requests.lock().unwrap().is_empty());
     let store = RefreshCredentialStore::open(
         path.clone(),
-        hex::encode([7; 32]),
+        [7; 32],
         &server.endpoint,
         "T2",
         "alice",
@@ -223,7 +223,7 @@ async fn native_predecessor_restore_reconciles_globals_and_pending_attempt() {
     let path = path();
     let store = RefreshCredentialStore::start_session(
         path.clone(),
-        hex::encode([7; 32]),
+        [7; 32],
         &server.endpoint,
         "alice",
         "A0",
@@ -281,7 +281,7 @@ async fn native_pending_attempt_survives_import_failure_and_direct_transport_ret
     let path = path();
     let store = RefreshCredentialStore::start_session(
         path.clone(),
-        hex::encode([7; 32]),
+        [7; 32],
         &server.endpoint,
         "alice",
         "A0",
@@ -335,7 +335,7 @@ async fn native_pending_attempt_survives_import_failure_and_direct_transport_ret
 
 fn encrypted_cache(path: &str) -> rusqlite::Connection {
     let conn = crate::local_bridge_runner::sqlite::open_connection(path).unwrap();
-    conn.pragma_update(None, "key", hex::encode([7; 32]))
+    conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex::encode([7; 32])))
         .unwrap();
     conn
 }
@@ -347,7 +347,7 @@ async fn native_fresh_signin_replaces_only_credentials_preserving_pim_and_cursor
     let path = path();
     let store = RefreshCredentialStore::start_session(
         path.clone(),
-        hex::encode([7; 32]),
+        [7; 32],
         &server.endpoint,
         "alice",
         "A0",
@@ -427,7 +427,7 @@ async fn native_restore_rejects_account_or_endpoint_mismatch_without_replacing_c
     let path = path();
     let store = RefreshCredentialStore::start_session(
         path.clone(),
-        hex::encode([7; 32]),
+        [7; 32],
         &server.endpoint,
         "alice",
         "A1",
