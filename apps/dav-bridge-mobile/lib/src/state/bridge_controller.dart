@@ -208,6 +208,11 @@ class BridgeController extends Notifier<BridgeState> {
     required String password,
     String? totpCode,
   }) async {
+    // Without a local cache the sign-in cannot finish. It would only use up a
+    // one-time code, open a session to revoke and replace the stored token.
+    if (state.cacheUnreadable) {
+      return;
+    }
     if (username.trim().isEmpty || password.isEmpty) {
       state = state.copyWith(error: 'Username and password are required.');
       return;
@@ -245,7 +250,7 @@ class BridgeController extends Notifier<BridgeState> {
         await _scheduleBackgroundSync();
       }
       await _persistSyncRuntime();
-      state = state.copyWith(isBusy: false, cacheUnreadable: false);
+      state = state.copyWith(isBusy: false);
     } catch (error) {
       final rollbackWarning =
           login?.accessToken == null ? null : await _rollbackIncompleteLogin();

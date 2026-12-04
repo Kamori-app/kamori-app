@@ -176,6 +176,8 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   String? _refreshRotationRequestId = '00000000-0000-4000-8000-000000000099';
   List<CollectionEntry> provisionedCollections = const <CollectionEntry>[];
 
+  int passwordLoginCalls = 0;
+
   @override
   Future<LoginResult> passwordLogin({
     required String cloudBaseUrl,
@@ -183,6 +185,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required String password,
     String? totpCode,
   }) async {
+    passwordLoginCalls += 1;
     return passwordLoginResult;
   }
 
@@ -920,7 +923,7 @@ void main() {
     group('unreadable cache', () {
       // `mobile_runner()` puts its own text before the marker.
       const unreadable = 'Fresh sign-in required: cache_unreadable: '
-          'the local cache cannot be opened with the stored key';
+          'the local cache is damaged or does not match the stored key';
       late _FakeRustBridgeApi bridge;
       late _FakeRefreshTokenStorage tokens;
       late _FakeSyncRuntimeStorage runtime;
@@ -1062,17 +1065,52 @@ void main() {
         expect(state().error, isNotNull);
       });
 
-      test('stays reported until a sign-in succeeds', () async {
-        await signIn();
-        configureFailure = StateError('offline');
-        await signIn();
-        expect(state().cacheUnreadable, isTrue);
-
+      test('stops sign-in, also with empty fields, until it is reset',
+          () async {
+        await controller().restorePersistedSession();
+        final before = state();
+        // Even a sign-in that would succeed must not start.
         configureFailure = null;
         await signIn();
+        await controller().loginWithPassword(username: '', password: '');
+
+        expect(state(), same(before));
+        expect(bridge.passwordLoginCalls, 0);
+        expect(bridge.revokeCalls, 0);
+        expect(
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          'persisted-refresh',
+        );
+        expect(runtime.snapshot?.accessToken, 'persisted-access');
+
+        await controller().resetLocalCache();
+        await signIn();
+        expect(bridge.passwordLoginCalls, 1);
         expect(state().isAuthenticated, isTrue);
         expect(state().cacheUnreadable, isFalse);
-        expect(bridge.cacheResets, isEmpty);
+      });
+
+      test('stops a sign-in that was waiting for the restore', () async {
+        final restore = controller().restorePersistedSession();
+        final login = signIn();
+        await Future.wait([restore, login]);
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(bridge.passwordLoginCalls, 0);
+        expect(
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          'persisted-refresh',
+        );
+      });
+
+      test('still stops sign-in after a failed reset', () async {
+        await controller().restorePersistedSession();
+        bridge.resetFailure = 'the local cache is in use';
+        await controller().resetLocalCache();
+        await signIn();
+
+        expect(bridge.passwordLoginCalls, 0);
+        expect(state().error, contains('the local cache is in use'));
       });
     });
 

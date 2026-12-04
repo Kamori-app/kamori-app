@@ -196,7 +196,8 @@ class _LoginForm extends StatelessWidget {
           ),
           const SizedBox(height: 20),
           FilledButton(
-            onPressed: onPasswordLogin,
+            // The controller refuses to sign in until the cache is reset.
+            onPressed: onCacheReset == null ? onPasswordLogin : null,
             child: Text(context.strings.text('login')),
           ),
           const SizedBox(height: 12),

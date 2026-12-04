@@ -18,6 +18,23 @@ class _NoLease implements SessionLease {
 
 class _UnreadableCacheBridge extends MockRustBridgeApi {
   int resetCalls = 0;
+  int loginCalls = 0;
+
+  @override
+  Future<LoginResult> passwordLogin({
+    required String cloudBaseUrl,
+    required String username,
+    required String password,
+    String? totpCode,
+  }) {
+    loginCalls += 1;
+    return super.passwordLogin(
+      cloudBaseUrl: cloudBaseUrl,
+      username: username,
+      password: password,
+      totpCode: totpCode,
+    );
+  }
 
   // The mock's queue is static: the app of an earlier test may still hold it.
   @override
@@ -77,6 +94,9 @@ void main() {
     await tester.pumpAndSettle();
     final resetButton = find.widgetWithText(OutlinedButton, 'Reset local data');
     expect(resetButton, findsNothing);
+    final signIn = find.widgetWithText(FilledButton, 'Sign in');
+    bool signInEnabled() => tester.widget<FilledButton>(signIn).enabled;
+    expect(signInEnabled(), isTrue);
 
     await tester.enterText(find.byType(TextField).at(0), 'alice');
     await tester.enterText(find.byType(TextField).at(1), 'secret');
@@ -88,6 +108,12 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('cache_unreadable'), findsNothing);
+    expect(bridge.loginCalls, 1);
+    expect(signInEnabled(), isFalse);
+    await tester.tap(signIn);
+    await tester.pumpAndSettle();
+    expect(bridge.loginCalls, 1);
+    expect(resetButton, findsOneWidget);
 
     await tester.tap(resetButton);
     await tester.pumpAndSettle();
@@ -117,7 +143,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.resetCalls, 1);
     expect(resetButton, findsNothing);
-    expect(find.text('Sign in'), findsOneWidget);
+    expect(signInEnabled(), isTrue);
+    await tester.tap(signIn);
+    await tester.pumpAndSettle();
+    expect(bridge.loginCalls, 2);
   });
 
   test('locale resolution supports Russian and falls back to English', () {
