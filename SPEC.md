@@ -141,11 +141,11 @@ reusing a `client_op_id` for different bytes is rejected.
 `POST /operations` checks in a fixed order and answers each refusal with its
 own `code` in the usual `{code, message, request_id}` body:
 
-1. Before the handler, for large authenticated writes such as this one: a
-   missing `Content-Length` is `length_required` (411), a body above the
+1. The session, then the limits for large authenticated writes such as this
+   one: a missing `Content-Length` is `length_required` (411), a body above the
    process budget is `payload_too_large` (413), and an exhausted concurrency
    or memory budget is `server_busy` (503, temporary).
-2. Session, then the shape of the envelope: `invalid_request` (400) for a nil
+2. The shape of the envelope: `invalid_request` (400) for a nil
    id, a `key_epoch` of zero or beyond 2^31-1, a nonce that does not fit the
    cipher suite, a signature that is not 64 bytes, an empty ciphertext or one
    above the configured operation size, and for a snapshot envelope:
@@ -202,16 +202,18 @@ that knows the full history rotates it.
 Applying a snapshot follows these rules:
 
 - A snapshot or an operation that an already applied snapshot of the item
-  covers changes nothing.
+  covers changes nothing, except that an own edit which is still queued counts
+  as accepted.
 - The confirmed versions of the item up to the position the snapshot covers
   are removed, except the snapshot's own heads, which become the confirmed
   versions.
 - An unsent edit of the item stays. If its parent was removed it becomes a
-  root without a given name, a visible conflict copy; an unsent deletion hides
+  root, that is a visible conflict copy; an unsent deletion hides
   nothing, because the snapshot's version remains.
 - An own edit that is a head of the snapshot, or whose position the snapshot
-  covers, leaves the queue and its version is dropped: its content is part of
-  the snapshot. Its unsent descendants follow the rule above.
+  covers, leaves the queue, because the server has it. A head stays as a
+  confirmed version; the version of any other covered edit is dropped, and its
+  unsent descendants follow the rule above.
 - The item keeps the name of the snapshot branch that has the default name of
   the item; otherwise the alphabetically first branch name without
   `.conflict-`. An item created through DAV therefore keeps its name on every
@@ -260,24 +262,27 @@ history, server trouble) does not stop the others.
 
 A client classifies each answer to a send like this:
 
-- 2xx with a Kamori body that confirms a position: the edit is accepted, also
-  when the server recognised a retry, and leaves the queue.
-- A Kamori body has `code`, `message` and `request_id`, all three. An answer
-  without one, at any status, including a 2xx with a captive portal's page, a
-  2xx that confirms nothing, a timeout, and every 5xx even with such a body,
-  is temporary: the queue is unchanged and only this space stops.
-- 401 with a Kamori body: the access token is replaced and the request is sent
-  once more. The token may be replaced at most once per pass; a second 401, or
-  a 401 on the replacement itself, ends the session, and the pass ends with
-  the queue unchanged. A 5xx on the replacement is temporary, and a 429 ends
-  the pass.
+- 2xx whose body has `accepted: true` and a `space_seq` above zero: the edit is
+  accepted, also when the server recognised a retry (`duplicate: true`), and
+  leaves the queue.
+- A Kamori error body has `code`, `message` and `request_id`, all three. An
+  error status without such a body, a 2xx that does not confirm the edit (for
+  example a captive portal's page), a timeout, and every 5xx even with such a
+  body are temporary: the queue is unchanged and only this space stops.
+- 401 with a Kamori error body: the access token is replaced and the request is
+  sent once more. A 401 on that second attempt, or on the replacement itself,
+  ends the session, and the pass ends with the queue unchanged. A 5xx on the
+  replacement is temporary, and a `rate_limited` on it ends the pass. A sending
+  pass replaces the token at most once: if a later request needs another
+  replacement, that is temporary too, and the space stops with the queue
+  unchanged.
 - No connection, 429 `rate_limited` and an ended session end the whole pass,
   because every other space would meet the same obstacle.
 - 403 `space_read_only`, `space_membership_ended`, `space_trashed`,
   `forbidden`; 429 `quota_exceeded`; 409 `conflict`: blocked, and the client
   retries them itself.
 - 403 `device_revoked`; 409 `operation_id_conflict`; any other 4xx with a
-  Kamori body (`invalid_request`, `payload_too_large`, `length_required`, an
+  Kamori error body (`invalid_request`, `payload_too_large`, `length_required`, an
   unknown code): blocked, retried only by hand.
 - 409 `stale_key_epoch`: waits for new keys.
 
