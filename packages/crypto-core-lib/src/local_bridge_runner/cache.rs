@@ -226,6 +226,51 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a cache file that `key` cannot open, so that the next open creates a new one.
+///
+/// The file may hold edits that were never sent: call this only after the user
+/// confirmed it. Every answer other than "this key does not open the file" is an
+/// error and deletes nothing. A missing file is a success.
+pub fn reset_unreadable_cache(path: &Path, key: CacheKey) -> Result<()> {
+    // Held to the end: nobody in this process can open the file between the check
+    // of the key and the deletion.
+    let caches = open_caches();
+    // Opening a missing file would create it.
+    if !path
+        .try_exists()
+        .with_context(|| format!("look for the local cache at {}", path.display()))?
+    {
+        return Ok(());
+    }
+    let path = registry_path(path)?;
+    anyhow::ensure!(
+        caches
+            .get(&path)
+            .is_none_or(|inner| inner.strong_count() == 0),
+        "the local cache is in use and was not deleted"
+    );
+    match open_keyed(&path, Some(&key)) {
+        Ok(_) => anyhow::bail!("the local cache can be opened and was not deleted"),
+        Err(error) if matches!(error.downcast_ref(), Some(CacheOpenError::Unreadable)) => {}
+        Err(error) => return Err(error),
+    }
+    // The main file goes last. A crash before that leaves the old unreadable file,
+    // and the reset can be repeated. The other way round, the next start would
+    // create a new main file next to the old `-wal`.
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.clone().into_os_string();
+        file.push(suffix);
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error)
+                    .with_context(|| format!("delete {}", Path::new(&file).display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Opens a cache file for use: key, durability settings and schema.
 fn open_cache(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
     let mut conn = open_keyed(path, key)?;
@@ -1951,6 +1996,169 @@ mod tests {
         assert_eq!(cache.load_last_seq("space:one").unwrap(), 2);
         drop(cache);
         remove_cache(&db_path);
+    }
+
+    /// `reset_unreadable_cache` relies on this: while it holds the registry lock, no
+    /// live entry must mean that the file is closed, not that it is being closed.
+    #[test]
+    fn last_handle_closes_under_the_registry_lock() {
+        let db_path = temp_db_path("close_under_lock");
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        cache.advance_last_seq("space:one", 1).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+        assert!(wal.exists());
+
+        let entry = registry_path(&db_path).unwrap();
+        let caches = open_caches();
+        let closer = std::thread::spawn(move || drop(cache));
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            // Only the count is read: an upgraded handle could become the last one.
+            assert_eq!(caches[&entry].strong_count(), 1, "closed without the lock");
+            assert!(wal.exists());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(caches);
+        closer.join().unwrap();
+        assert!(!open_caches().contains_key(&entry));
+        assert!(
+            !wal.exists(),
+            "the close is complete when the entry is gone"
+        );
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn reset_removes_an_unreadable_cache() {
+        let path = cache_with_leftover_wal("reset_unreadable", [1; 32], true);
+        let [wal, shm] = ["-wal", "-shm"].map(|end| format!("{}{end}", path.display()));
+        assert!(Path::new(&wal).exists() && Path::new(&shm).exists());
+
+        reset_unreadable_cache(&path, [2; 32]).expect("reset");
+        for file in [path.as_path(), Path::new(&wal), Path::new(&shm)] {
+            assert!(!file.exists(), "{} is still there", file.display());
+        }
+
+        let cache = LocalCache::new(path.clone(), Some([2; 32])).expect("new cache");
+        assert!(
+            cache
+                .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
+                .unwrap()
+                .is_none()
+        );
+        drop(cache);
+        remove_cache(&path);
+    }
+
+    #[test]
+    fn reset_refuses_a_readable_cache() {
+        let assert_refused = |path: &Path| {
+            let error = reset_unreadable_cache(path, [1; 32]).expect_err("readable");
+            assert!(!format!("{error:#}").contains("cache_unreadable"));
+        };
+        // The contact lives only in the leftover WAL, as after a killed process.
+        let path = cache_with_leftover_wal("reset_readable", [1; 32], false);
+        assert_refused(&path);
+
+        let unsent = test_envelope(Uuid::new_v4(), Uuid::new_v4());
+        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("still opens");
+        cache.write(|tx| queue_operation(tx, &unsent, 1)).unwrap();
+        drop(cache);
+        assert_refused(&path);
+
+        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("still opens");
+        assert!(
+            cache
+                .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
+                .unwrap()
+                .is_some()
+        );
+        let queued = cache.list_queued_operations().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].client_op_id, unsent.client_op_id);
+        drop(cache);
+        remove_cache(&path);
+    }
+
+    /// The wrong key alone would call this file unreadable, although its owner is
+    /// still writing to it.
+    #[test]
+    fn reset_refuses_a_cache_that_is_open() {
+        let db_path = temp_db_path("reset_open");
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        cache.advance_last_seq("space:one", 7).unwrap();
+
+        let error = reset_unreadable_cache(&db_path, [2; 32]).expect_err("open file");
+        assert!(!format!("{error:#}").contains("cache_unreadable"));
+        assert!(db_path.exists());
+
+        drop(cache);
+        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("still opens");
+        assert_eq!(cache.load_last_seq("space:one").unwrap(), 7);
+        drop(cache);
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn reset_refuses_when_the_key_could_not_be_checked() {
+        // A folder in place of the file fails to open for a reason other than the key.
+        let path = temp_db_path("reset_other_error");
+        std::fs::create_dir(&path).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        std::fs::write(&wal, b"leftover").unwrap();
+
+        let error = reset_unreadable_cache(&path, [1; 32]).expect_err("cannot be opened");
+        assert!(error.downcast_ref::<CacheOpenError>().is_none());
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&wal).unwrap(), b"leftover");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_file(&wal).unwrap();
+    }
+
+    #[test]
+    fn reset_refuses_a_busy_cache() {
+        let db_path = temp_db_path("reset_busy");
+        // Not opened through the registry, like a connection of another process.
+        let other = open_keyed(&db_path, Some(&[1; 32])).unwrap();
+        other
+            .execute_batch("CREATE TABLE probe (id INTEGER); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let error = reset_unreadable_cache(&db_path, [2; 32]).expect_err("busy file");
+        let code = error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        assert_eq!(code, Some(rusqlite::ErrorCode::DatabaseBusy), "{error:#}");
+        assert!(db_path.exists());
+        drop(other);
+        remove_cache(&db_path);
+    }
+
+    #[test]
+    fn reset_stopped_halfway_leaves_the_main_file() {
+        let path = temp_db_path("reset_halfway");
+        drop(LocalCache::new(path.clone(), Some([1; 32])).expect("cache"));
+        let before = std::fs::read(&path).unwrap();
+        // A folder cannot be deleted as a file, which stops the reset there.
+        let shm = PathBuf::from(format!("{}-shm", path.display()));
+        std::fs::create_dir(&shm).unwrap();
+
+        reset_unreadable_cache(&path, [2; 32]).expect_err("stopped");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::remove_dir(&shm).unwrap();
+        reset_unreadable_cache(&path, [2; 32]).expect("repeated");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn reset_of_a_missing_cache_creates_nothing() {
+        let folder = std::env::temp_dir().join(format!("kamori-reset-{}", Uuid::new_v4()));
+        reset_unreadable_cache(&folder.join("cache.sqlite"), [1; 32]).expect("no folder");
+        assert!(!folder.exists());
+        std::fs::create_dir(&folder).unwrap();
+        reset_unreadable_cache(&folder.join("cache.sqlite"), [1; 32]).expect("no file");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        std::fs::remove_dir(&folder).unwrap();
     }
 
     #[test]

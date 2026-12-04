@@ -113,6 +113,16 @@ pub(super) async fn persist_runner_refresh_token() -> Result<(), String> {
     }
 }
 
+/// A relative path would resolve against the process working directory, which is
+/// not writable on phones; the Dart side resolves it under the app data folder.
+fn absolute_cache_path(sqlite_path: &str) -> Result<&std::path::Path, String> {
+    let path = std::path::Path::new(sqlite_path);
+    if !path.is_absolute() {
+        return Err("sqlite cache path must be absolute".to_string());
+    }
+    Ok(path)
+}
+
 pub(super) async fn mobile_configure_sync_impl(
     cloud_base_url: String,
     sqlite_path: String,
@@ -132,12 +142,7 @@ pub(super) async fn mobile_configure_sync_impl(
     {
         return Err("sync configuration fields must not be empty".to_string());
     }
-    // A relative path would resolve against the process working directory, which is
-    // not writable on phones; the Dart side resolves it under the app data folder.
-    let cache_file = std::path::Path::new(&sqlite_path);
-    if !cache_file.is_absolute() {
-        return Err("sqlite cache path must be absolute".to_string());
-    }
+    let cache_file = absolute_cache_path(&sqlite_path)?;
     // iOS AppDelegate may already have created the folder; create_dir_all tolerates that.
     if let Some(folder) = cache_file.parent() {
         std::fs::create_dir_all(folder)
@@ -174,6 +179,26 @@ pub(super) async fn mobile_configure_sync_impl(
         *MOBILE_DEVICE_SECRETS.lock().await = Some(device);
     }
     ensure_runner(&mut live).await.map(|_| ())
+}
+
+pub(super) async fn mobile_reset_unreadable_cache_impl(
+    sqlite_path: String,
+    sqlite_key: [u8; 32],
+) -> Result<(), String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
+    // Locked until the reset ends, so that nobody rebuilds the runner meanwhile. The
+    // configuration and the credentials stay: after a refusal the next call rebuilds it.
+    let mut live = MOBILE_RUNNER.lock().await;
+    let runner = live.take();
+    tokio::task::spawn_blocking(move || {
+        // Our own runner would make the file count as in use.
+        drop(runner);
+        crate::local_bridge_runner::reset_unreadable_cache(&cache_file, sqlite_key)
+    })
+    .await
+    .map_err(|error| format!("reset the local cache: {error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {

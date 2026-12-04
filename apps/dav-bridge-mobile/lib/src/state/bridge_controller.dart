@@ -147,13 +147,17 @@ class BridgeController extends Notifier<BridgeState> {
         await _scheduleBackgroundSync();
       }
     } catch (error) {
+      final cacheUnreadable = _isCacheUnreadable(error);
       state = state.copyWith(
         isAuthenticated: false,
         clearAccessToken: true,
         clearUsername: true,
         collections: const <CollectionEntry>[],
         pimItems: const <PimItem>[],
+        cacheUnreadable: cacheUnreadable ? true : null,
         error: 'Failed to restore secure session: $error',
+        // The sign-in screen has its own message for an unreadable cache.
+        clearError: cacheUnreadable,
       );
     }
   }
@@ -232,19 +236,59 @@ class BridgeController extends Notifier<BridgeState> {
         await _scheduleBackgroundSync();
       }
       await _persistSyncRuntime();
-      state = state.copyWith(isBusy: false);
+      state = state.copyWith(isBusy: false, cacheUnreadable: false);
     } catch (error) {
       final rollbackWarning =
           login?.accessToken == null ? null : await _rollbackIncompleteLogin();
+      final cacheUnreadable = _isCacheUnreadable(error);
+      // The sign-in screen has its own message for an unreadable cache. A session
+      // that could not be revoked must still be reported.
+      final message = [
+        if (!cacheUnreadable) 'Login failed: $error',
+        if (rollbackWarning != null) rollbackWarning,
+      ].join('. ');
       state = state.copyWith(
         isBusy: false,
         isAuthenticated: false,
         clearAccessToken: true,
         clearUsername: true,
         collections: const <CollectionEntry>[],
-        error: rollbackWarning == null
-            ? 'Login failed: $error'
-            : 'Login failed: $error. $rollbackWarning',
+        cacheUnreadable: cacheUnreadable ? true : null,
+        error: message,
+        clearError: message.isEmpty,
+      );
+    }
+  }
+
+  /// FRB delivers Rust errors as text, and `mobile_runner()` puts its own words
+  /// before the marker.
+  static bool _isCacheUnreadable(Object error) =>
+      '$error'.contains('cache_unreadable:');
+
+  /// Deletes the local cache that the stored key cannot open. Edits that were not
+  /// sent are lost: only the confirmation on the sign-in screen may call this.
+  Future<void> resetLocalCache() =>
+      _withSession(() => _resetLocalCacheUnlocked());
+
+  Future<void> _resetLocalCacheUnlocked() async {
+    if (!state.cacheUnreadable) {
+      return;
+    }
+    state = state.copyWith(isBusy: true, clearError: true);
+    try {
+      final key = await _localCacheKeyStorage.read();
+      if (key == null) {
+        throw StateError('The local cache key is missing.');
+      }
+      await _rustBridge.resetUnreadableCache(
+        sqlitePath: state.sqlitePath,
+        sqliteKey: key,
+      );
+      state = state.copyWith(isBusy: false, cacheUnreadable: false);
+    } catch (error) {
+      state = state.copyWith(
+        isBusy: false,
+        error: 'Failed to reset local data: $error',
       );
     }
   }

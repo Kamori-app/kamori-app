@@ -673,6 +673,136 @@ async fn native_configure_rejects_a_relative_cache_path() {
     drop(lease);
 }
 
+/// Configures with a key that does not have to be the one the file was created with.
+async fn configure_with_key(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+    path: &str,
+    key: [u8; 32],
+    fresh_session: bool,
+) -> Result<(), String> {
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string()).await?;
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.into(),
+        "A0".into(),
+        key,
+        None,
+        "alice".into(),
+        fresh_session,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn native_configure_reports_an_unreadable_cache() {
+    let path = path();
+    let server = Server::new();
+    let lease = session().await;
+    configure_with_key(&lease, &server, &path, [1; 32], true)
+        .await
+        .unwrap();
+    drop(lease);
+    for fresh_session in [true, false] {
+        // Closes the runner, as a new start of the app would.
+        let lease = session().await;
+        let before = std::fs::read(&path).unwrap();
+        let error = configure_with_key(&lease, &server, &path, [2; 32], fresh_session)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cache_unreadable:"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(lease);
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn native_reset_lets_the_next_sign_in_create_a_new_cache() {
+    let path = path();
+    let server = Server::new();
+    let lease = session().await;
+    configure_with_key(&lease, &server, &path, [1; 32], true)
+        .await
+        .unwrap();
+    drop(lease);
+    let lease = session().await;
+    configure_with_key(&lease, &server, &path, [2; 32], false)
+        .await
+        .unwrap_err();
+
+    mobile_reset_unreadable_cache(lease.clone(), path.clone(), [2; 32])
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&path).exists());
+    // The reset is not a sign-out.
+    assert_eq!(
+        mobile_export_refresh_token(lease.clone())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("T0")
+    );
+    configure_with_key(&lease, &server, &path, [2; 32], true)
+        .await
+        .unwrap();
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
+    let path = path();
+    let server = Server::new();
+    let lease = session().await;
+    let space = Uuid::new_v4().to_string();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A0".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.clone(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space, "Buy milk"))
+        .await
+        .unwrap();
+
+    // The live runner is closed first, so the answer is about the key.
+    let error = mobile_reset_unreadable_cache(lease.clone(), path.clone(), [7; 32])
+        .await
+        .unwrap_err();
+    assert!(error.contains("can be opened"), "{error}");
+    assert!(!error.contains("cache_unreadable"), "{error}");
+
+    let items = mobile_list_pim_items(lease.clone()).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Buy milk");
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_reset_rejects_a_relative_cache_path() {
+    let lease = session().await;
+    let relative = format!("relative-{}/.kamori/mobile-cache.sqlite3", Uuid::new_v4());
+    let error = mobile_reset_unreadable_cache(lease.clone(), relative, [7; 32])
+        .await
+        .unwrap_err();
+    assert!(error.contains("absolute"), "{error}");
+    drop(lease);
+}
+
 async fn live_runner() -> LocalBridgeRunner {
     state::MOBILE_RUNNER.lock().await.clone().unwrap()
 }

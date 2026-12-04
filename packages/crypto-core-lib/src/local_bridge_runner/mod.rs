@@ -10,6 +10,7 @@ mod durability_tests;
 pub(crate) mod sqlite;
 mod types;
 
+pub use cache::reset_unreadable_cache;
 pub use types::{
     CacheKey, CacheOpenError, DavResourceKind, LocalBridgeConfig, LocalDeviceIdentity,
     LocalResource, MaterializedPimBranch, UpsertOutcome,

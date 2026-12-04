@@ -224,6 +224,20 @@ class FrbRustBridgeApi implements RustBridgeApi {
     );
   }
 
+  @override
+  Future<void> resetUnreadableCache({
+    required String sqlitePath,
+    required List<int> sqliteKey,
+  }) async {
+    await _ensureInitialized();
+    await frb_api.mobileResetUnreadableCache(
+      session: _session,
+      // The same file that configureSync opens.
+      sqlitePath: await resolveMobileCachePath(sqlitePath),
+      sqliteKey: _asFixed32Bytes('sqliteKey', sqliteKey),
+    );
+  }
+
   /// Triggers one sync cycle and returns number of applied events.
   @override
   Future<int> syncNow() async {
