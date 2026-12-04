@@ -2194,7 +2194,8 @@ mod tests {
 
     #[test]
     fn damaged_cache_is_unreadable_unchanged_and_can_be_reset() {
-        let damages: [(&str, fn(&Path)); 3] = [
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
             ("first page", |path| damage_page(path, "SELECT 1")),
             ("schema page", |path| {
                 damage_page(path, READ_WITH_THE_SCHEMA)
