@@ -35,6 +35,7 @@ use ed25519_dalek::SigningKey;
 #[cfg(feature = "local-bridge")]
 use rusqlite::Connection;
 use rusqlite::Transaction;
+#[cfg(feature = "local-bridge")]
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 #[cfg(feature = "local-bridge")]
@@ -834,30 +835,23 @@ impl LocalBridgeState {
     ) -> Result<Vec<OperationEnvelopeV1>> {
         let cache = self.cache.clone();
         let collection_id = space_id.to_string();
-        let states = tokio::task::spawn_blocking(move || {
-            cache.list_materialized_head_states(&collection_id)
-        })
-        .await??;
-        anyhow::ensure!(
-            states.iter().all(|state| state.space_seq > 0),
-            "all local operations must be acknowledged before key rotation"
-        );
+        let items = tokio::task::spawn_blocking(move || cache.list_confirmed_items(&collection_id))
+            .await??;
         let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
-        let mut streams = BTreeMap::<Uuid, Vec<CachedOperationState>>::new();
-        for state in states {
-            streams.entry(state.stream_id).or_default().push(state);
-        }
-        streams
+        items
             .into_iter()
-            .map(|(stream_id, states)| {
-                let first = states
-                    .first()
+            .map(|item| {
+                let (stream_id, states) = (item.stream_id, item.branches);
+                // A deleted branch has no contents that tell an event from a task.
+                let live = || states.iter().filter(|state| !state.deleted);
+                let resource_kind = live()
+                    .next()
+                    .or(item.last_content.as_ref())
+                    .or(states.first())
+                    .map(pim_kind_from_cached_state)
                     .ok_or_else(|| anyhow::anyhow!("snapshot stream contains no branches"))?;
-                let resource_kind = pim_kind_from_cached_state(first);
                 anyhow::ensure!(
-                    states
-                        .iter()
-                        .all(|state| pim_kind_from_cached_state(state) == resource_kind),
+                    live().all(|state| pim_kind_from_cached_state(state) == resource_kind),
                     "snapshot stream contains mixed PIM resource kinds"
                 );
                 let snapshot = PimSnapshotV2 {
@@ -1114,6 +1108,7 @@ impl LocalBridgeState {
                 }
                 let (head, head_kind) =
                     validated_dav_head(tx, &collection_id, &resource_id, kind)?.unzip();
+                let head_kind = head_kind.flatten();
                 anyhow::ensure!(
                     existing_resource.is_none() || head.is_some(),
                     "existing DAV resource head is missing"
@@ -1238,6 +1233,8 @@ impl LocalBridgeState {
             }
             let (head, resource_kind) = validated_dav_head(tx, &collection_id, &resource_id, kind)?
                 .ok_or_else(|| anyhow!("existing DAV resource head is missing"))?;
+            let resource_kind =
+                resource_kind.ok_or_else(|| anyhow!("DAV branch has no resource kind"))?;
             let stream_id = head.stream_id;
             let logical_resource_id = head.logical_resource_id;
             let parent_operation_id = Some(head.client_op_id);
@@ -1330,13 +1327,14 @@ impl LocalBridgeState {
 }
 
 /// Resolve the selected projection branch and validate its ancestry before queueing.
+/// The kind is unknown if a snapshot left only the deletion of an item.
 #[cfg(feature = "local-bridge")]
 fn validated_dav_head(
     conn: &Connection,
     collection_id: &str,
     resource_id: &str,
     kind: DavResourceKind,
-) -> Result<Option<(CachedOperationState, PimResourceKind)>> {
+) -> Result<Option<(CachedOperationState, Option<PimResourceKind>)>> {
     let Some(operation_id) = cache::load_resource_head(conn, collection_id, resource_id)? else {
         return Ok(None);
     };
@@ -1370,10 +1368,7 @@ fn validated_dav_head(
         }
         parent = state.parent_operation_id;
     }
-    Ok(Some((
-        head,
-        resource_kind.ok_or_else(|| anyhow!("DAV branch has no resource kind"))?,
-    )))
+    Ok(Some((head, resource_kind)))
 }
 
 #[cfg(feature = "local-bridge")]
@@ -1435,6 +1430,7 @@ pub(crate) fn current_ical_utc() -> Result<String> {
         .map_err(Into::into)
 }
 
+#[cfg(feature = "local-bridge")]
 fn compute_etag(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload);

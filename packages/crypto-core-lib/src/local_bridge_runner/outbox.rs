@@ -8,8 +8,12 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::cache::{
-    acknowledge_operation, delete_resource, load_operation_state, reconcile_pim_stream,
+use super::{
+    cache::{
+        CachedOperationState, acknowledge_operation, delete_resource, load_checkpoint,
+        load_operation_state, reconcile_pim_stream, stream_names,
+    },
+    now_unix_ms,
 };
 use crate::operation_envelope::OperationEnvelopeV1;
 
@@ -31,7 +35,6 @@ const QUEUED_CHAIN: &str = r#"
 "#;
 
 /// Why a queued edit is not being sent. An edit without a hold waits for its turn.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
 #[derive(Clone, Copy, Debug)]
 pub enum HoldState {
     /// The server refused it.
@@ -85,7 +88,6 @@ pub(super) fn next_sendable(
 
 /// Holds an edit together with its queued descendants. Does nothing if the edit has
 /// left the queue: the server has it then, and its descendants can be sent.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the new sync cycle"))]
 pub(super) fn hold(
     tx: &Connection,
     space_id: Uuid,
@@ -167,19 +169,120 @@ pub(super) fn release_blocked(tx: &Connection, space_id: Uuid) -> Result<()> {
 /// Records that the server has an edit at `space_seq`: the edit leaves the queue and
 /// the ones held because of it are free. The answer to an upload and the log both
 /// report this, in any order, so every part may already be done.
+///
+/// A snapshot that covers `space_seq` already contains what became of the edit, so
+/// its version goes as well, unless it is one of the snapshot's own.
 pub(super) fn confirm(
     tx: &Connection,
     space_id: Uuid,
     operation_id: Uuid,
     space_seq: u64,
 ) -> Result<()> {
-    acknowledge_operation(tx, &space_id.to_string(), operation_id, space_seq)?;
+    let collection_id = space_id.to_string();
+    let key_epoch = queued_key_epoch(tx, space_id, operation_id)?;
+    acknowledge_operation(tx, &collection_id, operation_id, space_seq)?;
     remove_queued(tx, space_id, operation_id)?;
     tx.execute(
         "DELETE FROM outbox_holds WHERE space_id = ?1 AND root_op_id = ?2",
-        params![space_id.to_string(), operation_id.to_string()],
+        params![collection_id, operation_id.to_string()],
     )?;
+    let (Some(key_epoch), Some(version)) = (
+        key_epoch,
+        load_operation_state(tx, &collection_id, operation_id)?,
+    ) else {
+        return Ok(());
+    };
+    let covered = load_checkpoint(tx, &collection_id, version.stream_id)?
+        .is_some_and(|covered| space_seq <= covered);
+    if covered && version.seed_projection_resource_id.is_none() {
+        // The snapshot's key is newer than the one of an edit it covers. A later edit
+        // with a key between the two would be refused by the server anyway.
+        remove_versions(tx, space_id, &version, &[operation_id], key_epoch + 1)?;
+    }
     Ok(())
+}
+
+/// Removes versions of `item` that a snapshot has replaced and shows what is left.
+///
+/// A version made from a removed one becomes a root, that is a visible copy. If it
+/// is unsent, the server would accept it with `snapshot_epoch` or a newer key, but
+/// devices without the old history could not apply it, so it waits for new keys.
+pub(super) fn remove_versions(
+    tx: &Connection,
+    space_id: Uuid,
+    item: &CachedOperationState,
+    removed: &[Uuid],
+    snapshot_epoch: u32,
+) -> Result<()> {
+    let collection_id = &item.collection_id;
+    let old_names = stream_names(tx, collection_id, item.stream_id)?;
+    for operation_id in removed {
+        tx.execute(
+            "DELETE FROM operation_states WHERE collection_id = ?1 AND client_op_id = ?2",
+            params![collection_id, operation_id.to_string()],
+        )?;
+    }
+    let orphans = tx
+        .prepare(
+            r#"
+            SELECT client_op_id FROM operation_states orphan
+            WHERE collection_id = ?1 AND stream_id = ?2 AND parent_operation_id IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM operation_states parent
+                WHERE parent.collection_id = orphan.collection_id
+                  AND parent.client_op_id = orphan.parent_operation_id
+            )
+            "#,
+        )?
+        .query_map(params![collection_id, item.stream_id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })?
+        .map(|id| Uuid::parse_str(&id?).context("invalid cached operation id"))
+        .collect::<Result<Vec<_>>>()?;
+    for orphan in orphans {
+        tx.execute(
+            "UPDATE operation_states SET parent_operation_id = NULL WHERE collection_id = ?1 AND client_op_id = ?2",
+            params![collection_id, orphan.to_string()],
+        )?;
+        if queued_key_epoch(tx, space_id, orphan)?.is_some_and(|epoch| epoch >= snapshot_epoch) {
+            let (state, now_ms) = (HoldState::WaitingForKeys, now_unix_ms());
+            hold(tx, space_id, orphan, state, "stale_key_epoch", now_ms)?;
+        }
+    }
+    reconcile_pim_stream(
+        tx,
+        collection_id,
+        item.stream_id,
+        &item.logical_resource_id,
+        item.kind,
+    )?;
+    // The rebuild does not know the names that only removed versions had.
+    for name in old_names.difference(&stream_names(tx, collection_id, item.stream_id)?) {
+        delete_resource(tx, item.kind, collection_id, name)?;
+        tx.execute(
+            "DELETE FROM resource_heads WHERE collection_id = ?1 AND resource_id = ?2",
+            params![collection_id, name],
+        )?;
+    }
+    Ok(())
+}
+
+/// The epoch of the key a queued edit was encrypted with.
+fn queued_key_epoch(conn: &Connection, space_id: Uuid, operation_id: Uuid) -> Result<Option<u32>> {
+    let encoded: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT envelope FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
+            params![space_id.to_string(), operation_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|encoded| {
+            let envelope: OperationEnvelopeV1 =
+                rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
+            Ok(envelope.key_epoch)
+        })
+        .transpose()
 }
 
 /// Gives up a blocked edit and its queued descendants, and shows what is left of the

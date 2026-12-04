@@ -1,13 +1,15 @@
+#[cfg(test)]
+use super::UpsertOutcome;
 use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::types::{CacheKey, CacheOpenError};
-use super::{DavResourceKind, LocalResource, UpsertOutcome};
+use super::{DavResourceKind, LocalResource};
 use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +36,14 @@ pub(crate) struct CachedOperationState {
     pub(crate) deleted: bool,
     pub(crate) parent_operation_id: Option<Uuid>,
     pub(crate) seed_projection_resource_id: Option<String>,
+}
+
+/// The confirmed branches of one item.
+pub(crate) struct ConfirmedItem {
+    pub(crate) stream_id: Uuid,
+    pub(crate) branches: Vec<CachedOperationState>,
+    /// The newest version with contents, if every branch is deleted.
+    pub(crate) last_content: Option<CachedOperationState>,
 }
 
 fn normalize_sync_scope(scope: &str) -> &str {
@@ -189,6 +199,15 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             PRIMARY KEY (space_id, client_op_id),
             FOREIGN KEY (space_id, client_op_id)
                 REFERENCES operation_outbox (space_id, client_op_id) ON DELETE CASCADE
+        );
+
+        -- The newest snapshot applied to each item. Everything the server had
+        -- accepted up to this position is part of it.
+        CREATE TABLE IF NOT EXISTS stream_checkpoints (
+            collection_id TEXT NOT NULL,
+            stream_id TEXT NOT NULL,
+            covers_through_seq INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, stream_id)
         );
 
         CREATE TABLE IF NOT EXISTS quarantined_operations (
@@ -776,6 +795,67 @@ impl LocalCache {
         })
     }
 
+    /// The state of every item as the server knows it. Branches are found and named
+    /// without the unsent edits, so the names are those on the other devices.
+    pub(crate) fn list_confirmed_items(&self, collection_id: &str) -> Result<Vec<ConfirmedItem>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                r#"
+                SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
+                       stream_id, logical_resource_id
+                FROM operation_states
+                WHERE collection_id = ?1 AND space_seq > 0
+                ORDER BY space_seq
+                "#,
+            )?;
+            let mut rows = statement.query([collection_id])?;
+            // The name comes from the newest version, as after replaying the log.
+            let mut streams = BTreeMap::<Uuid, (String, Vec<PimBranchNodeV1>)>::new();
+            while let Some(row) = rows.next()? {
+                let node = map_branch_node(row)?;
+                let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
+                let (name, nodes) = streams.entry(stream_id).or_default();
+                *name = row.get(4)?;
+                nodes.push(node);
+            }
+            streams
+                .into_iter()
+                .map(|(stream_id, (name, nodes))| {
+                    let mut branches = Vec::new();
+                    for branch in assign_pim_branches(&name, &nodes)? {
+                        if !branch.head {
+                            continue;
+                        }
+                        let mut head =
+                            load_operation_state(conn, collection_id, branch.operation_id)?
+                                .context("PIM branch head operation is missing")?;
+                        head.materialized_resource_id = branch.projection_resource_id;
+                        branches.push(head);
+                    }
+                    branches.sort_by(|a, b| {
+                        a.materialized_resource_id.cmp(&b.materialized_resource_id)
+                    });
+                    let mut last_content = None;
+                    if branches.iter().all(|branch| branch.deleted) {
+                        for node in nodes.iter().rev() {
+                            let version =
+                                load_operation_state(conn, collection_id, node.operation_id)?;
+                            last_content = version.filter(|version| version.payload.is_some());
+                            if last_content.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(ConfirmedItem {
+                        stream_id,
+                        branches,
+                        last_content,
+                    })
+                })
+                .collect()
+        })
+    }
+
     #[cfg(feature = "local-bridge")]
     pub(crate) fn latest_dav_revision(
         &self,
@@ -1030,48 +1110,6 @@ pub(super) fn get_resource(
     Ok(row)
 }
 
-/// Applies an operation already ordered and authorized by the cloud log.
-/// Local wall-clock values are intentionally ignored because they are not
-/// comparable with server sequence cursors.
-pub(super) fn upsert_authoritative(
-    conn: &Connection,
-    resource: &LocalResource,
-) -> Result<UpsertOutcome> {
-    let table = resource.kind.table_name();
-    let payload_col = resource.kind.payload_column();
-    let exists_sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM {table} WHERE collection_id = ?1 AND resource_id = ?2)"
-    );
-    let exists: bool = conn.query_row(
-        &exists_sql,
-        params![resource.collection_id, resource.resource_id],
-        |row| row.get(0),
-    )?;
-    let sql = format!(
-        "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(collection_id, resource_id) DO UPDATE SET \
-             {payload_col} = excluded.{payload_col}, etag = excluded.etag, \
-             updated_at_ms = excluded.updated_at_ms"
-    );
-    conn.execute(
-        &sql,
-        params![
-            resource.collection_id,
-            resource.resource_id,
-            resource.payload,
-            resource.etag,
-            resource.updated_at_ms
-        ],
-    )?;
-    record_dav_change(conn, resource, false)?;
-    Ok(if exists {
-        UpsertOutcome::Updated
-    } else {
-        UpsertOutcome::Inserted
-    })
-}
-
 pub(super) fn load_resource_head(
     conn: &Connection,
     collection_id: &str,
@@ -1143,6 +1181,94 @@ pub(super) fn acknowledge_operation(
         ],
     )?;
     Ok(())
+}
+
+/// The position covered by the newest snapshot of a stream, if there was one.
+pub(super) fn load_checkpoint(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+) -> Result<Option<u64>> {
+    let covered: Option<i64> = conn
+        .query_row(
+            "SELECT covers_through_seq FROM stream_checkpoints WHERE collection_id = ?1 AND stream_id = ?2",
+            params![collection_id, stream_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(covered.map(|covered| covered.max(0) as u64))
+}
+
+pub(super) fn store_checkpoint(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    covers_through_seq: u64,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO stream_checkpoints (collection_id, stream_id, covers_through_seq)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(collection_id, stream_id) DO UPDATE SET
+            covers_through_seq = excluded.covers_through_seq
+        "#,
+        params![
+            collection_id,
+            stream_id.to_string(),
+            i64::try_from(covers_through_seq).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(())
+}
+
+/// The versions of a stream that the server confirmed no later than at `space_seq`.
+pub(super) fn confirmed_versions(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    space_seq: u64,
+) -> Result<Vec<Uuid>> {
+    let mut statement = conn.prepare(
+        "SELECT client_op_id FROM operation_states WHERE collection_id = ?1 AND stream_id = ?2 AND space_seq BETWEEN 1 AND ?3",
+    )?;
+    let ids = statement.query_map(
+        params![
+            collection_id,
+            stream_id.to_string(),
+            i64::try_from(space_seq).unwrap_or(i64::MAX)
+        ],
+        |row| uuid_column(0, &row.get::<_, String>(0)?),
+    )?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Changes the name that new conflict copies of an item are derived from.
+pub(super) fn rename_item(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    logical_resource_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE operation_states SET logical_resource_id = ?3 WHERE collection_id = ?1 AND stream_id = ?2",
+        params![collection_id, stream_id.to_string(), logical_resource_id],
+    )?;
+    Ok(())
+}
+
+/// The names that the versions of a stream are stored under.
+pub(super) fn stream_names(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+) -> Result<HashSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT materialized_resource_id FROM operation_states WHERE collection_id = ?1 AND stream_id = ?2",
+    )?;
+    let names = statement.query_map(params![collection_id, stream_id.to_string()], |row| {
+        row.get(0)
+    })?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Rebuilds one stream's projection rows from its complete known version
@@ -1344,16 +1470,9 @@ pub(super) fn load_validated_pim_stream(
     let mut statement = conn.prepare(PIM_GRAPH_SQL)?;
     let mut rows = statement.query(params![collection_id, stream_id.to_string()])?;
     while let Some(row) = rows.next()? {
-        let operation_id = uuid_column(0, &row.get::<_, String>(0)?)?;
-        nodes.push(PimBranchNodeV1 {
-            operation_id,
-            parent_operation_id: row
-                .get::<_, Option<String>>(1)?
-                .map(|value| uuid_column(1, &value))
-                .transpose()?,
-            seed_projection_resource_id: row.get(2)?,
-        });
-        stored_names.insert(operation_id, row.get(3)?);
+        let node = map_branch_node(row)?;
+        stored_names.insert(node.operation_id, row.get(3)?);
+        nodes.push(node);
     }
     assign_pim_branches(default_projection_resource_id, &nodes)?
         .into_iter()
@@ -1418,6 +1537,18 @@ fn uuid_column(column: usize, value: &str) -> rusqlite::Result<Uuid> {
     })
 }
 
+/// Reads the id, the parent and the snapshot name from the first three columns.
+fn map_branch_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<PimBranchNodeV1> {
+    Ok(PimBranchNodeV1 {
+        operation_id: uuid_column(0, &row.get::<_, String>(0)?)?,
+        parent_operation_id: row
+            .get::<_, Option<String>>(1)?
+            .map(|value| uuid_column(1, &value))
+            .transpose()?,
+        seed_projection_resource_id: row.get(2)?,
+    })
+}
+
 fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperationState> {
     let kind: String = row.get(5)?;
     let kind = match kind.as_str() {
@@ -1450,6 +1581,7 @@ fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperat
     })
 }
 
+#[cfg(test)]
 fn record_dav_change(conn: &Connection, resource: &LocalResource, deleted: bool) -> Result<()> {
     conn.execute(
         "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2343,42 +2475,6 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn authoritative_upsert_replaces_unconfirmed_wall_clock_version() {
-        let db_path = temp_db_path("authoritative_upsert");
-        let cache = LocalCache::new(db_path.clone(), None).expect("cache");
-        let local = LocalResource {
-            kind: DavResourceKind::Calendar,
-            collection_id: "space".to_string(),
-            resource_id: "event.ics".to_string(),
-            payload: "local".to_string(),
-            etag: "local-etag".to_string(),
-            updated_at_ms: 1_900_000_000_000,
-        };
-        cache.upsert_lww(&local).expect("local upsert");
-        let remote = LocalResource {
-            payload: "remote".to_string(),
-            etag: "remote-etag".to_string(),
-            updated_at_ms: 7,
-            ..local
-        };
-        assert_eq!(
-            cache
-                .write(|tx| upsert_authoritative(tx, &remote))
-                .expect("remote upsert"),
-            UpsertOutcome::Updated
-        );
-        assert_eq!(
-            cache
-                .get_resource(DavResourceKind::Calendar, "space", "event.ics")
-                .expect("read")
-                .expect("resource")
-                .payload,
-            "remote"
-        );
         let _ = std::fs::remove_file(db_path);
     }
 

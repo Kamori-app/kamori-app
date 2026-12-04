@@ -831,7 +831,7 @@ fn remote_snapshot() -> (OperationEnvelopeV1, PimSnapshotV2) {
 #[tokio::test]
 async fn interrupted_snapshot_leaves_nothing_behind() {
     let (envelope, snapshot) = remote_snapshot();
-    for table in WRITTEN_TABLES {
+    for table in WRITTEN_TABLES.into_iter().chain(["stream_checkpoints"]) {
         if table == "operation_outbox" {
             continue;
         }
@@ -957,7 +957,15 @@ fn apply_page(
     runner: &LocalBridgeRunner,
     page: &CloudOperationsPage,
 ) -> Result<apply::PageOutcome> {
-    let keys = BTreeMap::from([(1, [9; 32])]);
+    apply_page_with_epochs(runner, 1, page)
+}
+
+fn apply_page_with_epochs(
+    runner: &LocalBridgeRunner,
+    newest_epoch: u32,
+    page: &CloudOperationsPage,
+) -> Result<apply::PageOutcome> {
+    let keys = (1..=newest_epoch).map(|epoch| (epoch, [9; 32])).collect();
     let directory = HashMap::from([(Uuid::from_u128(45), author_key())]);
     runner
         .state
@@ -1214,30 +1222,809 @@ async fn unreadable_local_row_affects_only_its_own_stream() {
     remove_cache(runner, path);
 }
 
+/// Skipping a snapshot would leave the old version here, and the next key rotation
+/// would send it to the others as the current one.
 #[tokio::test]
 async fn failed_snapshot_stops_the_page_without_a_trace() {
     let (runner, path) = offline_runner().await;
-    let first = edit(1, RESOURCE, None);
+    let first = edit(1, A, None);
     apply_page(&runner, &page(vec![first.clone()])).unwrap();
-    let before = written_rows(&runner);
+    let before = all_rows(&runner);
 
-    // The snapshot's head claims a name that the known root already has.
+    // The first branch is fine. The second one claims a version of another item.
+    let branches = [
+        (item_name(), R, Some("Good")),
+        (conflict_name(LATER), operation_id(1), Some("Bad")),
+    ];
     let outcome = apply_page(
         &runner,
-        &page(vec![
-            first,
-            stored(5, remote_snapshot().0),
-            edit(6, B, None),
-        ]),
+        &page(vec![first, snapshot(5, 1, 4, &branches), edit(6, B, None)]),
     )
     .unwrap();
     assert_eq!((outcome.applied, outcome.cursor), (1, 1));
     assert_eq!(
         outcome.stopped.expect("stopped").to_string(),
-        "duplicate PIM projection branch id"
+        "snapshot head belongs to another item"
     );
-    assert_rows_unchanged(&runner, &before, "failed snapshot");
+    assert!(all_rows(&runner) == before, "failed snapshot");
     assert_eq!(quarantine_size(&runner), 0);
+    remove_cache(runner, path);
+}
+
+/// The item used by the snapshot tests and its confirmed version.
+const ITEM: Uuid = Uuid::from_u128(0x17e);
+const H: Uuid = Uuid::from_u128(0x50);
+const E: Uuid = Uuid::from_u128(0x60);
+const F: Uuid = Uuid::from_u128(0x70);
+const R: Uuid = Uuid::from_u128(0x80);
+const LATER: Uuid = Uuid::from_u128(0x90);
+
+fn item_name() -> String {
+    format!("{ITEM}.ics")
+}
+
+fn conflict_name(operation_id: Uuid) -> String {
+    format!("{ITEM}.conflict-{operation_id}.ics")
+}
+
+/// An edit of [`ITEM`] by another device. Without `title` it deletes the branch.
+fn remote_edit(
+    space_seq: u64,
+    key_epoch: u32,
+    operation_id: Uuid,
+    parent: Option<Uuid>,
+    title: Option<&str>,
+) -> CloudStoredOperation {
+    let operation = item_operation(parent, title);
+    stored(
+        space_seq,
+        remote_envelope(
+            ITEM,
+            operation_id,
+            key_epoch,
+            EnvelopeKind::Operation,
+            &operation.encode().unwrap(),
+        ),
+    )
+}
+
+fn item_operation(parent: Option<Uuid>, title: Option<&str>) -> PimOperationV1 {
+    match title {
+        Some(title) => task_upsert(ITEM, parent, title),
+        None => PimOperationV1::Delete(PimDeleteV1 {
+            schema_version: CURRENT_PIM_SCHEMA_VERSION,
+            resource_kind: PimResourceKind::Task,
+            resource_id: ITEM,
+            dependencies: Vec::from_iter(parent),
+            projection_resource_id: None,
+        }),
+    }
+}
+
+fn todo_payload(title: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Kamori//EN\r\nBEGIN:VTODO\r\nUID:{ITEM}\r\nDTSTAMP:20260823T120000Z\r\nSUMMARY:{title}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+/// A snapshot of [`ITEM`] with branches given as name, head and title.
+fn snapshot(
+    space_seq: u64,
+    key_epoch: u32,
+    covers_through_space_seq: u64,
+    branches: &[(String, Uuid, Option<&str>)],
+) -> CloudStoredOperation {
+    let snapshot = PimSnapshotV2 {
+        schema_version: PimSnapshotV2::SCHEMA_VERSION,
+        covers_through_space_seq,
+        resource_kind: PimResourceKind::Task,
+        resource_id: ITEM,
+        branches: branches
+            .iter()
+            .map(|(name, head, title)| PimSnapshotBranchV2 {
+                projection_resource_id: name.clone(),
+                head_operation_id: *head,
+                deleted: title.is_none(),
+                materialized_projection: title.map(todo_payload).unwrap_or_default().into_bytes(),
+            })
+            .collect(),
+    };
+    stored(
+        space_seq,
+        remote_envelope(
+            ITEM,
+            Uuid::new_v4(),
+            key_epoch,
+            EnvelopeKind::Snapshot,
+            &snapshot.encode().unwrap(),
+        ),
+    )
+}
+
+/// An unsent edit of [`ITEM`] by this device, with a chosen id and key.
+fn local_edit(
+    runner: &LocalBridgeRunner,
+    key_epoch: u32,
+    operation_id: Uuid,
+    parent: Option<Uuid>,
+    title: Option<&str>,
+) {
+    let envelope = OperationEnvelopeV1::seal_xchacha(
+        OperationSealContext {
+            space_id: SPACE,
+            stream_id: ITEM,
+            client_op_id: operation_id,
+            author_device_id: Uuid::from_u128(44),
+            key_epoch,
+            envelope_kind: EnvelopeKind::Operation,
+        },
+        &item_operation(parent, title).encode().unwrap(),
+        &[9; 32],
+        &SigningKey::from_bytes(&[7; 32]),
+    )
+    .unwrap();
+    runner
+        .state
+        .cache
+        .write(|tx| {
+            let collection_id = SPACE.to_string();
+            let logical_resource_id = match parent {
+                Some(parent) => {
+                    cache::load_operation_state(tx, &collection_id, parent)?
+                        .expect("parent")
+                        .logical_resource_id
+                }
+                None => item_name(),
+            };
+            apply::commit_local_operation(
+                tx,
+                &envelope,
+                &CachedOperationState {
+                    client_op_id: operation_id,
+                    space_seq: 0,
+                    collection_id,
+                    stream_id: ITEM,
+                    materialized_resource_id: logical_resource_id.clone(),
+                    logical_resource_id,
+                    kind: DavResourceKind::Calendar,
+                    payload: title.map(todo_payload),
+                    deleted: title.is_none(),
+                    parent_operation_id: parent,
+                    seed_projection_resource_id: None,
+                },
+                1,
+            )
+        })
+        .unwrap();
+}
+
+/// What the server answered to an upload.
+fn confirm(runner: &LocalBridgeRunner, operation_id: Uuid, space_seq: u64) {
+    runner
+        .state
+        .cache
+        .write(|tx| outbox::confirm(tx, SPACE, operation_id, space_seq))
+        .unwrap();
+}
+
+/// Applies operations that must not stop the space or end up in quarantine.
+fn receive(runner: &LocalBridgeRunner, operations: Vec<CloudStoredOperation>) {
+    let quarantined = quarantine_size(runner);
+    let outcome = apply_page_with_epochs(runner, 9, &page(operations)).unwrap();
+    assert!(outcome.stopped.is_none(), "{:?}", outcome.stopped);
+    assert_eq!(quarantine_size(runner), quarantined);
+}
+
+/// Visible names and titles, sorted by name.
+async fn visible_titles(runner: &LocalBridgeRunner) -> Vec<(String, String)> {
+    runner
+        .list_cached_resources(SPACE, DavResourceKind::Calendar)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|resource| {
+            let (_, title) = resource.payload.split_once("SUMMARY:").unwrap();
+            (resource.resource_id, title.lines().next().unwrap().into())
+        })
+        .collect()
+}
+
+fn titles<const N: usize>(expected: [(String, &str); N]) -> Vec<(String, String)> {
+    let mut expected = expected.map(|(name, title)| (name, title.to_string()));
+    expected.sort();
+    expected.into()
+}
+
+fn queued_ids(runner: &LocalBridgeRunner) -> Vec<Uuid> {
+    let queued = runner.state.cache.list_queued_operations().unwrap();
+    queued.iter().map(|edit| edit.client_op_id).collect()
+}
+
+fn next_sendable(runner: &LocalBridgeRunner) -> Option<Uuid> {
+    let next = runner
+        .state
+        .cache
+        .read(|conn| outbox::next_sendable(conn, SPACE));
+    next.unwrap().map(|edit| edit.client_op_id)
+}
+
+/// Edits that wait for new keys, which is the only hold these tests expect.
+fn waiting_edits(runner: &LocalBridgeRunner) -> Vec<Uuid> {
+    let held = runner.state.cache.read(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT client_op_id, state, reason_code FROM outbox_holds ORDER BY client_op_id",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(String, String, String)>>>()?)
+    });
+    held.unwrap()
+        .into_iter()
+        .map(|(id, state, reason)| {
+            assert_eq!(
+                (state.as_str(), reason.as_str()),
+                ("waiting_for_keys", "stale_key_epoch")
+            );
+            id.parse().unwrap()
+        })
+        .collect()
+}
+
+fn version(runner: &LocalBridgeRunner, operation_id: Uuid) -> Option<CachedOperationState> {
+    runner
+        .state
+        .cache
+        .load_operation_state(&SPACE.to_string(), operation_id)
+        .unwrap()
+}
+
+/// Every row a snapshot or a confirmation may write.
+fn all_rows(runner: &LocalBridgeRunner) -> (WrittenRows, Vec<(String, i64)>) {
+    let checkpoints = runner.state.cache.read(|conn| {
+        let mut statement =
+            conn.prepare("SELECT stream_id, covers_through_seq FROM stream_checkpoints")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    });
+    (written_rows(runner), checkpoints.unwrap())
+}
+
+/// The order of the ids must not matter: it used to decide between a stopped space
+/// and an old version that stays visible as a conflict.
+#[tokio::test]
+async fn snapshot_keeps_both_the_remote_and_the_unsent_version() {
+    for (old, remote) in [(H, R), (R, H)] {
+        let (runner, path) = offline_runner().await;
+        receive(&runner, vec![remote_edit(1, 1, old, None, Some("Old"))]);
+        local_edit(&runner, 1, E, Some(old), Some("Unsent"));
+        receive(
+            &runner,
+            vec![snapshot(5, 2, 4, &[(item_name(), remote, Some("Remote"))])],
+        );
+        assert_eq!(
+            visible_titles(&runner).await,
+            titles([(item_name(), "Remote"), (conflict_name(E), "Unsent")])
+        );
+        assert!(version(&runner, old).is_none());
+        assert_eq!(queued_ids(&runner), [E]);
+        // Its key is old, so the server decides what happens to it.
+        assert_eq!(next_sendable(&runner), Some(E));
+
+        receive(
+            &runner,
+            vec![remote_edit(6, 2, LATER, Some(remote), Some("Later"))],
+        );
+        assert_eq!(
+            visible_titles(&runner).await,
+            titles([(item_name(), "Later"), (conflict_name(E), "Unsent")])
+        );
+        remove_cache(runner, path);
+    }
+}
+
+#[tokio::test]
+async fn own_head_in_a_snapshot_leaves_the_outbox() {
+    let (runner, path) = offline_runner().await;
+    receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    local_edit(&runner, 1, E, Some(H), Some("Own"));
+    local_edit(&runner, 2, F, Some(E), Some("Own next"));
+    receive(
+        &runner,
+        vec![snapshot(5, 2, 4, &[(item_name(), E, Some("Own"))])],
+    );
+    assert_eq!(queued_ids(&runner), [F]);
+    assert!(waiting_edits(&runner).is_empty());
+    assert_eq!(next_sendable(&runner), Some(F));
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Own next")])
+    );
+
+    // The answer that was lost names the real position.
+    let before = all_rows(&runner);
+    confirm(&runner, E, 2);
+    assert!(all_rows(&runner) == before);
+    confirm(&runner, F, 6);
+    assert!(queued_ids(&runner).is_empty());
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Own next")])
+    );
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn lost_response_followed_by_rotation_leaves_no_edit_behind() {
+    // Without a later edit, with one made before the new key came, and after it.
+    for later_epoch in [None, Some(1), Some(2)] {
+        let (runner, path) = offline_runner().await;
+        receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+        local_edit(&runner, 1, E, Some(H), Some("Accepted"));
+        if let Some(epoch) = later_epoch {
+            local_edit(&runner, epoch, F, Some(E), Some("Later"));
+        }
+        receive(
+            &runner,
+            vec![snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))])],
+        );
+        assert_eq!(next_sendable(&runner), Some(E));
+        confirm(&runner, E, 2);
+
+        assert!(version(&runner, E).is_none());
+        let Some(epoch) = later_epoch else {
+            assert!(queued_ids(&runner).is_empty());
+            assert_eq!(
+                visible_titles(&runner).await,
+                titles([(item_name(), "Remote")])
+            );
+            remove_cache(runner, path);
+            continue;
+        };
+        assert_eq!(queued_ids(&runner), [F]);
+        assert_eq!(
+            visible_titles(&runner).await,
+            titles([(item_name(), "Remote"), (conflict_name(F), "Later")])
+        );
+        if epoch == 2 {
+            assert_eq!(waiting_edits(&runner), [F]);
+            assert_eq!(next_sendable(&runner), None);
+        } else {
+            assert!(waiting_edits(&runner).is_empty());
+            assert_eq!(next_sendable(&runner), Some(F));
+        }
+        remove_cache(runner, path);
+    }
+}
+
+/// The edit became a conflict copy on the server, and another device continued it.
+/// The snapshot then uses the name that the edit has here.
+#[tokio::test]
+async fn snapshot_may_use_the_conflict_name_of_an_unsent_edit() {
+    let (runner, path) = offline_runner().await;
+    receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    local_edit(&runner, 1, E, Some(H), Some("Accepted"));
+    let branches = [
+        (item_name(), R, Some("Remote")),
+        (conflict_name(E), LATER, Some("Continued")),
+    ];
+    receive(&runner, vec![snapshot(5, 2, 4, &branches)]);
+    let visible = visible_titles(&runner).await;
+    assert_eq!(visible.len(), 3);
+    assert!(visible.contains(&(item_name(), "Remote".into())));
+    assert!(visible.contains(&(conflict_name(E), "Continued".into())));
+
+    confirm(&runner, E, 2);
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Remote"), (conflict_name(E), "Continued")])
+    );
+    assert!(queued_ids(&runner).is_empty());
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn new_epoch_edit_on_a_replaced_version_waits_for_keys() {
+    let (runner, path) = offline_runner().await;
+    receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    local_edit(&runner, 2, E, Some(H), Some("First"));
+    local_edit(&runner, 2, F, Some(E), Some("Second"));
+    receive(
+        &runner,
+        vec![snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))])],
+    );
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Remote"), (conflict_name(E), "Second")])
+    );
+    assert_eq!(queued_ids(&runner), [E, F]);
+    assert_eq!(waiting_edits(&runner), [E, F]);
+    assert_eq!(next_sendable(&runner), None);
+
+    // Edits of the version from the snapshot are not affected.
+    local_edit(&runner, 2, LATER, Some(R), Some("On top"));
+    assert_eq!(next_sendable(&runner), Some(LATER));
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn unsent_deletion_does_not_hide_the_snapshot() {
+    for (epoch, edited_before) in [(1, false), (2, false), (1, true), (2, true)] {
+        let (runner, path) = offline_runner().await;
+        receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+        if edited_before {
+            local_edit(&runner, epoch, E, Some(H), Some("Unsent"));
+            local_edit(&runner, epoch, F, Some(E), None);
+        } else {
+            local_edit(&runner, epoch, F, Some(H), None);
+        }
+        let queued = queued_ids(&runner);
+        assert!(visible_titles(&runner).await.is_empty());
+        receive(
+            &runner,
+            vec![snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))])],
+        );
+        assert_eq!(
+            visible_titles(&runner).await,
+            titles([(item_name(), "Remote")])
+        );
+        // The deletion is never dropped silently: it is sent or held.
+        assert_eq!(queued_ids(&runner), queued);
+        if epoch == 2 {
+            assert_eq!(waiting_edits(&runner), queued);
+            assert_eq!(next_sendable(&runner), None);
+        } else {
+            assert_eq!(next_sendable(&runner), Some(queued[0]));
+        }
+        remove_cache(runner, path);
+    }
+
+    // A deletion of the snapshot's own version still hides it.
+    let (runner, path) = offline_runner().await;
+    receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    local_edit(&runner, 1, F, Some(H), None);
+    receive(
+        &runner,
+        vec![snapshot(5, 2, 4, &[(item_name(), H, Some("Old"))])],
+    );
+    assert!(visible_titles(&runner).await.is_empty());
+    assert_eq!(next_sendable(&runner), Some(F));
+    remove_cache(runner, path);
+}
+
+/// An item of which another device's checkpoint kept only one of several versions.
+#[tokio::test]
+async fn snapshot_replaces_every_older_confirmed_branch() {
+    let (runner, path) = offline_runner().await;
+    let (low, high) = (Uuid::from_u128(0x51), Uuid::from_u128(0x52));
+    receive(
+        &runner,
+        vec![
+            remote_edit(1, 1, H, None, Some("Old")),
+            remote_edit(2, 1, low, Some(H), Some("Low")),
+            remote_edit(3, 1, high, Some(H), Some("High")),
+        ],
+    );
+    local_edit(&runner, 1, E, Some(low), Some("Merged"));
+    local_edit(&runner, 1, F, Some(high), None);
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Merged")])
+    );
+    let branches = [
+        (item_name(), low, Some("Low")),
+        (conflict_name(high), R, None),
+    ];
+    receive(&runner, vec![snapshot(5, 2, 4, &branches)]);
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Merged")])
+    );
+    assert_eq!(version(&runner, E).unwrap().parent_operation_id, Some(low));
+    assert_eq!(version(&runner, F).unwrap().parent_operation_id, None);
+    for removed in [H, high] {
+        assert!(version(&runner, removed).is_none());
+    }
+    assert_eq!(queued_ids(&runner), [E, F]);
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn snapshot_of_an_item_that_exists_only_here() {
+    let (runner, path) = offline_runner().await;
+    local_edit(&runner, 2, E, None, Some("Local"));
+    receive(
+        &runner,
+        vec![snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))])],
+    );
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Remote"), (conflict_name(E), "Local")])
+    );
+    // It was not made from another version, so every device can apply it.
+    assert_eq!(next_sendable(&runner), Some(E));
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn snapshot_keeps_the_dav_name() {
+    let mut created = task_upsert(ITEM, None, "Created");
+    let PimOperationV1::Upsert(upsert) = &mut created else {
+        unreachable!()
+    };
+    upsert
+        .fields
+        .insert("dav_resource_id".into(), PimValue::Text("abc.ics".into()));
+    let history = stored(
+        1,
+        remote_envelope(
+            ITEM,
+            H,
+            1,
+            EnvelopeKind::Operation,
+            &created.encode().unwrap(),
+        ),
+    );
+    let (with_history, history_path) = offline_runner().await;
+    receive(&with_history, vec![history]);
+    let (empty, empty_path) = offline_runner().await;
+
+    let checkpoint = snapshot(
+        5,
+        2,
+        4,
+        &[
+            (format!("abc.conflict-{LATER}.ics"), LATER, Some("Conflict")),
+            ("abc.ics".into(), R, Some("Remote")),
+        ],
+    );
+    for runner in [&with_history, &empty] {
+        receive(runner, vec![checkpoint.clone()]);
+        assert_eq!(
+            visible_titles(runner).await,
+            titles([
+                ("abc.ics".into(), "Remote"),
+                (format!("abc.conflict-{LATER}.ics"), "Conflict")
+            ])
+        );
+        receive(
+            runner,
+            vec![
+                remote_edit(6, 2, E, Some(R), Some("One")),
+                remote_edit(7, 2, F, Some(R), Some("Two")),
+            ],
+        );
+        assert_eq!(
+            visible_titles(runner).await,
+            titles([
+                ("abc.ics".into(), "One"),
+                (format!("abc.conflict-{F}.ics"), "Two"),
+                (format!("abc.conflict-{LATER}.ics"), "Conflict")
+            ])
+        );
+    }
+    remove_cache(with_history, history_path);
+    remove_cache(empty, empty_path);
+}
+
+#[tokio::test]
+async fn older_snapshot_and_covered_operations_change_nothing() {
+    let (runner, path) = offline_runner().await;
+    let newer = snapshot(9, 3, 8, &[(item_name(), R, Some("Newest"))]);
+    let old_log = vec![
+        remote_edit(1, 1, H, None, Some("Old")),
+        remote_edit(2, 1, LATER, Some(H), Some("Old next")),
+        // Its parent is unknown here. It must not end up in quarantine.
+        remote_edit(
+            3,
+            1,
+            Uuid::from_u128(0x91),
+            Some(Uuid::from_u128(0x92)),
+            None,
+        ),
+        snapshot(5, 2, 4, &[(item_name(), LATER, Some("Old next"))]),
+    ];
+    // Both snapshots in one page, as after two rotations.
+    receive(
+        &runner,
+        [
+            old_log[..2].to_vec(),
+            vec![old_log[3].clone(), newer.clone()],
+        ]
+        .concat(),
+    );
+    local_edit(&runner, 3, E, Some(R), Some("Unsent"));
+    let before = all_rows(&runner);
+    receive(&runner, old_log);
+    receive(&runner, vec![newer]);
+    assert!(all_rows(&runner) == before);
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Unsent")])
+    );
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn snapshot_settles_the_quarantined_operations_it_covers() {
+    let (runner, path) = offline_runner().await;
+    let waiting = remote_edit(3, 1, F, Some(E), Some("Covered"));
+    apply_page(&runner, &page(vec![waiting])).unwrap();
+    assert_eq!(quarantine_size(&runner), 1);
+    let checkpoint = snapshot(5, 2, 4, &[(item_name(), R, Some("Remote"))]);
+    apply_page_with_epochs(&runner, 2, &page(vec![checkpoint])).unwrap();
+    assert_eq!(quarantine_size(&runner), 0);
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Remote")])
+    );
+    remove_cache(runner, path);
+}
+
+/// The log skipped the accepted edit, and then an edit made on top of it arrived.
+/// That proves the server has the first one. While it stayed queued, it could not
+/// be discarded and blocked every key rotation.
+#[tokio::test]
+async fn edit_from_another_device_confirms_the_edit_it_was_made_from() {
+    let (runner, path) = offline_runner().await;
+    receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    local_edit(&runner, 1, E, Some(H), Some("Accepted"));
+    local_edit(&runner, 1, F, Some(E), Some("Unsent"));
+    hold_edit(&runner, E);
+    receive(&runner, vec![remote_edit(9, 1, R, Some(E), Some("Remote"))]);
+    assert_eq!(queued_ids(&runner), [F]);
+    assert_eq!(next_sendable(&runner), Some(F));
+    assert!(version(&runner, E).unwrap().space_seq > 0);
+
+    hold_edit(&runner, F);
+    let discarded = runner.state.cache.write(|tx| outbox::discard(tx, SPACE, F));
+    assert_eq!(discarded.unwrap(), [F]);
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Remote")])
+    );
+    assert_eq!(rotation_branches(&runner).await.len(), 1);
+    remove_cache(runner, path);
+}
+
+/// The branches in the snapshots this device would send, with name, head and
+/// whether it is deleted.
+async fn rotation_branches(
+    runner: &LocalBridgeRunner,
+) -> Vec<(Uuid, PimResourceKind, Vec<(String, Uuid, bool)>)> {
+    let cursor = runner.space_cursor(SPACE).await.unwrap();
+    let snapshots = runner
+        .build_rotation_snapshots(SPACE, 2, [10; 32], cursor)
+        .await
+        .unwrap();
+    snapshots
+        .iter()
+        .map(|envelope| {
+            let snapshot = PimSnapshotV2::decode(&envelope.open(&[10; 32]).unwrap()).unwrap();
+            let branches = snapshot.branches.into_iter().map(|branch| {
+                (
+                    branch.projection_resource_id,
+                    branch.head_operation_id,
+                    branch.deleted,
+                )
+            });
+            (
+                envelope.stream_id,
+                snapshot.resource_kind,
+                branches.collect(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn rotation_snapshots_contain_only_confirmed_versions() {
+    let (runner, path) = offline_runner().await;
+    receive(&runner, vec![remote_edit(1, 1, H, None, Some("Old"))]);
+    // Two local branches share the confirmed version. The lower id has its name.
+    local_edit(&runner, 1, E, Some(H), Some("Blocked"));
+    hold_edit(&runner, E);
+    local_edit(&runner, 1, F, Some(H), Some("Not sent yet"));
+    assert_eq!(visible_titles(&runner).await.len(), 2);
+    // The server has never accepted this item.
+    upsert_title(&runner, "Never sent").await.unwrap();
+    let expected = vec![(ITEM, PimResourceKind::Task, vec![(item_name(), H, false)])];
+    assert_eq!(rotation_branches(&runner).await, expected);
+
+    // A remote edit has a conflict name here, but not on the other devices.
+    receive(&runner, vec![remote_edit(2, 1, R, Some(H), Some("Remote"))]);
+    let shown = visible_titles(&runner).await;
+    assert!(shown.contains(&(conflict_name(R), "Remote".into())));
+    runner
+        .state
+        .cache
+        .write(|tx| {
+            let state = outbox::HoldState::WaitingForKeys;
+            outbox::hold(tx, SPACE, F, state, "stale_key_epoch", 1)
+        })
+        .unwrap();
+    let expected = vec![(ITEM, PimResourceKind::Task, vec![(item_name(), R, false)])];
+    assert_eq!(rotation_branches(&runner).await, expected);
+    assert_eq!(queued_ids(&runner).len(), 3);
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn rotation_accepts_a_task_with_a_deleted_branch() {
+    let (runner, path) = offline_runner().await;
+    receive(
+        &runner,
+        vec![
+            remote_edit(1, 1, H, None, Some("Old")),
+            remote_edit(2, 1, E, Some(H), Some("Live")),
+            remote_edit(3, 1, F, Some(H), None),
+        ],
+    );
+    let mut expected = vec![(item_name(), E, false), (conflict_name(F), F, true)];
+    expected.sort();
+    assert_eq!(
+        rotation_branches(&runner).await,
+        [(ITEM, PimResourceKind::Task, expected)]
+    );
+
+    // A fully deleted task is still a task.
+    receive(&runner, vec![remote_edit(4, 1, R, Some(E), None)]);
+    let branches = rotation_branches(&runner).await;
+    assert_eq!(branches[0].1, PimResourceKind::Task);
+    assert!(branches[0].2.iter().all(|(_, _, deleted)| *deleted));
+    remove_cache(runner, path);
+}
+
+#[tokio::test]
+async fn unrelated_page_does_not_retry_the_quarantine() {
+    const QUARANTINED: u64 = 500;
+    let (runner, path) = offline_runner().await;
+    let waiting = (2..2 + QUARANTINED)
+        .map(|space_seq| edit(space_seq, A, Some(1)))
+        .collect();
+    apply_page(&runner, &page(waiting)).unwrap();
+    assert_eq!(quarantine_size(&runner), QUARANTINED as i64);
+
+    apply::QUARANTINE_RETRIES.set(0);
+    apply_page(&runner, &page(vec![edit(600, B, None)])).unwrap();
+    apply_page(&runner, &page(Vec::new())).unwrap();
+    assert_eq!(apply::QUARANTINE_RETRIES.get(), 0);
+    assert_eq!(quarantine_size(&runner), QUARANTINED as i64);
+
+    apply_page(&runner, &page(vec![edit(1, A, None)])).unwrap();
+    assert!(apply::QUARANTINE_RETRIES.get() >= QUARANTINED);
+    assert_eq!(quarantine_size(&runner), 0);
+    remove_cache(runner, path);
+}
+
+/// The snapshot removed the history that told what kind of item this was.
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn dav_client_can_create_a_deleted_item_again_after_a_snapshot() {
+    let (runner, path) = offline_runner().await;
+    receive(
+        &runner,
+        vec![
+            remote_edit(1, 1, H, None, Some("Old")),
+            remote_edit(2, 1, E, Some(H), None),
+            snapshot(5, 2, 4, &[(item_name(), E, None)]),
+        ],
+    );
+    runner
+        .state
+        .put_resource_and_push(DavPutRequest {
+            kind: DavResourceKind::Calendar,
+            collection_id: SPACE.to_string(),
+            resource_id: item_name(),
+            payload: todo_payload("Again"),
+            updated_at_ms: 1,
+            if_match: None,
+            require_absence: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_titles(&runner).await,
+        titles([(item_name(), "Again")])
+    );
     remove_cache(runner, path);
 }
 

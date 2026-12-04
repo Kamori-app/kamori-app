@@ -591,9 +591,25 @@ fn conflict_projection_resource_id(
     }
 }
 
+/// The conflict name of a version that is not in use yet. A snapshot can already
+/// have a branch named after this version, continued by another device.
+fn free_conflict_name(
+    default_projection_resource_id: &str,
+    operation_id: Uuid,
+    used: &HashSet<String>,
+) -> String {
+    let mut name = conflict_projection_resource_id(default_projection_resource_id, operation_id);
+    while used.contains(&name) {
+        name = conflict_projection_resource_id(&name, operation_id);
+    }
+    name
+}
+
 /// Assigns stable branch identities from the complete known single-parent DAG.
-/// The result is independent of arrival order. At a fork, the lowest operation
-/// id inherits its parent's projection and every sibling starts a stable branch.
+/// The result is independent of arrival order. Roots from a snapshot keep their
+/// names, the others take what is left in the order of their ids. At a fork, the
+/// lowest operation id inherits its parent's projection and every sibling starts a
+/// stable branch.
 pub fn assign_pim_branches(
     default_projection_resource_id: &str,
     nodes: &[PimBranchNodeV1],
@@ -636,21 +652,17 @@ pub fn assign_pim_branches(
 
     let mut assigned = HashMap::<Uuid, String>::new();
     let mut used_projections = HashSet::<String>::new();
-    let mut unseeded_root_index = 0_usize;
     let mut queue = VecDeque::new();
+    // The sort is stable, so each of the two groups stays ordered by id.
+    roots.sort_by_key(|root| by_id[root].seed_projection_resource_id.is_none());
     for root in roots {
-        let node = by_id[&root];
-        let projection = if let Some(seed) = node.seed_projection_resource_id.as_ref() {
+        let projection = if let Some(seed) = by_id[&root].seed_projection_resource_id.as_ref() {
             anyhow::ensure!(!seed.trim().is_empty(), "PIM snapshot branch id is empty");
             seed.clone()
-        } else if unseeded_root_index == 0
-            && !used_projections.contains(default_projection_resource_id)
-        {
-            unseeded_root_index += 1;
+        } else if !used_projections.contains(default_projection_resource_id) {
             default_projection_resource_id.to_string()
         } else {
-            unseeded_root_index += 1;
-            conflict_projection_resource_id(default_projection_resource_id, root)
+            free_conflict_name(default_projection_resource_id, root, &used_projections)
         };
         anyhow::ensure!(
             used_projections.insert(projection.clone()),
@@ -670,11 +682,8 @@ pub fn assign_pim_branches(
                 parent_projection.clone()
             } else {
                 let projection =
-                    conflict_projection_resource_id(default_projection_resource_id, *child);
-                anyhow::ensure!(
-                    used_projections.insert(projection.clone()),
-                    "duplicate PIM projection branch id"
-                );
+                    free_conflict_name(default_projection_resource_id, *child, &used_projections);
+                used_projections.insert(projection.clone());
                 projection
             };
             assigned.insert(*child, projection);
@@ -2230,6 +2239,91 @@ mod tests {
         assert!(assignments[&lower_child].head);
         assert!(assignments[&grandchild].head);
         assert!(!assignments[&root].head);
+    }
+
+    fn branch_names(
+        default_name: &str,
+        nodes: &[(u128, Option<u128>, Option<&str>)],
+    ) -> HashMap<u128, String> {
+        let mut nodes = nodes
+            .iter()
+            .map(|(id, parent, seed)| PimBranchNodeV1 {
+                operation_id: Uuid::from_u128(*id),
+                parent_operation_id: parent.map(Uuid::from_u128),
+                seed_projection_resource_id: seed.map(Into::into),
+            })
+            .collect::<Vec<_>>();
+        let expected = assign_pim_branches(default_name, &nodes).expect("assign branches");
+        nodes.reverse();
+        assert_eq!(
+            assign_pim_branches(default_name, &nodes).expect("assign reversed branches"),
+            expected
+        );
+        expected
+            .into_iter()
+            .map(|branch| (branch.operation_id.as_u128(), branch.projection_resource_id))
+            .collect()
+    }
+
+    #[test]
+    fn branch_assignment_gives_snapshot_roots_their_names_first() {
+        let conflict = |id: u128| format!("event.conflict-{}.ics", Uuid::from_u128(id));
+
+        // The unseeded roots have lower and higher ids than the snapshot's.
+        let names = branch_names(
+            "event.ics",
+            &[
+                (1, None, None),
+                (2, Some(1), None),
+                (5, None, Some("event.ics")),
+                (6, None, Some("other.ics")),
+                (7, Some(5), None),
+                (8, Some(5), None),
+                (9, None, None),
+            ],
+        );
+        assert_eq!(names[&5], "event.ics");
+        assert_eq!(names[&7], "event.ics");
+        assert_eq!(names[&8], conflict(8));
+        assert_eq!(names[&6], "other.ics");
+        assert_eq!(names[&1], conflict(1));
+        assert_eq!(names[&2], conflict(1));
+        assert_eq!(names[&9], conflict(9));
+
+        // A snapshot branch may already have the name made from a local root's id.
+        let names = branch_names(
+            "event.ics",
+            &[
+                (1, None, None),
+                (5, None, Some("event.ics")),
+                (6, None, Some(&conflict(1))),
+            ],
+        );
+        assert_eq!(names[&6], conflict(1));
+        assert_ne!(names[&1], names[&5]);
+        assert_ne!(names[&1], names[&6]);
+    }
+
+    #[test]
+    fn branch_assignment_without_snapshot_roots_is_unchanged() {
+        let conflict = |id: u128| format!("event.conflict-{}.ics", Uuid::from_u128(id));
+        let names = branch_names(
+            "event.ics",
+            &[
+                (3, None, None),
+                (1, None, None),
+                (2, None, None),
+                (5, Some(1), None),
+                (4, Some(1), None),
+                (6, Some(3), None),
+            ],
+        );
+        assert_eq!(names[&1], "event.ics");
+        assert_eq!(names[&2], conflict(2));
+        assert_eq!(names[&3], conflict(3));
+        assert_eq!(names[&4], "event.ics");
+        assert_eq!(names[&5], conflict(5));
+        assert_eq!(names[&6], conflict(3));
     }
 
     #[test]
