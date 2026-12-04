@@ -3,13 +3,14 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{CryptoEngine, EncryptedGroupKey, secret_vault};
+use crate::{
+    CryptoEngine, EncryptedGroupKey, local_bridge_runner::LocalDeviceIdentity, secret_vault,
+};
 
 use super::{
     state::{
         MOBILE_ACCOUNT_MASTER_KEY, MOBILE_COLLECTION_KEYS, MOBILE_DEVICE_SECRETS,
-        MOBILE_REFRESH_TOKEN, MOBILE_SYNC_STARTS,
-        set_mobile_refresh_token,
+        MOBILE_REFRESH_TOKEN, MOBILE_RUNNER, MOBILE_SYNC_STARTS,
     },
     transport::{
         delete_msgpack_with_auth_refresh, encode_msgpack, get_msgpack_with_auth_refresh,
@@ -142,9 +143,8 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 refresh_token.as_deref(),
             )
             .await?;
-        if let Some((new_access_token, new_refresh_token)) = rotated {
+        if let Some((new_access_token, _)) = rotated {
             current_access_token = new_access_token;
-            set_mobile_refresh_token(Some(new_refresh_token)).await;
         }
     }
 
@@ -157,9 +157,8 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             refresh_token.as_deref(),
         )
         .await?;
-    if let Some((new_access_token, new_refresh_token)) = rotated {
+    if let Some((new_access_token, _)) = rotated {
         current_access_token = new_access_token;
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
     }
 
     let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
@@ -171,9 +170,8 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             refresh_token.as_deref(),
         )
         .await?;
-    if let Some((new_access_token, new_refresh_token)) = rotated {
+    if let Some((new_access_token, _)) = rotated {
         current_access_token = new_access_token;
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
     }
     let recovery_packages = recovery
         .packages
@@ -227,9 +225,8 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                     refresh_token.as_deref(),
                 )
                 .await?;
-            if let Some((new_access_token, new_refresh_token)) = rotated {
+            if let Some((new_access_token, _)) = rotated {
                 current_access_token = new_access_token;
-                set_mobile_refresh_token(Some(new_refresh_token)).await;
             }
         }
         let recovery_body = encode_msgpack(&MobilePutRecoveryKeyPackageRequest {
@@ -246,9 +243,8 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 refresh_token.as_deref(),
             )
             .await?;
-        if let Some((new_access_token, new_refresh_token)) = rotated {
+        if let Some((new_access_token, _)) = rotated {
             current_access_token = new_access_token;
-            set_mobile_refresh_token(Some(new_refresh_token)).await;
         }
         let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
             .ok()
@@ -272,10 +268,32 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             collection_key: key,
         });
     }
-    *MOBILE_COLLECTION_KEYS.lock().await = runtime_keys;
-    *MOBILE_SYNC_STARTS.lock().await = sync_starts;
+    // A runner built now would miss what is not in the statics yet.
+    let live = MOBILE_RUNNER.lock().await;
+    let previous_keys =
+        std::mem::replace(&mut *MOBILE_COLLECTION_KEYS.lock().await, runtime_keys.clone());
+    *MOBILE_SYNC_STARTS.lock().await = sync_starts.clone();
     *MOBILE_DEVICE_SECRETS.lock().await = Some(device.clone());
     *MOBILE_ACCOUNT_MASTER_KEY.lock().await = Some(account_master_key);
+    if let Some(runner) = live.as_ref() {
+        runner
+            .set_device_identity(LocalDeviceIdentity {
+                device_id,
+                signing_private_key: device.signing_private_key,
+            })
+            .await;
+        for space_id in previous_keys.keys().filter(|id| !runtime_keys.contains_key(*id)) {
+            let _ = runner.unregister_collection_key(space_id).await;
+        }
+        for (space_id, (key_epoch, key)) in runtime_keys {
+            let sync_start_seq = sync_starts.get(&space_id).copied().unwrap_or(0);
+            runner
+                .register_collection_key_epoch_from(space_id, key_epoch, key, sync_start_seq)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    drop(live);
 
     Ok(MobileProvisionResult {
         access_token: current_access_token,
@@ -332,7 +350,7 @@ pub(super) async fn mobile_create_collection_impl(
         encrypted_recovery_key_package: wrap_recovery_space_key(&account_master_key, &key)?,
     };
     let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    let (_created, rotated): (MobileCreateSpaceResponse, Option<(String, String)>) =
+    let (_created, _rotated): (MobileCreateSpaceResponse, Option<(String, String)>) =
         post_msgpack_with_auth_refresh(
             &config.cloud_base_url,
             "/spaces",
@@ -341,25 +359,7 @@ pub(super) async fn mobile_create_collection_impl(
             refresh_token.as_deref(),
         )
         .await?;
-    if let Some((new_access_token, new_refresh_token)) = rotated {
-        if let Some(config) = super::state::MOBILE_BRIDGE_RUNTIME
-            .lock()
-            .await
-            .last_config
-            .as_mut()
-        {
-            config.access_token = new_access_token;
-        }
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
-    }
-    MOBILE_COLLECTION_KEYS
-        .lock()
-        .await
-        .insert(space_id.to_string(), (1, key));
-    MOBILE_SYNC_STARTS
-        .lock()
-        .await
-        .insert(space_id.to_string(), 0);
+    super::bridge::install_collection_key(space_id.to_string(), 1, 0, key).await?;
     Ok(MobileCollection {
         collection_id: space_id.to_string(),
         name,
@@ -383,7 +383,7 @@ pub(super) async fn mobile_move_collection_to_trash_impl(
         .clone()
         .ok_or_else(|| "mobile sync has not been configured yet".to_string())?;
     let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    let (response, rotated): (MobileSpaceLifecycleResponse, Option<(String, String)>) =
+    let (response, _rotated): (MobileSpaceLifecycleResponse, Option<(String, String)>) =
         delete_msgpack_with_auth_refresh(
             &config.cloud_base_url,
             &format!("/spaces/{collection_id}"),
@@ -394,24 +394,6 @@ pub(super) async fn mobile_move_collection_to_trash_impl(
     if !response.changed {
         return Err("security space was not moved to trash".to_string());
     }
-    if let Some((new_access_token, new_refresh_token)) = rotated {
-        if let Some(config) = super::state::MOBILE_BRIDGE_RUNTIME
-            .lock()
-            .await
-            .last_config
-            .as_mut()
-        {
-            config.access_token = new_access_token;
-        }
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
-    }
-    MOBILE_COLLECTION_KEYS
-        .lock()
-        .await
-        .remove(&collection_id.to_string());
-    MOBILE_SYNC_STARTS
-        .lock()
-        .await
-        .remove(&collection_id.to_string());
+    super::bridge::forget_collection_key(&collection_id.to_string()).await;
     Ok(())
 }

@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:dav_bridge_mobile/src/i18n/app_localizations.dart';
 import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_api.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_mock.dart';
@@ -16,6 +17,8 @@ import 'package:dav_bridge_mobile/src/services/sync_runtime_storage.dart';
 import 'package:dav_bridge_mobile/src/services/system_projection_service.dart';
 import 'package:dav_bridge_mobile/src/services/token_storage_service.dart';
 import 'package:dav_bridge_mobile/src/state/bridge_controller.dart';
+import 'package:dav_bridge_mobile/src/state/bridge_state.dart';
+import 'package:dav_bridge_mobile/src/ui/pim_screen.dart';
 
 class _FakeRustBridgeApi implements RustBridgeApi {
   @override
@@ -173,6 +176,8 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   String? _refreshRotationRequestId = '00000000-0000-4000-8000-000000000099';
   List<CollectionEntry> provisionedCollections = const <CollectionEntry>[];
 
+  int passwordLoginCalls = 0;
+
   @override
   Future<LoginResult> passwordLogin({
     required String cloudBaseUrl,
@@ -180,6 +185,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required String password,
     String? totpCode,
   }) async {
+    passwordLoginCalls += 1;
     return passwordLoginResult;
   }
 
@@ -264,6 +270,19 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     lastAccessToken = accessToken;
   }
 
+  final List<({String path, List<int> key})> cacheResets = [];
+  Object? resetFailure;
+
+  @override
+  Future<void> resetUnreadableCache({
+    required String sqlitePath,
+    required List<int> sqliteKey,
+  }) async {
+    cacheResets.add((path: sqlitePath, key: sqliteKey));
+    final failure = resetFailure;
+    if (failure != null) throw failure;
+  }
+
   @override
   Future<int> syncNow() async {
     syncCalls += 1;
@@ -277,8 +296,13 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     return materializedItems;
   }
 
+  Object? upsertError;
+  PimDraft? upsertedDraft;
+
   @override
   Future<PimItem> upsertPimItem({required PimDraft draft}) async {
+    upsertedDraft = draft;
+    if (upsertError case final error?) throw error;
     final logicalId =
         draft.resourceId ?? '00000000-0000-4000-8000-000000000020';
     return PimItem(
@@ -411,8 +435,13 @@ class _FakeSyncRuntimeStorage implements SyncRuntimeStorage {
 }
 
 class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
+  List<int>? stored;
+
   @override
-  Future<List<int>> readOrCreate() async => List<int>.filled(32, 7);
+  Future<List<int>?> read() async => stored;
+
+  @override
+  Future<List<int>> readOrCreate() async => stored ??= List<int>.filled(32, 7);
 }
 
 class _FakeRefreshTokenStorage implements RefreshTokenStorage {
@@ -524,6 +553,18 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   }
 }
 
+// The mock's lease queue is static. Its futures belong to the zone of the test that
+// created them, so a widget test with its fake clock would wait for them forever.
+class _WidgetTestBridge extends _FakeRustBridgeApi {
+  @override
+  Future<SessionLease> acquireSessionLease() async => _NoLease();
+}
+
+class _NoLease implements SessionLease {
+  @override
+  void release() {}
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   backgroundTests();
@@ -536,7 +577,9 @@ void main() {
     _FakeSystemProjectionService? systemProjectionService,
     _FakeSyncRuntimeStorage? syncRuntimeStorage,
     _FakeDeviceVaultStorage? deviceVaultStorage,
+    _FakeLocalCacheKeyStorage? cacheKeyStorage,
   }) {
+    final cacheKeys = cacheKeyStorage ?? _FakeLocalCacheKeyStorage();
     return ProviderContainer(
       overrides: [
         rustBridgeProvider.overrideWith((ref) => bridge),
@@ -547,7 +590,7 @@ void main() {
           (ref) => syncRuntimeStorage ?? _FakeSyncRuntimeStorage(),
         ),
         localCacheKeyStorageProvider.overrideWith(
-          (ref) => _FakeLocalCacheKeyStorage(),
+          (ref) => cacheKeys,
         ),
         deviceVaultStorageProvider.overrideWith(
           (ref) => deviceVaultStorage ?? _FakeDeviceVaultStorage(),
@@ -877,6 +920,200 @@ void main() {
       );
     });
 
+    group('unreadable cache', () {
+      // `mobile_runner()` puts its own text before the marker.
+      const unreadable = 'Fresh sign-in required: cache_unreadable: '
+          'the local cache is damaged or does not match the stored key';
+      late _FakeRustBridgeApi bridge;
+      late _FakeRefreshTokenStorage tokens;
+      late _FakeSyncRuntimeStorage runtime;
+      late _FakeLocalCacheKeyStorage cacheKeys;
+      late ProviderContainer container;
+      late Object? configureFailure;
+
+      BridgeState state() => container.read(bridgeControllerProvider);
+      BridgeController controller() =>
+          container.read(bridgeControllerProvider.notifier);
+      Future<void> signIn() =>
+          controller().loginWithPassword(username: 'alice', password: 'secret');
+
+      setUp(() async {
+        configureFailure = unreadable;
+        bridge = _FakeRustBridgeApi()
+          ..beforeConfigure = (_, __) async {
+            final failure = configureFailure;
+            if (failure != null) throw failure;
+          };
+        tokens = _FakeRefreshTokenStorage();
+        await tokens.write(
+          cloudBaseUrl: 'https://api.kamori.app',
+          refreshToken: 'persisted-refresh',
+          rotationRequestId: 'persisted-request',
+        );
+        runtime = _FakeSyncRuntimeStorage()
+          ..snapshot = const MobileSyncRuntimeSnapshot(
+            cloudBaseUrl: 'https://api.kamori.app',
+            username: 'alice',
+            sqlitePath: '.kamori/restored-cache.sqlite3',
+            accessToken: 'persisted-access',
+            collections: <CollectionEntry>[],
+            backgroundSyncEnabled: true,
+          );
+        cacheKeys = _FakeLocalCacheKeyStorage();
+        container = createContainer(
+          bridge: bridge,
+          refreshTokenStorage: tokens,
+          syncRuntimeStorage: runtime,
+          cacheKeyStorage: cacheKeys,
+          deviceVaultStorage: _FakeDeviceVaultStorage()
+            ..vault = MobileDeviceVault(
+              cloudBaseUrl: 'https://api.kamori.app',
+              username: 'alice',
+              accountMasterKey: List<int>.filled(32, 1),
+              device: await bridge.generateDeviceSecrets(),
+            ),
+        );
+        addTearDown(container.dispose);
+      });
+
+      test('is reported by sign-in, which still revokes its session', () async {
+        await signIn();
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().isAuthenticated, isFalse);
+        expect(state().isBusy, isFalse);
+        expect(state().error, isNull);
+        expect(bridge.cacheResets, isEmpty);
+        expect(bridge.revokeCalls, 1);
+        expect(
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          isNull,
+        );
+      });
+
+      test('does not hide that the new session is still open', () async {
+        bridge.failRevocation = true;
+        await signIn();
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().error, contains('revocation was queued'));
+        expect(state().error, isNot(contains('cache_unreadable')));
+      });
+
+      test('is reported by a restore, which keeps the stored session',
+          () async {
+        await controller().restorePersistedSession();
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().isAuthenticated, isFalse);
+        expect(state().error, isNull);
+        expect(bridge.cacheResets, isEmpty);
+        expect(bridge.revokeCalls, 0);
+        expect(
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          'persisted-refresh',
+        );
+        expect(runtime.snapshot, isNotNull);
+      });
+
+      test('is not confused with other failures', () async {
+        configureFailure = StateError('database is locked');
+        await controller().restorePersistedSession();
+        expect(state().cacheUnreadable, isFalse);
+        expect(state().error, contains('database is locked'));
+
+        await signIn();
+        expect(state().cacheUnreadable, isFalse);
+        expect(state().error, contains('database is locked'));
+
+        await controller().resetLocalCache();
+        expect(bridge.cacheResets, isEmpty);
+      });
+
+      test('is reset with the stored key and leaves the user signed out',
+          () async {
+        await controller().restorePersistedSession();
+        await controller().resetLocalCache();
+
+        expect(
+            bridge.cacheResets.single.path, '.kamori/restored-cache.sqlite3');
+        expect(bridge.cacheResets.single.key, cacheKeys.stored);
+        expect(state().cacheUnreadable, isFalse);
+        expect(state().isAuthenticated, isFalse);
+        expect(state().isBusy, isFalse);
+        expect(state().error, isNull);
+      });
+
+      test('stays reported after a failed reset', () async {
+        await signIn();
+        bridge.resetFailure = 'the local cache is in use';
+        await controller().resetLocalCache();
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().isBusy, isFalse);
+        expect(state().error, contains('the local cache is in use'));
+      });
+
+      test('is not reset with a newly created key', () async {
+        await signIn();
+        cacheKeys.stored = null;
+        await controller().resetLocalCache();
+
+        expect(bridge.cacheResets, isEmpty);
+        expect(cacheKeys.stored, isNull);
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().error, isNotNull);
+      });
+
+      test('stops sign-in, also with empty fields, until it is reset',
+          () async {
+        await controller().restorePersistedSession();
+        final before = state();
+        // Even a sign-in that would succeed must not start.
+        configureFailure = null;
+        await signIn();
+        await controller().loginWithPassword(username: '', password: '');
+
+        expect(state(), same(before));
+        expect(bridge.passwordLoginCalls, 0);
+        expect(bridge.revokeCalls, 0);
+        expect(
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          'persisted-refresh',
+        );
+        expect(runtime.snapshot?.accessToken, 'persisted-access');
+
+        await controller().resetLocalCache();
+        await signIn();
+        expect(bridge.passwordLoginCalls, 1);
+        expect(state().isAuthenticated, isTrue);
+        expect(state().cacheUnreadable, isFalse);
+      });
+
+      test('stops a sign-in that was waiting for the restore', () async {
+        final restore = controller().restorePersistedSession();
+        final login = signIn();
+        await Future.wait([restore, login]);
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(bridge.passwordLoginCalls, 0);
+        expect(
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          'persisted-refresh',
+        );
+      });
+
+      test('still stops sign-in after a failed reset', () async {
+        await controller().restorePersistedSession();
+        bridge.resetFailure = 'the local cache is in use';
+        await controller().resetLocalCache();
+        await signIn();
+
+        expect(bridge.passwordLoginCalls, 0);
+        expect(state().error, contains('the local cache is in use'));
+      });
+    });
+
     test('restored background preference remains disabled', () async {
       final bridge = _FakeRustBridgeApi();
       final runtime = _FakeSyncRuntimeStorage()
@@ -1088,6 +1325,75 @@ void main() {
       await controller.deletePimItem(state.pimItems.single);
       state = container.read(bridgeControllerProvider);
       expect(state.pimItems, isEmpty);
+    });
+
+    testWidgets('the editor asks for an end that the core could not read',
+        (tester) async {
+      tester.view.physicalSize = const Size(900, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = _WidgetTestBridge();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      bridge.materializedItems = [
+        PimItem(
+          spaceId:
+              container.read(bridgeControllerProvider).collections.first.id,
+          resourceId: 'event',
+          projectionId: 'event.ics',
+          headOperationId: 'head',
+          kind: PimItemKind.calendarEvent,
+          title: 'Planning',
+          completed: false,
+          startsAt: const PimTemporal(kind: 'utc', utc: '20200901T080000Z'),
+        ),
+      ];
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+            localizationsDelegates: [AppLocalizations.delegate],
+            home: PimScreen()),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Planning'));
+      await tester.pumpAndSettle();
+
+      final save = find.text('Save');
+      Future<void> tapSave() async {
+        await tester.ensureVisible(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+      }
+
+      // FRB delivers the Rust error as text, possibly with words before it.
+      bridge.upsertError =
+          StateError('rust: event_end_required: choose an end');
+      await tapSave();
+      expect(find.text('Choose a start and an end later than the start.'),
+          findsOneWidget);
+      expect(find.textContaining('event_end_required'), findsNothing);
+      expect(save, findsOneWidget);
+      expect(bridge.upsertedDraft?.endsAt, isNull);
+
+      // The draft is still open, so choosing the end is enough.
+      bridge.upsertError = null;
+      final pickEnd = find.descendant(
+          of: find.widgetWithText(ListTile, 'Ends'),
+          matching: find.byIcon(Icons.edit_calendar_outlined));
+      await tester.ensureVisible(pickEnd);
+      await tester.tap(pickEnd);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      await tapSave();
+      expect(save, findsNothing);
+      expect(bridge.upsertedDraft?.endsAt, isNotNull);
     });
 
     test('system projection is explicit and preserves the removal choice',
@@ -1585,6 +1891,14 @@ void backgroundTests() {
       expect(bridge.configureCalls, 0);
       expect(bridge.syncCalls, 0);
       expect(osCalls, isEmpty);
+    });
+
+    test('unreadable cache fails the job and is not reset', () async {
+      bridge.beforeConfigure = (_, __) async =>
+          throw 'cache_unreadable: the local cache cannot be opened';
+      expect(await run(), isFalse);
+      expect(bridge.cacheResets, isEmpty);
+      expect(bridge.syncCalls, 0);
     });
 
     test('disabled background preference skips a previously scheduled job',

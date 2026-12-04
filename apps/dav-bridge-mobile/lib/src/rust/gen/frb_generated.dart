@@ -71,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1231785373;
+  int get rustContentHash => 722435963;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -186,6 +186,11 @@ abstract class RustLibApi extends BaseApi {
       required int keyEpoch,
       required BigInt syncStartSeq,
       required U8Array32 cmk});
+
+  Future<void> crateFrbApiMobileResetUnreadableCache(
+      {required MobileSessionLease session,
+      required String sqlitePath,
+      required U8Array32 sqliteKey});
 
   Future<bool> crateFrbApiMobileRevokeRefreshSession(
       {required MobileSessionLease session,
@@ -952,6 +957,36 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateFrbApiMobileResetUnreadableCache(
+      {required MobileSessionLease session,
+      required String sqlitePath,
+      required U8Array32 sqliteKey}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_RustOpaque_MobileSessionLease(session, serializer);
+        sse_encode_String(sqlitePath, serializer);
+        sse_encode_u_8_array_32(sqliteKey, serializer);
+        pdeCallFfi(generalizedFrbRustBinding, serializer,
+            funcId: 24, port: port_);
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_unit,
+        decodeErrorData: sse_decode_String,
+      ),
+      constMeta: kCrateFrbApiMobileResetUnreadableCacheConstMeta,
+      argValues: [session, sqlitePath, sqliteKey],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateFrbApiMobileResetUnreadableCacheConstMeta =>
+      const TaskConstMeta(
+        debugName: "mobile_reset_unreadable_cache",
+        argNames: ["session", "sqlitePath", "sqliteKey"],
+      );
+
+  @override
   Future<bool> crateFrbApiMobileRevokeRefreshSession(
       {required MobileSessionLease session,
       required String cloudBaseUrl,
@@ -963,7 +998,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_String(cloudBaseUrl, serializer);
         sse_encode_String(refreshToken, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
-            funcId: 24, port: port_);
+            funcId: 25, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_bool,
@@ -989,7 +1024,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_RustOpaque_MobileSessionLease(session, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
-            funcId: 25, port: port_);
+            funcId: 26, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_u_64,
@@ -1012,7 +1047,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       callFfi: (port_) {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
-            funcId: 26, port: port_);
+            funcId: 27, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_mobile_sync_runtime,
@@ -1039,7 +1074,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_RustOpaque_MobileSessionLease(session, serializer);
         sse_encode_String(collectionId, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
-            funcId: 27, port: port_);
+            funcId: 28, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_unit,
@@ -1066,7 +1101,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_RustOpaque_MobileSessionLease(session, serializer);
         sse_encode_box_autoadd_mobile_pim_draft(draft, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
-            funcId: 28, port: port_);
+            funcId: 29, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_mobile_pim_item,

@@ -54,6 +54,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               serviceUrlController: _serviceUrlController,
               onPasswordLogin: _handlePasswordLogin,
               onServiceUrlApply: _handleServiceUrlApply,
+              onCacheReset: state.cacheUnreadable ? _handleCacheReset : null,
             ),
             if (state.error != null && state.error!.isNotEmpty)
               Positioned(
@@ -95,6 +96,36 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         );
   }
 
+  Future<void> _handleCacheReset() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(context.strings.text('cacheReset')),
+        content: Text(context.strings.text('cacheResetBody')),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(context.strings.text('cancel')),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(context.strings.text('cacheResetConfirm')),
+          ),
+        ],
+      ),
+    );
+    // Dismissing the dialog returns null and counts as cancel.
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    await ref.read(bridgeControllerProvider.notifier).resetLocalCache();
+  }
+
   Future<void> _handleServiceUrlApply() => ref
       .read(bridgeControllerProvider.notifier)
       .updateCloudBaseUrl(_serviceUrlController.text);
@@ -108,6 +139,7 @@ class _LoginForm extends StatelessWidget {
     required this.serviceUrlController,
     required this.onPasswordLogin,
     required this.onServiceUrlApply,
+    required this.onCacheReset,
   });
 
   final TextEditingController usernameController;
@@ -117,12 +149,27 @@ class _LoginForm extends StatelessWidget {
   final Future<void> Function() onPasswordLogin;
   final Future<void> Function() onServiceUrlApply;
 
+  /// Set only while the local cache cannot be opened.
+  final Future<void> Function()? onCacheReset;
+
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.all(16),
       child: ListView(
         children: [
+          if (onCacheReset != null) ...[
+            Text(
+              context.strings.text('cacheUnreadable'),
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton(
+              onPressed: onCacheReset,
+              child: Text(context.strings.text('cacheReset')),
+            ),
+            const SizedBox(height: 16),
+          ],
           Text(context.strings.text('registration')),
           const SizedBox(height: 16),
           TextField(
@@ -149,7 +196,8 @@ class _LoginForm extends StatelessWidget {
           ),
           const SizedBox(height: 20),
           FilledButton(
-            onPressed: onPasswordLogin,
+            // The controller refuses to sign in until the cache is reset.
+            onPressed: onCacheReset == null ? onPasswordLogin : null,
             child: Text(context.strings.text('login')),
           ),
           const SizedBox(height: 12),

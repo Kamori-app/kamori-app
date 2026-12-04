@@ -45,14 +45,8 @@ fn open_in_parallel() {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    RefreshCredentialStore::open(
-                        path,
-                        "synthetic-cache-key".into(),
-                        "http://127.0.0.1:9",
-                        "T0",
-                        "alice",
-                    )
-                    .map(drop)
+                    RefreshCredentialStore::open(path, [7; 32], "http://127.0.0.1:9", "T0", "alice")
+                        .map(drop)
                 })
             })
             .collect();

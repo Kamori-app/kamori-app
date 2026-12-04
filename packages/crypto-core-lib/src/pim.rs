@@ -1404,6 +1404,11 @@ pub fn projection_property(
 /// Extracts Kamori's typed PIM fields from the primary iCalendar/vCard
 /// component while keeping the complete source projection authoritative for
 /// unknown properties.
+///
+/// The text comes from other clients, so a date that cannot be read is left out
+/// instead of failing the item. An absent field also keeps the source line when
+/// other fields are edited. A series with an unreadable exception is reported in
+/// `recurrence_unsupported`: without that date its occurrences would be wrong.
 pub fn projection_fields(
     payload: &str,
     kind: PimResourceKind,
@@ -1427,8 +1432,10 @@ pub fn projection_fields(
         ("ends_at", "DTEND"),
         ("due_at", "DUE"),
     ] {
-        if let Some(line) = parsed.property_lines(component, property).first() {
-            fields.insert(field.to_string(), temporal_from_projection(line)?);
+        if let Some(line) = parsed.property_lines(component, property).first()
+            && let Ok(temporal) = temporal_from_projection(line)
+        {
+            fields.insert(field.to_string(), temporal);
         }
     }
     if kind == PimResourceKind::Task {
@@ -1583,7 +1590,15 @@ pub fn projection_fields(
         fields.insert("reminder_minutes".to_string(), PimValue::Integer(minutes));
     }
     if kind != PimResourceKind::Contact {
+        let recurs = ["RRULE", "RDATE"]
+            .iter()
+            .any(|property| !parsed.property_lines(component, property).is_empty());
         let mut unsupported = Vec::new();
+        let mut mark_unsupported = |form: &str| {
+            if !unsupported.iter().any(|known| known == form) {
+                unsupported.push(form.to_string());
+            }
+        };
         for (field, property) in [
             ("recurrence_exdates", "EXDATE"),
             ("recurrence_rdates", "RDATE"),
@@ -1594,16 +1609,16 @@ pub fn projection_fields(
                     && projection_parameter(&line.head, "VALUE")
                         .is_some_and(|value| value.eq_ignore_ascii_case("PERIOD"))
                 {
-                    if !unsupported.contains(&"RDATE;VALUE=PERIOD".to_string()) {
-                        unsupported.push("RDATE;VALUE=PERIOD".into());
-                    }
+                    mark_unsupported("RDATE;VALUE=PERIOD");
                     continue;
                 }
                 for value in line.value.split(',') {
                     let mut temporal_line = line.clone();
                     temporal_line.value = value.to_string();
-                    if let PimValue::Record(record) = temporal_from_projection(&temporal_line)? {
+                    if let Ok(PimValue::Record(record)) = temporal_from_projection(&temporal_line) {
                         values.push(record);
+                    } else if recurs {
+                        mark_unsupported(property);
                     }
                 }
             }
@@ -1621,8 +1636,13 @@ pub fn projection_fields(
                 continue;
             };
             if projection_parameter(&recurrence_id.head, "RANGE").is_some() {
-                if !unsupported.contains(&"RECURRENCE-ID;RANGE".to_string()) {
-                    unsupported.push("RECURRENCE-ID;RANGE".into());
+                mark_unsupported("RECURRENCE-ID;RANGE");
+                continue;
+            }
+            // Without a readable identity the exception matches no occurrence.
+            if temporal_from_projection(recurrence_id).is_err() {
+                if recurs {
+                    mark_unsupported("RECURRENCE-ID");
                 }
                 continue;
             }
@@ -1639,7 +1659,7 @@ pub fn projection_fields(
                 ),
             ] {
                 if let Some(line) = line
-                    && let PimValue::Record(temporal) = temporal_from_projection(line)?
+                    && let Ok(PimValue::Record(temporal)) = temporal_from_projection(line)
                 {
                     record.extend(
                         temporal
@@ -1779,31 +1799,38 @@ fn split_projection_value(value: &str, separator: char) -> Vec<String> {
     values
 }
 
+/// Rejects dates and times that [`temporal_content_line`] could not write back. The
+/// time zone name is not checked: other clients use names outside the IANA list.
 fn temporal_from_projection(line: &ProjectionLine) -> anyhow::Result<PimValue> {
     if projection_parameter(&line.head, "VALUE")
         .is_some_and(|value| value.eq_ignore_ascii_case("DATE"))
     {
-        anyhow::ensure!(line.value.len() == 8, "invalid all-day projection value");
+        // Digits first: slicing by bytes panics inside a multi-byte character.
+        anyhow::ensure!(
+            line.value.len() == 8 && line.value.bytes().all(|byte| byte.is_ascii_digit()),
+            "invalid all-day projection value"
+        );
+        let date = format!(
+            "{}-{}-{}",
+            &line.value[0..4],
+            &line.value[4..6],
+            &line.value[6..8]
+        );
+        validate_calendar_date(&date, &line.property)?;
         return Ok(PimValue::Record(BTreeMap::from([
             ("kind".to_string(), "date".to_string()),
-            (
-                "date".to_string(),
-                format!(
-                    "{}-{}-{}",
-                    &line.value[0..4],
-                    &line.value[4..6],
-                    &line.value[6..8]
-                ),
-            ),
+            ("date".to_string(), date),
         ])));
     }
     if let Some(timezone) = projection_parameter(&line.head, "TZID") {
+        validate_compact_local(&line.value, &line.property)?;
         return Ok(PimValue::Record(BTreeMap::from([
             ("kind".to_string(), "zoned_datetime".to_string()),
             ("local".to_string(), line.value.clone()),
             ("timezone".to_string(), timezone),
         ])));
     }
+    validate_compact_utc(&line.value, &line.property)?;
     Ok(PimValue::Record(BTreeMap::from([
         ("kind".to_string(), "utc".to_string()),
         ("utc".to_string(), line.value.clone()),
@@ -2509,6 +2536,186 @@ mod tests {
             Some(&PimValue::Text("FREQ=WEEKLY;BYDAY=FR".to_string()))
         );
         assert_eq!(fields.get("reminder_minutes"), Some(&PimValue::Integer(15)));
+    }
+
+    #[test]
+    fn invalid_dates_do_not_hide_an_item() {
+        let event = |lines: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1\r\n\
+                 SUMMARY:Planning\r\n{lines}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let extract = |payload: &str| {
+            let fields = projection_fields(payload, PimResourceKind::CalendarEvent)
+                .unwrap_or_else(|error| panic!("{payload}: {error}"));
+            assert_eq!(
+                fields.get("title"),
+                Some(&PimValue::Text("Planning".to_string())),
+                "{payload}"
+            );
+            fields
+        };
+        // `20261€` and `202й010` are eight bytes long with a character across a slice.
+        let dates = ["20261x01", "2026йй", "20261399", "", "20261€", "202й010"]
+            .map(|value| (";VALUE=DATE", value));
+        let date_times = [
+            ("", "20261399T120000Z"),
+            ("", "20260828T250000Z"),
+            ("", "2026ййT120000Z"),
+            ("", "202й010T120000"),
+            ("", "20260828T120000"),
+            ("", ""),
+            (";TZID=Asia/Tbilisi", "20261399T120000"),
+            (";TZID=Asia/Tbilisi", "202й010T120000"),
+            (";TZID=Asia/Tbilisi", "20260828T120000Z"),
+            (";TZID=Asia/Tbilisi", ""),
+        ];
+        for (parameter, value) in dates.into_iter().chain(date_times) {
+            for (property, field) in [
+                ("DTSTART", "starts_at"),
+                ("DTEND", "ends_at"),
+                ("DUE", "due_at"),
+                ("EXDATE", "recurrence_exdates"),
+                ("RDATE", "recurrence_rdates"),
+            ] {
+                let payload = event(&format!("{property}{parameter}:{value}\r\n"));
+                assert!(!extract(&payload).contains_key(field), "{payload}");
+            }
+
+            // An exception without a readable identity is skipped, its neighbour stays.
+            let payload = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+                 BEGIN:VEVENT\r\nUID:event-1\r\nSUMMARY:Planning\r\n\
+                 DTSTART;VALUE=DATE:20260828\r\nEND:VEVENT\r\n\
+                 BEGIN:VEVENT\r\nUID:event-1\r\nSUMMARY:Lost\r\n\
+                 RECURRENCE-ID{parameter}:{value}\r\nEND:VEVENT\r\n\
+                 BEGIN:VEVENT\r\nUID:event-1\r\nSUMMARY:Moved\r\n\
+                 RECURRENCE-ID;VALUE=DATE:20260829\r\n\
+                 DTSTART{parameter}:{value}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            assert_eq!(
+                extract(&payload).get("recurrence_overrides"),
+                Some(&PimValue::Records(vec![BTreeMap::from([
+                    ("recurrence_id_kind".to_string(), "date".to_string()),
+                    ("recurrence_id_date".to_string(), "2026-08-29".to_string()),
+                    ("title".to_string(), "Moved".to_string()),
+                ])])),
+                "{payload}"
+            );
+
+            // Editing another field keeps the text this version cannot read.
+            let line = format!("DTSTART{parameter}:{value}\r\n");
+            let edited = materialize_projection(
+                &PimUpsertV1 {
+                    schema_version: CURRENT_PIM_SCHEMA_VERSION,
+                    resource_kind: PimResourceKind::CalendarEvent,
+                    resource_id: Uuid::from_u128(42),
+                    dependencies: Vec::new(),
+                    fields: BTreeMap::from([(
+                        "title".to_string(),
+                        PimValue::Text("Renamed".to_string()),
+                    )]),
+                    raw_projection: Vec::new(),
+                },
+                Some(&event(&line)),
+            )
+            .expect("edit an item with an unreadable date");
+            assert!(edited.contains("SUMMARY:Renamed\r\n"), "{edited}");
+            assert!(edited.contains(&line), "{edited}");
+        }
+
+        let fields = extract(&event(
+            "DTSTART;VALUE=DATE:20260828\r\nEXDATE;VALUE=DATE:20260829,20261x01,20260830\r\n",
+        ));
+        let date = |value: &str| {
+            BTreeMap::from([
+                ("kind".to_string(), "date".to_string()),
+                ("date".to_string(), value.to_string()),
+            ])
+        };
+        assert_eq!(
+            fields.get("starts_at"),
+            Some(&PimValue::Record(date("2026-08-28")))
+        );
+        assert_eq!(
+            fields.get("recurrence_exdates"),
+            Some(&PimValue::Records(vec![
+                date("2026-08-29"),
+                date("2026-08-30")
+            ]))
+        );
+    }
+
+    #[test]
+    fn unreadable_exceptions_mark_a_recurring_item_as_unsupported() {
+        let unsupported = |master: &str, exceptions: &str| {
+            let payload = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1\r\n\
+                 SUMMARY:Planning\r\nDTSTART:20260828T120000Z\r\n{master}END:VEVENT\r\n\
+                 {exceptions}END:VCALENDAR\r\n"
+            );
+            let mut fields = projection_fields(&payload, PimResourceKind::CalendarEvent)
+                .expect("extract fields");
+            let marker = match fields.remove("recurrence_unsupported") {
+                None => Vec::new(),
+                Some(PimValue::TextList(values)) => values,
+                Some(other) => panic!("unexpected marker {other:?}"),
+            };
+            (marker, fields)
+        };
+        let utc = |value: &str| {
+            BTreeMap::from([
+                ("kind".to_string(), "utc".to_string()),
+                ("utc".to_string(), value.to_string()),
+            ])
+        };
+        let moved = |recurrence_id: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:event-1\r\nSUMMARY:Moved\r\n\
+                 RECURRENCE-ID:{recurrence_id}\r\nEND:VEVENT\r\n"
+            )
+        };
+        let rule = "RRULE:FREQ=DAILY\r\n";
+
+        // Two unreadable values give one marker, the readable one stays.
+        for (property, field) in [
+            ("EXDATE", "recurrence_exdates"),
+            ("RDATE", "recurrence_rdates"),
+        ] {
+            let (marker, fields) = unsupported(
+                &format!("{rule}{property}:20260829T120000,20260830T120000Z,20261399T120000Z\r\n"),
+                "",
+            );
+            assert_eq!(marker, [property]);
+            assert_eq!(
+                fields.get(field),
+                Some(&PimValue::Records(vec![utc("20260830T120000Z")]))
+            );
+        }
+        let (marker, fields) = unsupported(
+            rule,
+            &format!("{}{}", moved("20260829T120000"), moved("20260830T120000Z")),
+        );
+        assert_eq!(marker, ["RECURRENCE-ID"]);
+        assert!(matches!(
+            fields.get("recurrence_overrides"),
+            Some(PimValue::Records(values)) if values.len() == 1
+        ));
+
+        // RDATE alone also makes a series.
+        let (marker, _) = unsupported("RDATE:20260829T120000Z\r\nEXDATE:20260830T120000\r\n", "");
+        assert_eq!(marker, ["EXDATE"]);
+        let (marker, _) = unsupported("RDATE:20260829T120000\r\n", "");
+        assert_eq!(marker, ["RDATE"]);
+
+        let (marker, _) = unsupported("EXDATE:20260829T120000\r\n", &moved("20260829T120000"));
+        assert!(marker.is_empty(), "{marker:?}");
+        let (marker, _) = unsupported(
+            &format!("{rule}EXDATE:20260829T120000Z\r\n"),
+            &moved("20260830T120000Z"),
+        );
+        assert!(marker.is_empty(), "{marker:?}");
     }
 
     #[test]

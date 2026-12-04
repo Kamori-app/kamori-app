@@ -12,6 +12,9 @@ pub(super) type MobileCollectionKeys = HashMap<String, (u32, [u8; 32])>;
 
 pub(super) static MOBILE_BRIDGE_RUNTIME: Lazy<Mutex<MobileSyncRuntime>> =
     Lazy::new(|| Mutex::new(MobileSyncRuntime::default()));
+/// One runner lives as long as its session. Code that replaces the runner or its
+/// credentials in the statics below keeps this lock until both agree again. It is
+/// taken before every other `MOBILE_*` lock except `MOBILE_RUNTIME_LEASE`.
 pub(super) static MOBILE_RUNNER: Lazy<Mutex<Option<LocalBridgeRunner>>> =
     Lazy::new(|| Mutex::new(None));
 pub(super) static MOBILE_RUNTIME_LEASE: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
@@ -74,8 +77,11 @@ pub(super) async fn mobile_refresh_rotation_request_id(
 }
 
 pub(super) async fn clear_mobile_runtime() -> Result<(), String> {
-    let runner = { MOBILE_RUNNER.lock().await.take() };
-    let clear_result = if let Some(runner) = runner {
+    let mut live = MOBILE_RUNNER.lock().await;
+    // Under the runner lock, so that a rotation finishing now cannot bring the
+    // signed-out token back.
+    set_mobile_refresh_token(None).await;
+    let clear_result = if let Some(runner) = live.take() {
         runner
             .clear_persisted_credentials()
             .await
@@ -92,32 +98,54 @@ pub(super) async fn clear_mobile_runtime() -> Result<(), String> {
     clear_result
 }
 
+/// Stores a pair the direct transport received in exchange for
+/// `previous_refresh_token` and hands it to the live runner.
 pub(super) async fn persist_mobile_rotated_credentials(
     previous_refresh_token: &str,
     access_token: &str,
     refresh_token: &str,
 ) -> Result<(), String> {
-    let runner = { MOBILE_RUNNER.lock().await.clone() };
-    if let Some(runner) = runner {
+    let mut live = MOBILE_RUNNER.lock().await;
+    let configured = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.is_some();
+    if configured {
+        let runner = super::bridge::ensure_runner(&mut live).await?;
         runner
-            .persist_rotated_credentials(
+            .adopt_rotated_credentials(
                 previous_refresh_token.to_string(),
                 access_token.to_string(),
                 refresh_token.to_string(),
             )
             .await
             .map_err(|error| error.to_string())?;
+        // The runner may already be past this pair, so it decides what is current.
+        return copy_runner_credentials(&runner).await;
     }
+    // Without a runner the token may belong to a session that has ended since.
+    let current = MOBILE_REFRESH_TOKEN.lock().await.clone();
+    if current.as_deref() == Some(previous_refresh_token) {
+        set_mobile_refresh_token(Some(refresh_token.to_string())).await;
+    }
+    Ok(())
+}
+
+/// Makes the direct transport continue with the runner's credentials and with the
+/// attempt id the runner stored for them. The caller holds `MOBILE_RUNNER`.
+pub(super) async fn copy_runner_credentials(runner: &LocalBridgeRunner) -> Result<(), String> {
+    let Some(refresh_token) = runner.current_refresh_token().await else {
+        return Ok(());
+    };
+    let known = MOBILE_REFRESH_TOKEN.lock().await.clone();
+    if known.as_ref() == Some(&refresh_token) {
+        return Ok(());
+    }
+    let request_id = runner
+        .begin_refresh_rotation(&refresh_token)
+        .await
+        .map_err(|error| error.to_string())?;
+    let access_token = runner.current_access_token().await;
     if let Some(config) = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.as_mut() {
-        config.access_token = access_token.to_string();
+        config.access_token = access_token;
     }
-    set_mobile_refresh_token(Some(refresh_token.to_string())).await;
-    // A direct FRB transport and the runner must never continue with different
-    // credential generations. The next call rebuilds one shared runner from
-    // the durably committed pair.
-    MOBILE_RUNNER.lock().await.take();
-    if MOBILE_BRIDGE_RUNTIME.lock().await.last_config.is_some() {
-        super::bridge::mobile_runner().await?;
-    }
+    import_mobile_refresh_credential(refresh_token, request_id).await;
     Ok(())
 }

@@ -17,6 +17,7 @@ class BridgeState {
     this.accessToken,
     this.username,
     this.error,
+    this.cacheUnreadable = false,
     this.lastSyncAt,
     this.syncedItemsTotal = 0,
     this.backgroundSyncEnabled = true,
@@ -44,6 +45,9 @@ class BridgeState {
   final List<CollectionEntry> collections;
   final List<PimItem> pimItems;
   final String? error;
+
+  /// The stored key does not open the local cache, so the user may reset it.
+  final bool cacheUnreadable;
   final DateTime? lastSyncAt;
   final int syncedItemsTotal;
   final bool backgroundSyncEnabled;
@@ -63,6 +67,7 @@ class BridgeState {
     List<PimItem>? pimItems,
     String? error,
     bool clearError = false,
+    bool? cacheUnreadable,
     DateTime? lastSyncAt,
     bool clearLastSyncAt = false,
     int? syncedItemsTotal,
@@ -80,6 +85,7 @@ class BridgeState {
       collections: collections ?? this.collections,
       pimItems: pimItems ?? this.pimItems,
       error: clearError ? null : (error ?? this.error),
+      cacheUnreadable: cacheUnreadable ?? this.cacheUnreadable,
       lastSyncAt: clearLastSyncAt ? null : (lastSyncAt ?? this.lastSyncAt),
       syncedItemsTotal: syncedItemsTotal ?? this.syncedItemsTotal,
       backgroundSyncEnabled:

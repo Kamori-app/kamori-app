@@ -7,8 +7,7 @@ use crate::{CipherAlgorithm, CryptoEngine, EncryptedPayload, secret_vault};
 use super::{
     state::{
         MOBILE_ACCOUNT_MASTER_KEY, MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS,
-        MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN, MOBILE_SYNC_STARTS,
-        set_mobile_refresh_token,
+        MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN,
     },
     transport::{encode_msgpack, get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh},
     types::{
@@ -79,7 +78,7 @@ fn derive_invite_key(invite_code: &str) -> Result<[u8; 32], String> {
     Ok(domain_separated_hash(INVITE_KEY_DOMAIN, &normalized))
 }
 
-fn wrap_collection_key_with_invite_code(
+pub(super) fn wrap_collection_key_with_invite_code(
     collection_key: [u8; 32],
     invite_code: &str,
 ) -> Result<Vec<u8>, String> {
@@ -147,8 +146,9 @@ pub(super) async fn mobile_create_invite_code_impl(
     }
 
     let runner = super::bridge::mobile_runner().await?;
-    runner.sync_once().await.map_err(|error| error.to_string())?;
-    set_mobile_refresh_token(runner.current_refresh_token().await).await;
+    let synced = runner.sync_once().await.map_err(|error| error.to_string());
+    super::bridge::persist_runner_refresh_token().await?;
+    synced?;
     let base_space_seq = runner
         .space_cursor(space_id)
         .await
@@ -271,10 +271,13 @@ pub(super) async fn mobile_create_invite_code_impl(
     if !rotated.rotated || rotated.key_epoch != new_key_epoch {
         return Err("server returned an invalid key-rotation result".to_string());
     }
-    MOBILE_COLLECTION_KEYS
-        .lock()
-        .await
-        .insert(collection_id, (new_key_epoch, new_space_key));
+    super::bridge::install_collection_key(
+        collection_id,
+        new_key_epoch,
+        base_space_seq,
+        new_space_key,
+    )
+    .await?;
 
     let invite_code = generate_invite_code();
     let invite_code_hash = hash_invite_code(&invite_code)?;
@@ -322,7 +325,7 @@ pub(super) async fn mobile_redeem_invite_code_impl(
     };
     let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
     let body = encode_msgpack(&request)?;
-    let (redeemed, rotated_tokens): (MobileRedeemInviteCodeResponse, Option<(String, String)>) =
+    let (redeemed, _rotated): (MobileRedeemInviteCodeResponse, Option<(String, String)>) =
         post_msgpack_with_auth_refresh(
             &config.cloud_base_url,
             "/invite-codes/redeem",
@@ -332,15 +335,6 @@ pub(super) async fn mobile_redeem_invite_code_impl(
         )
         .await?;
 
-    if let Some((new_access_token, new_refresh_token)) = rotated_tokens {
-        {
-            let mut runtime = MOBILE_BRIDGE_RUNTIME.lock().await;
-            if let Some(last_config) = runtime.last_config.as_mut() {
-                last_config.access_token = new_access_token;
-            }
-        }
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
-    }
     let collection_key = unwrap_collection_key_with_invite_code(
         &redeemed.encrypted_key_package,
         &invite_code,
@@ -391,22 +385,15 @@ pub(super) async fn mobile_redeem_invite_code_impl(
     )
     .await?;
 
-    {
-        let mut keys = MOBILE_COLLECTION_KEYS.lock().await;
-        keys.insert(
-            collection_id.clone(),
-            (redeemed.key_epoch, collection_key),
-        );
-    }
-    MOBILE_SYNC_STARTS
-        .lock()
-        .await
-        .insert(
-            collection_id.clone(),
-            redeemed
-                .history_start_seq
-                .max(redeemed.current_state_start_seq),
-        );
+    super::bridge::install_collection_key(
+        collection_id.clone(),
+        redeemed.key_epoch,
+        redeemed
+            .history_start_seq
+            .max(redeemed.current_state_start_seq),
+        collection_key,
+    )
+    .await?;
 
     Ok(MobileRedeemedInvite {
         collection_id,
@@ -430,7 +417,7 @@ where
         .clone()
         .ok_or_else(|| "mobile sync has not been configured yet".to_string())?;
     let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    let (response, rotated) = post_msgpack_with_auth_refresh(
+    let (response, _rotated) = post_msgpack_with_auth_refresh(
         &config.cloud_base_url,
         path,
         encode_msgpack(payload)?,
@@ -438,12 +425,6 @@ where
         refresh_token.as_deref(),
     )
     .await?;
-    if let Some((new_access_token, new_refresh_token)) = rotated {
-        if let Some(last_config) = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.as_mut() {
-            last_config.access_token = new_access_token;
-        }
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
-    }
     Ok(response)
 }
 
@@ -458,18 +439,12 @@ where
         .clone()
         .ok_or_else(|| "mobile sync has not been configured yet".to_string())?;
     let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    let (response, rotated) = get_msgpack_with_auth_refresh(
+    let (response, _rotated) = get_msgpack_with_auth_refresh(
         &config.cloud_base_url,
         path,
         &config.access_token,
         refresh_token.as_deref(),
     )
     .await?;
-    if let Some((new_access_token, new_refresh_token)) = rotated {
-        if let Some(last_config) = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.as_mut() {
-            last_config.access_token = new_access_token;
-        }
-        set_mobile_refresh_token(Some(new_refresh_token)).await;
-    }
     Ok(response)
 }
