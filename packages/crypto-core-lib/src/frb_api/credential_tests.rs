@@ -735,7 +735,7 @@ async fn native_reset_lets_the_next_sign_in_create_a_new_cache() {
         .await
         .unwrap_err();
 
-    mobile_reset_unreadable_cache(lease.clone(), path.clone(), [2; 32])
+    mobile_reset_unreadable_cache(lease.clone(), path.clone(), Some([2; 32]))
         .await
         .unwrap();
     assert!(!std::path::Path::new(&path).exists());
@@ -747,6 +747,30 @@ async fn native_reset_lets_the_next_sign_in_create_a_new_cache() {
             .as_deref(),
         Some("T0")
     );
+    configure_with_key(&lease, &server, &path, [2; 32], true)
+        .await
+        .unwrap();
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_reset_without_a_key_sets_the_cache_aside() {
+    let path = path();
+    let server = Server::new();
+    let lease = session().await;
+    configure_with_key(&lease, &server, &path, [1; 32], true)
+        .await
+        .unwrap();
+    drop(lease);
+    let lease = session().await;
+    let before = std::fs::read(&path).unwrap();
+
+    let suffix = mobile_reset_unreadable_cache(lease.clone(), path.clone(), None)
+        .await
+        .unwrap();
+    assert!(suffix.starts_with(".unreadable-"), "{suffix}");
+    assert!(!std::path::Path::new(&path).exists());
+    assert_eq!(std::fs::read(format!("{path}{suffix}")).unwrap(), before);
     configure_with_key(&lease, &server, &path, [2; 32], true)
         .await
         .unwrap();
@@ -774,7 +798,7 @@ async fn native_damaged_cache_is_reported_and_can_be_reset() {
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
     }
 
-    mobile_reset_unreadable_cache(lease.clone(), path.clone(), [1; 32])
+    mobile_reset_unreadable_cache(lease.clone(), path.clone(), Some([1; 32]))
         .await
         .unwrap();
     assert!(!std::path::Path::new(&path).exists());
@@ -813,7 +837,7 @@ async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
         .unwrap();
 
     // The live runner is closed first, so the answer is about the key.
-    let error = mobile_reset_unreadable_cache(lease.clone(), path.clone(), [7; 32])
+    let error = mobile_reset_unreadable_cache(lease.clone(), path.clone(), Some([7; 32]))
         .await
         .unwrap_err();
     assert!(error.contains("can be opened"), "{error}");
@@ -829,7 +853,7 @@ async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
 async fn native_reset_rejects_a_relative_cache_path() {
     let lease = session().await;
     let relative = format!("relative-{}/.kamori/mobile-cache.sqlite3", Uuid::new_v4());
-    let error = mobile_reset_unreadable_cache(lease.clone(), relative, [7; 32])
+    let error = mobile_reset_unreadable_cache(lease.clone(), relative, Some([7; 32]))
         .await
         .unwrap_err();
     assert!(error.contains("absolute"), "{error}");
@@ -3062,7 +3086,7 @@ mod sending_tests {
         cloud.save(&lease, "Edit").await;
         let (sending, gate) = cloud.send_until("/operations").await;
         // Nobody can read the file with this key.
-        let reset = mobile_reset_unreadable_cache(lease.clone(), cloud.path.clone(), [2; 32]);
+        let reset = mobile_reset_unreadable_cache(lease.clone(), cloud.path.clone(), Some([2; 32]));
         soon(reset).await.unwrap();
         assert!(!std::path::Path::new(&cloud.path).exists());
         assert_interrupted(soon(sending).await.unwrap());

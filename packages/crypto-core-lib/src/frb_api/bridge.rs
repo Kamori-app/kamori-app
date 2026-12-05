@@ -193,8 +193,8 @@ pub(super) async fn mobile_configure_sync_impl(
 
 pub(super) async fn mobile_reset_unreadable_cache_impl(
     sqlite_path: String,
-    sqlite_key: [u8; 32],
-) -> Result<(), String> {
+    sqlite_key: Option<[u8; 32]>,
+) -> Result<String, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
     // Locked until the reset ends, so that nobody rebuilds the runner meanwhile. The
@@ -208,6 +208,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     })
     .await
     .map_err(|error| format!("reset the local cache: {error}"))?
+    .map(|aside| aside.suffix)
     .map_err(|error| format!("{error:#}"))
 }
 

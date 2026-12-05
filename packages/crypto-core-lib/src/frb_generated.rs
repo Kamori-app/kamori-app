@@ -1110,7 +1110,7 @@ fn wire__crate__frb_api__mobile_reset_unreadable_cache_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
             let api_sqlite_path = <String>::sse_decode(&mut deserializer);
-            let api_sqlite_key = <[u8; 32]>::sse_decode(&mut deserializer);
+            let api_sqlite_key = <Option<[u8; 32]>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(

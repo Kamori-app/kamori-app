@@ -79,10 +79,13 @@ abstract class RustBridgeApi {
   ///
   /// The cache may hold edits that were never sent: call this only after the user
   /// confirmed it.
-  Future<void> resetUnreadableCache({
+  Future<String> resetUnreadableCache({
     required String sqlitePath,
-    required List<int> sqliteKey,
+    required List<int>? sqliteKey,
   });
+
+  /// Whether the local cache file exists. A key may be created only when it does not.
+  Future<bool> cacheFileExists({required String sqlitePath});
 
   /// Triggers one explicit sync cycle. A space that stops is not an error: its reason is
   /// in [spaceStatuses]. An ended session is still thrown.

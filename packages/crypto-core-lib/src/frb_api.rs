@@ -261,14 +261,17 @@ pub async fn mobile_configure_sync(
     .await?
 }
 
-/// Deletes a local cache that the stored key cannot open. The file may hold edits
-/// that were never sent, so call this only after the user confirmed it.
+/// Sets aside a local cache that the stored key cannot open, or that has no key
+/// (`None`, only after the key store answered "no entry"). Nothing is deleted: the
+/// files are renamed with the returned suffix, which the caller also gives to the
+/// old key. The file may hold edits that were never sent, so call this only after
+/// the user confirmed it.
 #[flutter_rust_bridge::frb]
 pub async fn mobile_reset_unreadable_cache(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,
     sqlite_path: String,
-    sqlite_key: [u8; 32],
-) -> Result<(), String> {
+    sqlite_key: Option<[u8; 32]>,
+) -> Result<String, String> {
     with_mobile_session(
         session,
         bridge::mobile_reset_unreadable_cache_impl(sqlite_path, sqlite_key),

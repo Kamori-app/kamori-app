@@ -73,7 +73,7 @@ class AppLocalizations {
       'cacheUnreadable': 'Local data on this device cannot be opened',
       'cacheReset': 'Reset local data',
       'cacheResetBody':
-          'Data will be downloaded again after you sign in. Edits that were not sent from this device will be lost.',
+          'Data will be downloaded again after you sign in. Edits that were not sent from this device will not appear in the app; the old files stay on the device.',
       'cacheResetConfirm': 'Reset',
       'passkeyPlan':
           'Mobile passkey sign-in will arrive with native platform credential support. This release uses OPAQUE password sign-in.',
@@ -295,7 +295,7 @@ class AppLocalizations {
       'cacheUnreadable': 'Локальные данные на этом устройстве не открываются',
       'cacheReset': 'Сбросить локальные данные',
       'cacheResetBody':
-          'Данные с сервера загрузятся заново после входа. Правки, которые не успели отправиться с этого устройства, пропадут.',
+          'Данные с сервера загрузятся заново после входа. Правки, которые не успели отправиться с этого устройства, в приложении не появятся; старые файлы останутся на устройстве.',
       'cacheResetConfirm': 'Сбросить',
       'passkeyPlan':
           'Вход с passkey появится вместе с нативной поддержкой учётных данных платформы. В этой версии используется парольный вход OPAQUE.',

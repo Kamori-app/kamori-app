@@ -198,10 +198,10 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateFrbApiMobileReleaseBlockedEdits(
       {required MobileSessionLease session, required String spaceId});
 
-  Future<void> crateFrbApiMobileResetUnreadableCache(
+  Future<String> crateFrbApiMobileResetUnreadableCache(
       {required MobileSessionLease session,
       required String sqlitePath,
-      required U8Array32 sqliteKey});
+      U8Array32? sqliteKey});
 
   Future<bool> crateFrbApiMobileRevokeRefreshSession(
       {required MobileSessionLease session,
@@ -1055,21 +1055,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateFrbApiMobileResetUnreadableCache(
+  Future<String> crateFrbApiMobileResetUnreadableCache(
       {required MobileSessionLease session,
       required String sqlitePath,
-      required U8Array32 sqliteKey}) {
+      U8Array32? sqliteKey}) {
     return handler.executeNormal(NormalTask(
       callFfi: (port_) {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_RustOpaque_MobileSessionLease(session, serializer);
         sse_encode_String(sqlitePath, serializer);
-        sse_encode_u_8_array_32(sqliteKey, serializer);
+        sse_encode_opt_u_8_array_32(sqliteKey, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
             funcId: 27, port: port_);
       },
       codec: SseCodec(
-        decodeSuccessData: sse_decode_unit,
+        decodeSuccessData: sse_decode_String,
         decodeErrorData: sse_decode_String,
       ),
       constMeta: kCrateFrbApiMobileResetUnreadableCacheConstMeta,

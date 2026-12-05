@@ -286,6 +286,8 @@ class BridgeController extends Notifier<BridgeState> {
     state = state.copyWith(isBusy: true, clearError: true);
     LoginResult? login;
     try {
+      // Before the password is spent: a file without its key cannot be used.
+      await _cacheKeyOrThrow();
       login = await _rustBridge.passwordLogin(
         cloudBaseUrl: state.cloudBaseUrl,
         username: username.trim(),
@@ -344,8 +346,23 @@ class BridgeController extends Notifier<BridgeState> {
   static bool _isCacheUnreadable(Object error) =>
       '$error'.contains('cache_unreadable:');
 
-  /// Deletes the local cache that the stored key cannot open. Edits that were not
-  /// sent are lost: only the confirmation on the sign-in screen may call this.
+  /// The key of the local cache. A key is created only when there is no cache
+  /// file; a file without a key is unreadable and only the reset can move on.
+  Future<List<int>> _cacheKeyOrThrow() async {
+    final key = await _localCacheKeyStorage.readOrCreate(
+      cacheFileExists: await _rustBridge.cacheFileExists(
+        sqlitePath: state.sqlitePath,
+      ),
+    );
+    if (key == null) {
+      throw StateError('cache_unreadable: the local cache key is missing');
+    }
+    return key;
+  }
+
+  /// Sets the local cache aside: the files stay on the device under the suffix of
+  /// the reset, and so does the old key, if there was one. Only the confirmation on
+  /// the sign-in screen may call this.
   Future<void> resetLocalCache() =>
       _withSession(() => _resetLocalCacheUnlocked());
 
@@ -356,13 +373,13 @@ class BridgeController extends Notifier<BridgeState> {
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final key = await _localCacheKeyStorage.read();
-      if (key == null) {
-        throw StateError('The local cache key is missing.');
-      }
-      await _rustBridge.resetUnreadableCache(
+      final suffix = await _rustBridge.resetUnreadableCache(
         sqlitePath: state.sqlitePath,
         sqliteKey: key,
       );
+      if (key != null) {
+        await _localCacheKeyStorage.setAside(suffix);
+      }
       state = state.copyWith(isBusy: false, cacheUnreadable: false);
     } catch (error) {
       state = state.copyWith(
@@ -1049,7 +1066,7 @@ class BridgeController extends Notifier<BridgeState> {
       cloudBaseUrl: state.cloudBaseUrl,
       sqlitePath: state.sqlitePath,
       accessToken: token,
-      sqliteKey: await _localCacheKeyStorage.readOrCreate(),
+      sqliteKey: await _cacheKeyOrThrow(),
       device: vault.device,
       username: username,
     );
@@ -1108,7 +1125,7 @@ class BridgeController extends Notifier<BridgeState> {
       cloudBaseUrl: state.cloudBaseUrl,
       sqlitePath: state.sqlitePath,
       accessToken: accessToken,
-      sqliteKey: await _localCacheKeyStorage.readOrCreate(),
+      sqliteKey: await _cacheKeyOrThrow(),
       device: device,
       username: username,
       freshSession: true,

@@ -14,7 +14,7 @@ mod sync;
 mod sync_tests;
 mod types;
 
-pub use cache::reset_unreadable_cache;
+pub use cache::{SetAside, reset_unreadable_cache};
 pub use cloud::{CloudError, send_checked};
 pub use outbox::HoldState;
 pub use types::{

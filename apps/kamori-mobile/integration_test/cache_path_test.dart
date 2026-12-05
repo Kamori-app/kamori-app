@@ -42,9 +42,8 @@ void main() {
     const path = '.kamori/cache-reset-test.sqlite3';
     final file = File(await resolveMobileCachePath(path));
     Future<void> deleteFiles() async {
-      for (final suffix in ['', '-wal', '-shm']) {
-        final part = File('${file.path}$suffix');
-        if (await part.exists()) await part.delete();
+      for (final part in file.parent.listSync()) {
+        if (part.path.startsWith(file.path)) await part.delete();
       }
     }
 
@@ -63,11 +62,13 @@ void main() {
       await expectLater(configure(bridge, path: path, keyByte: 2), unreadable);
       expect(await file.readAsBytes(), written);
 
-      await bridge.resetUnreadableCache(
+      final suffix = await bridge.resetUnreadableCache(
         sqlitePath: path,
         sqliteKey: List<int>.filled(32, 2),
       );
       expect(await file.exists(), isFalse);
+      // Set aside, not deleted.
+      expect(await File('${file.path}$suffix').readAsBytes(), written);
 
       await configure(bridge, path: path, keyByte: 2);
       await bridge.clearRefreshToken();

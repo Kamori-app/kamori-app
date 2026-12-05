@@ -211,12 +211,16 @@ class MockRustBridgeApi implements RustBridgeApi {
   }
 
   @override
-  Future<void> resetUnreadableCache({
+  Future<String> resetUnreadableCache({
     required String sqlitePath,
-    required List<int> sqliteKey,
+    required List<int>? sqliteKey,
   }) async {
     // The mock keeps no cache file.
+    return '.unreadable-0';
   }
+
+  @override
+  Future<bool> cacheFileExists({required String sqlitePath}) async => false;
 
   @override
   Future<SyncResult> syncNow() async {

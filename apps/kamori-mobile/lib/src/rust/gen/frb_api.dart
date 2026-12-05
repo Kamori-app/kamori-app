@@ -160,12 +160,15 @@ Future<void> mobileConfigureSync(
         username: username,
         freshSession: freshSession);
 
-/// Deletes a local cache that the stored key cannot open. The file may hold edits
-/// that were never sent, so call this only after the user confirmed it.
-Future<void> mobileResetUnreadableCache(
+/// Sets aside a local cache that the stored key cannot open, or that has no key
+/// (`None`, only after the key store answered "no entry"). Nothing is deleted: the
+/// files are renamed with the returned suffix, which the caller also gives to the
+/// old key. The file may hold edits that were never sent, so call this only after
+/// the user confirmed it.
+Future<String> mobileResetUnreadableCache(
         {required MobileSessionLease session,
         required String sqlitePath,
-        required U8Array32 sqliteKey}) =>
+        U8Array32? sqliteKey}) =>
     RustLib.instance.api.crateFrbApiMobileResetUnreadableCache(
         session: session, sqlitePath: sqlitePath, sqliteKey: sqliteKey);
 

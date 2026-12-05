@@ -252,7 +252,15 @@ abstract class SyncRuntimeStorage {
 abstract class LocalCacheKeyStorage {
   /// Returns the stored key without creating one.
   Future<List<int>?> read();
-  Future<List<int>> readOrCreate();
+
+  /// Returns the stored key. A key is created only when there is no cache file;
+  /// with a file and no key it returns null, because a new key would never open
+  /// that file.
+  Future<List<int>?> readOrCreate({required bool cacheFileExists});
+
+  /// Moves the stored key under `suffix` of a cache reset (`.unreadable-<ms>`),
+  /// so that the next open creates a new key. The key is kept, not deleted.
+  Future<void> setAside(String suffix);
 }
 
 class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
@@ -285,10 +293,13 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
   }
 
   @override
-  Future<List<int>> readOrCreate() async {
+  Future<List<int>?> readOrCreate({required bool cacheFileExists}) async {
     final stored = await read();
     if (stored != null) {
       return stored;
+    }
+    if (cacheFileExists) {
+      return null;
     }
 
     final random = Random.secure();
@@ -300,6 +311,29 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
       iOptions: _iosOptions,
     );
     return key;
+  }
+
+  @override
+  Future<void> setAside(String suffix) async {
+    final encoded = await _storage.read(
+      key: _storageKey,
+      aOptions: _androidOptions,
+      iOptions: _iosOptions,
+    );
+    if (encoded == null || encoded.isEmpty) {
+      return;
+    }
+    await _storage.write(
+      key: '$_storageKey$suffix',
+      value: encoded,
+      aOptions: _androidOptions,
+      iOptions: _iosOptions,
+    );
+    await _storage.delete(
+      key: _storageKey,
+      aOptions: _androidOptions,
+      iOptions: _iosOptions,
+    );
   }
 }
 
