@@ -3,7 +3,7 @@ use super::UpsertOutcome;
 use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
-use super::types::{CacheKey, CacheOpenError, SpaceRecord};
+use super::types::{CacheKey, CacheOpenError, ItemCount, SpaceRecord};
 use super::{DavResourceKind, HoldState, LocalResource, SpaceStatus, SyncStopReason, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
@@ -301,6 +301,17 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             synced_epoch INTEGER,
             synced_at_ms INTEGER,
             stopped_reason TEXT
+        );
+
+        -- What a discard of a stuck edit answered, under the id the client gave it,
+        -- so that a repeat answers alike. Apart from the queue and the versions,
+        -- which the discard removes.
+        CREATE TABLE IF NOT EXISTS discarded_edits (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            discarded INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id)
         );
 
         CREATE TABLE IF NOT EXISTS quarantined_operations (
@@ -1408,6 +1419,30 @@ pub(super) fn space_statuses(
         }
     }
     Ok(statuses.into_values().collect())
+}
+
+/// How many items of a space have a branch that is not deleted, and how many branches
+/// are deleted: what the item list and the trash show.
+pub(super) fn item_count(conn: &Connection, space_id: Uuid) -> Result<ItemCount> {
+    let (items, deleted) = conn.query_row(
+        r#"
+        SELECT count(DISTINCT CASE WHEN state.deleted = 0 THEN state.stream_id END),
+               count(CASE WHEN state.deleted = 1 THEN 1 END)
+        FROM operation_states state
+        JOIN resource_heads head
+          ON head.collection_id = state.collection_id
+         AND head.resource_id = state.materialized_resource_id
+         AND head.client_op_id = state.client_op_id
+        WHERE state.collection_id = ?1
+        "#,
+        [space_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(ItemCount {
+        space_id,
+        items,
+        deleted,
+    })
 }
 
 /// The streams whose state at `through_space_seq` this device knows only in part:

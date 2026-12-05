@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
 use uuid::Uuid;
 use zeroize::ZeroizeOnDrop;
 
-use super::{cloud::AccessTokenSource, outbox::HoldState};
+use super::{CloudError, cloud::AccessTokenSource, outbox::HoldState};
+use crate::pim::{PimResourceKind, PimValue};
 
 /// Resource kind supported by the local DAV cache.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -141,6 +143,97 @@ pub struct MissingSpaceKey(pub Uuid);
 #[derive(Debug, thiserror::Error)]
 #[error("this device has not been approved for encrypted writes")]
 pub struct NotApproved;
+
+/// The deletion has no version before it on this device, so there is nothing to bring
+/// back: it was never seen with contents, or a snapshot has replaced its history.
+#[derive(Debug, thiserror::Error)]
+#[error("the deleted item's contents are not on this device and cannot be restored")]
+pub struct NothingToRestore;
+
+/// What a first-party client is told about an error of the runner: the code of the
+/// engine protocol, and for [`EditChanged`] its counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorCode {
+    pub code: String,
+    pub edit_changed: Option<EditChanged>,
+}
+
+/// The code of an error the runner gives, found through any `anyhow` context. `None`
+/// for a fault that has no code of its own.
+pub fn error_code(error: &anyhow::Error) -> Option<ErrorCode> {
+    fn find<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
+        error.chain().find_map(|cause| cause.downcast_ref::<T>())
+    }
+    let plain = |code: &str| {
+        Some(ErrorCode {
+            code: code.to_owned(),
+            edit_changed: None,
+        })
+    };
+    if find::<CacheOpenError>(error).is_some() {
+        plain("cache_unreadable")
+    } else if find::<BranchChanged>(error).is_some() {
+        plain("branch_changed")
+    } else if find::<MissingSpaceKey>(error).is_some() {
+        plain("missing_key")
+    } else if find::<NotApproved>(error).is_some() {
+        plain("not_approved")
+    } else if find::<NothingToRestore>(error).is_some() {
+        plain("not_restorable")
+    } else if let Some(changed) = find::<EditChanged>(error) {
+        Some(ErrorCode {
+            code: "edit_changed".to_owned(),
+            edit_changed: Some(*changed),
+        })
+    } else {
+        find::<CloudError>(error).and_then(|cloud| plain(cloud.code()))
+    }
+}
+
+/// An item branch as a first-party client shows it, with the fields the core reads
+/// from its text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PimItem {
+    pub space_id: Uuid,
+    pub item_id: Uuid,
+    pub projection_id: String,
+    pub head_operation_id: Uuid,
+    pub kind: PimResourceKind,
+    /// `None` if the core cannot read the text. The item is listed all the same.
+    pub fields: Option<BTreeMap<String, PimValue>>,
+    pub payload: Option<String>,
+    /// The item has more than one branch.
+    pub conflict: bool,
+}
+
+/// A deleted branch, as the trash shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeletedPimItem {
+    pub space_id: Uuid,
+    pub item_id: Uuid,
+    pub projection_id: String,
+    /// The kind of the version that can be restored. Without one, a deleted calendar
+    /// entry is taken for an event.
+    pub kind: PimResourceKind,
+    /// The deletion; a restore is made from it.
+    pub tombstone_operation_id: Uuid,
+    /// False if this device has no version before the deletion.
+    pub restorable: bool,
+    /// The fields of the version a restore brings back, if the core can read it.
+    pub fields: Option<BTreeMap<String, PimValue>>,
+    /// When the deletion was made, while it waits to be sent. The server's log keeps
+    /// no time for it.
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// How many items a space has, and how many deleted branches its trash shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemCount {
+    pub space_id: Uuid,
+    /// Items with at least one branch that is not deleted.
+    pub items: u32,
+    pub deleted: u32,
+}
 
 /// What a save or a deletion wrote, or wrote earlier under the same operation id.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -761,3 +761,276 @@ test("engine_requests_carry_no_cookies", async ({ page, context }) => {
   expect(sent.map(seen => seen.method)).toEqual(expect.arrayContaining(["GET", "POST"]));
   expect(sent.filter(seen => seen.cookie !== null)).toEqual([]);
 });
+
+// --- The rest of the engine API --------------------------------------------------------
+
+const text = (value: string) => ({ type: "text", value });
+const utc = (value: string) => ({ type: "record", value: { kind: "utc", utc: value } });
+
+type Branch = {
+  spaceId: string; itemId: string; projectionId: string; headOperationId: string; kind: string;
+  fields: Record<string, unknown> | null; payload: string | null; conflict: boolean;
+};
+type Deleted = {
+  spaceId: string; itemId: string; projectionId: string; kind: string; tombstoneOperationId: string;
+  restorable: boolean; fields: Record<string, unknown> | null; deletedAtMs: string | null;
+};
+
+/** The engine's own device and `others` are the devices of every space. */
+function devicesOfTheSpace(owner: Account, ...others: Device[]) {
+  cloud.devices = [owner.device, ...others].map(listed => ({
+    device_id: listed.deviceId, signing_public_key: listed.signingPublicKey,
+  }));
+}
+
+/** Refuses every edit sent, as the server does for a space the account may only read. */
+function refuseEdits(code = "space_read_only") {
+  cloud.answer = (request, response, url) => {
+    if (request.method !== "POST" || url.pathname !== "/operations") return false;
+    fail(response, 403, code, "The space is read-only");
+    return true;
+  };
+}
+
+/** An operation of `author`, sealed under the space's key, in the stand's log. */
+async function remoteOperation(page: Page, home: Space, author: Device, operation: Record<string, unknown>) {
+  const clientOpId = randomUUID();
+  const sealed = await page.evaluate(fields => (globalThis as any).stand.seal(fields), {
+    spaceId: home.spaceId, streamId: operation.resource_id as string, clientOpId, authorDeviceId: author.deviceId,
+    keyEpoch: 1, plaintext: bytes(encode(operation)), spaceKey: bytes(home.key),
+    signingPrivateKey: bytes(author.signingPrivateKey),
+  }) as Record<string, unknown>;
+  const envelope = Object.fromEntries(Object.entries(sealed).map(([key, value]) =>
+    [key, value && typeof value === "object" && "$bytes" in value ? Uint8Array.from((value as { $bytes: number[] }).$bytes) : value]));
+  cloud.operations.push({ space_seq: cloud.operations.length + 1, received_at_unix_ms: Date.now(), envelope });
+  return clientOpId;
+}
+
+test("save_then_list_round_trips_fields", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  const saved = {
+    task: await call<Saved>(page, "upsertItem", home.spaceId, {
+      kind: "task",
+      fields: {
+        title: text("Water the plants"),
+        notes: text("The ferns, too"),
+        due_at: utc("20270105T170000Z"),
+        priority: { type: "integer", value: 3 },
+        categories: { type: "text_list", value: ["home", "garden"] },
+      },
+    }, randomUUID()),
+    event: await call<Saved>(page, "upsertItem", home.spaceId, {
+      kind: "calendar_event",
+      fields: {
+        title: text("Dentist"),
+        starts_at: {
+          type: "record",
+          value: { kind: "zoned_datetime", local: "20270104T090000", timezone: "Europe/Berlin", utc: "20270104T080000Z" },
+        },
+        ends_at: {
+          type: "record",
+          value: { kind: "zoned_datetime", local: "20270104T093000", timezone: "Europe/Berlin", utc: "20270104T083000Z" },
+        },
+        location: text("Main street 1"),
+        recurrence_rule: text("FREQ=WEEKLY;COUNT=3"),
+      },
+    }, randomUUID()),
+    contact: await call<Saved>(page, "upsertItem", home.spaceId, {
+      kind: "contact",
+      fields: { title: text("Ada Lovelace"), organization: text("Analytical Engines") },
+    }, randomUUID()),
+  };
+
+  const items = await call<Branch[]>(page, "listItems", home.spaceId);
+
+  expect(items).toHaveLength(3);
+  const item = (saved: Saved) => items.find(listed => listed.itemId === saved.itemId)!;
+  expect(item(saved.task)).toEqual({
+    spaceId: home.spaceId,
+    itemId: saved.task.itemId,
+    projectionId: saved.task.projectionId,
+    headOperationId: saved.task.operationId,
+    kind: "task",
+    fields: expect.objectContaining({
+      title: text("Water the plants"),
+      notes: text("The ferns, too"),
+      due_at: utc("20270105T170000Z"),
+      priority: { type: "integer", value: 3 },
+      categories: { type: "text_list", value: ["home", "garden"] },
+      completed: { type: "boolean", value: false },
+    }),
+    payload: expect.stringContaining("BEGIN:VTODO"),
+    conflict: false,
+  });
+  expect(item(saved.event).kind).toBe("calendar_event");
+  expect(item(saved.event).fields).toMatchObject({
+    title: text("Dentist"),
+    starts_at: { type: "record", value: { kind: "zoned_datetime", local: "20270104T090000", timezone: "Europe/Berlin" } },
+    location: text("Main street 1"),
+    recurrence_rule: text("FREQ=WEEKLY;COUNT=3"),
+  });
+  expect(item(saved.contact).kind).toBe("contact");
+  expect(item(saved.contact).fields).toMatchObject({
+    title: text("Ada Lovelace"), organization: text("Analytical Engines"),
+  });
+  expect(await call(page, "itemCounts")).toEqual([{ spaceId: home.spaceId, items: 3, deleted: 0 }]);
+
+  // Signing out deletes nothing: the next sign-in finds the items as they were.
+  expect(await call(page, "signOut")).toBeNull();
+  expect((await refusal(page, "listItems", home.spaceId)).code).toBe("internal");
+  await open(page, owner);
+  await register(page, home);
+  expect(await call(page, "listItems", home.spaceId)).toEqual(items);
+});
+
+test("the_trash_lists_and_restores_through_the_worker", async ({ page }) => {
+  const { home } = await engineWithASpace(page);
+  const created = await save(page, home, "Milk");
+  const deletion = randomUUID();
+  const deleted = await call<Saved>(page, "deleteItem", home.spaceId, {
+    itemId: created.itemId, kind: "task", projectionId: created.projectionId,
+    expectedHeadOperationId: created.operationId,
+  }, deletion);
+  expect(deleted).toEqual({ operationId: deletion, itemId: created.itemId, projectionId: created.projectionId });
+  expect(await titles(page, home)).toEqual([]);
+
+  const trash = await call<Deleted[]>(page, "listDeletedItems");
+  expect(trash).toEqual([{
+    spaceId: home.spaceId,
+    itemId: created.itemId,
+    projectionId: created.projectionId,
+    kind: "task",
+    tombstoneOperationId: deletion,
+    restorable: true,
+    fields: expect.objectContaining({ title: text("Milk") }),
+    deletedAtMs: expect.stringMatching(/^\d+$/),
+  }]);
+  expect(await call(page, "itemCounts")).toEqual([{ spaceId: home.spaceId, items: 0, deleted: 1 }]);
+
+  const restore = randomUUID();
+  const restored = await call<Saved>(page, "restoreItem", home.spaceId, deletion, restore);
+  expect(restored).toEqual({ operationId: restore, itemId: created.itemId, projectionId: created.projectionId });
+  // A repeat answers alike and writes nothing.
+  expect(await call(page, "restoreItem", home.spaceId, deletion, restore)).toEqual(restored);
+  expect(await titles(page, home)).toEqual(["Milk"]);
+  expect(await call(page, "listDeletedItems", home.spaceId)).toEqual([]);
+  expect((await statuses(page))[0].pending).toBe(3);
+});
+
+test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  devicesOfTheSpace(owner);
+  await call(page, "rememberSpaces", [{
+    spaceId: home.spaceId, name: "Home", keyEpoch: 1, key: bytes(home.key), syncStartSeq: "0", readOnly: false,
+  }]);
+  const root = await save(page, home, "Milk");
+  const child = await call<Saved>(page, "upsertItem", home.spaceId, {
+    itemId: root.itemId, kind: "task", projectionId: root.projectionId,
+    expectedHeadOperationId: root.operationId, fields: { title: text("Oat milk") },
+  }, randomUUID());
+  refuseEdits();
+
+  const reports = await call<Record<string, Report>>(page, "syncSpaces");
+
+  expect(reports).toEqual({ [home.spaceId]: { applied: "0", stopped: null, sendAgain: false } });
+  expect(await statuses(page)).toEqual([{
+    spaceId: home.spaceId, available: true, syncedAtMs: expect.stringMatching(/^\d+$/), stopped: null,
+    pending: 0, blocked: 2, waitingForKeys: 0,
+  }]);
+  const held = [{
+    spaceId: home.spaceId, operationId: root.operationId, title: "Milk", deletesItem: false,
+    state: "blocked", reasonCode: "space_read_only", dependents: 1,
+  }];
+  expect(await call(page, "heldEdits")).toEqual(held);
+  expect(await call(page, "spaceCursor", home.spaceId)).toBe("0");
+
+  // Released, sent again, and refused again.
+  expect(await call(page, "releaseBlockedEdits", home.spaceId)).toBeNull();
+  expect((await statuses(page))[0]).toMatchObject({ pending: 2, blocked: 0 });
+  expect(await call(page, "sendPending")).toEqual({ [home.spaceId]: { applied: "0", stopped: null, sendAgain: false } });
+  expect(await call(page, "heldEdits")).toEqual(held);
+
+  // The user was shown no edit made from it, but there is one.
+  const shownNone = await refusal(page, "discardBlockedEdit", home.spaceId, root.operationId, 0, randomUUID());
+  expect(shownNone).toMatchObject({ code: "edit_changed", details: { shown: 0, found: 1 } });
+  const discard = randomUUID();
+  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, 1, discard)).toBe(2);
+  // A repeat answers the first count.
+  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, 1, discard)).toBe(2);
+  expect(await call(page, "heldEdits")).toEqual([]);
+  expect(await titles(page, home)).toEqual([]);
+  expect(child.operationId).not.toBe(root.operationId);
+
+  // A space the server does not list any more: its unsent edits are held, not lost.
+  cloud.answer = undefined;
+  await save(page, home, "Bread");
+  expect(await call(page, "holdEditsOfMissingSpaces", [])).toBeNull();
+  expect(await call(page, "heldEdits")).toEqual([expect.objectContaining({
+    spaceId: home.spaceId, title: "Bread", state: "blocked", reasonCode: "forbidden",
+  })]);
+  expect(await call(page, "unregisterSpaceKey", home.spaceId)).toBeNull();
+  expect((await statuses(page))[0]).toMatchObject({ spaceId: home.spaceId, available: false, blocked: 1 });
+});
+
+test("rotation_snapshots_are_what_the_server_takes", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  devicesOfTheSpace(owner);
+  const saved = await save(page, home, "Milk");
+  expect((await sync(page, home)).stopped).toBeNull();
+  const base = await call<string>(page, "spaceCursor", home.spaceId);
+  expect(base).toBe("1");
+
+  const snapshots = await call<Record<string, unknown>[]>(
+    page, "buildRotationSnapshots", home.spaceId, 2, bytes(randomBytes(32)), base,
+  );
+
+  expect(snapshots).toEqual([{
+    space_id: home.spaceId,
+    stream_id: saved.itemId,
+    client_op_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    author_device_id: owner.device.deviceId,
+    key_epoch: 2,
+    envelope_kind: "snapshot",
+    cipher_suite: "xchacha20_poly1305",
+    nonce: expect.any(Object),
+    ciphertext: expect.any(Object),
+    signature: expect.any(Object),
+  }]);
+  expect(await call(page, "quarantinedStreamIds", home.spaceId, base)).toEqual([]);
+});
+
+test("a_branch_can_be_deleted_alone", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  const other = device();
+  devicesOfTheSpace(owner, other);
+  const first = await save(page, home, "Milk");
+  expect((await sync(page, home)).stopped).toBeNull();
+  // This device and another one each change the first version.
+  await call<Saved>(page, "upsertItem", home.spaceId, {
+    itemId: first.itemId, kind: "task", projectionId: first.projectionId,
+    expectedHeadOperationId: first.operationId, fields: { title: text("Oat milk") },
+  }, randomUUID());
+  await remoteOperation(page, home, other, {
+    operation: "upsert", schema_version: 2, resource_kind: "task", resource_id: first.itemId,
+    dependencies: [first.operationId],
+    fields: { title: text("Almond milk"), dtstamp: text("20270101T000000Z") },
+    raw_projection: new Uint8Array(),
+  });
+  expect((await sync(page, home)).stopped).toBeNull();
+  const branches = await call<Branch[]>(page, "listItems", home.spaceId);
+  expect(branches).toHaveLength(2);
+  expect(branches.every(branch => branch.conflict && branch.itemId === first.itemId)).toBe(true);
+  const title = (branch: Branch) => (branch.fields?.title as { value: string }).value;
+  const [gone, kept] = branches;
+
+  await call(page, "deleteItem", home.spaceId, {
+    itemId: gone.itemId, kind: "task", projectionId: gone.projectionId, expectedHeadOperationId: gone.headOperationId,
+  }, randomUUID());
+
+  const left = await call<Branch[]>(page, "listItems", home.spaceId);
+  expect(left.map(branch => [branch.projectionId, title(branch)])).toEqual([[kept.projectionId, title(kept)]]);
+  const trash = await call<Deleted[]>(page, "listDeletedItems", home.spaceId);
+  expect(trash.map(item => [item.projectionId, item.restorable, (item.fields?.title as { value: string }).value]))
+    .toEqual([[gone.projectionId, true, title(gone)]]);
+  expect(await call(page, "itemCounts")).toEqual([{ spaceId: home.spaceId, items: 1, deleted: 1 }]);
+});

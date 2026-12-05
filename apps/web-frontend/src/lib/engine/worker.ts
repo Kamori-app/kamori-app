@@ -50,23 +50,57 @@ const handlers: Handlers = {
     await opened().registerSpaceKey(spaceId, epoch, key, syncStartSeq);
     return null;
   },
-  upsertItem: (spaceId, edit, clientOpId) => opened().upsertItem(spaceId, edit, clientOpId),
-  listItems: (spaceId) => opened().listItems(spaceId),
-  spaceStatuses: () => opened().spaceStatuses(),
-  syncSpace: (spaceId) => opened().syncSpace(spaceId),
-  close: async () => {
-    const closing = engine;
-    engine = null;
-    if (closing) {
-      try {
-        await closing.close();
-      } finally {
-        closing.free();
-      }
-    }
+  unregisterSpaceKey: async (spaceId) => {
+    await opened().unregisterSpaceKey(spaceId);
     return null;
   },
+  rememberSpaces: async (records) => {
+    await opened().rememberSpaces(records);
+    return null;
+  },
+  holdEditsOfMissingSpaces: async (listedIds) => {
+    await opened().holdEditsOfMissingSpaces(listedIds);
+    return null;
+  },
+  upsertItem: (spaceId, edit, clientOpId) => opened().upsertItem(spaceId, edit, clientOpId),
+  deleteItem: (spaceId, deletion, clientOpId) => opened().deleteItem(spaceId, deletion, clientOpId),
+  listItems: (spaceId) => opened().listItems(spaceId),
+  listDeletedItems: (spaceId) => opened().listDeletedItems(spaceId),
+  restoreItem: (spaceId, tombstoneOperationId, clientOpId) =>
+    opened().restoreItem(spaceId, tombstoneOperationId, clientOpId),
+  itemCounts: () => opened().itemCounts(),
+  spaceStatuses: () => opened().spaceStatuses(),
+  syncSpace: (spaceId) => opened().syncSpace(spaceId),
+  syncSpaces: () => opened().syncSpaces(),
+  sendPending: () => opened().sendPending(),
+  heldEdits: () => opened().heldEdits(),
+  releaseBlockedEdits: async (spaceId) => {
+    await opened().releaseBlockedEdits(spaceId);
+    return null;
+  },
+  discardBlockedEdit: (spaceId, operationId, expectedDependents, clientOpId) =>
+    opened().discardBlockedEdit(spaceId, operationId, expectedDependents, clientOpId),
+  spaceCursor: (spaceId) => opened().spaceCursor(spaceId),
+  buildRotationSnapshots: (spaceId, newEpoch, newKey, coversThroughSpaceSeq) =>
+    opened().buildRotationSnapshots(spaceId, newEpoch, newKey, coversThroughSpaceSeq),
+  quarantinedStreamIds: (spaceId, throughSpaceSeq) => opened().quarantinedStreamIds(spaceId, throughSpaceSeq),
+  close: () => shut((closing) => closing.close()),
+  signOut: () => shut((closing) => closing.signOut()),
 };
+
+/** Closes the engine and frees it, so that the next `open` starts afresh. */
+async function shut(end: (engine: WebEngine) => Promise<void>): Promise<null> {
+  const closing = engine;
+  engine = null;
+  if (closing) {
+    try {
+      await end(closing);
+    } finally {
+      closing.free();
+    }
+  }
+  return null;
+}
 
 /** The engine throws `{code, message, details?}`; anything else is a fault of its own. */
 function engineError(error: unknown): EngineError {

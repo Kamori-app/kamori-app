@@ -18,6 +18,9 @@ mod sync;
 #[allow(clippy::disallowed_methods)]
 mod sync_tests;
 mod types;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod web_api_tests;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use cache::confirm_unreadable;
@@ -28,10 +31,10 @@ pub use cloud::{
 pub use outbox::HoldState;
 pub use rt::MaybeSend;
 pub use types::{
-    BranchChanged, CacheKey, CacheOpenError, DavResourceKind, EditChanged, HeldEdit,
-    LocalBridgeConfig, LocalDeviceIdentity, LocalResource, MaterializedPimBranch, MissingSpaceKey,
-    NotApproved, SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
-    UpsertOutcome,
+    BranchChanged, CacheKey, CacheOpenError, DavResourceKind, DeletedPimItem, EditChanged,
+    ErrorCode, HeldEdit, ItemCount, LocalBridgeConfig, LocalDeviceIdentity, LocalResource,
+    MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem, SavedEdit,
+    SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome, error_code,
 };
 
 use rt::now_unix_ms;
@@ -71,6 +74,7 @@ use crate::{
     pim::{
         CURRENT_PIM_SCHEMA_VERSION, PimDeleteV1, PimOperationV1, PimResourceKind,
         PimSnapshotBranchV2, PimSnapshotV2, PimUpsertV1, PimValue, materialize_projection,
+        projection_fields,
     },
 };
 
@@ -648,6 +652,76 @@ impl LocalBridgeRunner {
         self.state.list_materialized_pim_branches(space_id).await
     }
 
+    /// The branches of a space that are not deleted, with the fields the core reads from
+    /// their text: what a first-party client shows.
+    pub async fn list_pim_items(&self, space_id: Uuid) -> Result<Vec<PimItem>> {
+        let branches = self.list_materialized_pim_branches(space_id).await?;
+        Ok(branches
+            .into_iter()
+            .filter(|branch| !branch.deleted)
+            .map(|branch| {
+                let kind = shown_kind(branch.kind, branch.payload.as_deref());
+                let fields = branch
+                    .payload
+                    .as_deref()
+                    .and_then(|payload| projection_fields(payload, kind).ok());
+                PimItem {
+                    space_id: branch.space_id,
+                    item_id: branch.logical_resource_id,
+                    projection_id: branch.projection_resource_id,
+                    head_operation_id: branch.head_operation_id,
+                    kind,
+                    fields,
+                    payload: branch.payload,
+                    conflict: branch.conflict,
+                }
+            })
+            .collect())
+    }
+
+    /// The deleted branches of a space, newest first, each with the version that
+    /// [`Self::restore_pim_item_as`] brings back.
+    pub async fn list_deleted_pim_items(&self, space_id: Uuid) -> Result<Vec<DeletedPimItem>> {
+        self.state
+            .read_cache(move |conn| outbox::deleted_items(conn, space_id))
+            .await
+    }
+
+    /// The items and the deleted branches of every space in [`Self::space_statuses`].
+    pub async fn item_counts(&self) -> Result<Vec<ItemCount>> {
+        let spaces: Vec<Uuid> = self
+            .space_statuses()
+            .await?
+            .into_iter()
+            .map(|status| status.space_id)
+            .collect();
+        self.state
+            .read_cache(move |conn| {
+                spaces
+                    .into_iter()
+                    .map(|space_id| cache::item_count(conn, space_id))
+                    .collect()
+            })
+            .await
+    }
+
+    /// Brings a deleted branch back under the operation id the caller chose: a new
+    /// version made from the deletion, with the whole text of the version before it.
+    /// A deletion that is not the branch's head any more is [`BranchChanged`], and one
+    /// with no version before it on this device is [`NothingToRestore`].
+    ///
+    /// A repeat is answered as in [`Self::upsert_pim_branch_as`].
+    pub async fn restore_pim_item_as(
+        &self,
+        space_id: Uuid,
+        tombstone_operation_id: Uuid,
+        client_op_id: Uuid,
+    ) -> Result<SavedEdit> {
+        self.state
+            .restore_pim_item(space_id, tombstone_operation_id, client_op_id)
+            .await
+    }
+
     /// Writes a field-level first-party PIM operation and queues it in the encrypted
     /// outbox. [`Self::send_pending`] or the next sync sends it.
     pub async fn upsert_pim_item(
@@ -721,6 +795,7 @@ impl LocalBridgeRunner {
                 projection_resource_id,
                 expected_head_operation_id,
                 client_op_id,
+                Vec::new(),
             )
             .await
     }
@@ -1101,6 +1176,7 @@ impl LocalBridgeState {
             .collect()
     }
 
+    /// With a `raw_projection`, that text is the new version, as for a restore.
     #[allow(clippy::too_many_arguments)]
     async fn upsert_pim_item(
         &self,
@@ -1111,6 +1187,7 @@ impl LocalBridgeState {
         projection_resource_id: Option<String>,
         expected_head_operation_id: Option<Uuid>,
         client_op_id: Uuid,
+        raw_projection: Vec<u8>,
     ) -> Result<SavedEdit> {
         // A repeat answers as the first time, even without the key or the signer.
         if let Some(saved) = self
@@ -1146,7 +1223,10 @@ impl LocalBridgeState {
                 default_resource_id(resource_kind, resource_id)
             };
             let dependencies = current_head.into_iter().collect();
-            if resource_kind != PimResourceKind::Contact && !fields.contains_key("dtstamp") {
+            if raw_projection.is_empty()
+                && resource_kind != PimResourceKind::Contact
+                && !fields.contains_key("dtstamp")
+            {
                 fields.insert("dtstamp".to_string(), PimValue::Text(current_ical_utc()?));
             }
             let upsert = PimUpsertV1 {
@@ -1155,7 +1235,7 @@ impl LocalBridgeState {
                 resource_id,
                 dependencies,
                 fields,
-                raw_projection: Vec::new(),
+                raw_projection,
             };
             let existing = cache::get_resource(
                 tx,
@@ -1205,6 +1285,60 @@ impl LocalBridgeState {
                 projection_id: projection_resource_id,
             })
         })
+        .await
+    }
+
+    async fn restore_pim_item(
+        &self,
+        space_id: Uuid,
+        tombstone_operation_id: Uuid,
+        client_op_id: Uuid,
+    ) -> Result<SavedEdit> {
+        let collection_id = space_id.to_string();
+        // A repeat answers as the first time, even without the key or the signer.
+        let restore = self
+            .read_cache(move |conn| {
+                if let Some(saved) =
+                    earlier_restore(conn, &collection_id, client_op_id, tombstone_operation_id)?
+                {
+                    return Ok(Restore::Earlier(saved));
+                }
+                let tombstone =
+                    cache::load_operation_state(conn, &collection_id, tombstone_operation_id)?
+                        .filter(|state| state.deleted)
+                        .with_context(|| {
+                            format!("the operation {tombstone_operation_id} is no deletion here")
+                        })?;
+                let version =
+                    outbox::restorable_version(conn, &tombstone)?.ok_or(NothingToRestore)?;
+                Ok(Restore::From {
+                    item_id: tombstone.stream_id,
+                    projection_id: tombstone.materialized_resource_id,
+                    kind: pim_kind_from_cached_state(&version),
+                    text: version.payload.unwrap_or_default(),
+                })
+            })
+            .await?;
+        let (item_id, projection_id, kind, text) = match restore {
+            Restore::Earlier(saved) => return Ok(saved),
+            Restore::From {
+                item_id,
+                projection_id,
+                kind,
+                text,
+            } => (item_id, projection_id, kind, text),
+        };
+        // The deletion must still be the head: the write compares it in its transaction.
+        self.upsert_pim_item(
+            space_id,
+            item_id,
+            kind,
+            BTreeMap::new(),
+            Some(projection_id),
+            Some(tombstone_operation_id),
+            client_op_id,
+            text.into_bytes(),
+        )
         .await
     }
 
@@ -1669,11 +1803,15 @@ fn operation_resource_id(operation: &PimOperationV1) -> Uuid {
 }
 
 fn pim_kind_from_cached_state(state: &CachedOperationState) -> PimResourceKind {
-    match state.kind {
+    shown_kind(state.kind, state.payload.as_deref())
+}
+
+/// A calendar entry is a task or an event by its text; one that cannot be read is
+/// taken for an event.
+fn shown_kind(kind: DavResourceKind, payload: Option<&str>) -> PimResourceKind {
+    match kind {
         DavResourceKind::Contact => PimResourceKind::Contact,
-        DavResourceKind::Calendar => state
-            .payload
-            .as_deref()
+        DavResourceKind::Calendar => payload
             .and_then(|payload| crate::pim::validate_dav_projection(false, payload).ok())
             .unwrap_or(PimResourceKind::CalendarEvent),
         DavResourceKind::Note => PimResourceKind::Task,
@@ -1740,6 +1878,44 @@ fn earlier_edit(
     };
     anyhow::ensure!(
         state.stream_id == resource_id && state.deleted == deleted,
+        "the operation id {client_op_id} belongs to another edit"
+    );
+    Ok(Some(SavedEdit {
+        operation_id: client_op_id,
+        item_id: state.stream_id,
+        projection_id: state.materialized_resource_id,
+    }))
+}
+
+/// What a restore starts from: the answer to an earlier one, or the deleted branch and
+/// the text of the version before the deletion.
+enum Restore {
+    Earlier(SavedEdit),
+    From {
+        item_id: Uuid,
+        projection_id: String,
+        kind: PimResourceKind,
+        text: String,
+    },
+}
+
+/// The restore saved earlier under `client_op_id`: a version made from the deletion. An
+/// id that belongs to any other edit is refused. A snapshot may since have taken the
+/// deletion out of the history, and with it the version's parent.
+fn earlier_restore(
+    conn: &rusqlite::Connection,
+    collection_id: &str,
+    client_op_id: Uuid,
+    tombstone_operation_id: Uuid,
+) -> Result<Option<SavedEdit>> {
+    let Some(state) = cache::load_operation_state(conn, collection_id, client_op_id)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !state.deleted
+            && state
+                .parent_operation_id
+                .is_none_or(|parent| parent == tombstone_operation_id),
         "the operation id {client_op_id} belongs to another edit"
     );
     Ok(Some(SavedEdit {

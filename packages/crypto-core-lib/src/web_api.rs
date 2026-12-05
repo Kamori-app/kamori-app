@@ -11,7 +11,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::Duration,
 };
@@ -30,10 +30,10 @@ use web_sys::{
 };
 use zeroize::Zeroizing;
 
+use crate::local_bridge_runner::SpaceSyncReport as RunnerSyncReport;
 use crate::local_bridge_runner::{
-    AccessTokenSource, BranchChanged, CacheKey, CacheOpenError, CloudError, DavResourceKind,
-    EditChanged, LocalBridgeConfig, LocalBridgeRunner, LocalDeviceIdentity, MissingSpaceKey,
-    NotApproved, confirm_unreadable, rt, web_cache_key,
+    AccessTokenSource, CacheKey, CloudError, LocalBridgeConfig, LocalBridgeRunner,
+    LocalDeviceIdentity, SpaceRecord, confirm_unreadable, error_code, rt, web_cache_key,
 };
 use crate::pim::{PimResourceKind, PimValue};
 
@@ -111,37 +111,27 @@ struct EditChangedDetails {
 }
 
 fn find<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
-    error
-        .downcast_ref::<T>()
-        .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<T>()))
+    error.chain().find_map(|cause| cause.downcast_ref::<T>())
 }
 
-/// The answer the page gets for an error.
+/// The answer the page gets for an error: the browser's own storage errors, else the
+/// runner's code, else `internal`.
 fn engine_error(error: anyhow::Error) -> JsValue {
     let message = format!("{error:#}");
     let mut details = None;
-    let code =
-        if find::<CacheOpenError>(&error).is_some() || find::<PoolUnreadable>(&error).is_some() {
-            "cache_unreadable".to_owned()
-        } else if find::<StorageUnavailable>(&error).is_some() {
-            "storage_unavailable".to_owned()
-        } else if find::<BranchChanged>(&error).is_some() {
-            "branch_changed".to_owned()
-        } else if find::<MissingSpaceKey>(&error).is_some() {
-            "missing_key".to_owned()
-        } else if find::<NotApproved>(&error).is_some() {
-            "not_approved".to_owned()
-        } else if let Some(changed) = find::<EditChanged>(&error) {
-            details = Some(EditChangedDetails {
-                shown: changed.shown,
-                found: changed.found,
-            });
-            "edit_changed".to_owned()
-        } else if let Some(cloud) = find::<CloudError>(&error) {
-            cloud.code().to_owned()
-        } else {
-            "internal".to_owned()
-        };
+    let code = if find::<PoolUnreadable>(&error).is_some() {
+        "cache_unreadable".to_owned()
+    } else if find::<StorageUnavailable>(&error).is_some() {
+        "storage_unavailable".to_owned()
+    } else if let Some(code) = error_code(&error) {
+        details = code.edit_changed.map(|changed| EditChangedDetails {
+            shown: changed.shown,
+            found: changed.found,
+        });
+        code.code
+    } else {
+        "internal".to_owned()
+    };
     let answer = EngineError {
         code,
         message: message.clone(),
@@ -165,6 +155,13 @@ fn from_js<T: DeserializeOwned>(value: JsValue, what: &str) -> Result<T, JsValue
 
 fn uuid(value: &str, what: &str) -> Result<Uuid, JsValue> {
     Uuid::parse_str(value).map_err(|error| engine_error(anyhow!("{what}: {error}")))
+}
+
+/// A 64-bit number, which travels as a decimal string.
+fn number(value: &str, what: &str) -> Result<u64, JsValue> {
+    value
+        .parse()
+        .map_err(|error| engine_error(anyhow!("{what}: {error}")))
 }
 
 #[derive(Deserialize)]
@@ -216,6 +213,16 @@ struct SavedEdit {
     projection_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemDeletion {
+    item_id: Uuid,
+    kind: PimResourceKind,
+    projection_id: Option<String>,
+    expected_head_operation_id: Option<Uuid>,
+}
+
+/// A branch of an item, with the fields the core reads from its text.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemBranch {
@@ -223,9 +230,55 @@ struct ItemBranch {
     item_id: Uuid,
     projection_id: String,
     head_operation_id: Uuid,
-    kind: DavResourceKind,
+    kind: PimResourceKind,
+    fields: Option<BTreeMap<String, PimValue>>,
     payload: Option<String>,
     conflict: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeletedItem {
+    space_id: Uuid,
+    item_id: Uuid,
+    projection_id: String,
+    kind: PimResourceKind,
+    tombstone_operation_id: Uuid,
+    restorable: bool,
+    fields: Option<BTreeMap<String, PimValue>>,
+    deleted_at_ms: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemCount {
+    space_id: Uuid,
+    items: u32,
+    deleted: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HeldEdit {
+    space_id: Uuid,
+    operation_id: Uuid,
+    title: String,
+    deletes_item: bool,
+    state: String,
+    reason_code: String,
+    dependents: u32,
+}
+
+/// A space the account remembers, as the page's catalog gives it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RememberedSpace {
+    space_id: Uuid,
+    name: String,
+    key_epoch: u32,
+    key: ByteBuf,
+    sync_start_seq: String,
+    read_only: bool,
 }
 
 #[derive(Serialize)]
@@ -253,6 +306,28 @@ struct SpaceSyncReport {
     applied: String,
     stopped: Option<SyncStop>,
     send_again: bool,
+}
+
+impl From<RunnerSyncReport> for SpaceSyncReport {
+    fn from(report: RunnerSyncReport) -> Self {
+        Self {
+            applied: report.applied.to_string(),
+            stopped: report.stopped.map(|stop| SyncStop {
+                reason: stop.reason.code().to_owned(),
+                message: stop.message,
+            }),
+            send_again: report.send_again,
+        }
+    }
+}
+
+/// The reports of a pass, by space id.
+fn sync_reports(reports: BTreeMap<Uuid, RunnerSyncReport>) -> Result<JsValue, JsValue> {
+    let reports: BTreeMap<Uuid, SpaceSyncReport> = reports
+        .into_iter()
+        .map(|(space_id, report)| (space_id, report.into()))
+        .collect();
+    to_js(&reports)
 }
 
 #[derive(Serialize)]
@@ -423,42 +498,127 @@ impl WebEngine {
         })
     }
 
+    /// Deletes one branch of an item under `client_op_id`: the main one without a
+    /// `projectionId`. A repeat changes nothing and answers what the first one wrote.
+    #[wasm_bindgen(js_name = deleteItem)]
+    pub async fn delete_item(
+        &self,
+        space_id: String,
+        deletion: JsValue,
+        client_op_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let client_op_id = uuid(&client_op_id, "the operation id")?;
+        let deletion: ItemDeletion = from_js(deletion, "the deletion")?;
+        let saved = runner
+            .delete_pim_branch_as(
+                space_id,
+                deletion.item_id,
+                deletion.projection_id,
+                deletion.expected_head_operation_id,
+                deletion.kind,
+                client_op_id,
+            )
+            .await
+            .map_err(engine_error)?;
+        to_js(&SavedEdit {
+            operation_id: saved.operation_id,
+            item_id: saved.item_id,
+            projection_id: saved.projection_id,
+        })
+    }
+
     /// The items of one space, or of every space the engine knows, without deleted ones.
+    /// Their fields are read by the core; `fields` is null for a text it cannot read.
     #[wasm_bindgen(js_name = listItems)]
     pub async fn list_items(&self, space_id: Option<String>) -> Result<JsValue, JsValue> {
         let runner = self.runner()?;
-        let spaces = match space_id {
-            Some(space_id) => vec![uuid(&space_id, "the space id")?],
-            None => runner
-                .space_statuses()
-                .await
-                .map_err(engine_error)?
-                .into_iter()
-                .map(|status| status.space_id)
-                .collect(),
-        };
         let mut items = Vec::new();
-        for space_id in spaces {
-            let branches = runner
-                .list_materialized_pim_branches(space_id)
+        for space_id in spaces(&runner, space_id).await? {
+            let listed = runner
+                .list_pim_items(space_id)
                 .await
                 .map_err(engine_error)?;
-            items.extend(
-                branches
-                    .into_iter()
-                    .filter(|branch| !branch.deleted)
-                    .map(|branch| ItemBranch {
-                        space_id: branch.space_id,
-                        item_id: branch.logical_resource_id,
-                        projection_id: branch.projection_resource_id,
-                        head_operation_id: branch.head_operation_id,
-                        kind: branch.kind,
-                        payload: branch.payload,
-                        conflict: branch.conflict,
-                    }),
-            );
+            items.extend(listed.into_iter().map(|item| ItemBranch {
+                space_id: item.space_id,
+                item_id: item.item_id,
+                projection_id: item.projection_id,
+                head_operation_id: item.head_operation_id,
+                kind: item.kind,
+                fields: item.fields,
+                payload: item.payload,
+                conflict: item.conflict,
+            }));
         }
         to_js(&items)
+    }
+
+    /// The deleted branches of one space, or of every space the engine knows, newest
+    /// first within a space.
+    #[wasm_bindgen(js_name = listDeletedItems)]
+    pub async fn list_deleted_items(&self, space_id: Option<String>) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let mut items = Vec::new();
+        for space_id in spaces(&runner, space_id).await? {
+            let listed = runner
+                .list_deleted_pim_items(space_id)
+                .await
+                .map_err(engine_error)?;
+            items.extend(listed.into_iter().map(|item| DeletedItem {
+                space_id: item.space_id,
+                item_id: item.item_id,
+                projection_id: item.projection_id,
+                kind: item.kind,
+                tombstone_operation_id: item.tombstone_operation_id,
+                restorable: item.restorable,
+                fields: item.fields,
+                deleted_at_ms: item.deleted_at_ms.map(|ms| ms.to_string()),
+            }));
+        }
+        to_js(&items)
+    }
+
+    /// Brings a deleted branch back under `client_op_id`. A repeat changes nothing and
+    /// answers what the first one wrote.
+    #[wasm_bindgen(js_name = restoreItem)]
+    pub async fn restore_item(
+        &self,
+        space_id: String,
+        tombstone_operation_id: String,
+        client_op_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let tombstone = uuid(&tombstone_operation_id, "the deletion's id")?;
+        let client_op_id = uuid(&client_op_id, "the operation id")?;
+        let saved = runner
+            .restore_pim_item_as(space_id, tombstone, client_op_id)
+            .await
+            .map_err(engine_error)?;
+        to_js(&SavedEdit {
+            operation_id: saved.operation_id,
+            item_id: saved.item_id,
+            projection_id: saved.projection_id,
+        })
+    }
+
+    /// For every space the engine knows: its items, and the deleted branches in its trash.
+    #[wasm_bindgen(js_name = itemCounts)]
+    pub async fn item_counts(&self) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let counts: Vec<ItemCount> = runner
+            .item_counts()
+            .await
+            .map_err(engine_error)?
+            .into_iter()
+            .map(|count| ItemCount {
+                space_id: count.space_id,
+                items: count.items,
+                deleted: count.deleted,
+            })
+            .collect();
+        to_js(&counts)
     }
 
     #[wasm_bindgen(js_name = spaceStatuses)]
@@ -485,20 +645,194 @@ impl WebEngine {
     pub async fn sync_space(&self, space_id: String) -> Result<JsValue, JsValue> {
         let runner = self.runner()?;
         let space_id = uuid(&space_id, "the space id")?;
-        let report = runner.sync_space(space_id).await;
-        to_js(&SpaceSyncReport {
-            applied: report.applied.to_string(),
-            stopped: report.stopped.map(|stop| SyncStop {
-                reason: stop.reason.code().to_owned(),
-                message: stop.message,
-            }),
-            send_again: report.send_again,
-        })
+        to_js(&SpaceSyncReport::from(runner.sync_space(space_id).await))
+    }
+
+    /// Receives and sends every space whose key is registered. Answers a report by
+    /// space id.
+    #[wasm_bindgen(js_name = syncSpaces)]
+    pub async fn sync_spaces(&self) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        sync_reports(runner.sync_spaces().await)
+    }
+
+    /// Sends what is queued. Answers a report by space id for the spaces that had any.
+    #[wasm_bindgen(js_name = sendPending)]
+    pub async fn send_pending(&self) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let pass = runner.send_pending();
+        sync_reports(pass.await)
+    }
+
+    /// Forgets the key of a space, for one the account cannot reach any more. Its
+    /// unsent edits stay.
+    #[wasm_bindgen(js_name = unregisterSpaceKey)]
+    pub async fn unregister_space_key(&self, space_id: String) -> Result<(), JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        runner
+            .unregister_collection_key(space_id.to_string())
+            .await
+            .map_err(engine_error)
+    }
+
+    /// Replaces the spaces the account remembers and registers their keys.
+    #[wasm_bindgen(js_name = rememberSpaces)]
+    pub async fn remember_spaces(&self, records: JsValue) -> Result<(), JsValue> {
+        let runner = self.runner()?;
+        let records: Vec<RememberedSpace> = from_js(records, "the spaces")?;
+        let mut spaces = Vec::with_capacity(records.len());
+        for record in records {
+            spaces.push(SpaceRecord {
+                space_id: record.space_id,
+                name: record.name,
+                key_epoch: record.key_epoch,
+                cmk: *exact_key(record.key, "the space key").map_err(engine_error)?,
+                sync_start_seq: number(&record.sync_start_seq, "the sync start")?,
+                read_only: record.read_only,
+            });
+        }
+        runner.remember_spaces(spaces).await.map_err(engine_error)
+    }
+
+    /// Holds this device's unsent edits of the spaces the server's list does not
+    /// name, so that they can be seen, discarded or sent if the space comes back.
+    #[wasm_bindgen(js_name = holdEditsOfMissingSpaces)]
+    pub async fn hold_edits_of_missing_spaces(&self, listed_ids: JsValue) -> Result<(), JsValue> {
+        let runner = self.runner()?;
+        let listed: BTreeSet<Uuid> = from_js(listed_ids, "the listed spaces")?;
+        runner
+            .hold_edits_of_missing_spaces(&listed)
+            .await
+            .map_err(engine_error)
+    }
+
+    /// The edits the server refused, or that wait for keys, oldest first.
+    #[wasm_bindgen(js_name = heldEdits)]
+    pub async fn held_edits(&self) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let held: Vec<HeldEdit> = runner
+            .held_edits()
+            .await
+            .map_err(engine_error)?
+            .into_iter()
+            .map(|edit| HeldEdit {
+                space_id: edit.space_id,
+                operation_id: edit.operation_id,
+                title: edit.title,
+                deletes_item: edit.deletes_item,
+                state: edit.state.code().to_owned(),
+                reason_code: edit.reason_code,
+                dependents: edit.dependents,
+            })
+            .collect();
+        to_js(&held)
+    }
+
+    /// Puts the blocked edits of a space back in the queue; the next pass sends them.
+    #[wasm_bindgen(js_name = releaseBlockedEdits)]
+    pub async fn release_blocked_edits(&self, space_id: String) -> Result<(), JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        runner
+            .release_blocked_edits(space_id)
+            .await
+            .map_err(engine_error)
+    }
+
+    /// Gives up a blocked edit and the edits made from it, and answers how many were
+    /// lost. `expected_dependents` is the number of edits made from it that the user
+    /// was shown: another number is `edit_changed`. A repeat with the same
+    /// `client_op_id` answers the first count.
+    #[wasm_bindgen(js_name = discardBlockedEdit)]
+    pub async fn discard_blocked_edit(
+        &self,
+        space_id: String,
+        operation_id: String,
+        expected_dependents: u32,
+        client_op_id: String,
+    ) -> Result<u32, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let operation_id = uuid(&operation_id, "the edit's id")?;
+        let client_op_id = uuid(&client_op_id, "the operation id")?;
+        runner
+            .discard_blocked_edit_as(
+                space_id,
+                operation_id,
+                Some(expected_dependents),
+                client_op_id,
+            )
+            .await
+            .map_err(engine_error)
+    }
+
+    /// How far the space's log has been received.
+    #[wasm_bindgen(js_name = spaceCursor)]
+    pub async fn space_cursor(&self, space_id: String) -> Result<String, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let cursor = runner.space_cursor(space_id).await.map_err(engine_error)?;
+        Ok(cursor.to_string())
+    }
+
+    /// One signed snapshot per item under the new key, for a key rotation that covers
+    /// the log through `covers_through_space_seq`. The items of
+    /// [`Self::quarantined_stream_ids`] get none.
+    #[wasm_bindgen(js_name = buildRotationSnapshots)]
+    pub async fn build_rotation_snapshots(
+        &self,
+        space_id: String,
+        new_epoch: u32,
+        new_key: Vec<u8>,
+        covers_through_space_seq: String,
+    ) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let new_key = exact_key(ByteBuf::from(new_key), "the new key").map_err(engine_error)?;
+        let covers = number(&covers_through_space_seq, "the rotation's base")?;
+        let snapshots = runner
+            .build_rotation_snapshots(space_id, new_epoch, *new_key, covers)
+            .await
+            .map_err(engine_error)?;
+        to_js(&snapshots)
+    }
+
+    /// The items this device knows only in part through `through_space_seq`: a key
+    /// rotation names them instead of sending their snapshots.
+    #[wasm_bindgen(js_name = quarantinedStreamIds)]
+    pub async fn quarantined_stream_ids(
+        &self,
+        space_id: String,
+        through_space_seq: String,
+    ) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let through = number(&through_space_seq, "the rotation's base")?;
+        let streams = runner
+            .quarantined_stream_ids(space_id, through)
+            .await
+            .map_err(engine_error)?;
+        to_js(&streams)
     }
 
     /// Stops sending, waits for the calls under way, closes the cache and lets go of
     /// the pool, so that another worker can open it. Closing twice does nothing.
     pub async fn close(&self) -> Result<(), JsValue> {
+        self.shut().await
+    }
+
+    /// Ends the account's session in this engine: it stops sending, closes the cache
+    /// and lets go of the pool. Nothing is deleted: the cache and its unsent edits wait
+    /// for the next sign-in.
+    #[wasm_bindgen(js_name = signOut)]
+    pub async fn sign_out(&self) -> Result<(), JsValue> {
+        self.shut().await
+    }
+}
+
+impl WebEngine {
+    async fn shut(&self) -> Result<(), JsValue> {
         // Taken first, so that no call starts meanwhile.
         let Some(opened) = self.opened.borrow_mut().take() else {
             return Ok(());
@@ -514,9 +848,7 @@ impl WebEngine {
         ENGINE_OPEN.set(false);
         released.map_err(engine_error)
     }
-}
 
-impl WebEngine {
     fn runner(&self) -> Result<Call<'_>, JsValue> {
         let runner = self
             .opened
@@ -545,6 +877,23 @@ impl Drop for WebEngine {
             PAGE_TOKENS.set(None);
             ENGINE_OPEN.set(false);
         }
+    }
+}
+
+/// The space asked for, or every space the engine knows.
+async fn spaces(
+    runner: &LocalBridgeRunner,
+    space_id: Option<String>,
+) -> Result<Vec<Uuid>, JsValue> {
+    match space_id {
+        Some(space_id) => Ok(vec![uuid(&space_id, "the space id")?]),
+        None => Ok(runner
+            .space_statuses()
+            .await
+            .map_err(engine_error)?
+            .into_iter()
+            .map(|status| status.space_id)
+            .collect()),
     }
 }
 

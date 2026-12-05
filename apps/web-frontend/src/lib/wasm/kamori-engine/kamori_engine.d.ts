@@ -9,12 +9,49 @@ export class WebEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * One signed snapshot per item under the new key, for a key rotation that covers
+     * the log through `covers_through_space_seq`. The items of
+     * [`Self::quarantined_stream_ids`] get none.
+     */
+    buildRotationSnapshots(space_id: string, new_epoch: number, new_key: Uint8Array | number[], covers_through_space_seq: string): Promise<any>;
+    /**
      * Stops sending, waits for the calls under way, closes the cache and lets go of
      * the pool, so that another worker can open it. Closing twice does nothing.
      */
     close(): Promise<void>;
     /**
+     * Deletes one branch of an item under `client_op_id`: the main one without a
+     * `projectionId`. A repeat changes nothing and answers what the first one wrote.
+     */
+    deleteItem(space_id: string, deletion: any, client_op_id: string): Promise<any>;
+    /**
+     * Gives up a blocked edit and the edits made from it, and answers how many were
+     * lost. `expected_dependents` is the number of edits made from it that the user
+     * was shown: another number is `edit_changed`. A repeat with the same
+     * `client_op_id` answers the first count.
+     */
+    discardBlockedEdit(space_id: string, operation_id: string, expected_dependents: number, client_op_id: string): Promise<number>;
+    /**
+     * The edits the server refused, or that wait for keys, oldest first.
+     */
+    heldEdits(): Promise<any>;
+    /**
+     * Holds this device's unsent edits of the spaces the server's list does not
+     * name, so that they can be seen, discarded or sent if the space comes back.
+     */
+    holdEditsOfMissingSpaces(listed_ids: any): Promise<void>;
+    /**
+     * For every space the engine knows: its items, and the deleted branches in its trash.
+     */
+    itemCounts(): Promise<any>;
+    /**
+     * The deleted branches of one space, or of every space the engine knows, newest
+     * first within a space.
+     */
+    listDeletedItems(space_id?: string | null): Promise<any>;
+    /**
      * The items of one space, or of every space the engine knows, without deleted ones.
+     * Their fields are read by the core; `fields` is null for a text it cannot read.
      */
     listItems(space_id?: string | null): Promise<any>;
     /**
@@ -27,7 +64,29 @@ export class WebEngine {
      * answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
      */
     static open(options: any, access_tokens: Function): Promise<WebEngine>;
+    /**
+     * The items this device knows only in part through `through_space_seq`: a key
+     * rotation names them instead of sending their snapshots.
+     */
+    quarantinedStreamIds(space_id: string, through_space_seq: string): Promise<any>;
     registerSpaceKey(space_id: string, epoch: number, key: Uint8Array | number[], sync_start_seq: string): Promise<void>;
+    /**
+     * Puts the blocked edits of a space back in the queue; the next pass sends them.
+     */
+    releaseBlockedEdits(space_id: string): Promise<void>;
+    /**
+     * Replaces the spaces the account remembers and registers their keys.
+     */
+    rememberSpaces(records: any): Promise<void>;
+    /**
+     * Brings a deleted branch back under `client_op_id`. A repeat changes nothing and
+     * answers what the first one wrote.
+     */
+    restoreItem(space_id: string, tombstone_operation_id: string, client_op_id: string): Promise<any>;
+    /**
+     * Sends what is queued. Answers a report by space id for the spaces that had any.
+     */
+    sendPending(): Promise<any>;
     /**
      * Moves the account to a new generation when its cache cannot be read, so that
      * the next `open` starts an empty one. The old generation is left as it is. A
@@ -35,11 +94,31 @@ export class WebEngine {
      * needs nothing. Answers the generation that `open` uses now.
      */
     static setAsideUnreadable(options: any): Promise<any>;
+    /**
+     * Ends the account's session in this engine: it stops sending, closes the cache
+     * and lets go of the pool. Nothing is deleted: the cache and its unsent edits wait
+     * for the next sign-in.
+     */
+    signOut(): Promise<void>;
+    /**
+     * How far the space's log has been received.
+     */
+    spaceCursor(space_id: string): Promise<string>;
     spaceStatuses(): Promise<any>;
     /**
      * Receives and sends one space. A space that stops says why in its report.
      */
     syncSpace(space_id: string): Promise<any>;
+    /**
+     * Receives and sends every space whose key is registered. Answers a report by
+     * space id.
+     */
+    syncSpaces(): Promise<any>;
+    /**
+     * Forgets the key of a space, for one the account cannot reach any more. Its
+     * unsent edits stay.
+     */
+    unregisterSpaceKey(space_id: string): Promise<void>;
     /**
      * Saves an edit under `client_op_id`. A repeat with the same id changes nothing
      * and answers what the first save wrote.
@@ -135,13 +214,29 @@ export interface InitOutput {
     readonly seal_operation_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => [number, number, number];
     readonly unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
+    readonly webengine_buildRotationSnapshots: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly webengine_close: (a: number) => any;
+    readonly webengine_deleteItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
+    readonly webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly webengine_heldEdits: (a: number) => any;
+    readonly webengine_holdEditsOfMissingSpaces: (a: number, b: any) => any;
+    readonly webengine_itemCounts: (a: number) => any;
+    readonly webengine_listDeletedItems: (a: number, b: number, c: number) => any;
     readonly webengine_listItems: (a: number, b: number, c: number) => any;
     readonly webengine_open: (a: any, b: any) => any;
+    readonly webengine_quarantinedStreamIds: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly webengine_releaseBlockedEdits: (a: number, b: number, c: number) => any;
+    readonly webengine_rememberSpaces: (a: number, b: any) => any;
+    readonly webengine_restoreItem: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly webengine_sendPending: (a: number) => any;
     readonly webengine_setAsideUnreadable: (a: any) => any;
+    readonly webengine_signOut: (a: number) => any;
+    readonly webengine_spaceCursor: (a: number, b: number, c: number) => any;
     readonly webengine_spaceStatuses: (a: number) => any;
     readonly webengine_syncSpace: (a: number, b: number, c: number) => any;
+    readonly webengine_syncSpaces: (a: number) => any;
+    readonly webengine_unregisterSpaceKey: (a: number, b: number, c: number) => any;
     readonly webengine_upsertItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
     readonly wrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly rust_sqlite_wasm_host_epoch_timestamp_in_ms: (a: number) => number;

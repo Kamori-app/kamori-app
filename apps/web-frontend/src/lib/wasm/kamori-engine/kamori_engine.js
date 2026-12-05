@@ -21,6 +21,35 @@ export class WebEngine {
         wasm.__wbg_webengine_free(ptr, 0);
     }
     /**
+     * One signed snapshot per item under the new key, for a key rotation that covers
+     * the log through `covers_through_space_seq`. The items of
+     * [`Self::quarantined_stream_ids`] get none.
+     * @param {string} space_id
+     * @param {number} new_epoch
+     * @param {Uint8Array | number[]} new_key
+     * @param {string} covers_through_space_seq
+     * @returns {Promise<any>}
+     */
+    buildRotationSnapshots(space_id, new_epoch, new_key, covers_through_space_seq) {
+        const val4 = +new_epoch;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(new_key, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(covers_through_space_seq, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.webengine_buildRotationSnapshots(this.__wbg_ptr, ptr0, len0, val4, ptr1, len1, ptr2, len2);
+        return ret;
+    }
+    /**
      * Stops sending, waits for the calls under way, closes the cache and lets go of
      * the pool, so that another worker can open it. Closing twice does nothing.
      * @returns {Promise<void>}
@@ -30,7 +59,99 @@ export class WebEngine {
         return ret;
     }
     /**
+     * Deletes one branch of an item under `client_op_id`: the main one without a
+     * `projectionId`. A repeat changes nothing and answers what the first one wrote.
+     * @param {string} space_id
+     * @param {any} deletion
+     * @param {string} client_op_id
+     * @returns {Promise<any>}
+     */
+    deleteItem(space_id, deletion, client_op_id) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(client_op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.webengine_deleteItem(this.__wbg_ptr, ptr0, len0, deletion, ptr1, len1);
+        return ret;
+    }
+    /**
+     * Gives up a blocked edit and the edits made from it, and answers how many were
+     * lost. `expected_dependents` is the number of edits made from it that the user
+     * was shown: another number is `edit_changed`. A repeat with the same
+     * `client_op_id` answers the first count.
+     * @param {string} space_id
+     * @param {string} operation_id
+     * @param {number} expected_dependents
+     * @param {string} client_op_id
+     * @returns {Promise<number>}
+     */
+    discardBlockedEdit(space_id, operation_id, expected_dependents, client_op_id) {
+        const val4 = +expected_dependents;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(operation_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(client_op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.webengine_discardBlockedEdit(this.__wbg_ptr, ptr0, len0, ptr1, len1, val4, ptr2, len2);
+        return ret;
+    }
+    /**
+     * The edits the server refused, or that wait for keys, oldest first.
+     * @returns {Promise<any>}
+     */
+    heldEdits() {
+        const ret = wasm.webengine_heldEdits(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Holds this device's unsent edits of the spaces the server's list does not
+     * name, so that they can be seen, discarded or sent if the space comes back.
+     * @param {any} listed_ids
+     * @returns {Promise<void>}
+     */
+    holdEditsOfMissingSpaces(listed_ids) {
+        const ret = wasm.webengine_holdEditsOfMissingSpaces(this.__wbg_ptr, listed_ids);
+        return ret;
+    }
+    /**
+     * For every space the engine knows: its items, and the deleted branches in its trash.
+     * @returns {Promise<any>}
+     */
+    itemCounts() {
+        const ret = wasm.webengine_itemCounts(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * The deleted branches of one space, or of every space the engine knows, newest
+     * first within a space.
+     * @param {string | null} [space_id]
+     * @returns {Promise<any>}
+     */
+    listDeletedItems(space_id) {
+        var ptr0 = isLikeNone(space_id) ? 0 : passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webengine_listDeletedItems(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
      * The items of one space, or of every space the engine knows, without deleted ones.
+     * Their fields are read by the core; `fields` is null for a text it cannot read.
      * @param {string | null} [space_id]
      * @returns {Promise<any>}
      */
@@ -54,6 +175,28 @@ export class WebEngine {
      */
     static open(options, access_tokens) {
         const ret = wasm.webengine_open(options, access_tokens);
+        return ret;
+    }
+    /**
+     * The items this device knows only in part through `through_space_seq`: a key
+     * rotation names them instead of sending their snapshots.
+     * @param {string} space_id
+     * @param {string} through_space_seq
+     * @returns {Promise<any>}
+     */
+    quarantinedStreamIds(space_id, through_space_seq) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(through_space_seq, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.webengine_quarantinedStreamIds(this.__wbg_ptr, ptr0, len0, ptr1, len1);
         return ret;
     }
     /**
@@ -83,6 +226,60 @@ export class WebEngine {
         return ret;
     }
     /**
+     * Puts the blocked edits of a space back in the queue; the next pass sends them.
+     * @param {string} space_id
+     * @returns {Promise<void>}
+     */
+    releaseBlockedEdits(space_id) {
+        const ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webengine_releaseBlockedEdits(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * Replaces the spaces the account remembers and registers their keys.
+     * @param {any} records
+     * @returns {Promise<void>}
+     */
+    rememberSpaces(records) {
+        const ret = wasm.webengine_rememberSpaces(this.__wbg_ptr, records);
+        return ret;
+    }
+    /**
+     * Brings a deleted branch back under `client_op_id`. A repeat changes nothing and
+     * answers what the first one wrote.
+     * @param {string} space_id
+     * @param {string} tombstone_operation_id
+     * @param {string} client_op_id
+     * @returns {Promise<any>}
+     */
+    restoreItem(space_id, tombstone_operation_id, client_op_id) {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(tombstone_operation_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(client_op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.webengine_restoreItem(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        return ret;
+    }
+    /**
+     * Sends what is queued. Answers a report by space id for the spaces that had any.
+     * @returns {Promise<any>}
+     */
+    sendPending() {
+        const ret = wasm.webengine_sendPending(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * Moves the account to a new generation when its cache cannot be read, so that
      * the next `open` starts an empty one. The old generation is left as it is. A
      * cache that the key opens is not set aside, and one that does not exist yet
@@ -92,6 +289,27 @@ export class WebEngine {
      */
     static setAsideUnreadable(options) {
         const ret = wasm.webengine_setAsideUnreadable(options);
+        return ret;
+    }
+    /**
+     * Ends the account's session in this engine: it stops sending, closes the cache
+     * and lets go of the pool. Nothing is deleted: the cache and its unsent edits wait
+     * for the next sign-in.
+     * @returns {Promise<void>}
+     */
+    signOut() {
+        const ret = wasm.webengine_signOut(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * How far the space's log has been received.
+     * @param {string} space_id
+     * @returns {Promise<string>}
+     */
+    spaceCursor(space_id) {
+        const ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webengine_spaceCursor(this.__wbg_ptr, ptr0, len0);
         return ret;
     }
     /**
@@ -110,6 +328,27 @@ export class WebEngine {
         const ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.webengine_syncSpace(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * Receives and sends every space whose key is registered. Answers a report by
+     * space id.
+     * @returns {Promise<any>}
+     */
+    syncSpaces() {
+        const ret = wasm.webengine_syncSpaces(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Forgets the key of a space, for one the account cannot reach any more. Its
+     * unsent edits stay.
+     * @param {string} space_id
+     * @returns {Promise<void>}
+     */
+    unregisterSpaceKey(space_id) {
+        const ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webengine_unregisterSpaceKey(this.__wbg_ptr, ptr0, len0);
         return ret;
     }
     /**
@@ -1091,6 +1330,10 @@ function __wbg_get_imports() {
             const ret = new Int32Array(arg0);
             return ret;
         },
+        __wbg_new_7075786089b89c5e: function() {
+            const ret = new Map();
+            return ret;
+        },
         __wbg_new_ba40181b3f24ac80: function(arg0, arg1) {
             try {
                 var state0 = {a: arg0, b: arg1};
@@ -1220,6 +1463,10 @@ function __wbg_get_imports() {
             const ret = setTimeout(arg0, arg1);
             return ret;
         },
+        __wbg_set_8282f7e0d2d01336: function(arg0, arg1, arg2) {
+            const ret = arg0.set(arg1, arg2);
+            return ret;
+        },
         __wbg_set_at_f569a2586a7350aa: function(arg0, arg1) {
             arg0.at = arg1;
         },
@@ -1336,12 +1583,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1566, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1684, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 785, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 904, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_);
             return ret;
         },
