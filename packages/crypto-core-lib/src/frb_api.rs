@@ -32,8 +32,9 @@ pub mod types {
 }
 
 pub use types::{
-    MobileDeviceSecrets, MobileIssuedInviteCode, MobileLoginResult, MobilePimDraft, MobilePimItem,
-    MobileProvisionResult, MobileRedeemedInvite,
+    MobileDeviceSecrets, MobileHeldEdit, MobileIssuedInviteCode, MobileLoginResult, MobilePimDraft,
+    MobilePimItem, MobileProvisionResult, MobileRedeemedInvite, MobileSpaceStatus,
+    MobileSyncResult,
 };
 
 pub struct MobileOpaqueSuite;
@@ -173,7 +174,7 @@ pub async fn mobile_import_refresh_token(
 pub async fn mobile_export_refresh_token(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,
 ) -> Result<Option<String>, String> {
-    with_mobile_session(session, auth::mobile_export_refresh_token_impl()).await
+    with_mobile_session(session, auth::mobile_export_refresh_token_impl()).await?
 }
 
 #[flutter_rust_bridge::frb]
@@ -278,8 +279,53 @@ pub async fn mobile_reset_unreadable_cache(
 #[flutter_rust_bridge::frb]
 pub async fn mobile_sync_now(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,
-) -> Result<u64, String> {
+) -> Result<MobileSyncResult, String> {
     with_mobile_session(session, bridge::mobile_sync_now_impl()).await?
+}
+
+/// Reads the state of every space from the local cache. No network.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_space_statuses(
+    session: crate::frb_generated::RustOpaque<MobileSessionLease>,
+) -> Result<Vec<MobileSpaceStatus>, String> {
+    with_mobile_session(session, bridge::mobile_space_statuses_impl()).await?
+}
+
+/// Reads the edits that are not being sent from the local cache. No network.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_held_edits(
+    session: crate::frb_generated::RustOpaque<MobileSessionLease>,
+) -> Result<Vec<MobileHeldEdit>, String> {
+    with_mobile_session(session, bridge::mobile_held_edits_impl()).await?
+}
+
+/// Puts the blocked edits of a space back in the queue. Sending is a separate call.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_release_blocked_edits(
+    session: crate::frb_generated::RustOpaque<MobileSessionLease>,
+    space_id: String,
+) -> Result<(), String> {
+    with_mobile_session(session, bridge::mobile_release_blocked_edits_impl(space_id)).await?
+}
+
+/// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_discard_blocked_edit(
+    session: crate::frb_generated::RustOpaque<MobileSessionLease>,
+    space_id: String,
+    operation_id: String,
+) -> Result<u32, String> {
+    with_mobile_session(
+        session,
+        bridge::mobile_discard_blocked_edit_impl(space_id, operation_id),
+    )
+    .await?
+}
+
+/// Sends the saved edits without the session lease, so that nobody waits for it.
+#[flutter_rust_bridge::frb]
+pub async fn mobile_send_pending() -> Result<(), String> {
+    bridge::mobile_send_pending_impl().await
 }
 
 #[flutter_rust_bridge::frb]

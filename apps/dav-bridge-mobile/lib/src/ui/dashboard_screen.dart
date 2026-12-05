@@ -6,6 +6,7 @@ import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/state/bridge_controller.dart';
 import 'package:dav_bridge_mobile/src/state/locale_controller.dart';
 import 'package:dav_bridge_mobile/src/ui/brand_mark.dart';
+import 'package:dav_bridge_mobile/src/ui/held_edits_screen.dart';
 import 'package:dav_bridge_mobile/src/ui/share_screen.dart';
 import 'package:dav_bridge_mobile/src/ui/pim_screen.dart';
 
@@ -90,6 +91,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             const SizedBox(height: 12),
             _CollectionsCard(
               collections: state.collections,
+              statuses: state.spaceStatuses,
+              onOpenState: (spaceId) => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => HeldEditsScreen(spaceId: spaceId),
+                ),
+              ),
               nameController: _collectionNameController,
               onCreate: () async {
                 await controller
@@ -376,6 +383,8 @@ class _SyncCard extends StatelessWidget {
 class _CollectionsCard extends StatelessWidget {
   const _CollectionsCard({
     required this.collections,
+    required this.statuses,
+    required this.onOpenState,
     required this.nameController,
     required this.onCreate,
     required this.onShare,
@@ -383,6 +392,8 @@ class _CollectionsCard extends StatelessWidget {
   });
 
   final List<CollectionEntry> collections;
+  final List<SpaceStatus> statuses;
+  final void Function(String) onOpenState;
   final TextEditingController nameController;
   final Future<void> Function() onCreate;
   final void Function(String) onShare;
@@ -390,6 +401,12 @@ class _CollectionsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    SpaceStatus? statusOf(String id) =>
+        statuses.where((status) => status.spaceId == id).firstOrNull;
+    final known = {for (final collection in collections) collection.id};
+    final gone = statuses
+        .where((status) => !known.contains(status.spaceId))
+        .toList(growable: false);
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -408,16 +425,23 @@ class _CollectionsCard extends StatelessWidget {
             FilledButton(
                 onPressed: onCreate,
                 child: Text(context.strings.text('createSpace'))),
-            if (collections.isEmpty)
+            if (collections.isEmpty && gone.isEmpty)
               Padding(
                   padding: const EdgeInsets.only(top: 12),
                   child: Text(context.strings.text('noSpaces')))
-            else
+            else ...[
               ...collections.map(
                 (collection) => ListTile(
                   contentPadding: EdgeInsets.zero,
+                  onTap: () => onOpenState(collection.id),
                   title: Text(collection.name),
-                  subtitle: Text(collection.id),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(collection.id),
+                      ..._stateLines(context, statusOf(collection.id)),
+                    ],
+                  ),
                   trailing: Wrap(
                     children: [
                       IconButton(
@@ -430,10 +454,53 @@ class _CollectionsCard extends StatelessWidget {
                   ),
                 ),
               ),
+              // The key is gone, and the name with it. Only the edits are left.
+              ...gone.map(
+                (status) => ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  onTap: () => onOpenState(status.spaceId),
+                  title: Text(context.strings.text('spaceUnavailable')),
+                  subtitle: Text(
+                    context.strings.plural('editsCount', status.queued),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
     );
+  }
+
+  /// What the user can see of a space at a glance. A stop is shown whatever else is
+  /// true, and "synced" only if nothing waits and nothing stopped.
+  List<Widget> _stateLines(BuildContext context, SpaceStatus? status) {
+    if (status == null) return const [];
+    final strings = context.strings;
+    final lines = <String>[
+      if (status.stopped case final reason?)
+        strings.format(
+            'spaceStopped', {'reason': stopReasonText(context, reason)}),
+      if (status.pending > 0)
+        strings.format('spaceNotSent', {'n': status.pending}),
+      if (status.blocked > 0)
+        strings.format('spaceBlocked', {'n': status.blocked}),
+      if (status.waitingForKeys > 0)
+        strings.format('spaceWaitingForKeys', {'n': status.waitingForKeys}),
+    ];
+    if (lines.isEmpty) {
+      // The time of the space itself: a pass that got no answer does not change it.
+      final syncedAt = status.syncedAt?.toLocal();
+      if (syncedAt == null) {
+        lines.add(strings.text('spaceNeverSynced'));
+      } else {
+        final material = MaterialLocalizations.of(context);
+        final time = '${material.formatCompactDate(syncedAt)} '
+            '${material.formatTimeOfDay(TimeOfDay.fromDateTime(syncedAt))}';
+        lines.add('${strings.text('spaceSynced')} · $time');
+      }
+    }
+    return [for (final line in lines) Text(line)];
   }
 }
 

@@ -4,8 +4,13 @@
 //! verifier needs JVM/Context initialization unavailable in the hosted FRB path;
 //! use Mozilla's bundled public roots there, with strict webpki verification.
 
+/// A connection idle longer than this is closed, not reused. After a network
+/// change a pooled connection can be dead, and its first request would wait out
+/// the whole request timeout.
+pub(crate) const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn client_builder() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
+    let builder = reqwest::Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
     #[cfg(target_os = "android")]
     let builder = android_client_builder(builder);
     builder

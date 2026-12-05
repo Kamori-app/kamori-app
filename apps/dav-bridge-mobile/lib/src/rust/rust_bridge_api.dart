@@ -4,6 +4,10 @@ import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_frb.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_mock.dart';
 
+/// How the native runtime marks sending that has to be repeated at once: the runtime was
+/// stopped or got a new key meanwhile, or the pass needed a second new token.
+const String kSendAgain = 'send_again:';
+
 /// Platform bridge contract used by Flutter state layer.
 ///
 /// Implementations can be backed by either generated FRB bindings or a local
@@ -80,8 +84,31 @@ abstract class RustBridgeApi {
     required List<int> sqliteKey,
   });
 
-  /// Triggers one explicit sync cycle and returns number of synced items.
-  Future<int> syncNow();
+  /// Triggers one explicit sync cycle. A space that stops is not an error: its reason is
+  /// in [spaceStatuses]. An ended session is still thrown.
+  Future<SyncResult> syncNow();
+
+  /// Reads the state of every space from the local cache, without a network.
+  Future<List<SpaceStatus>> spaceStatuses();
+
+  /// Reads the edits that are not being sent from the local cache.
+  Future<List<HeldEdit>> heldEdits();
+
+  /// Puts the blocked edits of a space back in the queue. Sending is a separate call.
+  Future<void> releaseBlockedEdits({required String spaceId});
+
+  /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+  Future<int> discardBlockedEdit({
+    required String spaceId,
+    required String operationId,
+  });
+
+  /// Sends the saved edits. Runs without the session lease, so that nobody waits for it.
+  ///
+  /// It may replace the refresh token once. The token has to be exported and stored
+  /// before the next call. An error that contains [kSendAgain] asks for that call; after
+  /// any other one the edits wait for the next save or sync.
+  Future<void> sendPending();
 
   Future<List<PimItem>> listPimItems();
 

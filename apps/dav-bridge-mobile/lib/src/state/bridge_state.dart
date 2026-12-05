@@ -17,6 +17,8 @@ class BridgeState {
     this.accessToken,
     this.username,
     this.error,
+    this.spaceStatuses = const <SpaceStatus>[],
+    this.heldEdits = const <HeldEdit>[],
     this.cacheUnreadable = false,
     this.lastSyncAt,
     this.syncedItemsTotal = 0,
@@ -46,6 +48,12 @@ class BridgeState {
   final List<PimItem> pimItems;
   final String? error;
 
+  /// What the local cache knows about every space, read without a network.
+  final List<SpaceStatus> spaceStatuses;
+
+  /// Edits that are not being sent, oldest first.
+  final List<HeldEdit> heldEdits;
+
   /// The stored key does not open the local cache, so the user may reset it.
   final bool cacheUnreadable;
   final DateTime? lastSyncAt;
@@ -67,6 +75,8 @@ class BridgeState {
     List<PimItem>? pimItems,
     String? error,
     bool clearError = false,
+    List<SpaceStatus>? spaceStatuses,
+    List<HeldEdit>? heldEdits,
     bool? cacheUnreadable,
     DateTime? lastSyncAt,
     bool clearLastSyncAt = false,
@@ -85,6 +95,8 @@ class BridgeState {
       collections: collections ?? this.collections,
       pimItems: pimItems ?? this.pimItems,
       error: clearError ? null : (error ?? this.error),
+      spaceStatuses: spaceStatuses ?? this.spaceStatuses,
+      heldEdits: heldEdits ?? this.heldEdits,
       cacheUnreadable: cacheUnreadable ?? this.cacheUnreadable,
       lastSyncAt: clearLastSyncAt ? null : (lastSyncAt ?? this.lastSyncAt),
       syncedItemsTotal: syncedItemsTotal ?? this.syncedItemsTotal,

@@ -21,6 +21,44 @@ class AppLocalizations {
       _copy['en']![key] ??
       key;
 
+  /// Fills `{name}` marks in a text.
+  String format(String key, Map<String, Object> values) {
+    var result = text(key);
+    for (final entry in values.entries) {
+      result = result.replaceAll('{${entry.key}}', '${entry.value}');
+    }
+    return result;
+  }
+
+  /// Picks the form of a counted noun: `key_one`, `key_few`, `key_many` or
+  /// `key_other`, and puts the number in place of `{n}`.
+  String plural(String key, int count) {
+    final category = _pluralCategory(count);
+    return text('${key}_$category').replaceAll('{n}', '$count');
+  }
+
+  String _pluralCategory(int count) {
+    if (locale.languageCode == 'ru') {
+      final lastDigit = count % 10;
+      final lastTwoDigits = count % 100;
+      if (lastDigit == 1 && lastTwoDigits != 11) return 'one';
+      if (lastDigit >= 2 &&
+          lastDigit <= 4 &&
+          (lastTwoDigits < 12 || lastTwoDigits > 14)) {
+        return 'few';
+      }
+      return 'many';
+    }
+    return count == 1 ? 'one' : 'other';
+  }
+
+  /// The keys of a language, without the plural suffix, to compare languages.
+  @visibleForTesting
+  static Set<String> copyKeys(String languageCode) => _copy[languageCode]!
+      .keys
+      .map((key) => key.replaceFirst(RegExp(r'_(one|few|many|other)$'), ''))
+      .toSet();
+
   static const LocalizationsDelegate<AppLocalizations> delegate =
       _AppLocalizationsDelegate();
 
@@ -198,6 +236,54 @@ class AppLocalizations {
       'emptyEvents': 'No events on this date. Tap New item to schedule one.',
       'emptyContacts':
           'No matching contacts. Add a person or change the search.',
+      'spaceSynced': 'Synced',
+      'spaceNeverSynced': 'Not synced yet',
+      'spaceNotSent': 'Not sent: {n}',
+      'spaceBlocked': 'Blocked: {n}',
+      'spaceWaitingForKeys': 'Waiting for new keys: {n}',
+      'spaceStopped': 'Stopped: {reason}',
+      'spaceUnavailable': 'Space unavailable',
+      'editsCount_one': '{n} edit',
+      'editsCount_other': '{n} edits',
+      'stopReason.offline': 'No connection',
+      'stopReason.rate_limited': 'The server asks to wait',
+      'stopReason.unavailable': 'The server is not responding',
+      'stopReason.session_ended': 'The session ended, sign in again',
+      'stopReason.access_lost': 'Access to the space was removed',
+      'stopReason.space_trashed': 'The space is in the trash',
+      'stopReason.missing_key': 'The key of the space is missing',
+      'stopReason.invalid_history':
+          'The history of the space cannot be verified',
+      'stopReason.storage': 'Local data could not be read or written',
+      'heldEditsTitle': 'Edits not sent',
+      'heldEditsEmpty': 'No edits are held',
+      'heldEditChange': 'Change',
+      'heldEditDeletion': 'Deletion',
+      'heldEditUntitled': 'Untitled',
+      'holdReason.space_read_only': 'You can only read this space',
+      'holdReason.space_membership_ended':
+          'You are no longer a member of this space',
+      'holdReason.space_trashed': 'The space is in the trash',
+      'holdReason.forbidden': 'You are not allowed to change this space',
+      'holdReason.quota_exceeded': 'The limit of the space was reached',
+      'holdReason.conflict': 'The server found the edit in conflict',
+      'holdReason.device_revoked': 'This device was removed from the account',
+      'holdReason.operation_id_conflict':
+          'The server already holds another edit with the same id',
+      'holdReason.invalid_request': 'The server did not accept the request',
+      'holdReason.payload_too_large': 'The edit is too large',
+      'holdReasonUnknown': 'The server refused the edit (code: {code})',
+      'holdWaitingForKeys':
+          'The keys of the space changed before this edit was sent. It stays on this phone.',
+      'retry': 'Retry',
+      'deleteEdit': 'Delete edit',
+      'deleteEditTitle': 'Delete this edit?',
+      'deleteEditBody':
+          'The edit “{title}” will be deleted from this phone only. It was never saved on the server.',
+      'deleteEditDependents_one':
+          'One more edit made from it will be deleted too.',
+      'deleteEditDependents_other':
+          '{n} more edits made from it will be deleted too.',
     },
     'ru': {
       'registration':
@@ -373,6 +459,58 @@ class AppLocalizations {
           'В этот день событий нет. Нажмите «Новый элемент», чтобы запланировать событие.',
       'emptyContacts':
           'Подходящих контактов нет. Добавьте контакт или измените поиск.',
+      'spaceSynced': 'Синхронизировано',
+      'spaceNeverSynced': 'Ещё не синхронизировано',
+      'spaceNotSent': 'Не отправлено: {n}',
+      'spaceBlocked': 'Заблокировано: {n}',
+      'spaceWaitingForKeys': 'Ждут новых ключей: {n}',
+      'spaceStopped': 'Остановлено: {reason}',
+      'spaceUnavailable': 'Пространство недоступно',
+      'editsCount_one': '{n} правка',
+      'editsCount_few': '{n} правки',
+      'editsCount_many': '{n} правок',
+      'stopReason.offline': 'Нет соединения',
+      'stopReason.rate_limited': 'Сервер просит подождать',
+      'stopReason.unavailable': 'Сервер не отвечает',
+      'stopReason.session_ended': 'Сеанс закончился, войдите снова',
+      'stopReason.access_lost': 'Доступ к пространству закрыт',
+      'stopReason.space_trashed': 'Пространство в корзине',
+      'stopReason.missing_key': 'Нет ключа пространства',
+      'stopReason.invalid_history': 'Историю пространства не удаётся проверить',
+      'stopReason.storage':
+          'Не удалось прочитать или записать локальные данные',
+      'heldEditsTitle': 'Неотправленные правки',
+      'heldEditsEmpty': 'Задержанных правок нет',
+      'heldEditChange': 'Изменение',
+      'heldEditDeletion': 'Удаление',
+      'heldEditUntitled': 'Без названия',
+      'holdReason.space_read_only':
+          'Вам разрешено только читать это пространство',
+      'holdReason.space_membership_ended':
+          'Вы больше не участник этого пространства',
+      'holdReason.space_trashed': 'Пространство в корзине',
+      'holdReason.forbidden': 'Вам нельзя менять это пространство',
+      'holdReason.quota_exceeded': 'Достигнут лимит пространства',
+      'holdReason.conflict': 'Сервер счёл правку конфликтующей',
+      'holdReason.device_revoked': 'Это устройство отключено от аккаунта',
+      'holdReason.operation_id_conflict':
+          'Сервер уже хранит другую правку с таким же номером',
+      'holdReason.invalid_request': 'Сервер не принял запрос',
+      'holdReason.payload_too_large': 'Правка слишком большая',
+      'holdReasonUnknown': 'Сервер отклонил правку (код: {code})',
+      'holdWaitingForKeys':
+          'Ключи пространства сменились, пока правка не была отправлена. Она остаётся на этом телефоне.',
+      'retry': 'Повторить',
+      'deleteEdit': 'Удалить правку',
+      'deleteEditTitle': 'Удалить правку?',
+      'deleteEditBody':
+          'Правка «{title}» будет удалена только с этого телефона. Она не была сохранена на сервере.',
+      'deleteEditDependents_one':
+          'Вместе с ней будет удалена ещё {n} правка, сделанная на её основе.',
+      'deleteEditDependents_few':
+          'Вместе с ней будут удалены ещё {n} правки, сделанные на её основе.',
+      'deleteEditDependents_many':
+          'Вместе с ней будут удалены ещё {n} правок, сделанных на её основе.',
     },
   };
 }

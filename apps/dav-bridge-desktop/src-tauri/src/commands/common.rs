@@ -149,6 +149,8 @@ pub(super) async fn revoke_refresh_session(
     })?;
     let response = reqwest::Client::new()
         .post(endpoint(cloud_base_url, "/auth/logout"))
+        // Signing out waits for this before it erases the local credentials.
+        .timeout(std::time::Duration::from_secs(20))
         .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
         .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
         .body(body)
@@ -218,11 +220,14 @@ fn scoped_keychain_account(prefix: &str, cloud_base_url: &str, username: &str) -
 // Match the previous keyring wrapper: initialize once, and expose NoDefaultStore
 // on constructor failure. Never substitute a mock or unencrypted store.
 static CREDENTIAL_STORE: LazyLock<keyring_core::Result<()>> = LazyLock::new(|| {
-    #[cfg(target_os = "macos")]
+    // Only the tests of this crate, which must not touch the keychain of the developer.
+    #[cfg(test)]
+    let store = keyring_core::mock::Store::new()?;
+    #[cfg(all(not(test), target_os = "macos"))]
     let store = apple_native_keyring_store::keychain::Store::new()?;
-    #[cfg(target_os = "windows")]
+    #[cfg(all(not(test), target_os = "windows"))]
     let store = windows_native_keyring_store::Store::new()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(not(test), target_os = "linux"))]
     let store = dbus_secret_service_keyring_store::Store::new()?;
     keyring_core::set_default_store(store);
     Ok(())

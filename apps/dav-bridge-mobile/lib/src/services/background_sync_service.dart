@@ -61,11 +61,24 @@ Future<bool> runBackgroundSync({
     if (refreshCredential == null) {
       return false;
     }
-    final refreshToken = refreshCredential.refreshToken;
+    var refreshToken = refreshCredential.refreshToken;
     await bridge.importRefreshToken(
       refreshToken: refreshCredential.refreshToken,
       rotationRequestId: refreshCredential.rotationRequestId,
     );
+    // The app may have sent edits and not stored the new token yet. The sync can replace
+    // it again, and the storage must not fall behind by two.
+    final known = await bridge.exportRefreshToken();
+    if (known != null && known.isNotEmpty && known != refreshToken) {
+      final knownRequestId = await bridge.exportRefreshRotationRequestId();
+      if (knownRequestId == null || knownRequestId.isEmpty) return false;
+      await tokenStorage.write(
+        cloudBaseUrl: snapshot.cloudBaseUrl,
+        refreshToken: known,
+        rotationRequestId: knownRequestId,
+      );
+      refreshToken = known;
+    }
     await bridge.configureSync(
       cloudBaseUrl: snapshot.cloudBaseUrl,
       sqlitePath: snapshot.sqlitePath,
@@ -85,7 +98,7 @@ Future<bool> runBackgroundSync({
         cmk: collection.cmk,
       );
     }
-    await bridge.syncNow();
+    final result = await bridge.syncNow();
     final currentSnapshot = await runtimeStorage.read();
     if (currentSnapshot == null ||
         currentSnapshot.cloudBaseUrl != snapshot.cloudBaseUrl ||
@@ -131,7 +144,9 @@ Future<bool> runBackgroundSync({
       debugPrint('background projection will retry: $error');
       debugPrintStack(stackTrace: stackTrace);
     }
-    return true;
+    // False asks the system to try again later. A blocked edit does not: only a person
+    // can resolve it, and the system's retries would not change anything.
+    return !result.retryLater;
   } catch (error, stackTrace) {
     debugPrint('background sync failed: $error');
     debugPrintStack(stackTrace: stackTrace);

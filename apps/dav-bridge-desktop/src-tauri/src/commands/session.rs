@@ -7,8 +7,10 @@ use crate::{
     state::DesktopState,
 };
 
+use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
-    clear_refresh_token_secure, clear_session_username_secure, revoke_refresh_session, to_ui_error,
+    clear_refresh_token_secure, clear_session_username_secure, load_refresh_token_secure,
+    revoke_refresh_session, to_ui_error,
 };
 
 /// Returns a dashboard snapshot used by SPA cards.
@@ -22,19 +24,37 @@ pub async fn dashboard_snapshot(
 /// Clears active session and stops local server.
 #[tauri::command]
 pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, String> {
+    sign_out(state.inner()).await
+}
+
+pub(super) async fn sign_out(state: &DesktopState) -> Result<LogoutResult, String> {
+    let changes = &state.session_changes;
+    changes.sign_out(end_session(state)).await
+}
+
+/// The caller has the turn in `state.session_changes`, until everything is erased.
+async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     let cloud_base_url = state.cloud_base_url().await;
-    let refresh_token = state.refresh_token().await;
+    let mut bridge = state.bridge.lock().await;
+    let retired = retire_bridge(state, &mut bridge).await;
+    // The server ends only the session of exactly this token, and the runner may have
+    // replaced the one that was stored last.
+    let refresh_token = match &retired {
+        Some(runner) => runner.current_refresh_token().await,
+        None => state.refresh_token().await,
+    };
+    // A restore that was given up may not have got as far as the state.
+    let refresh_token =
+        refresh_token.or_else(|| load_refresh_token_secure(&cloud_base_url).ok().flatten());
+    forget_tokens(state).await;
+    drop(bridge);
     let server_result = match refresh_token.as_deref() {
         Some(refresh_token) => revoke_refresh_session(&cloud_base_url, refresh_token).await,
         None => Ok(false),
     };
 
-    if let Some(handle) = state.sync_task.lock().await.take() {
-        handle.abort();
-        let _ = handle.await;
-    }
     let mut local_warnings = Vec::new();
-    if let Some(runner) = state.bridge.lock().await.take() {
+    if let Some(runner) = retired {
         if let Err(error) = runner.clear_persisted_credentials().await {
             local_warnings.push(format!(
                 "Encrypted cached credentials could not be removed: {}",
@@ -50,12 +70,6 @@ pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, Stri
     }
     let keychain_warning = clear_refresh_token_secure(&cloud_base_url).err();
     let username_keychain_warning = clear_session_username_secure(&cloud_base_url).err();
-    if let Some(mut token) = state.access_token.write().await.take() {
-        token.zeroize();
-    }
-    if let Some(mut token) = state.refresh_token.write().await.take() {
-        token.zeroize();
-    }
     state.set_username(None).await;
     let mut collections = state.collections.write().await;
     for (_, mut collection) in collections.drain() {

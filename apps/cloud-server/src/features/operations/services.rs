@@ -5,7 +5,8 @@ use crypto_core_lib::operation_envelope::{EnvelopeKind, OperationEnvelopeV1};
 
 use crate::{
     features::common::{
-        ApiError, authorize_session, bad_request, conflict, internal_error, unauthorized,
+        ApiError, authorize_session, bad_request, internal_error, operation_id_conflict,
+        read_refusal_error, refusal_error,
     },
     platform::state::AppState,
 };
@@ -28,7 +29,6 @@ pub(crate) async fn append(
         state,
         &[
             ("max_operation_bytes", state.config.max_operation_bytes),
-            ("max_snapshot_bytes", state.config.max_snapshot_bytes),
             (
                 "space_operation_storage_bytes",
                 state.config.space_operation_storage_bytes,
@@ -46,24 +46,16 @@ pub(crate) async fn append(
             .copied()
             .ok_or_else(|| internal_error("operation limit is missing"))
     };
-    validate_envelope(
-        &envelope,
-        runtime_limit("max_operation_bytes")?,
-        runtime_limit("max_snapshot_bytes")?,
-    )?;
+    validate_envelope(&envelope, runtime_limit("max_operation_bytes")?)?;
 
-    let authorization = repositories::load_append_authorization(&state.pool, user_id, &envelope)
+    // Only the signature needs the pre-check. Role and epoch are judged under
+    // the locks, after an exact retry has been recognised.
+    let signing_public_key = repositories::load_append_signing_key(&state.pool, user_id, &envelope)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("security-space write access denied"))?;
-    if !authorization.can_write {
-        return Err(unauthorized("security-space is read-only for this member"));
-    }
-    if authorization.current_key_epoch != envelope.key_epoch {
-        return Err(conflict("operation key epoch is stale"));
-    }
+        .map_err(refusal_error)?;
     envelope
-        .verify(&authorization.signing_public_key)
+        .verify(&signing_public_key)
         .map_err(|_| bad_request("operation signature is invalid"))?;
 
     match repositories::append_operation(
@@ -86,12 +78,10 @@ pub(crate) async fn append(
             duplicate: true,
             space_seq,
         }),
-        AppendResult::ConflictingDuplicate => Err(conflict(
+        AppendResult::ConflictingDuplicate => Err(operation_id_conflict(
             "client_op_id was already used for different bytes",
         )),
-        AppendResult::AccessDeniedOrStaleEpoch => {
-            Err(conflict("write authorization or key epoch changed"))
-        }
+        AppendResult::Refused(reason) => Err(refusal_error(reason)),
         AppendResult::StorageQuotaExceeded => Err(crate::features::common::quota_exceeded(
             "encrypted operation storage quota exceeded",
         )),
@@ -125,7 +115,7 @@ pub(crate) async fn list(
         repositories::list_operations(&state.pool, user_id, space_id, since, limit, page_bytes)
             .await
             .map_err(internal_error)?
-            .ok_or_else(|| unauthorized("security-space read access denied"))?;
+            .map_err(read_refusal_error)?;
     let next_cursor = page
         .operations
         .last()
@@ -136,11 +126,14 @@ pub(crate) async fn list(
     })
 }
 
-fn validate_envelope(
-    envelope: &OperationEnvelopeV1,
-    operation_max_bytes: u64,
-    snapshot_max_bytes: u64,
-) -> Result<(), ApiError> {
+fn validate_envelope(envelope: &OperationEnvelopeV1, max_bytes: u64) -> Result<(), ApiError> {
+    // A snapshot replaces the history of an item on every device. Only the owner may
+    // do that, and for all items at once.
+    if envelope.envelope_kind == EnvelopeKind::Snapshot {
+        return Err(bad_request(
+            "snapshots are accepted only as part of a key rotation",
+        ));
+    }
     if envelope.space_id.is_nil()
         || envelope.stream_id.is_nil()
         || envelope.client_op_id.is_nil()
@@ -159,10 +152,6 @@ fn validate_envelope(
     if envelope.signature.len() != 64 {
         return Err(bad_request("operation signature must be 64 bytes"));
     }
-    let max_bytes = match envelope.envelope_kind {
-        EnvelopeKind::Snapshot => snapshot_max_bytes,
-        EnvelopeKind::Operation | EnvelopeKind::Control => operation_max_bytes,
-    };
     if envelope.ciphertext.is_empty() || envelope.ciphertext.len() as u64 > max_bytes {
         return Err(bad_request("operation ciphertext has invalid size"));
     }
@@ -176,10 +165,9 @@ mod tests {
 
     use super::*;
     const TEST_OPERATION_MAX_BYTES: u64 = 1024 * 1024;
-    const TEST_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
     fn validate(envelope: &OperationEnvelopeV1) -> Result<(), ApiError> {
-        validate_envelope(envelope, TEST_OPERATION_MAX_BYTES, TEST_SNAPSHOT_MAX_BYTES)
+        validate_envelope(envelope, TEST_OPERATION_MAX_BYTES)
     }
 
     fn valid_envelope() -> OperationEnvelopeV1 {

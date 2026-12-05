@@ -3,9 +3,10 @@ use anyhow::{Result, anyhow};
 use crypto_core_lib::local_bridge_runner::{LocalBridgeRunner, LocalDeviceIdentity};
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::{Arc, RwLock as StdRwLock},
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -29,8 +30,73 @@ impl CloseBehavior {
     }
 }
 
+/// Signing in, restoring a session and signing out take turns, so that none of them
+/// erases or brings back what another one has stored. The turn is taken before every
+/// lock of [`DesktopState`], and whoever holds one of those never waits for it.
+///
+/// Requests may hang, and nobody waits for that: something newer makes a restore give
+/// up, and a new decision of the user also a sign-in. Both can be dropped while they
+/// wait for the server.
+#[derive(Default)]
+pub struct SessionChanges {
+    turn: Mutex<()>,
+    end_restore: Notify,
+    end_sign_in: Notify,
+}
+
+impl SessionChanges {
+    pub async fn restore<T>(
+        &self,
+        restore: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        self.end_restore.notify_waiters();
+        // From here on, also while this one waits for its turn.
+        let newer = self.end_restore.notified();
+        let restore = async {
+            let _turn = self.turn.lock().await;
+            restore.await
+        };
+        tokio::select! {
+            biased;
+            () = newer => Err(REPLACED.to_string()),
+            restored = restore => restored,
+        }
+    }
+
+    /// Only `provision` is given up. `adopt` replaces the stored session and is completed.
+    pub async fn sign_in(
+        &self,
+        provision: impl Future<Output = Result<(), String>>,
+        adopt: impl Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        self.end_restore.notify_waiters();
+        self.end_sign_in.notify_waiters();
+        let newer = self.end_sign_in.notified();
+        let provision = async {
+            let turn = self.turn.lock().await;
+            provision.await.map(|()| turn)
+        };
+        let _turn = tokio::select! {
+            biased;
+            () = newer => return Err(REPLACED.to_string()),
+            provisioned = provision => provisioned?,
+        };
+        adopt.await
+    }
+
+    pub async fn sign_out<T>(&self, sign_out: impl Future<Output = T>) -> T {
+        self.end_restore.notify_waiters();
+        self.end_sign_in.notify_waiters();
+        let _turn = self.turn.lock().await;
+        sign_out.await
+    }
+}
+
+const REPLACED: &str = "a newer sign-in or sign-out took the place of this one";
+
 #[derive(Clone)]
 pub struct DesktopState {
+    pub session_changes: Arc<SessionChanges>,
     pub cloud_base_url: Arc<RwLock<String>>,
     pub sqlite_cache_path: Arc<RwLock<String>>,
     pub access_token: Arc<RwLock<Option<String>>>,
@@ -74,6 +140,7 @@ impl DesktopState {
         default_sqlite_path: impl Into<String>,
     ) -> Self {
         Self {
+            session_changes: Arc::default(),
             cloud_base_url: Arc::new(RwLock::new(default_cloud_base_url.into())),
             sqlite_cache_path: Arc::new(RwLock::new(default_sqlite_path.into())),
             access_token: Arc::new(RwLock::new(None)),

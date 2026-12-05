@@ -40,6 +40,9 @@ class MockRustBridgeApi implements RustBridgeApi {
   String? _sqlitePath;
   final Map<String, List<int>> _collectionKeys = <String, List<int>>{};
   final List<PimItem> _pimItems = <PimItem>[];
+  final Map<String, CollectionEntry> _created = <String, CollectionEntry>{};
+  final List<HeldEdit> _held = <HeldEdit>[];
+  final Map<String, DateTime> _syncedAt = <String, DateTime>{};
   final Map<String, _MockInviteCodeEntry> _inviteCodes =
       <String, _MockInviteCodeEntry>{};
 
@@ -147,7 +150,8 @@ class MockRustBridgeApi implements RustBridgeApi {
     return ProvisionResult(
       accessToken: accessToken,
       device: device,
-      collections: const <CollectionEntry>[],
+      // What the user created here, so that a reconcile does not forget it.
+      collections: List<CollectionEntry>.unmodifiable(_created.values),
     );
   }
 
@@ -215,10 +219,90 @@ class MockRustBridgeApi implements RustBridgeApi {
   }
 
   @override
-  Future<int> syncNow() async {
-    return _cloudBaseUrl != null && _sqlitePath != null && _accessToken != null
-        ? 1
-        : 0;
+  Future<SyncResult> syncNow() async {
+    final configured =
+        _cloudBaseUrl != null && _sqlitePath != null && _accessToken != null;
+    if (configured) {
+      final now = DateTime.now();
+      for (final spaceId in _collectionKeys.keys) {
+        _syncedAt[spaceId] = now;
+      }
+    }
+    return SyncResult(applied: configured ? 1 : 0, retryLater: false);
+  }
+
+  /// Holds an edit as the native core does after the server refused it. The debug
+  /// build has no server, so this is how a screen gets something to show.
+  void holdEdit(HeldEdit edit) => _held.add(edit);
+
+  @override
+  Future<List<SpaceStatus>> spaceStatuses() async {
+    SpaceStatus status(String spaceId, {required bool available}) {
+      final edits = _held.where((edit) => edit.spaceId == spaceId);
+      int count(HeldEditState state) =>
+          edits.where((edit) => edit.state == state).length;
+      return SpaceStatus(
+        spaceId: spaceId,
+        available: available,
+        syncedAt: _syncedAt[spaceId],
+        stopped: null,
+        pending: 0,
+        blocked: count(HeldEditState.blocked),
+        waitingForKeys: count(HeldEditState.waitingForKeys),
+      );
+    }
+
+    final gone = _held
+        .map((edit) => edit.spaceId)
+        .where((spaceId) => !_collectionKeys.containsKey(spaceId))
+        .toSet();
+    return [
+      for (final spaceId in _collectionKeys.keys)
+        status(spaceId, available: true),
+      for (final spaceId in gone) status(spaceId, available: false),
+    ];
+  }
+
+  @override
+  Future<List<HeldEdit>> heldEdits() async =>
+      List<HeldEdit>.unmodifiable(_held);
+
+  /// What the pretend server answers to an edit that is sent again.
+  bool serverAcceptsReleasedEdits = false;
+
+  @override
+  Future<void> releaseBlockedEdits({required String spaceId}) async {
+    // As in the core: a space without a key sends nothing, so it is refused.
+    if (!_collectionKeys.containsKey(spaceId)) {
+      throw StateError('the space has no key on this device');
+    }
+    // The core releases and sends. An edit that is refused again is held again.
+    if (serverAcceptsReleasedEdits) {
+      _held.removeWhere(
+        (edit) =>
+            edit.spaceId == spaceId && edit.state == HeldEditState.blocked,
+      );
+    }
+  }
+
+  @override
+  Future<int> discardBlockedEdit({
+    required String spaceId,
+    required String operationId,
+  }) async {
+    final index = _held.indexWhere(
+      (edit) =>
+          edit.spaceId == spaceId &&
+          edit.operationId == operationId &&
+          edit.state == HeldEditState.blocked,
+    );
+    if (index < 0) return 0;
+    return 1 + _held.removeAt(index).dependents;
+  }
+
+  @override
+  Future<void> sendPending() async {
+    // The mock has no server.
   }
 
   @override
@@ -296,6 +380,7 @@ class MockRustBridgeApi implements RustBridgeApi {
       cmk: List<int>.generate(32, (_) => random.nextInt(256)),
     );
     _collectionKeys[collection.id] = collection.cmk;
+    _created[collection.id] = collection;
     return collection;
   }
 
@@ -305,6 +390,7 @@ class MockRustBridgeApi implements RustBridgeApi {
       throw ArgumentError('Collection not found');
     }
     _collectionKeys.remove(collectionId);
+    _created.remove(collectionId);
   }
 
   @override

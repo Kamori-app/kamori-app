@@ -406,7 +406,7 @@ async fn handle_put(
     }
 
     let put = match state
-        .put_resource_and_push(DavPutRequest {
+        .put_resource(DavPutRequest {
             kind: parsed.kind,
             collection_id: parsed.collection_id,
             resource_id,
@@ -440,6 +440,7 @@ async fn handle_put(
         }
         Err(error) => return Err(error),
     };
+    state.send_in_background();
     let status = match put.outcome {
         UpsertOutcome::Inserted => StatusCode::CREATED,
         UpsertOutcome::Updated => StatusCode::NO_CONTENT,
@@ -487,10 +488,10 @@ async fn handle_delete(
             .into_response());
     }
     match state
-        .delete_resource_and_push(parsed.kind, parsed.collection_id, resource_id, expected)
+        .delete_resource(parsed.kind, parsed.collection_id, resource_id, expected)
         .await
     {
-        Ok(_) => {}
+        Ok(()) => state.send_in_background(),
         Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::NotFound)) => {
             return Ok((StatusCode::NOT_FOUND, "resource not found").into_response());
         }
@@ -951,16 +952,11 @@ fn insert_etag(response: &mut Response, etag: &str) {
     );
 }
 
-fn render_put_message(put: &PutResult) -> String {
+fn render_put_message(put: &PutResult) -> &'static str {
     if put.outcome == UpsertOutcome::IgnoredStale {
-        "local cache rejected an older projection".to_string()
-    } else if put.cloud_pushed {
-        format!(
-            "stored locally and pushed to cloud (space_seq={})",
-            put.cloud_space_seq.unwrap_or(0)
-        )
+        "local cache rejected an older projection"
     } else {
-        "stored locally, cloud push pending".to_string()
+        "stored locally, cloud push pending"
     }
 }
 

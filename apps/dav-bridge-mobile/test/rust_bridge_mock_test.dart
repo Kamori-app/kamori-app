@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:dav_bridge_mobile/src/models/bridge_models.dart';
 import 'package:dav_bridge_mobile/src/rust/rust_bridge_mock.dart';
 
 void main() {
@@ -50,7 +51,57 @@ void main() {
         sqliteKey: List<int>.filled(32, 7),
       );
       final synced = await bridge.syncNow();
-      expect(synced, 1);
+      expect(synced.applied, 1);
+      expect(synced.retryLater, isFalse);
+    });
+
+    test('keeps held edits so that the screen has something to show', () async {
+      final bridge = MockRustBridgeApi();
+      const edit = HeldEdit(
+        spaceId: 'gone',
+        operationId: 'op',
+        title: 'Buy milk',
+        deletesItem: false,
+        state: HeldEditState.blocked,
+        reasonCode: 'space_read_only',
+        dependents: 2,
+      );
+      bridge.holdEdit(edit);
+
+      final status = (await bridge.spaceStatuses()).single;
+      expect((status.available, status.blocked), (false, 1));
+      expect(await bridge.heldEdits(), [edit]);
+      // Without a key there is nothing to send.
+      await expectLater(
+        bridge.releaseBlockedEdits(spaceId: 'gone'),
+        throwsStateError,
+      );
+      expect(await bridge.heldEdits(), [edit]);
+      expect(
+        await bridge.discardBlockedEdit(spaceId: 'gone', operationId: 'op'),
+        3,
+      );
+      expect(await bridge.heldEdits(), isEmpty);
+    });
+
+    test('release sends again and keeps what the server refuses', () async {
+      final bridge = MockRustBridgeApi();
+      final space = (await bridge.createCollection(name: 'Family')).id;
+      final edit = HeldEdit(
+        spaceId: space,
+        operationId: 'op',
+        title: 'Buy milk',
+        deletesItem: false,
+        state: HeldEditState.blocked,
+        reasonCode: 'space_read_only',
+        dependents: 0,
+      );
+      bridge.holdEdit(edit);
+      await bridge.releaseBlockedEdits(spaceId: space);
+      expect(await bridge.heldEdits(), [edit]);
+      bridge.serverAcceptsReleasedEdits = true;
+      await bridge.releaseBlockedEdits(spaceId: space);
+      expect(await bridge.heldEdits(), isEmpty);
     });
 
     test('rejects invalid collection key registration payload', () async {

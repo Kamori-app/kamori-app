@@ -9,7 +9,9 @@ use super::{
         MOBILE_ACCOUNT_MASTER_KEY, MOBILE_BRIDGE_RUNTIME, MOBILE_COLLECTION_KEYS,
         MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN,
     },
-    transport::{encode_msgpack, get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh},
+    transport::{
+        encode_msgpack, get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh, ui_error,
+    },
     types::{
         MobileCreateInviteCodeRequest, MobileCreateInviteCodeResponse, MobileDeviceKeyPackage,
         MobileIssuedInviteCode, MobileListSpaceDevicesResponse, MobileListSpaceMembersResponse,
@@ -146,9 +148,22 @@ pub(super) async fn mobile_create_invite_code_impl(
     }
 
     let runner = super::bridge::mobile_runner().await?;
-    let synced = runner.sync_once().await.map_err(|error| error.to_string());
+    let report = runner.sync_space(space_id).await;
     super::bridge::persist_runner_refresh_token().await?;
-    synced?;
+    if let Some(stop) = report.stopped {
+        return Err(stop.message);
+    }
+    // The server takes only the current key, so an edit left behind would be stuck.
+    // Held edits are stuck already and do not keep anybody from being invited.
+    let unsent = runner
+        .space_statuses()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .any(|status| status.space_id == space_id && status.pending > 0);
+    if unsent {
+        return Err("some edits of this space have not been sent yet; sync and retry".to_string());
+    }
     let base_space_seq = runner
         .space_cursor(space_id)
         .await
@@ -238,17 +253,10 @@ pub(super) async fn mobile_create_invite_code_impl(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let snapshot_streams = snapshots
-        .iter()
-        .map(|snapshot| snapshot.stream_id)
-        .collect::<std::collections::HashSet<_>>();
     let quarantined_streams = runner
         .quarantined_stream_ids(space_id, base_space_seq)
         .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|stream_id| !snapshot_streams.contains(stream_id))
-        .collect();
+        .map_err(|error| error.to_string())?;
     let metadata = secret_vault::decrypt(&collection_key, &space.encrypted_metadata)
         .map_err(|error| format!("failed to decrypt space metadata: {error}"))?;
     let rotation_id = Uuid::new_v4();
@@ -333,7 +341,7 @@ pub(super) async fn mobile_redeem_invite_code_impl(
             &config.access_token,
             refresh_token.as_deref(),
         )
-        .await?;
+        .await.map_err(ui_error)?;
 
     let collection_key = unwrap_collection_key_with_invite_code(
         &redeemed.encrypted_key_package,
@@ -424,7 +432,7 @@ where
         &config.access_token,
         refresh_token.as_deref(),
     )
-    .await?;
+    .await.map_err(ui_error)?;
     Ok(response)
 }
 
@@ -445,6 +453,6 @@ where
         &config.access_token,
         refresh_token.as_deref(),
     )
-    .await?;
+    .await.map_err(ui_error)?;
     Ok(response)
 }

@@ -2,18 +2,25 @@
 
 mod apply;
 mod cache;
-mod cloud;
+pub(crate) mod cloud;
 #[cfg(feature = "local-bridge")]
 mod dav;
 #[cfg(test)]
 mod durability_tests;
+mod outbox;
 pub(crate) mod sqlite;
+mod sync;
+#[cfg(test)]
+mod sync_tests;
 mod types;
 
 pub use cache::reset_unreadable_cache;
+pub use cloud::{CloudError, send_checked};
+pub use outbox::HoldState;
 pub use types::{
-    CacheKey, CacheOpenError, DavResourceKind, LocalBridgeConfig, LocalDeviceIdentity,
-    LocalResource, MaterializedPimBranch, UpsertOutcome,
+    CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
+    LocalResource, MaterializedPimBranch, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
+    UpsertOutcome,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +40,7 @@ use ed25519_dalek::SigningKey;
 #[cfg(feature = "local-bridge")]
 use rusqlite::Connection;
 use rusqlite::Transaction;
+#[cfg(feature = "local-bridge")]
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 #[cfg(feature = "local-bridge")]
@@ -216,6 +224,10 @@ impl LocalBridgeRunner {
                 device_identity: RwLock::new(device_identity),
                 outbox_flush_lock: Mutex::new(()),
                 sync_cycle_lock: Mutex::new(()),
+                passes: Arc::new(RwLock::new(())),
+                #[cfg(feature = "local-bridge")]
+                background: std::sync::Mutex::default(),
+                clock: sync::Clock::default(),
                 #[cfg(feature = "local-bridge")]
                 dav_credentials: dav_username.zip(dav_password),
             }),
@@ -227,7 +239,17 @@ impl LocalBridgeRunner {
     }
 
     #[cfg(all(test, feature = "frb"))]
-    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+    pub(crate) fn cloud(&self) -> &cloud::CloudSyncClient {
+        &self.state.cloud
+    }
+
+    /// Whether [`Self::stop_sending`] was called.
+    pub fn is_stopped(&self) -> bool {
+        self.state.cloud.is_stopped()
+    }
+
+    /// Whether both are handles of one runner.
+    pub fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
@@ -344,9 +366,10 @@ impl LocalBridgeRunner {
             .or_default()
             .insert(key_epoch, key);
         let cache = self.state.cache.clone();
-        let scope = sync_scope(space_id);
-        tokio::task::spawn_blocking(move || cache.advance_last_seq(&scope, sync_start_seq))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            cache.write(|tx| cache::skip_log(tx, space_id, sync_start_seq))
+        })
+        .await??;
         Ok(())
     }
 
@@ -359,30 +382,6 @@ impl LocalBridgeRunner {
             .remove(&id)
             .ok_or_else(|| anyhow!("missing key for security space {id}"))?;
         Ok(())
-    }
-
-    /// Flushes durable local writes and pulls all accessible operations for registered spaces.
-    pub async fn sync_once(&self) -> Result<u64> {
-        Ok(self
-            .sync_once_by_space()
-            .await?
-            .values()
-            .copied()
-            .fold(0_u64, u64::saturating_add))
-    }
-
-    /// Runs one serialized sync cycle and reports materialized operations by
-    /// security space so multi-collection clients do not attribute all work to
-    /// an arbitrary collection.
-    pub async fn sync_once_by_space(&self) -> Result<BTreeMap<Uuid, u64>> {
-        let _sync_guard = self.state.sync_cycle_lock.lock().await;
-        let spaces = self.state.collection_keys.read().await.clone();
-        let mut applied = BTreeMap::new();
-        for (space_id, keys) in spaces {
-            self.state.flush_outbox(space_id).await?;
-            applied.insert(space_id, self.state.sync_space(space_id, &keys).await?);
-        }
-        Ok(applied)
     }
 
     pub async fn current_refresh_token(&self) -> Option<String> {
@@ -415,10 +414,10 @@ impl LocalBridgeRunner {
             .await
     }
 
-    /// Returns the stored attempt id for rotating `refresh`, which must be the
-    /// runner's current token.
-    pub async fn begin_refresh_rotation(&self, refresh: &str) -> Result<Uuid> {
-        self.state.cloud.begin_rotation(refresh).await
+    /// Returns the access token, the refresh token and the stored attempt id for
+    /// rotating that, all of the same moment.
+    pub async fn begin_refresh_rotation(&self) -> Result<Option<(String, String, Uuid)>> {
+        self.state.cloud.begin_rotation().await
     }
 
     /// Tells whether `refresh` is the runner's current token or, by the same rule as
@@ -426,20 +425,21 @@ impl LocalBridgeRunner {
     /// cache holds any other pair than the runner's: the runner's token has been
     /// replaced then, and sending it again would look like token theft.
     pub async fn continues_from(&self, refresh: &str) -> Result<bool> {
-        let Some(current) = self.current_refresh_token().await else {
-            return Ok(false);
-        };
         let cache = self.state.cache.clone();
         let supplied = refresh.to_string();
-        tokio::task::spawn_blocking(move || {
+        let check = move |current: Option<&str>| {
+            let Some(current) = current else {
+                return Ok(false);
+            };
             if let Some((_, stored)) = cache.recover_rotated_credentials(Some(&supplied))? {
                 return Ok(stored == current);
             }
             // Either nothing is stored, as before the first rotation of a session,
             // or the stored pair does not follow from this token.
             Ok(supplied == current && !cache.has_runtime_credentials()?)
-        })
-        .await?
+        };
+        // A background pass may be replacing the token right now.
+        self.state.cloud.with_refresh_token(check).await
     }
 
     /// Replaces the identity that signs operations created from now on.
@@ -478,6 +478,8 @@ impl LocalBridgeRunner {
         self.state.load_last_seq(&sync_scope(space_id)).await
     }
 
+    /// The streams that this device knows only in part up to `through_space_seq`. A
+    /// key rotation reports them instead of sending a snapshot.
     pub async fn quarantined_stream_ids(
         &self,
         space_id: Uuid,
@@ -507,8 +509,8 @@ impl LocalBridgeRunner {
         self.state.list_materialized_pim_branches(space_id).await
     }
 
-    /// Writes a field-level first-party PIM operation and retains it in the
-    /// encrypted outbox when the cloud is temporarily unavailable.
+    /// Writes a field-level first-party PIM operation and queues it in the encrypted
+    /// outbox. [`Self::send_pending`] or the next sync sends it.
     pub async fn upsert_pim_item(
         &self,
         space_id: Uuid,
@@ -517,7 +519,7 @@ impl LocalBridgeRunner {
         fields: BTreeMap<String, PimValue>,
     ) -> Result<Uuid> {
         self.state
-            .upsert_pim_item_and_push(space_id, resource_id, resource_kind, fields, None, None)
+            .upsert_pim_item(space_id, resource_id, resource_kind, fields, None, None)
             .await
     }
 
@@ -532,7 +534,7 @@ impl LocalBridgeRunner {
         fields: BTreeMap<String, PimValue>,
     ) -> Result<Uuid> {
         self.state
-            .upsert_pim_item_and_push(
+            .upsert_pim_item(
                 space_id,
                 resource_id,
                 resource_kind,
@@ -551,7 +553,7 @@ impl LocalBridgeRunner {
         resource_kind: PimResourceKind,
     ) -> Result<Uuid> {
         self.state
-            .delete_pim_item_and_push(space_id, resource_id, resource_kind, None, None)
+            .delete_pim_item(space_id, resource_id, resource_kind, None, None)
             .await
     }
 
@@ -565,7 +567,7 @@ impl LocalBridgeRunner {
         resource_kind: PimResourceKind,
     ) -> Result<Uuid> {
         self.state
-            .delete_pim_item_and_push(
+            .delete_pim_item(
                 space_id,
                 resource_id,
                 resource_kind,
@@ -575,7 +577,8 @@ impl LocalBridgeRunner {
             .await
     }
 
-    /// Creates one signed encrypted current-state snapshot per active stream.
+    /// Creates one signed encrypted current-state snapshot per active stream. Those
+    /// in [`Self::quarantined_stream_ids`] get none.
     pub async fn build_rotation_snapshots(
         &self,
         space_id: Uuid,
@@ -651,8 +654,6 @@ struct ServerLifecycle {
 pub(crate) struct PutResult {
     pub(crate) outcome: UpsertOutcome,
     pub(crate) etag: String,
-    pub(crate) cloud_space_seq: Option<u64>,
-    pub(crate) cloud_pushed: bool,
 }
 
 #[cfg(feature = "local-bridge")]
@@ -673,6 +674,11 @@ pub(crate) struct LocalBridgeState {
     device_identity: RwLock<Option<LocalDeviceIdentity>>,
     outbox_flush_lock: Mutex<()>,
     sync_cycle_lock: Mutex<()>,
+    /// Held for reading by everything that sends, and for writing to wait for its end.
+    passes: Arc<RwLock<()>>,
+    #[cfg(feature = "local-bridge")]
+    background: std::sync::Mutex<sync::BackgroundSending>,
+    clock: sync::Clock,
     #[cfg(feature = "local-bridge")]
     dav_credentials: Option<(String, String)>,
 }
@@ -705,37 +711,6 @@ impl LocalBridgeState {
                 deleted: state.deleted,
             })
             .collect())
-    }
-
-    /// Pulls everything after the stored cursor, one page per transaction. No
-    /// request is sent while a page is being written.
-    async fn sync_space(&self, space_id: Uuid, keys: &BTreeMap<u32, [u8; 32]>) -> Result<u64> {
-        let directory = self
-            .cloud
-            .fetch_space_devices(space_id)
-            .await?
-            .into_iter()
-            .map(|device| (device.device_id, device.signing_public_key))
-            .collect::<HashMap<_, _>>();
-        let (keys, directory) = (Arc::new(keys.clone()), Arc::new(directory));
-        let mut cursor = self.load_last_seq(&sync_scope(space_id)).await?;
-        let mut applied = 0_u64;
-        loop {
-            let page = self.cloud.fetch_operations(space_id, cursor).await?;
-            let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
-            let (keys, directory) = (keys.clone(), directory.clone());
-            let outcome = self
-                .write_cache(move |tx| apply::apply_page(tx, space_id, &keys, &directory, &page))
-                .await?;
-            applied = applied.saturating_add(outcome.applied);
-            if let Some(reason) = outcome.stopped {
-                return Err(reason);
-            }
-            if last_page {
-                return Ok(applied);
-            }
-            cursor = outcome.cursor;
-        }
     }
 
     pub(crate) async fn list_resources(
@@ -809,32 +784,6 @@ impl LocalBridgeState {
         tokio::task::spawn_blocking(move || cache.load_last_seq(&scope)).await?
     }
 
-    #[cfg(feature = "local-bridge")]
-    async fn load_operation_state(
-        &self,
-        collection_id: String,
-        operation_id: Uuid,
-    ) -> Result<Option<CachedOperationState>> {
-        let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.load_operation_state(&collection_id, operation_id)
-        })
-        .await?
-    }
-
-    async fn acknowledge_operation(
-        &self,
-        collection_id: String,
-        operation_id: Uuid,
-        space_seq: u64,
-    ) -> Result<()> {
-        let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.acknowledge_operation(&collection_id, operation_id, space_seq)
-        })
-        .await?
-    }
-
     async fn build_rotation_snapshots(
         &self,
         space_id: Uuid,
@@ -844,31 +793,25 @@ impl LocalBridgeState {
         identity: &LocalDeviceIdentity,
     ) -> Result<Vec<OperationEnvelopeV1>> {
         let cache = self.cache.clone();
-        let collection_id = space_id.to_string();
-        let states = tokio::task::spawn_blocking(move || {
-            cache.list_materialized_head_states(&collection_id)
+        let items = tokio::task::spawn_blocking(move || {
+            cache.list_confirmed_items(space_id, covers_through_space_seq)
         })
         .await??;
-        anyhow::ensure!(
-            states.iter().all(|state| state.space_seq > 0),
-            "all local operations must be acknowledged before key rotation"
-        );
         let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
-        let mut streams = BTreeMap::<Uuid, Vec<CachedOperationState>>::new();
-        for state in states {
-            streams.entry(state.stream_id).or_default().push(state);
-        }
-        streams
+        items
             .into_iter()
-            .map(|(stream_id, states)| {
-                let first = states
-                    .first()
+            .map(|item| {
+                let (stream_id, states) = (item.stream_id, item.branches);
+                // A deleted branch has no contents that tell an event from a task.
+                let live = || states.iter().filter(|state| !state.deleted);
+                let resource_kind = live()
+                    .next()
+                    .or(item.last_content.as_ref())
+                    .or(states.first())
+                    .map(pim_kind_from_cached_state)
                     .ok_or_else(|| anyhow::anyhow!("snapshot stream contains no branches"))?;
-                let resource_kind = pim_kind_from_cached_state(first);
                 anyhow::ensure!(
-                    states
-                        .iter()
-                        .all(|state| pim_kind_from_cached_state(state) == resource_kind),
+                    live().all(|state| pim_kind_from_cached_state(state) == resource_kind),
                     "snapshot stream contains mixed PIM resource kinds"
                 );
                 let snapshot = PimSnapshotV2 {
@@ -903,7 +846,7 @@ impl LocalBridgeState {
             .collect()
     }
 
-    async fn upsert_pim_item_and_push(
+    async fn upsert_pim_item(
         &self,
         space_id: Uuid,
         resource_id: Uuid,
@@ -920,88 +863,85 @@ impl LocalBridgeState {
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
         validate_projection_resource_id(resource_kind, &projection_resource_id)?;
-        let client_op_id = self
-            .write_cache(move |tx| {
-                let collection_id = space_id.to_string();
-                let current_head =
-                    cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
-                if let Some(expected_head) = expected_head_operation_id {
-                    anyhow::ensure!(
-                        current_head == Some(expected_head),
-                        "PIM branch changed since it was loaded; sync and retry"
-                    );
-                }
-                let logical_resource_id = if let Some(head) = current_head {
-                    let state = cache::load_operation_state(tx, &collection_id, head)?
-                        .ok_or_else(|| anyhow!("PIM branch head operation is missing"))?;
-                    anyhow::ensure!(state.stream_id == resource_id, "PIM branch stream mismatch");
-                    state.logical_resource_id
-                } else {
-                    default_resource_id(resource_kind, resource_id)
-                };
-                let dependencies = current_head.into_iter().collect();
-                if resource_kind != PimResourceKind::Contact && !fields.contains_key("dtstamp") {
-                    fields.insert("dtstamp".to_string(), PimValue::Text(current_ical_utc()?));
-                }
-                let upsert = PimUpsertV1 {
-                    schema_version: CURRENT_PIM_SCHEMA_VERSION,
-                    resource_kind,
-                    resource_id,
-                    dependencies,
-                    fields,
-                    raw_projection: Vec::new(),
-                };
-                let existing = cache::get_resource(
-                    tx,
-                    dav_kind(resource_kind),
-                    &collection_id,
-                    &projection_resource_id,
-                )?;
-                let payload = materialize_projection(
-                    &upsert,
-                    existing.as_ref().map(|resource| resource.payload.as_str()),
-                )?;
-                let operation = PimOperationV1::Upsert(upsert);
-                let client_op_id = Uuid::new_v4();
-                let envelope = OperationEnvelopeV1::seal_xchacha(
-                    OperationSealContext {
-                        space_id,
-                        stream_id: resource_id,
-                        client_op_id,
-                        author_device_id,
-                        key_epoch,
-                        envelope_kind: EnvelopeKind::Operation,
-                    },
-                    &operation.encode()?,
-                    &space_key,
-                    &signing_key,
-                )?;
-                apply::commit_local_operation(
-                    tx,
-                    &envelope,
-                    &CachedOperationState {
-                        client_op_id,
-                        space_seq: 0,
-                        collection_id,
-                        stream_id: resource_id,
-                        logical_resource_id,
-                        materialized_resource_id: projection_resource_id,
-                        kind: dav_kind(resource_kind),
-                        payload: Some(payload),
-                        deleted: false,
-                        parent_operation_id: current_head,
-                        seed_projection_resource_id: None,
-                    },
-                    now_unix_ms(),
-                )?;
-                Ok(client_op_id)
-            })
-            .await?;
-        let _ = self.flush_outbox(space_id).await;
-        Ok(client_op_id)
+        self.write_cache(move |tx| {
+            let collection_id = space_id.to_string();
+            let current_head =
+                cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
+            if let Some(expected_head) = expected_head_operation_id {
+                anyhow::ensure!(
+                    current_head == Some(expected_head),
+                    "PIM branch changed since it was loaded; sync and retry"
+                );
+            }
+            let logical_resource_id = if let Some(head) = current_head {
+                let state = cache::load_operation_state(tx, &collection_id, head)?
+                    .ok_or_else(|| anyhow!("PIM branch head operation is missing"))?;
+                anyhow::ensure!(state.stream_id == resource_id, "PIM branch stream mismatch");
+                state.logical_resource_id
+            } else {
+                default_resource_id(resource_kind, resource_id)
+            };
+            let dependencies = current_head.into_iter().collect();
+            if resource_kind != PimResourceKind::Contact && !fields.contains_key("dtstamp") {
+                fields.insert("dtstamp".to_string(), PimValue::Text(current_ical_utc()?));
+            }
+            let upsert = PimUpsertV1 {
+                schema_version: CURRENT_PIM_SCHEMA_VERSION,
+                resource_kind,
+                resource_id,
+                dependencies,
+                fields,
+                raw_projection: Vec::new(),
+            };
+            let existing = cache::get_resource(
+                tx,
+                dav_kind(resource_kind),
+                &collection_id,
+                &projection_resource_id,
+            )?;
+            let payload = materialize_projection(
+                &upsert,
+                existing.as_ref().map(|resource| resource.payload.as_str()),
+            )?;
+            let operation = PimOperationV1::Upsert(upsert);
+            let client_op_id = Uuid::new_v4();
+            let envelope = OperationEnvelopeV1::seal_xchacha(
+                OperationSealContext {
+                    space_id,
+                    stream_id: resource_id,
+                    client_op_id,
+                    author_device_id,
+                    key_epoch,
+                    envelope_kind: EnvelopeKind::Operation,
+                },
+                &operation.encode()?,
+                &space_key,
+                &signing_key,
+            )?;
+            apply::commit_local_operation(
+                tx,
+                &envelope,
+                &CachedOperationState {
+                    client_op_id,
+                    space_seq: 0,
+                    collection_id,
+                    stream_id: resource_id,
+                    logical_resource_id,
+                    materialized_resource_id: projection_resource_id,
+                    kind: dav_kind(resource_kind),
+                    payload: Some(payload),
+                    deleted: false,
+                    parent_operation_id: current_head,
+                    seed_projection_resource_id: None,
+                },
+                now_unix_ms(),
+            )?;
+            Ok(client_op_id)
+        })
+        .await
     }
 
-    async fn delete_pim_item_and_push(
+    async fn delete_pim_item(
         &self,
         space_id: Uuid,
         resource_id: Uuid,
@@ -1017,74 +957,71 @@ impl LocalBridgeState {
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
         validate_projection_resource_id(resource_kind, &projection_resource_id)?;
-        let client_op_id = self
-            .write_cache(move |tx| {
-                let collection_id = space_id.to_string();
-                let current_head =
-                    cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
-                if let Some(expected_head) = expected_head_operation_id {
-                    anyhow::ensure!(
-                        current_head == Some(expected_head),
-                        "PIM branch changed since it was loaded; sync and retry"
-                    );
-                }
-                let logical_resource_id = if let Some(head) = current_head {
-                    let state = cache::load_operation_state(tx, &collection_id, head)?
-                        .ok_or_else(|| anyhow!("PIM branch head operation is missing"))?;
-                    anyhow::ensure!(state.stream_id == resource_id, "PIM branch stream mismatch");
-                    state.logical_resource_id
-                } else {
-                    default_resource_id(resource_kind, resource_id)
-                };
-                let dependencies = current_head.into_iter().collect();
-                let operation = PimOperationV1::Delete(PimDeleteV1 {
-                    schema_version: CURRENT_PIM_SCHEMA_VERSION,
-                    resource_kind,
-                    resource_id,
-                    dependencies,
-                    projection_resource_id: Some(projection_resource_id.clone()),
-                });
-                let client_op_id = Uuid::new_v4();
-                let envelope = OperationEnvelopeV1::seal_xchacha(
-                    OperationSealContext {
-                        space_id,
-                        stream_id: resource_id,
-                        client_op_id,
-                        author_device_id,
-                        key_epoch,
-                        envelope_kind: EnvelopeKind::Operation,
-                    },
-                    &operation.encode()?,
-                    &space_key,
-                    &signing_key,
-                )?;
-                apply::commit_local_operation(
-                    tx,
-                    &envelope,
-                    &CachedOperationState {
-                        client_op_id,
-                        space_seq: 0,
-                        collection_id,
-                        stream_id: resource_id,
-                        logical_resource_id,
-                        materialized_resource_id: projection_resource_id,
-                        kind: dav_kind(resource_kind),
-                        payload: None,
-                        deleted: true,
-                        parent_operation_id: current_head,
-                        seed_projection_resource_id: None,
-                    },
-                    now_unix_ms(),
-                )?;
-                Ok(client_op_id)
-            })
-            .await?;
-        let _ = self.flush_outbox(space_id).await;
-        Ok(client_op_id)
+        self.write_cache(move |tx| {
+            let collection_id = space_id.to_string();
+            let current_head =
+                cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
+            if let Some(expected_head) = expected_head_operation_id {
+                anyhow::ensure!(
+                    current_head == Some(expected_head),
+                    "PIM branch changed since it was loaded; sync and retry"
+                );
+            }
+            let logical_resource_id = if let Some(head) = current_head {
+                let state = cache::load_operation_state(tx, &collection_id, head)?
+                    .ok_or_else(|| anyhow!("PIM branch head operation is missing"))?;
+                anyhow::ensure!(state.stream_id == resource_id, "PIM branch stream mismatch");
+                state.logical_resource_id
+            } else {
+                default_resource_id(resource_kind, resource_id)
+            };
+            let dependencies = current_head.into_iter().collect();
+            let operation = PimOperationV1::Delete(PimDeleteV1 {
+                schema_version: CURRENT_PIM_SCHEMA_VERSION,
+                resource_kind,
+                resource_id,
+                dependencies,
+                projection_resource_id: Some(projection_resource_id.clone()),
+            });
+            let client_op_id = Uuid::new_v4();
+            let envelope = OperationEnvelopeV1::seal_xchacha(
+                OperationSealContext {
+                    space_id,
+                    stream_id: resource_id,
+                    client_op_id,
+                    author_device_id,
+                    key_epoch,
+                    envelope_kind: EnvelopeKind::Operation,
+                },
+                &operation.encode()?,
+                &space_key,
+                &signing_key,
+            )?;
+            apply::commit_local_operation(
+                tx,
+                &envelope,
+                &CachedOperationState {
+                    client_op_id,
+                    space_seq: 0,
+                    collection_id,
+                    stream_id: resource_id,
+                    logical_resource_id,
+                    materialized_resource_id: projection_resource_id,
+                    kind: dav_kind(resource_kind),
+                    payload: None,
+                    deleted: true,
+                    parent_operation_id: current_head,
+                    seed_projection_resource_id: None,
+                },
+                now_unix_ms(),
+            )?;
+            Ok(client_op_id)
+        })
+        .await
     }
 
     #[cfg(feature = "local-bridge")]
-    pub(crate) async fn put_resource_and_push(&self, request: DavPutRequest) -> Result<PutResult> {
+    pub(crate) async fn put_resource(&self, request: DavPutRequest) -> Result<PutResult> {
         let DavPutRequest {
             kind,
             collection_id,
@@ -1101,8 +1038,7 @@ impl LocalBridgeState {
             .await
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
         let response_etag = compute_etag(payload.as_bytes());
-        let written_collection_id = collection_id.clone();
-        let (client_op_id, outcome) = self
+        let outcome = self
             .write_cache(move |tx| {
                 let existing_resource =
                     cache::get_resource(tx, kind, &collection_id, &resource_id)?;
@@ -1125,6 +1061,7 @@ impl LocalBridgeState {
                 }
                 let (head, head_kind) =
                     validated_dav_head(tx, &collection_id, &resource_id, kind)?.unzip();
+                let head_kind = head_kind.flatten();
                 anyhow::ensure!(
                     existing_resource.is_none() || head.is_some(),
                     "existing DAV resource head is missing"
@@ -1200,43 +1137,23 @@ impl LocalBridgeState {
                     },
                     updated_at_ms,
                 )?;
-                Ok((client_op_id, outcome))
+                Ok(outcome)
             })
             .await?;
-        let pushed = self.flush_outbox(space_id).await;
-        let (cloud_space_seq, cloud_pushed) = match pushed {
-            Ok(()) => {
-                let acknowledged = self
-                    .load_operation_state(written_collection_id, client_op_id)
-                    .await?
-                    .ok_or_else(|| anyhow!("flushed DAV operation state is missing"))?;
-                anyhow::ensure!(
-                    acknowledged.space_seq > 0,
-                    "flushed DAV operation was not acknowledged"
-                );
-                (Some(acknowledged.space_seq), true)
-            }
-            Err(error) => {
-                warn!(?error, %client_op_id, "DAV write retained in encrypted outbox");
-                (None, false)
-            }
-        };
         Ok(PutResult {
             outcome,
             etag: response_etag,
-            cloud_space_seq,
-            cloud_pushed,
         })
     }
 
     #[cfg(feature = "local-bridge")]
-    pub(crate) async fn delete_resource_and_push(
+    pub(crate) async fn delete_resource(
         &self,
         kind: DavResourceKind,
         collection_id: String,
         resource_id: String,
         if_match: DavIfMatch,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self
@@ -1251,6 +1168,8 @@ impl LocalBridgeState {
             }
             let (head, resource_kind) = validated_dav_head(tx, &collection_id, &resource_id, kind)?
                 .ok_or_else(|| anyhow!("existing DAV resource head is missing"))?;
+            let resource_kind =
+                resource_kind.ok_or_else(|| anyhow!("DAV branch has no resource kind"))?;
             let stream_id = head.stream_id;
             let logical_resource_id = head.logical_resource_id;
             let parent_operation_id = Some(head.client_op_id);
@@ -1296,9 +1215,7 @@ impl LocalBridgeState {
                 now_unix_ms(),
             )
         })
-        .await?;
-        let _ = self.flush_outbox(space_id).await;
-        Ok(true)
+        .await
     }
 
     /// Builds the signer in place, so the raw private key is not copied per edit.
@@ -1319,43 +1236,17 @@ impl LocalBridgeState {
             .and_then(|keys| keys.last_key_value().map(|(epoch, key)| (*epoch, *key)))
             .ok_or_else(|| anyhow!("missing current key for security space {space_id}"))
     }
-
-    async fn remove_queued_operation(&self, space_id: Uuid, operation_id: Uuid) -> Result<()> {
-        let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.remove_queued_operation(space_id, operation_id))
-            .await?
-    }
-
-    async fn flush_outbox(&self, space_id: Uuid) -> Result<()> {
-        let _flush_guard = self.outbox_flush_lock.lock().await;
-        let cache = self.cache.clone();
-        let queued = tokio::task::spawn_blocking(move || cache.list_queued_operations()).await??;
-        for envelope in queued
-            .into_iter()
-            .filter(|envelope| envelope.space_id == space_id)
-        {
-            let space_seq = self.cloud.append_operation(&envelope).await?;
-            self.acknowledge_operation(
-                envelope.space_id.to_string(),
-                envelope.client_op_id,
-                space_seq,
-            )
-            .await?;
-            self.remove_queued_operation(envelope.space_id, envelope.client_op_id)
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 /// Resolve the selected projection branch and validate its ancestry before queueing.
+/// The kind is unknown if a snapshot left only deletions of an item.
 #[cfg(feature = "local-bridge")]
 fn validated_dav_head(
     conn: &Connection,
     collection_id: &str,
     resource_id: &str,
     kind: DavResourceKind,
-) -> Result<Option<(CachedOperationState, PimResourceKind)>> {
+) -> Result<Option<(CachedOperationState, Option<PimResourceKind>)>> {
     let Some(operation_id) = cache::load_resource_head(conn, collection_id, resource_id)? else {
         return Ok(None);
     };
@@ -1389,10 +1280,14 @@ fn validated_dav_head(
         }
         parent = state.parent_operation_id;
     }
-    Ok(Some((
-        head,
-        resource_kind.ok_or_else(|| anyhow!("DAV branch has no resource kind"))?,
-    )))
+    if resource_kind.is_none() {
+        // All branches of an item have one kind, or no snapshot of it can be made.
+        resource_kind = cache::load_live_version(conn, collection_id, head.stream_id)?
+            .and_then(|state| state.payload)
+            .map(|payload| pim_kind(kind, &payload))
+            .transpose()?;
+    }
+    Ok(Some((head, resource_kind)))
 }
 
 #[cfg(feature = "local-bridge")]
@@ -1454,6 +1349,7 @@ pub(crate) fn current_ical_utc() -> Result<String> {
         .map_err(Into::into)
 }
 
+#[cfg(feature = "local-bridge")]
 fn compute_etag(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload);

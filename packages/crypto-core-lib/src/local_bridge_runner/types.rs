@@ -5,6 +5,8 @@ use std::{
 };
 use uuid::Uuid;
 
+use super::outbox::HoldState;
+
 /// Resource kind supported by the local DAV cache.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -220,4 +222,103 @@ pub enum UpsertOutcome {
     Updated,
     /// Incoming row ignored because it is stale.
     IgnoredStale,
+}
+
+/// Why a security space could not be synced completely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncStopReason {
+    Offline,
+    RateLimited,
+    /// The server answered late, with a failure of its own or not at all.
+    Unavailable,
+    SessionEnded,
+    AccessLost,
+    SpaceTrashed,
+    /// The log continues with a key this device does not have.
+    MissingKey,
+    /// The log holds something that cannot be verified or applied.
+    InvalidHistory,
+    /// The local cache could not be read or written.
+    Storage,
+}
+
+impl SyncStopReason {
+    const ALL: [Self; 9] = [
+        Self::Offline,
+        Self::RateLimited,
+        Self::Unavailable,
+        Self::SessionEnded,
+        Self::AccessLost,
+        Self::SpaceTrashed,
+        Self::MissingKey,
+        Self::InvalidHistory,
+        Self::Storage,
+    ];
+
+    /// The form the cache and the app use.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::SessionEnded => "session_ended",
+            Self::AccessLost => "access_lost",
+            Self::SpaceTrashed => "space_trashed",
+            Self::MissingKey => "missing_key",
+            Self::InvalidHistory => "invalid_history",
+            Self::Storage => "storage",
+        }
+    }
+
+    pub(super) fn parse(stored: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.as_str() == stored)
+    }
+}
+
+/// `message` is for logs and diagnostics. It names no key, token, URL or contents.
+#[derive(Clone, Debug)]
+pub struct SyncStop {
+    pub reason: SyncStopReason,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpaceSyncReport {
+    /// How many operations were applied, also if the space stopped afterwards.
+    pub applied: u64,
+    pub stopped: Option<SyncStop>,
+    /// Edits are still waiting, and another pass would go on at once. Any other failure
+    /// waits for the next save or sync.
+    pub send_again: bool,
+}
+
+/// What is known about a space without asking the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceStatus {
+    pub space_id: Uuid,
+    /// False if its key is gone and only unsent edits are left.
+    pub available: bool,
+    /// When everything the server had was last received.
+    pub synced_at_ms: Option<i64>,
+    pub stopped: Option<SyncStopReason>,
+    /// Edits that wait for their turn.
+    pub pending: u32,
+    pub blocked: u32,
+    pub waiting_for_keys: u32,
+}
+
+/// An edit that is not being sent because of the server's answer to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldEdit {
+    pub space_id: Uuid,
+    pub operation_id: Uuid,
+    /// Empty if it is not known any more.
+    pub title: String,
+    pub deletes_item: bool,
+    pub state: HoldState,
+    pub reason_code: String,
+    /// How many other edits are discarded together with this one.
+    pub dependents: u32,
 }

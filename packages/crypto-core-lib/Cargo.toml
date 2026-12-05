@@ -70,7 +70,7 @@ uuid = { version = "1.24", features = ["v4", "v5", "serde", "rng-getrandom"] }
 axum = { version = "0.8", optional = true }
 quick-xml = { version = "0.42", optional = true }
 percent-encoding = "2.3"
-tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "net", "sync"], optional = true }
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "net", "sync", "time"], optional = true }
 # Keep at 0.43 or newer: the SQLCipher bundled with 0.41 still contains SQLite
 # 3.53.4, which is affected by CVE-2026-119375.
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"], optional = true }

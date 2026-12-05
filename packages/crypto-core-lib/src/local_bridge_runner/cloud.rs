@@ -1,11 +1,12 @@
 //! MessagePack client for the signed security-space operation API.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{Mutex, RwLock};
+use std::{cell::Cell, future::Future, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, RwLock, watch};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::operation_envelope::OperationEnvelopeV1;
@@ -13,9 +14,151 @@ use crate::operation_envelope::OperationEnvelopeV1;
 const MSGPACK_CONTENT_TYPE: &str = "application/msgpack";
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
 const HTTP_REQUEST_TIMEOUT_SECS: u64 = 20;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// How long a stopped client still waits for the answer to a token refresh. After that
+/// the stored attempt is all that is left, and whoever comes next can repeat it.
+const ROTATION_GRACE: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// How many times the current pass has needed a new token.
+    static ROTATIONS_NEEDED: Cell<u32>;
+}
+
+/// Allows `pass` one token refresh. The secure storage of a phone learns of a new token
+/// only between two passes and must not fall behind by two.
+pub(crate) async fn rotating_once<T>(pass: impl Future<Output = T>) -> T {
+    ROTATIONS_NEEDED.scope(Cell::new(0), pass).await
+}
+
+/// Whether the surrounding [`rotating_once`] has refused a second refresh.
+pub(crate) fn met_rotation_limit() -> bool {
+    ROTATIONS_NEEDED
+        .try_with(|needed| needed.get() > 1)
+        .unwrap_or(false)
+}
+
+/// The queue stays as it is, as after any other temporary failure.
+fn sending_stopped() -> anyhow::Error {
+    anyhow::Error::from(CloudError::Unavailable).context("the session is being replaced")
+}
 
 type CredentialRotationSink = dyn Fn(&str, &str, &str) -> Result<()> + Send + Sync;
 type CredentialRotationAttemptSource = dyn Fn(&str) -> Result<Uuid> + Send + Sync;
+
+/// Why a request to the server failed. It tells a temporary failure from a
+/// refusal; reach it with `downcast_ref` through any `anyhow` context.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum CloudError {
+    #[error("the server cannot be reached")]
+    Offline,
+    #[error("the server limits requests")]
+    RateLimited,
+    #[error("the server is temporarily unavailable")]
+    Unavailable,
+    #[error("the session has ended")]
+    SessionEnded,
+    #[error("the server refused the request: {code}")]
+    Refused { status: u16, code: String },
+}
+
+/// The body every Kamori error carries. All three fields are required, so a
+/// proxy's body that merely resembles it is not taken for one.
+#[derive(Deserialize)]
+struct ServerErrorBody {
+    code: String,
+    #[allow(dead_code)]
+    message: String,
+    #[allow(dead_code)]
+    request_id: String,
+}
+
+/// Classifies a failure to get any response. Anything but a refused connection
+/// (timeouts included) may still be a slow server, so it is not "offline".
+pub(crate) fn classify_transport_error(error: &reqwest::Error) -> CloudError {
+    if !error.is_timeout() && error.is_connect() {
+        CloudError::Offline
+    } else {
+        CloudError::Unavailable
+    }
+}
+
+/// Passes a successful response through and turns any other into a typed error.
+/// A refusal code, or a 401, counts only if the body decodes as a Kamori error;
+/// a status alone never makes one, so a proxy's 401 is a temporary failure.
+pub(crate) async fn check_response(
+    mut response: reqwest::Response,
+) -> Result<reqwest::Response, CloudError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    if !status.is_client_error() {
+        return Err(CloudError::Unavailable);
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return Err(CloudError::Unavailable),
+        }
+    }
+    let Ok(error) = rmp_serde::from_slice::<ServerErrorBody>(&body) else {
+        return Err(CloudError::Unavailable);
+    };
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(CloudError::SessionEnded);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS && error.code == "rate_limited" {
+        return Err(CloudError::RateLimited);
+    }
+    Err(CloudError::Refused {
+        status: status.as_u16(),
+        code: error.code,
+    })
+}
+
+/// A refused token refresh is no answer to the request that needed the new token, so
+/// it must not be taken for a refusal of that. The refresh can be repeated as it is.
+pub(crate) fn refresh_failure(error: CloudError) -> CloudError {
+    match error {
+        CloudError::Refused { status, code } => {
+            warn!(status, %code, "the server refused the token refresh");
+            CloudError::Unavailable
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn with_operation(error: CloudError, operation: &str) -> anyhow::Error {
+    let text = format!("{operation}: {error}");
+    anyhow::Error::from(error).context(text)
+}
+
+/// The text shown to people names no URL; the cause stays in the chain, without
+/// its URL, for diagnostics. `downcast_ref::<CloudError>()` finds the context.
+pub(crate) fn request_failure(error: reqwest::Error, what: &str) -> anyhow::Error {
+    let kind = classify_transport_error(&error);
+    let text = format!("{what}: {kind}");
+    anyhow::Error::new(error.without_url())
+        .context(kind)
+        .context(text)
+}
+
+/// Sends one request and types its failure like the runner does, for callers that
+/// have no runner yet. Only the status and the cause stay in the text, not the URL.
+pub async fn send_checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_failure(error, "request"))?;
+    let status = response.status();
+    check_response(response)
+        .await
+        .map_err(|error| with_operation(error, &status.to_string()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CloudStoredOperation {
@@ -42,6 +185,15 @@ pub(crate) struct CloudSyncClient {
     base_url: String,
     tokens: Arc<RwLock<CloudAuthTokens>>,
     refresh_lock: Arc<Mutex<()>>,
+    stopped: Arc<watch::Sender<bool>>,
+    /// Where the server has gone, for tests in which it disappears.
+    #[cfg(test)]
+    pub(crate) moved_to: Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(test)]
+    pub(crate) rotation_grace: Arc<std::sync::Mutex<Duration>>,
+    /// Stops the client between the answer 401 and the rotation.
+    #[cfg(test)]
+    pub(crate) stop_before_rotation: Arc<std::sync::atomic::AtomicBool>,
     http: Client,
     rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
     rotation_sink: Arc<CredentialRotationSink>,
@@ -55,9 +207,25 @@ impl CloudSyncClient {
         rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
         rotation_sink: Arc<CredentialRotationSink>,
     ) -> Result<Self> {
-        let http = cloud_http_client_builder()
-            .build()
-            .context("build cloud sync HTTP client")?;
+        Self::with_builder(
+            cloud_http_client_builder(),
+            base_url,
+            access_token,
+            refresh_token,
+            rotation_attempt_source,
+            rotation_sink,
+        )
+    }
+
+    fn with_builder(
+        builder: reqwest::ClientBuilder,
+        base_url: String,
+        access_token: String,
+        refresh_token: Option<String>,
+        rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
+        rotation_sink: Arc<CredentialRotationSink>,
+    ) -> Result<Self> {
+        let http = builder.build().context("build cloud sync HTTP client")?;
         Ok(Self {
             base_url,
             tokens: Arc::new(RwLock::new(CloudAuthTokens {
@@ -65,13 +233,74 @@ impl CloudSyncClient {
                 refresh_token,
             })),
             refresh_lock: Arc::new(Mutex::new(())),
+            stopped: Arc::new(watch::Sender::new(false)),
+            #[cfg(test)]
+            moved_to: Arc::default(),
+            #[cfg(test)]
+            rotation_grace: Arc::new(std::sync::Mutex::new(ROTATION_GRACE)),
+            #[cfg(test)]
+            stop_before_rotation: Arc::default(),
             http,
             rotation_attempt_source,
             rotation_sink,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.http = cloud_http_client_builder()
+            .timeout(timeout)
+            .build()
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tokens_are_free(&self) -> bool {
+        self.tokens.try_read().is_ok()
+    }
+
+    /// Gives up every request and refuses new ones. After that this client changes no
+    /// stored credentials any more.
+    pub(crate) async fn stop(&self) {
+        self.stopped.send_replace(true);
+        // A refresh that was already sent is complete or given up once this is free.
+        let _rotation = self.refresh_lock.lock().await;
+        // Its caller may be gone, while the blocking task goes on with the tokens.
+        let _tokens = self.tokens.write().await;
+    }
+
+    fn rotation_grace(&self) -> Duration {
+        #[cfg(test)]
+        return *self.rotation_grace.lock().unwrap();
+        #[cfg(not(test))]
+        ROTATION_GRACE
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    /// Completes when the client is stopped.
+    async fn stopping(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
+    }
+
+    /// Waits for the network. Giving up is safe: the server takes every request of this
+    /// client a second time.
+    async fn unless_stopped<T>(&self, request: impl Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.stopping() => Err(sending_stopped()),
+            answer = request => Ok(answer),
+        }
+    }
+
     fn endpoint(&self, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(base_url) = &*self.moved_to.lock().unwrap() {
+            return format!("{base_url}{path}");
+        }
         format!(
             "{}/{}",
             self.base_url.trim_end_matches('/'),
@@ -100,7 +329,8 @@ impl CloudSyncClient {
                 "cloud operations fetch",
             )
             .await?;
-        let response: CloudListOperationsResponse = decode_msgpack(response).await?;
+        let response: CloudListOperationsResponse =
+            self.unless_stopped(decode_msgpack(response)).await??;
         Ok(CloudOperationsPage {
             operations: response.operations,
             next_cursor: response.next_cursor,
@@ -123,9 +353,9 @@ impl CloudSyncClient {
                 "cloud space device directory fetch",
             )
             .await?;
-        Ok(decode_msgpack::<CloudListSpaceDevicesResponse>(response)
-            .await?
-            .devices)
+        let response: CloudListSpaceDevicesResponse =
+            self.unless_stopped(decode_msgpack(response)).await??;
+        Ok(response.devices)
     }
 
     pub(crate) async fn append_operation(&self, envelope: &OperationEnvelopeV1) -> Result<u64> {
@@ -144,15 +374,28 @@ impl CloudSyncClient {
                 "cloud operation append",
             )
             .await?;
-        let payload: CloudAppendOperationResponse = decode_msgpack(response).await?;
-        if !payload.accepted {
-            return Err(anyhow!("cloud rejected operation"));
+        let payload: CloudAppendOperationResponse =
+            self.unless_stopped(decode_msgpack(response)).await??;
+        // Kamori refuses with an error status, and its positions start at one.
+        if !payload.accepted || payload.space_seq == 0 {
+            return Err(anyhow::Error::from(CloudError::Unavailable)
+                .context("cloud operation append: the answer confirms nothing"));
         }
         Ok(payload.space_seq)
     }
 
     pub(crate) async fn current_refresh_token(&self) -> Option<String> {
         self.tokens.read().await.refresh_token.clone()
+    }
+
+    /// Runs `check` away from the async threads with the current refresh token, which
+    /// cannot be replaced meanwhile, neither here nor in the cache.
+    pub(crate) async fn with_refresh_token<T: Send + 'static>(
+        &self,
+        check: impl FnOnce(Option<&str>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let tokens = self.tokens.clone().read_owned().await;
+        tokio::task::spawn_blocking(move || check(tokens.refresh_token.as_deref())).await?
     }
 
     pub(crate) async fn current_access_token(&self) -> String {
@@ -172,7 +415,7 @@ impl CloudSyncClient {
                 "authenticated MessagePack GET",
             )
             .await?;
-        Ok(response.bytes().await?.to_vec())
+        self.unless_stopped(read_answer(response)).await?
     }
 
     pub(crate) async fn post_msgpack(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
@@ -191,7 +434,7 @@ impl CloudSyncClient {
                 "authenticated MessagePack POST",
             )
             .await?;
-        Ok(response.bytes().await?.to_vec())
+        self.unless_stopped(read_answer(response)).await?
     }
 
     async fn send_with_access_retry<F>(
@@ -202,61 +445,93 @@ impl CloudSyncClient {
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
+        let send = async |access_token: &str| -> Result<_> {
+            let request = build_request(access_token);
+            let answer = async {
+                let response = request.send().await;
+                let response = response.map_err(|error| request_failure(error, operation))?;
+                Ok(check_response(response).await)
+            };
+            self.unless_stopped(answer).await?
+        };
         let access_token = self.tokens.read().await.access_token.clone();
-        let response = build_request(&access_token)
-            .send()
+        match send(&access_token).await? {
+            Ok(response) => return Ok(response),
+            Err(CloudError::SessionEnded) => {}
+            Err(error) => return Err(with_operation(error, operation)),
+        }
+        self.try_refresh_tokens(&access_token)
             .await
-            .with_context(|| format!("{operation}: request failed"))?;
-        if response.status() != StatusCode::UNAUTHORIZED {
-            return response
-                .error_for_status()
-                .with_context(|| format!("{operation}: non-success status"));
-        }
-        if !self.try_refresh_tokens().await? {
-            return Err(anyhow!("{operation}: unauthorized and refresh failed"));
-        }
+            .map_err(|error| ended_or(error, operation))?;
         let access_token = self.tokens.read().await.access_token.clone();
-        build_request(&access_token)
-            .send()
-            .await
-            .with_context(|| format!("{operation}: retry request failed"))?
-            .error_for_status()
-            .with_context(|| format!("{operation}: retry returned non-success status"))
+        send(&access_token).await?.map_err(|error| match error {
+            CloudError::SessionEnded => session_ended(operation),
+            other => with_operation(other, operation),
+        })
     }
 
-    async fn try_refresh_tokens(&self) -> Result<bool> {
+    /// Rotates the refresh token unless another caller already replaced the access
+    /// token that failed. Any failure leaves the prepared rotation in place, so
+    /// the next attempt replays it with the same request id.
+    async fn try_refresh_tokens(&self, failed_access_token: &str) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
-        let Some((refresh_token, rotation_request_id)) = self
-            .begin_current_rotation()
+        if self.tokens.read().await.access_token != failed_access_token {
+            return Ok(());
+        }
+        let _ = ROTATIONS_NEEDED.try_with(|needed| needed.set(needed.get() + 1));
+        if met_rotation_limit() {
+            return Err(anyhow::Error::from(CloudError::Unavailable)
+                .context("the new access token has expired as well"));
+        }
+        #[cfg(test)]
+        if self
+            .stop_before_rotation
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.stopped.send_replace(true);
+        }
+        let Some((_, refresh_token, rotation_request_id)) = self
+            .begin_rotation()
             .await
             .context("persist refresh rotation attempt before request")?
         else {
-            return Ok(false);
+            return Err(CloudError::SessionEnded.into());
         };
         let body = encode_msgpack(&CloudRefreshRequest {
             refresh_token: Some(refresh_token.clone()),
             rotation_request_id,
         })?;
-        let response = self
-            .http
-            .post(self.endpoint("/auth/refresh"))
-            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(body)
-            .send()
-            .await
-            .context("request auth refresh failed")?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            return Ok(false);
-        }
-        let payload: CloudRefreshResponse = decode_msgpack(response.error_for_status()?).await?;
+        let answer = async {
+            let response = self
+                .http
+                .post(self.endpoint("/auth/refresh"))
+                .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| request_failure(error, "auth refresh"))?;
+            let response = check_response(response)
+                .await
+                .map_err(|error| with_operation(refresh_failure(error), "auth refresh"))?;
+            decode_msgpack::<CloudRefreshResponse>(response).await
+        };
+        let too_late = async {
+            self.stopping().await;
+            tokio::time::sleep(self.rotation_grace()).await;
+        };
+        let payload = tokio::select! {
+            answer = answer => answer?,
+            () = too_late => return Err(sending_stopped()),
+        };
         let Some(new_refresh_token) = payload.refresh_token else {
-            return Err(anyhow!("body refresh transport returned no refresh token"));
+            return Err(anyhow::Error::from(CloudError::Unavailable)
+                .context("body refresh transport returned no refresh token"));
         };
         self.replace_tokens(refresh_token, payload.access_token, new_refresh_token)
             .await
             .context("persist rotated credentials before request retry")?;
-        Ok(true)
+        Ok(())
     }
 
     /// Takes over a rotation another transport made with the same attempt id. A
@@ -268,6 +543,9 @@ impl CloudSyncClient {
         refresh: String,
     ) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
+        if self.is_stopped() {
+            return Err(sending_stopped());
+        }
         self.replace_tokens(previous, access, refresh).await
     }
 
@@ -296,27 +574,25 @@ impl CloudSyncClient {
         .await?
     }
 
-    /// Returns the stored attempt id of `refresh`, creating it if needed. Fails for
-    /// a token that is not the current one: it may already have been replaced, and
-    /// its new id would overwrite the attempt of its successor.
-    pub(crate) async fn begin_rotation(&self, refresh: &str) -> Result<Uuid> {
-        match self.begin_current_rotation().await? {
-            Some((current, request_id)) if current == refresh => Ok(request_id),
-            _ => Err(anyhow!("refresh credential is not the current one")),
-        }
-    }
-
+    /// Returns the current access and refresh token and the stored attempt id of the
+    /// latter, which is created if needed. Without a refresh token there is nothing.
+    ///
     /// The blocking task keeps the read guard, so the token cannot be replaced
-    /// before its attempt is stored, even if the caller is cancelled.
-    async fn begin_current_rotation(&self) -> Result<Option<(String, Uuid)>> {
+    /// before its attempt is stored, even if the caller is cancelled. An id for a token
+    /// that was already replaced would overwrite the attempt of its successor.
+    pub(crate) async fn begin_rotation(&self) -> Result<Option<(String, String, Uuid)>> {
         let tokens = self.tokens.clone().read_owned().await;
+        // With the guard: `stop` waits for it after it has set the flag.
+        if self.is_stopped() {
+            return Err(sending_stopped());
+        }
         let attempt_source = self.rotation_attempt_source.clone();
         tokio::task::spawn_blocking(move || {
             let Some(refresh) = tokens.refresh_token.clone() else {
                 return Ok(None);
             };
             let request_id = attempt_source(&refresh)?;
-            Ok(Some((refresh, request_id)))
+            Ok(Some((tokens.access_token.clone(), refresh, request_id)))
         })
         .await?
     }
@@ -376,10 +652,50 @@ fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
-    let bytes = response.bytes().await.context("read msgpack body bytes")?;
-    let mut deserializer = rmp_serde::Deserializer::new(bytes.as_ref()).with_human_readable();
-    T::deserialize(&mut deserializer).context("decode msgpack payload")
+fn session_ended(operation: &str) -> anyhow::Error {
+    anyhow::Error::from(CloudError::SessionEnded)
+        .context(format!("{operation}: unauthorized and refresh failed"))
+}
+
+/// A refresh that ended the session is reported as the request's own failure.
+fn ended_or(error: anyhow::Error, operation: &str) -> anyhow::Error {
+    match error.downcast_ref::<CloudError>() {
+        Some(CloudError::SessionEnded) => session_ended(operation),
+        _ => error,
+    }
+}
+
+async fn read_body(response: reqwest::Response) -> Result<Vec<u8>> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| request_failure(error, "read response body"))?;
+    Ok(bytes.to_vec())
+}
+
+/// Every answer of the server is a MessagePack map. Callers of the raw methods
+/// decode it later or ignore it, so a portal's page must be refused here.
+async fn read_answer(response: reqwest::Response) -> Result<Vec<u8>> {
+    let bytes = read_body(response).await?;
+    type Answer = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+    rmp_serde::from_slice::<Answer>(&bytes).map_err(|error| {
+        anyhow::Error::from(CloudError::Unavailable)
+            .context(format!("the answer is not a MessagePack map: {error}"))
+    })?;
+    Ok(bytes)
+}
+
+/// A success status whose body is not what Kamori sends (a captive portal's page,
+/// for one) is not an answer from the server, so it is a temporary failure.
+/// The decoder's own text can quote the body, so it stays in the chain.
+pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    let bytes = read_body(response).await?;
+    let mut deserializer = rmp_serde::Deserializer::new(bytes.as_slice()).with_human_readable();
+    T::deserialize(&mut deserializer).map_err(|error| {
+        let kind = CloudError::Unavailable;
+        let text = format!("decode msgpack payload: {kind}");
+        anyhow::Error::new(error).context(kind).context(text)
+    })
 }
 
 fn cloud_http_client_builder() -> reqwest::ClientBuilder {
@@ -448,7 +764,7 @@ mod rotation_tests {
         .unwrap();
         let caller = tokio::spawn({
             let client = client.clone();
-            async move { client.try_refresh_tokens().await }
+            async move { client.try_refresh_tokens("A0").await }
         });
         sink_started.recv().await.unwrap();
         caller.abort();
@@ -541,15 +857,675 @@ mod rotation_tests {
     #[tokio::test]
     async fn a_replaced_token_gets_no_new_attempt() {
         let (client, _) = recording_client();
+        let id = Uuid::from_u128(1);
+        let credentials = |access: &str, refresh: &str| Some((access.into(), refresh.into(), id));
         assert_eq!(
-            client.begin_rotation("T0").await.unwrap(),
-            Uuid::from_u128(1)
+            client.begin_rotation().await.unwrap(),
+            credentials("A0", "T0")
         );
         client
             .adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into())
             .await
             .unwrap();
-        assert!(client.begin_rotation("T0").await.is_err());
-        assert!(client.begin_rotation("T1").await.is_ok());
+        assert_eq!(
+            client.begin_rotation().await.unwrap(),
+            credentials("A1", "T1")
+        );
+    }
+
+    /// A pair that arrives too late belongs to a session that may have ended.
+    #[tokio::test]
+    async fn stopped_client_changes_no_stored_credentials() {
+        let (client, commits) = recording_client();
+        client.stop().await;
+        assert!(client.begin_rotation().await.is_err());
+        let adopted = client.adopt_rotated_tokens("T0".into(), "A1".into(), "T1".into());
+        assert!(adopted.await.is_err());
+        assert!(client.try_refresh_tokens("A0").await.is_err());
+        assert!(commits.lock().unwrap().is_empty());
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T0"));
+    }
+}
+
+/// A scripted HTTP/1.1 keep-alive server for tests, so responses are exact.
+#[cfg(test)]
+pub(crate) mod test_server {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    pub(crate) struct Request {
+        pub(crate) path: String,
+        pub(crate) bearer: Option<String>,
+        pub(crate) body: Vec<u8>,
+    }
+
+    pub(crate) struct Reply {
+        pub(crate) status: u16,
+        pub(crate) content_type: &'static str,
+        pub(crate) body: Vec<u8>,
+        pub(crate) delay: Duration,
+    }
+
+    impl Reply {
+        pub(crate) fn new(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
+            Self {
+                status,
+                content_type,
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        pub(crate) fn msgpack(status: u16, value: &serde_json::Value) -> Self {
+            Self::new(
+                status,
+                "application/msgpack",
+                rmp_serde::to_vec_named(value).unwrap(),
+            )
+        }
+
+        pub(crate) fn kamori_error(status: u16, code: &str) -> Self {
+            Self::msgpack(
+                status,
+                &serde_json::json!({"code": code, "message": "m", "request_id": "r"}),
+            )
+        }
+
+        pub(crate) fn delayed(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+    }
+
+    /// Holds requests back until the test lets them go.
+    #[derive(Clone)]
+    pub(crate) struct Gate {
+        arrived: Arc<tokio::sync::Semaphore>,
+        open: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Gate {
+        pub(crate) fn closed() -> Self {
+            Self {
+                arrived: Arc::new(tokio::sync::Semaphore::new(0)),
+                open: Arc::default(),
+            }
+        }
+
+        /// Called by the server for a request that has to wait.
+        pub(crate) fn pass(&self) {
+            self.arrived.add_permits(1);
+            let (open, opened) = &*self.open;
+            let limit = Duration::from_secs(60);
+            let guard = open.lock().unwrap();
+            drop(opened.wait_timeout_while(guard, limit, |open| !*open));
+        }
+
+        /// Waits until one more request is being held back.
+        pub(crate) async fn arrival(&self) {
+            let limit = Duration::from_secs(5);
+            let arrived = tokio::time::timeout(limit, self.arrived.acquire()).await;
+            arrived.expect("no request arrived").unwrap().forget();
+        }
+
+        pub(crate) fn open(&self) {
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
+        }
+    }
+
+    pub(crate) struct Server {
+        pub(crate) endpoint: String,
+        pub(crate) connections: Arc<AtomicUsize>,
+        pub(crate) requests: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Server {
+        pub(crate) fn start(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let connections = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let handler = Arc::new(handler);
+            let (counted, recorded) = (connections.clone(), requests.clone());
+            // Detached on purpose: the threads end when the test process does.
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let (handler, recorded) = (handler.clone(), recorded.clone());
+                    std::thread::spawn(move || serve(stream, &*handler, &recorded));
+                }
+            });
+            Self {
+                endpoint,
+                connections,
+                requests,
+            }
+        }
+
+        pub(crate) fn count(&self, path: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, seen)| seen == path)
+                .count()
+        }
+    }
+
+    fn serve(
+        mut stream: std::net::TcpStream,
+        handler: &(dyn Fn(&Request) -> Reply + Send + Sync),
+        recorded: &Mutex<Vec<(String, String)>>,
+    ) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let head_end = loop {
+                if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                }
+            };
+            let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
+            let mut lines = head.lines();
+            let mut start = lines.next().unwrap().split(' ');
+            let (method, path) = (start.next().unwrap(), start.next().unwrap());
+            let header = |name: &str| {
+                lines.clone().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_owned())
+                })
+            };
+            let length: usize = header("content-length")
+                .map(|value| value.parse().unwrap())
+                .unwrap_or(0);
+            while bytes.len() < head_end + length {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                }
+            }
+            let request = Request {
+                path: path.to_owned(),
+                bearer: header("authorization")
+                    .and_then(|value| value.strip_prefix("Bearer ").map(str::to_owned)),
+                body: bytes[head_end..head_end + length].to_vec(),
+            };
+            bytes.drain(..head_end + length);
+            let route = path.split('?').next().unwrap().to_owned();
+            recorded.lock().unwrap().push((method.to_owned(), route));
+            let reply = handler(&request);
+            std::thread::sleep(reply.delay);
+            let head = format!(
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                reply.status,
+                reply.content_type,
+                reply.body.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() || stream.write_all(&reply.body).is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::test_server::{Reply, Request, Server};
+    use super::*;
+    use crate::operation_envelope::{EnvelopeCipherSuite, EnvelopeKind};
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn client_with(
+        endpoint: &str,
+        builder: reqwest::ClientBuilder,
+        attempt: Arc<CredentialRotationAttemptSource>,
+        sink: Arc<CredentialRotationSink>,
+    ) -> CloudSyncClient {
+        CloudSyncClient::with_builder(
+            builder,
+            endpoint.to_owned(),
+            "A0".into(),
+            Some("T0".into()),
+            attempt,
+            sink,
+        )
+        .unwrap()
+    }
+
+    fn plain_client(endpoint: &str) -> CloudSyncClient {
+        client_with(
+            endpoint,
+            cloud_http_client_builder(),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(|_: &str, _: &str, _: &str| Ok(())),
+        )
+    }
+
+    fn cloud_error(error: &anyhow::Error) -> CloudError {
+        error
+            .downcast_ref::<CloudError>()
+            .unwrap_or_else(|| panic!("no CloudError in {error:?}"))
+            .clone()
+    }
+
+    fn envelope() -> OperationEnvelopeV1 {
+        OperationEnvelopeV1 {
+            space_id: Uuid::from_u128(5),
+            stream_id: Uuid::from_u128(6),
+            client_op_id: Uuid::from_u128(7),
+            author_device_id: Uuid::from_u128(8),
+            key_epoch: 1,
+            envelope_kind: EnvelopeKind::Operation,
+            cipher_suite: EnvelopeCipherSuite::Xchacha20Poly1305,
+            nonce: vec![1; 24],
+            ciphertext: vec![2; 16],
+            signature: vec![3; 64],
+        }
+    }
+
+    fn refused(status: u16, code: &str) -> CloudError {
+        CloudError::Refused {
+            status,
+            code: code.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_map_to_typed_errors() {
+        const MSGPACK: &str = "application/msgpack";
+        let html = || b"<html>sign in to the wifi</html>".to_vec();
+        let json_error = br#"{"code":"space_read_only","message":"m","request_id":"r"}"#.to_vec();
+        let no_request_id = rmp_serde::to_vec_named(&serde_json::json!({"code": "x"})).unwrap();
+        let mut oversized = rmp_serde::to_vec_named(
+            &serde_json::json!({"code": "payload_too_large", "message": "m", "request_id": "r"}),
+        )
+        .unwrap();
+        oversized.resize(MAX_ERROR_BODY_BYTES + 1, 0);
+        let kamori = |status, code: &str| Reply::kamori_error(status, code).body;
+        let rows: Vec<(u16, Vec<u8>, &str, CloudError)> = vec![
+            (
+                403,
+                kamori(403, "space_read_only"),
+                MSGPACK,
+                refused(403, "space_read_only"),
+            ),
+            (
+                403,
+                kamori(403, "space_membership_ended"),
+                MSGPACK,
+                refused(403, "space_membership_ended"),
+            ),
+            (
+                403,
+                kamori(403, "space_trashed"),
+                MSGPACK,
+                refused(403, "space_trashed"),
+            ),
+            (
+                403,
+                kamori(403, "forbidden"),
+                MSGPACK,
+                refused(403, "forbidden"),
+            ),
+            (
+                403,
+                kamori(403, "device_revoked"),
+                MSGPACK,
+                refused(403, "device_revoked"),
+            ),
+            (
+                429,
+                kamori(429, "quota_exceeded"),
+                MSGPACK,
+                refused(429, "quota_exceeded"),
+            ),
+            (
+                409,
+                kamori(409, "conflict"),
+                MSGPACK,
+                refused(409, "conflict"),
+            ),
+            (
+                409,
+                kamori(409, "operation_id_conflict"),
+                MSGPACK,
+                refused(409, "operation_id_conflict"),
+            ),
+            (
+                409,
+                kamori(409, "stale_key_epoch"),
+                MSGPACK,
+                refused(409, "stale_key_epoch"),
+            ),
+            (
+                400,
+                kamori(400, "invalid_request"),
+                MSGPACK,
+                refused(400, "invalid_request"),
+            ),
+            (
+                413,
+                kamori(413, "payload_too_large"),
+                MSGPACK,
+                refused(413, "payload_too_large"),
+            ),
+            (
+                418,
+                kamori(418, "from_a_newer_server"),
+                MSGPACK,
+                refused(418, "from_a_newer_server"),
+            ),
+            (
+                429,
+                kamori(429, "rate_limited"),
+                MSGPACK,
+                CloudError::RateLimited,
+            ),
+            // A status alone is never a refusal.
+            (429, html(), "text/html", CloudError::Unavailable),
+            (403, html(), "text/html", CloudError::Unavailable),
+            (400, Vec::new(), MSGPACK, CloudError::Unavailable),
+            (
+                404,
+                b"not found".to_vec(),
+                "text/plain",
+                CloudError::Unavailable,
+            ),
+            (403, json_error, "application/json", CloudError::Unavailable),
+            (403, no_request_id, MSGPACK, CloudError::Unavailable),
+            (413, oversized, MSGPACK, CloudError::Unavailable),
+            // The server's own failures are temporary whatever the body says.
+            (
+                500,
+                kamori(500, "internal"),
+                MSGPACK,
+                CloudError::Unavailable,
+            ),
+            (502, html(), "text/html", CloudError::Unavailable),
+            (503, Vec::new(), MSGPACK, CloudError::Unavailable),
+        ];
+        for (status, body, content_type, expected) in rows {
+            let reply_body = body.clone();
+            let server =
+                Server::start(move |_| Reply::new(status, content_type, reply_body.clone()));
+            let error = plain_client(&server.endpoint)
+                .post_msgpack("/operations", vec![1])
+                .await
+                .unwrap_err();
+            assert_eq!(
+                format!("{:?}", cloud_error(&error)),
+                format!("{expected:?}"),
+                "{status} {content_type} {} bytes",
+                body.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_after_a_refresh_ends_the_session() {
+        let server = Server::start(|request| match request.path.as_str() {
+            "/auth/refresh" => Reply::msgpack(
+                200,
+                &serde_json::json!({"access_token": "A1", "refresh_token": "T1"}),
+            ),
+            _ => Reply::kamori_error(401, "unauthenticated"),
+        });
+        let error = plain_client(&server.endpoint)
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        assert!(matches!(cloud_error(&error), CloudError::SessionEnded));
+        assert!(
+            error
+                .to_string()
+                .contains("unauthorized and refresh failed")
+        );
+        assert_eq!(server.count("/auth/refresh"), 1);
+    }
+
+    #[tokio::test]
+    async fn captive_portal_is_not_an_acknowledgement() {
+        let portal = |_: &Request| Reply::new(200, "text/html", b"<html>login</html>".to_vec());
+        let server = Server::start(portal);
+        let client = plain_client(&server.endpoint);
+        let append = client.append_operation(&envelope()).await.unwrap_err();
+        assert!(matches!(cloud_error(&append), CloudError::Unavailable));
+        let fetch = client
+            .fetch_operations(Uuid::from_u128(5), 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(cloud_error(&fetch), CloudError::Unavailable));
+
+        let server = Server::start(|request| match request.path.as_str() {
+            "/auth/refresh" => Reply::new(200, "text/html", b"<html>login</html>".to_vec()),
+            _ => Reply::kamori_error(401, "unauthenticated"),
+        });
+        let refresh = plain_client(&server.endpoint)
+            .fetch_operations(Uuid::from_u128(5), 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(cloud_error(&refresh), CloudError::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_offline_and_a_timeout_is_not() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let error = plain_client(&closed)
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        assert!(matches!(cloud_error(&error), CloudError::Offline));
+
+        let server = Server::start(|_| {
+            Reply::msgpack(200, &serde_json::json!({})).delayed(Duration::from_secs(2))
+        });
+        let client = client_with(
+            &server.endpoint,
+            cloud_http_client_builder().timeout(Duration::from_millis(150)),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(|_: &str, _: &str, _: &str| Ok(())),
+        );
+        let error = client.get_msgpack("/spaces").await.unwrap_err();
+        assert!(matches!(cloud_error(&error), CloudError::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_its_cause() {
+        let server = Server::start({
+            let calls = Arc::new(AtomicUsize::new(0));
+            move |request| match request.path.as_str() {
+                "/auth/refresh" => match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Reply::new(503, "text/html", b"busy".to_vec()),
+                    1 => Reply::kamori_error(429, "rate_limited"),
+                    _ => Reply::kamori_error(401, "unauthenticated"),
+                },
+                _ => Reply::kamori_error(401, "unauthenticated"),
+            }
+        });
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counted = commits.clone();
+        let client = client_with(
+            &server.endpoint,
+            cloud_http_client_builder(),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(9))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let mut causes = Vec::new();
+        for _ in 0..3 {
+            let error = client.get_msgpack("/spaces").await.unwrap_err();
+            causes.push(cloud_error(&error));
+            assert_eq!(client.current_refresh_token().await.as_deref(), Some("T0"));
+            assert_eq!(client.current_access_token().await, "A0");
+        }
+        assert!(matches!(
+            causes[..],
+            [
+                CloudError::Unavailable,
+                CloudError::RateLimited,
+                CloudError::SessionEnded
+            ]
+        ));
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+        assert_eq!(server.count("/auth/refresh"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_rotation_keeps_one_request_id() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let server = Server::start(move |request| {
+            if request.path == "/auth/refresh" {
+                let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
+                recorded.lock().unwrap().push(body);
+                return Reply::new(503, "text/html", Vec::new());
+            }
+            Reply::kamori_error(401, "unauthenticated")
+        });
+        let client = plain_client(&server.endpoint);
+        for _ in 0..2 {
+            client.get_msgpack("/spaces").await.unwrap_err();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for body in seen.iter() {
+            assert_eq!(body["refresh_token"], "T0");
+            assert_eq!(body["rotation_request_id"], Uuid::from_u128(1).to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_ok_body_is_not_an_answer() {
+        let foreign = [
+            Reply::new(200, "text/html", b"<html>login</html>".to_vec()),
+            Reply::new(200, "application/msgpack", Vec::new()),
+            Reply::new(204, "application/msgpack", Vec::new()),
+        ];
+        for reply in foreign {
+            let (status, kind, body) = (reply.status, reply.content_type, reply.body.clone());
+            let server = Server::start(move |_| Reply::new(status, kind, body.clone()));
+            let client = plain_client(&server.endpoint);
+            let get = client.get_msgpack("/spaces").await.unwrap_err();
+            let post = client.post_msgpack("/devices", vec![1]).await.unwrap_err();
+            for error in [get, post] {
+                assert!(
+                    matches!(cloud_error(&error), CloudError::Unavailable),
+                    "{status}: {error:?}"
+                );
+            }
+        }
+        // What the endpoints in use really send keeps working.
+        let server = Server::start(|_| Reply::msgpack(200, &serde_json::json!({"spaces": []})));
+        let client = plain_client(&server.endpoint);
+        client.get_msgpack("/spaces").await.unwrap();
+        client.post_msgpack("/devices", vec![1]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_with_a_foreign_body_is_temporary() {
+        let rotations = Arc::new(AtomicUsize::new(0));
+        let counted = rotations.clone();
+        let server =
+            Server::start(|_| Reply::new(401, "text/html", b"<html>login</html>".to_vec()));
+        let client = client_with(
+            &server.endpoint,
+            cloud_http_client_builder(),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(move |_: &str, _: &str, _: &str| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let error = client.get_msgpack("/spaces").await.unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(server.count("/auth/refresh"), 0);
+        assert_eq!(rotations.load(Ordering::SeqCst), 0);
+
+        let server = Server::start(|request| match request.path.as_str() {
+            "/auth/refresh" => Reply::new(401, "text/html", b"<html>login</html>".to_vec()),
+            _ => Reply::kamori_error(401, "unauthenticated"),
+        });
+        let error = plain_client(&server.endpoint)
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(server.count("/auth/refresh"), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_connection_is_not_reused() {
+        assert_eq!(
+            crate::native_http::POOL_IDLE_TIMEOUT,
+            Duration::from_secs(5)
+        );
+        let server = Server::start(|_| Reply::msgpack(200, &serde_json::json!({})));
+        let idle = Duration::from_millis(200);
+        let client = client_with(
+            &server.endpoint,
+            cloud_http_client_builder().pool_idle_timeout(idle),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(|_: &str, _: &str, _: &str| Ok(())),
+        );
+        client.get_msgpack("/spaces").await.unwrap();
+        client.get_msgpack("/spaces").await.unwrap();
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1, "kept alive");
+        tokio::time::sleep(idle * 3).await;
+        client.get_msgpack("/spaces").await.unwrap();
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2, "went stale");
+    }
+
+    #[tokio::test]
+    async fn parallel_unauthorized_requests_rotate_once() {
+        let server = Server::start(|request| match request.path.as_str() {
+            "/auth/refresh" => Reply::msgpack(
+                200,
+                &serde_json::json!({"access_token": "A1", "refresh_token": "T1"}),
+            )
+            .delayed(Duration::from_millis(150)),
+            _ if request.bearer.as_deref() == Some("A1") => {
+                Reply::msgpack(200, &serde_json::json!({}))
+            }
+            _ => Reply::kamori_error(401, "unauthenticated").delayed(Duration::from_millis(20)),
+        });
+        let client = plain_client(&server.endpoint);
+        let (first, second) = tokio::join!(
+            client.get_msgpack("/spaces"),
+            client.get_msgpack("/spaces/other")
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(server.count("/auth/refresh"), 1);
+        assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
     }
 }

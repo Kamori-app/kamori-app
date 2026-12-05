@@ -9,6 +9,7 @@ use super::dto::{
     CreateSpaceRequest, DeviceKeyPackage, MemberRecoveryKeyPackage, RecoverySpaceKeyPackage,
     SpaceDeviceSummary, SpaceMemberSummary, SpaceRole, SpaceSummary,
 };
+use crate::features::{common::SpaceRefusal, operations::repositories::lock_read_access};
 use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
 
 pub(crate) enum CreateSpaceResult {
@@ -497,25 +498,14 @@ pub(crate) async fn list_space_devices(
     pool: &PgPool,
     actor_id: Uuid,
     space_id: Uuid,
-) -> anyhow::Result<Option<Vec<SpaceDeviceSummary>>> {
+) -> anyhow::Result<Result<Vec<SpaceDeviceSummary>, SpaceRefusal>> {
     let mut tx = pool.begin().await?;
-    let history_start_seq: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT member.history_start_seq
-        FROM security_space_members member
-        JOIN security_spaces space ON space.id = member.space_id
-        WHERE member.space_id = $1 AND member.user_id = $2
-          AND member.status = 'active' AND space.status = 'active'
-        FOR SHARE OF member, space
-        "#,
-    )
-    .bind(space_id)
-    .bind(actor_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(history_start_seq) = history_start_seq else {
-        tx.rollback().await?;
-        return Ok(None);
+    let history_start_seq = match lock_read_access(&mut tx, actor_id, space_id).await? {
+        Ok(history_start_seq) => history_start_seq,
+        Err(refusal) => {
+            tx.rollback().await?;
+            return Ok(Err(refusal));
+        }
     };
     let rows = sqlx::query(
         r#"
@@ -556,7 +546,7 @@ pub(crate) async fn list_space_devices(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     tx.commit().await?;
-    Ok(Some(devices))
+    Ok(Ok(devices))
 }
 
 pub(crate) enum RevokeMemberResult {

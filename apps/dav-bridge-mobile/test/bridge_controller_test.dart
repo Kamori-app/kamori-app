@@ -156,6 +156,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
 
   int syncResult = 1;
   int registerCollectionKeyCalls = 0;
+  final List<({String id, int epoch, int start})> registered = [];
   int unregisterCollectionKeyCalls = 0;
   int moveCollectionToTrashCalls = 0;
   int configureCalls = 0;
@@ -168,6 +169,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int syncCalls = 0;
   int revokeCalls = 0;
   bool failRevocation = false;
+  Future<void> Function()? beforeRevoke;
   int createCollectionCalls = 0;
   bool failProvisioning = false;
   Future<void> Function()? beforeProvision;
@@ -247,6 +249,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required String refreshToken,
   }) async {
     revokeCalls += 1;
+    await beforeRevoke?.call();
     if (failRevocation) throw StateError('offline');
     return true;
   }
@@ -283,11 +286,55 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     if (failure != null) throw failure;
   }
 
+  bool syncRetryLater = false;
+
   @override
-  Future<int> syncNow() async {
+  Future<SyncResult> syncNow() async {
     syncCalls += 1;
     await onSync?.call();
-    return syncResult;
+    return SyncResult(applied: syncResult, retryLater: syncRetryLater);
+  }
+
+  List<SpaceStatus> statuses = [];
+  List<HeldEdit> held = [];
+  int statusReads = 0;
+  Object? statusFailure;
+  final List<String> released = [];
+  final List<({String space, String operation})> discarded = [];
+  Object? discardFailure;
+  void Function()? onDiscard;
+
+  @override
+  Future<List<SpaceStatus>> spaceStatuses() async {
+    statusReads += 1;
+    if (statusFailure case final failure?) throw failure;
+    return statuses;
+  }
+
+  @override
+  Future<List<HeldEdit>> heldEdits() async => held;
+
+  @override
+  Future<void> releaseBlockedEdits({required String spaceId}) async {
+    released.add(spaceId);
+  }
+
+  @override
+  Future<int> discardBlockedEdit({
+    required String spaceId,
+    required String operationId,
+  }) async {
+    discarded.add((space: spaceId, operation: operationId));
+    onDiscard?.call();
+    if (discardFailure case final failure?) throw failure;
+    return 1;
+  }
+
+  int sendCalls = 0;
+
+  @override
+  Future<void> sendPending() async {
+    sendCalls += 1;
   }
 
   @override
@@ -362,6 +409,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required List<int> cmk,
   }) async {
     registerCollectionKeyCalls += 1;
+    registered.add((id: collectionId, epoch: keyEpoch, start: syncStartSeq));
   }
 
   @override
@@ -381,6 +429,98 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   @override
   Future<RedeemedInvite> redeemInviteCode({required String inviteCode}) async {
     return redeemedInvite;
+  }
+}
+
+/// The token of a native runner, which sending replaces without the lease. The copy
+/// that the app exports and imports follows only when the app asks for it.
+class _SendingBridge extends _FakeRustBridgeApi {
+  int _generation = 0;
+
+  /// Every token that was exchanged for a new one, in order.
+  final List<String> replaced = [];
+
+  /// Runs while a pass waits for the server. The number of the pass starts at one.
+  Future<void> Function(int call)? onSend;
+  int running = 0;
+  int mostRunning = 0;
+
+  /// Set by a revocation until the next import, as in the native runtime. Nothing is
+  /// sent meanwhile, and that is not reported as an error.
+  bool isStopped = false;
+
+  /// Run once, just before the next lease or the next token is handed out.
+  void Function()? afterLease;
+  void Function()? afterExport;
+
+  /// How many leases have not been released.
+  int leases = 0;
+
+  @override
+  Future<SessionLease> acquireSessionLease() async {
+    final lease = await super.acquireSessionLease();
+    leases += 1;
+    final hook = afterLease;
+    afterLease = null;
+    hook?.call();
+    return _CountedLease(() {
+      leases -= 1;
+      lease.release();
+    });
+  }
+
+  String get current => 'T$_generation';
+
+  void rotate() {
+    replaced.add(current);
+    _generation += 1;
+  }
+
+  @override
+  Future<void> sendPending() async {
+    if (isStopped) return;
+    await super.sendPending();
+    running += 1;
+    mostRunning = running > mostRunning ? running : mostRunning;
+    try {
+      await onSend?.call(sendCalls);
+    } finally {
+      running -= 1;
+    }
+  }
+
+  @override
+  Future<void> importRefreshToken({
+    required String refreshToken,
+    required String rotationRequestId,
+  }) async {
+    if (refreshToken != current && refreshToken != 'T${_generation - 1}') {
+      throw StateError('Fresh sign-in required');
+    }
+    isStopped = false;
+    await exportRefreshToken();
+  }
+
+  @override
+  Future<bool> revokeRefreshSession({
+    required String cloudBaseUrl,
+    required String refreshToken,
+  }) {
+    isStopped = true;
+    return super.revokeRefreshSession(
+      cloudBaseUrl: cloudBaseUrl,
+      refreshToken: refreshToken,
+    );
+  }
+
+  @override
+  Future<String?> exportRefreshToken() async {
+    final hook = afterExport;
+    afterExport = null;
+    hook?.call();
+    if (_refreshToken == null) return null;
+    _refreshRotationRequestId = 'attempt-$current';
+    return _refreshToken = current;
   }
 }
 
@@ -434,6 +574,12 @@ class _FakeSyncRuntimeStorage implements SyncRuntimeStorage {
   }
 }
 
+class _FailingRuntimeStorage extends _FakeSyncRuntimeStorage {
+  @override
+  Future<void> write(MobileSyncRuntimeSnapshot value) async =>
+      throw StateError('storage is full');
+}
+
 class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
   List<int>? stored;
 
@@ -448,6 +594,8 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
   final Map<String, RefreshCredential> _tokens = <String, RefreshCredential>{};
   PendingRefreshRevocation? _pending;
   Future<void> Function()? afterCredentialRead;
+  bool failWrites = false;
+  bool failQueue = false;
 
   @override
   Future<void> write({
@@ -455,6 +603,7 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
     required String refreshToken,
     required String rotationRequestId,
   }) async {
+    if (failWrites) throw StateError('secure storage is unavailable');
     _tokens[cloudBaseUrl] = RefreshCredential(
       refreshToken: refreshToken,
       rotationRequestId: rotationRequestId,
@@ -484,6 +633,7 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
     required String cloudBaseUrl,
     required String refreshToken,
   }) async {
+    if (failQueue) throw StateError('secure storage is unavailable');
     _pending = PendingRefreshRevocation(cloudBaseUrl, refreshToken);
   }
 
@@ -558,6 +708,14 @@ class _FakeSystemProjectionService implements SystemProjectionService {
 class _WidgetTestBridge extends _FakeRustBridgeApi {
   @override
   Future<SessionLease> acquireSessionLease() async => _NoLease();
+}
+
+class _CountedLease implements SessionLease {
+  _CountedLease(this._release);
+  final void Function() _release;
+
+  @override
+  void release() => _release();
 }
 
 class _NoLease implements SessionLease {
@@ -752,6 +910,351 @@ void main() {
     }
     expect(runtime.snapshot, isNull);
     expect(container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+  });
+
+  group('saved edits', () {
+    late _SendingBridge bridge;
+    late _FakeRefreshTokenStorage tokens;
+    late ProviderContainer container;
+    late BridgeController controller;
+    late String spaceId;
+    late String cloudBaseUrl;
+
+    setUp(() async {
+      bridge = _SendingBridge();
+      tokens = _FakeRefreshTokenStorage();
+      container = createContainer(bridge: bridge, refreshTokenStorage: tokens);
+      controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      final state = container.read(bridgeControllerProvider);
+      spaceId = state.collections.first.id;
+      cloudBaseUrl = state.cloudBaseUrl;
+    });
+    tearDown(() => container.dispose());
+
+    Future<PimSaveResult> save(String title) => controller
+        .savePimItem(PimDraft(
+          spaceId: spaceId,
+          kind: PimItemKind.task,
+          title: title,
+        ))
+        .timeout(const Duration(seconds: 5));
+
+    Future<String?> stored() async {
+      final credential = await tokens.readCredential(
+        cloudBaseUrl: cloudBaseUrl,
+      );
+      if (credential == null) return null;
+      expect(
+          credential.rotationRequestId, 'attempt-${credential.refreshToken}');
+      return credential.refreshToken;
+    }
+
+    /// Lets everything run that does not wait for a test.
+    Future<void> settle() => pumpEventQueue(times: 50);
+
+    test('save returns before sending ends', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (_) => answer.future;
+      expect(await save('First'), PimSaveResult.saved);
+      await settle();
+      expect(bridge.running, 1);
+      expect(container.read(bridgeControllerProvider).isBusy, isFalse);
+
+      // Neither the next save nor a deletion waits for the first pass.
+      expect(await save('Second'), PimSaveResult.saved);
+      final item = container.read(bridgeControllerProvider).pimItems.first;
+      await controller.deletePimItem(item).timeout(const Duration(seconds: 5));
+      expect(bridge.running, 1);
+      answer.complete();
+      await settle();
+      expect(bridge.running, 0);
+    });
+
+    test('rotated token is stored after every pass', () async {
+      final storedBefore = <String?>[];
+      bridge.onSend = (call) async {
+        storedBefore.add(await stored());
+        bridge.rotate();
+        // Asks for the second pass.
+        if (call == 1) unawaited(save('Second'));
+        await Future<void>.delayed(Duration.zero);
+      };
+      await save('First');
+      await settle();
+      expect(bridge.sendCalls, 2);
+      expect(storedBefore, ['T0', 'T1']);
+      expect(await stored(), 'T2');
+      expect(bridge.replaced, ['T0', 'T1']);
+    });
+
+    test('a token that could not be stored stops further passes', () async {
+      bridge.onSend = (call) async {
+        bridge.rotate();
+        if (call == 1) {
+          await save('Second');
+          tokens.failWrites = true;
+        }
+      };
+      await save('First');
+      await settle();
+      expect(bridge.sendCalls, 1);
+
+      // The next save first brings the storage up to date.
+      tokens.failWrites = false;
+      expect(await save('Third'), PimSaveResult.saved);
+      await settle();
+      expect(bridge.sendCalls, 2);
+      expect(await stored(), 'T2');
+    });
+
+    test('a token that a failed sync got is stored by the next operation',
+        () async {
+      bridge.onSync = () async {
+        bridge.rotate();
+        throw StateError('offline');
+      };
+      await controller.syncNow();
+      var before = '';
+      bridge.onSend = (_) async => before = (await stored())!;
+      await save('Edit');
+      await settle();
+      expect(before, 'T1');
+    });
+
+    test('edits made while sending are sent afterwards', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call == 1) await answer.future;
+      };
+      await save('First');
+      await settle();
+      for (final title in ['Second', 'Third', 'Fourth']) {
+        await save(title);
+      }
+      await settle();
+      expect(bridge.sendCalls, 1);
+      answer.complete();
+      await settle();
+      expect(bridge.sendCalls, 2);
+      expect(bridge.mostRunning, 1);
+
+      // A later save starts again.
+      await save('Fifth');
+      await settle();
+      expect(bridge.sendCalls, 3);
+    });
+
+    test('failed sending is no error of the save', () async {
+      bridge.onSend = (_) async => throw StateError('offline');
+      expect(await save('Edit'), PimSaveResult.saved);
+      await settle();
+      expect(bridge.sendCalls, 1);
+      expect(container.read(bridgeControllerProvider).error, isNull);
+    });
+
+    test('sending goes on after the runtime was configured anew', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call > 1) return;
+        await answer.future;
+        throw StateError('$kSendAgain saved edits are still waiting');
+      };
+      await save('Edit');
+      await settle();
+      answer.complete();
+      await settle();
+      expect(bridge.sendCalls, 2);
+    });
+
+    test('a failed save sends nothing', () async {
+      bridge.upsertError = StateError('refused');
+      expect(await save('Edit'), PimSaveResult.failed);
+      await settle();
+      expect(bridge.sendCalls, 0);
+    });
+
+    test('sign-out during sending keeps the token storage empty', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (_) async {
+        await answer.future;
+        bridge.rotate();
+        throw StateError('$kSendAgain saved edits are still waiting');
+      };
+      await save('Edit');
+      await settle();
+      expect(bridge.running, 1);
+      await controller.logout().timeout(const Duration(seconds: 5));
+      expect(await stored(), isNull);
+      answer.complete();
+      await settle();
+      expect(await stored(), isNull);
+      expect(bridge.sendCalls, 1);
+      expect(container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+    });
+
+    test('edits are sent after a sign-out that failed', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call > 1) return;
+        await answer.future;
+        throw StateError('$kSendAgain saved edits are still waiting');
+      };
+      await save('Edit');
+      await settle();
+      bridge.failRevocation = true;
+      bridge.beforeRevoke = () async {
+        bridge.rotate();
+        answer.complete();
+      };
+      tokens.failQueue = true;
+      await controller.logout();
+      await settle();
+      expect(container.read(bridgeControllerProvider).isAuthenticated, isTrue);
+      expect(bridge.sendCalls, 2);
+      expect(await stored(), 'T1');
+    });
+
+    // The app can go away at every step of the loop, and the token is in the native cache.
+    for (final step in ['sending', 'lease', 'export']) {
+      test('nothing is used after the controller is disposed while in $step',
+          () async {
+        final printed = <String?>[];
+        final original = debugPrint;
+        debugPrint = (message, {wrapWidth}) => printed.add(message);
+        addTearDown(() => debugPrint = original);
+        bridge.onSend = (_) async {
+          if (step == 'sending') container.dispose();
+          if (step == 'lease') bridge.afterLease = container.dispose;
+          if (step == 'export') bridge.afterExport = container.dispose;
+        };
+        await save('Edit');
+        await settle();
+        expect(bridge.sendCalls, 1);
+        expect(bridge.leases, 0);
+        expect(printed, isEmpty);
+      });
+    }
+
+    test('statuses and held edits are read again after a pass', () async {
+      bridge.onSend = (_) async {
+        bridge.held = [
+          HeldEdit(
+            spaceId: spaceId,
+            operationId: '00000000-0000-4000-8000-0000000000a1',
+            title: 'Refused',
+            deletesItem: false,
+            state: HeldEditState.blocked,
+            reasonCode: 'space_read_only',
+            dependents: 0,
+          ),
+        ];
+      };
+      expect(bridge.held, isEmpty);
+      await save('Edit');
+      await settle();
+
+      expect(
+        container.read(bridgeControllerProvider).heldEdits.single.title,
+        'Refused',
+      );
+    });
+
+    test(
+        'nothing is used after the controller is disposed while the token '
+        'is exported for a repeated pass', () async {
+      final printed = <String?>[];
+      final original = debugPrint;
+      debugPrint = (message, {wrapWidth}) => printed.add(message);
+      addTearDown(() => debugPrint = original);
+      bridge.onSend = (call) async {
+        if (call > 1) return;
+        bridge.rotate();
+        // The import exports once. The export after it is the one that matters.
+        bridge.afterExport = () => bridge.afterExport = container.dispose;
+        throw StateError('$kSendAgain saved edits are still waiting');
+      };
+      await save('Edit');
+      await settle();
+
+      expect(bridge.sendCalls, 1);
+      expect(bridge.leases, 0);
+      expect(printed, isEmpty);
+    });
+
+    test('a save that waits to be sent shows as not sent at once', () async {
+      bridge.statuses = [
+        SpaceStatus(
+          spaceId: spaceId,
+          available: true,
+          stopped: null,
+          pending: 1,
+          blocked: 0,
+          waitingForKeys: 0,
+        ),
+      ];
+      final answer = Completer<void>();
+      bridge.onSend = (_) => answer.future;
+      await save('Edit');
+      await settle();
+
+      // The pass is still waiting for the server.
+      expect(bridge.running, 1);
+      expect(
+        container.read(bridgeControllerProvider).spaceStatuses.single.pending,
+        1,
+      );
+      answer.complete();
+      await settle();
+    });
+
+    test('states are read after a pass also if the token cannot be stored',
+        () async {
+      bridge.onSend = (_) async {
+        bridge.rotate();
+        tokens.failWrites = true;
+        bridge.held = [
+          HeldEdit(
+            spaceId: spaceId,
+            operationId: '00000000-0000-4000-8000-0000000000a1',
+            title: 'Refused',
+            deletesItem: false,
+            state: HeldEditState.blocked,
+            reasonCode: 'space_read_only',
+            dependents: 0,
+          ),
+        ];
+      };
+      final printed = <String?>[];
+      final original = debugPrint;
+      debugPrint = (message, {wrapWidth}) => printed.add(message);
+      addTearDown(() => debugPrint = original);
+      await save('Edit');
+      await settle();
+
+      expect(printed.join(), contains('could not be stored'));
+      expect(
+        container.read(bridgeControllerProvider).heldEdits.single.title,
+        'Refused',
+      );
+    });
+
+    test('offline sign-out remembers the token that sending got', () async {
+      final answer = Completer<void>();
+      bridge.onSend = (_) => answer.future;
+      await save('Edit');
+      await settle();
+      bridge.failRevocation = true;
+      // The native side waits for the rotation before it asks the server.
+      bridge.beforeRevoke = () async => bridge.rotate();
+      await controller.logout();
+      final queued = await tokens.readQueuedRevocation();
+      expect(queued?.refreshToken, 'T1');
+      expect(await stored(), isNull);
+      answer.complete();
+      await settle();
+    });
   });
 
   group('BridgeController', () {
@@ -1264,6 +1767,358 @@ void main() {
       final state = container.read(bridgeControllerProvider);
       expect(state.syncedItemsTotal, 3);
       expect(state.lastSyncAt, now);
+    });
+
+    group('space states', () {
+      const space = '00000000-0000-4000-8000-000000000001';
+      const other = '00000000-0000-4000-8000-000000000002';
+      const operation = '00000000-0000-4000-8000-0000000000a1';
+      final now = DateTime.utc(2026, 3, 3, 12);
+      late _FakeRustBridgeApi bridge;
+      late ProviderContainer container;
+      late BridgeController controller;
+
+      BridgeState state() => container.read(bridgeControllerProvider);
+      SpaceStatus status(
+        String id, {
+        SyncStopReason? stopped,
+        DateTime? syncedAt,
+        int pending = 0,
+        int blocked = 0,
+      }) =>
+          SpaceStatus(
+            spaceId: id,
+            available: true,
+            syncedAt: syncedAt,
+            stopped: stopped,
+            pending: pending,
+            blocked: blocked,
+            waitingForKeys: 0,
+          );
+      HeldEdit edit({int dependents = 0}) => HeldEdit(
+            spaceId: space,
+            operationId: operation,
+            title: 'Buy milk',
+            deletesItem: false,
+            state: HeldEditState.blocked,
+            reasonCode: 'space_read_only',
+            dependents: dependents,
+          );
+
+      setUp(() async {
+        bridge = _FakeRustBridgeApi();
+        container = createContainer(bridge: bridge, now: () => now);
+        addTearDown(container.dispose);
+        controller = container.read(bridgeControllerProvider.notifier);
+        await controller.loginWithPassword(
+            username: 'alice', password: 'secret');
+        await controller.createCollection('Personal');
+      });
+
+      test('one stopped space is not a failed sync', () async {
+        bridge.statuses = [
+          status(space, syncedAt: now),
+          status(other, stopped: SyncStopReason.missingKey),
+        ];
+        await controller.syncNow();
+
+        expect(state().error, isNull);
+        expect(state().lastSyncAt, now);
+        expect(state().spaceStatuses.map((value) => value.stopped),
+            [null, SyncStopReason.missingKey]);
+      });
+
+      test('a pass that every space had to give up is not a sync', () async {
+        bridge
+          ..syncRetryLater = true
+          ..statuses = [
+            status(space, stopped: SyncStopReason.offline),
+            status(other, stopped: SyncStopReason.offline),
+          ];
+        await controller.syncNow();
+
+        expect(state().error, isNull);
+        expect(state().lastSyncAt, isNull);
+        expect(state().spaceStatuses, hasLength(2));
+      });
+
+      test('discarding reloads items and statuses', () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit(dependents: 2)];
+        await controller.syncNow();
+        expect(state().heldEdits, hasLength(1));
+        final item = PimItem(
+          spaceId: space,
+          resourceId: 'r',
+          projectionId: 'r.ics',
+          headOperationId: 'h',
+          kind: PimItemKind.task,
+          title: 'Earlier title',
+          completed: false,
+        );
+        bridge.onDiscard = () {
+          bridge
+            ..held = []
+            ..materializedItems = [item]
+            ..statuses = [status(space, syncedAt: now)];
+        };
+
+        await controller.discardBlockedEdit(edit());
+
+        expect(bridge.discarded.single, (space: space, operation: operation));
+        expect(state().heldEdits, isEmpty);
+        expect(state().pimItems, [item]);
+        expect(state().spaceStatuses.single.blocked, 0);
+      });
+
+      test('a failed deletion shows the error and reads the list again',
+          () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()]
+          ..discardFailure = StateError('storage busy');
+        await controller.discardBlockedEdit(edit());
+
+        expect(state().error, contains('storage busy'));
+        expect(state().heldEdits, hasLength(1));
+        expect(state().isBusy, isFalse);
+      });
+
+      test('retry releases and sends', () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()];
+        await controller.syncNow();
+        bridge.onSync = null;
+        final sentBefore = bridge.sendCalls;
+        bridge
+          ..held = []
+          ..statuses = [status(space, pending: 1)];
+
+        await controller.releaseBlockedEdits(space);
+        await pumpEventQueue(times: 50);
+
+        expect(bridge.released, [space]);
+        expect(bridge.sendCalls, sentBefore + 1);
+        expect(state().heldEdits, isEmpty);
+        expect(state().spaceStatuses.single.pending, 1);
+      });
+
+      test('statuses are loaded after restore without a network', () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()]
+          ..failProvisioning = true;
+        var readsBeforeProvisioning = -1;
+        bridge.beforeProvision = () async {
+          readsBeforeProvisioning = bridge.statusReads;
+        };
+        final restored = createContainer(
+          bridge: bridge,
+          refreshTokenStorage: _FakeRefreshTokenStorage()
+            ..write(
+              cloudBaseUrl: 'https://api.kamori.app',
+              refreshToken: 'persisted-refresh',
+              rotationRequestId: 'persisted-request',
+            ),
+          syncRuntimeStorage: _FakeSyncRuntimeStorage()
+            ..snapshot = MobileSyncRuntimeSnapshot(
+              cloudBaseUrl: 'https://api.kamori.app',
+              username: 'alice',
+              sqlitePath: '.kamori/restored-cache.sqlite3',
+              accessToken: 'persisted-access',
+              collections: [
+                CollectionEntry(
+                    id: space, name: 'Personal', cmk: List.filled(32, 1)),
+              ],
+              backgroundSyncEnabled: false,
+            ),
+          deviceVaultStorage: _FakeDeviceVaultStorage()
+            ..vault = MobileDeviceVault(
+              cloudBaseUrl: 'https://api.kamori.app',
+              username: 'alice',
+              accountMasterKey: List<int>.filled(32, 1),
+              device: await bridge.generateDeviceSecrets(),
+            ),
+        );
+        addTearDown(restored.dispose);
+
+        await restored
+            .read(bridgeControllerProvider.notifier)
+            .restorePersistedSession();
+
+        final result = restored.read(bridgeControllerProvider);
+        // Once before the network was asked, and once after it failed.
+        expect(readsBeforeProvisioning, greaterThan(0));
+        expect(bridge.statusReads, greaterThan(readsBeforeProvisioning));
+        expect(result.isAuthenticated, isTrue);
+        expect(result.error, contains('Offline data is available'));
+        expect(result.spaceStatuses.single.blocked, 1);
+        expect(result.heldEdits.single.operationId, operation);
+      });
+
+      test('a failed sync reads the states again', () async {
+        bridge
+          ..onSync = (() async => throw StateError('server broke'))
+          ..statuses = [status(space, stopped: SyncStopReason.unavailable)];
+        await controller.syncNow();
+
+        expect(state().error, contains('server broke'));
+        expect(
+            state().spaceStatuses.single.stopped, SyncStopReason.unavailable);
+      });
+
+      test('resume, trash, a new space and a redeemed invite read them again',
+          () async {
+        Future<void> expectsRead(String what, Future<void> Function() act,
+            {bool trash = false}) async {
+          final marker = status(other, blocked: what.length);
+          bridge.statuses = [marker];
+          await act();
+          expect(state().spaceStatuses, [marker], reason: what);
+        }
+
+        await expectsRead(
+          'resume',
+          () => controller.handleLifecycleState(AppLifecycleState.resumed),
+        );
+        await expectsRead('new space', () => controller.createCollection('B'));
+        await expectsRead(
+          'invite',
+          () async => await controller.redeemInviteCode('ABCD-EFGH-JKLM-NPQR'),
+        );
+        await expectsRead(
+          'trash',
+          () => controller.deleteCollection(state().collections.first.id),
+        );
+      });
+
+      test('a status that cannot be read does not sign the user out', () async {
+        bridge.statusFailure = StateError('cache busy');
+        await controller.syncNow();
+
+        expect(state().isAuthenticated, isTrue);
+        expect(state().error, isNull);
+      });
+
+      test('statuses and edits are forgotten after a failed sign-in', () async {
+        final failing = _FakeRustBridgeApi()
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()];
+        final broken = createContainer(
+          bridge: failing,
+          syncRuntimeStorage: _FailingRuntimeStorage(),
+        );
+        addTearDown(broken.dispose);
+        await broken
+            .read(bridgeControllerProvider.notifier)
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        final result = broken.read(bridgeControllerProvider);
+        expect(result.isAuthenticated, isFalse);
+        expect(failing.statusReads, greaterThan(0));
+        expect(result.spaceStatuses, isEmpty);
+        expect(result.heldEdits, isEmpty);
+      });
+
+      test('statuses and edits are forgotten after sign-out', () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()];
+        await controller.syncNow();
+        await controller.logout();
+
+        expect(state().spaceStatuses, isEmpty);
+        expect(state().heldEdits, isEmpty);
+      });
+    });
+
+    group('a space whose new key is missing', () {
+      const id = '1a2b3c4d-0000-4000-8000-000000000001';
+
+      Future<
+          ({
+            ProviderContainer container,
+            _FakeRustBridgeApi bridge,
+            _FakeSyncRuntimeStorage runtime,
+          })> signedIn(List<CollectionEntry> first) async {
+        final bridge = _FakeRustBridgeApi()..provisionedCollections = first;
+        final runtime = _FakeSyncRuntimeStorage();
+        final container = createContainer(
+          bridge: bridge,
+          syncRuntimeStorage: runtime,
+        );
+        addTearDown(container.dispose);
+        await container
+            .read(bridgeControllerProvider.notifier)
+            .loginWithPassword(username: 'alice', password: 'secret');
+        return (container: container, bridge: bridge, runtime: runtime);
+      }
+
+      test('keeps the stored name when Rust returns none and persists it',
+          () async {
+        final app = await signedIn([
+          CollectionEntry(
+              id: id, name: 'Family', cmk: List.filled(32, 1), keyEpoch: 1),
+        ]);
+        app.bridge.provisionedCollections = [
+          CollectionEntry(
+            id: id,
+            name: '',
+            cmk: List.filled(32, 1),
+            historyStartSeq: 2,
+            currentStateStartSeq: 2,
+          ),
+        ];
+        await app.container.read(bridgeControllerProvider.notifier).syncNow();
+
+        expect(
+          app.container.read(bridgeControllerProvider).collections.single.name,
+          'Family',
+        );
+        expect(app.runtime.snapshot?.collections.single.name, 'Family');
+      });
+
+      test('shows the placeholder for an unknown space without a name',
+          () async {
+        final app = await signedIn([
+          CollectionEntry(id: id, name: '', cmk: List.filled(32, 1)),
+        ]);
+
+        expect(
+          app.container.read(bridgeControllerProvider).collections.single.name,
+          'Space 1a2b3c4d',
+        );
+        expect(app.runtime.snapshot?.collections.single.name, 'Space 1a2b3c4d');
+      });
+
+      test('registers and saves the start of the record', () async {
+        final app = await signedIn([
+          CollectionEntry(
+            id: id,
+            name: 'Family',
+            cmk: List.filled(32, 1),
+            historyStartSeq: 50,
+            currentStateStartSeq: 50,
+          ),
+        ]);
+        app.bridge.provisionedCollections = [
+          CollectionEntry(
+            id: id,
+            name: '',
+            cmk: List.filled(32, 1),
+            historyStartSeq: 2,
+            currentStateStartSeq: 2,
+          ),
+        ];
+        app.bridge.registered.clear();
+        await app.container.read(bridgeControllerProvider.notifier).syncNow();
+
+        expect(app.bridge.registered.last, (id: id, epoch: 1, start: 2));
+        final saved = app.runtime.snapshot!.collections.single;
+        expect((saved.historyStartSeq, saved.currentStateStartSeq), (2, 2));
+      });
     });
 
     test('createCollection uses server-backed bridge result', () async {
@@ -1825,6 +2680,51 @@ void backgroundTests() {
       expect(osContacts, hasLength(1));
       expect((await projection.readSettings()).contactsCollectionIds,
           contains('enabled'));
+    });
+
+    // The app has sent an edit and waits for the session to store the new token. Nothing
+    // else would store it if the system ended the process after this.
+    test('token that sending got is stored before the sync can replace it',
+        () async {
+      final sending = _SendingBridge().._refreshToken = 'T0';
+      bridge = sending;
+      await tokens.write(
+          cloudBaseUrl: base,
+          refreshToken: 'T0',
+          rotationRequestId: 'attempt-T0');
+      sending.rotate();
+      sending.onSync = () async {
+        sending.rotate();
+        throw StateError('offline');
+      };
+      expect(await run(), isFalse);
+      final stored = await tokens.readCredential(cloudBaseUrl: base);
+      expect(stored?.refreshToken, 'T1');
+      expect(stored?.rotationRequestId, 'attempt-T1');
+    });
+
+    test('background sync retries after a temporary stop', () async {
+      bridge.syncRetryLater = true;
+      expect(await run(), isFalse);
+      // The rotated token is stored all the same.
+      final stored = await tokens.readCredential(cloudBaseUrl: base);
+      expect(stored?.refreshToken, 'after');
+    });
+
+    test('background sync does not retry because of a blocked edit', () async {
+      bridge
+        ..syncRetryLater = false
+        ..statuses = [
+          SpaceStatus(
+            spaceId: 'enabled',
+            available: true,
+            stopped: null,
+            pending: 0,
+            blocked: 1,
+            waitingForKeys: 0,
+          ),
+        ];
+      expect(await run(), isTrue);
     });
 
     test('reads current opt-ins after sync and skips disabled collection',

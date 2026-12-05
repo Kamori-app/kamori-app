@@ -8,14 +8,17 @@ use crate::{
 };
 use crypto_core_lib::{
     CryptoEngine, EncryptedDeviceBootstrap, EncryptedGroupKey, account_keys,
-    local_bridge_runner::LocalBridgeRunner, secret_vault,
+    local_bridge_runner::{CloudError, LocalBridgeRunner, send_checked},
+    secret_vault,
 };
 use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
 use rand_core::OsRng;
 use tauri::State;
+use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
     BrowserLoginPollRequest, BrowserLoginStartRequest, DesktopDeviceSecrets, DesktopOpaqueSuite,
     MSGPACK_CONTENT_TYPE, OpaqueSigninFinishRequest, OpaqueSigninStartRequest, SigninTotpRequest,
@@ -210,25 +213,26 @@ async fn execute_totp_continuation(
     decode_msgpack(response).await
 }
 
+/// Failures carry `CloudError` in the chain on both paths, so callers can tell a
+/// refusal of the server from a temporary failure.
 async fn authenticated_get_msgpack<T: serde::de::DeserializeOwned>(
     runner: Option<&LocalBridgeRunner>,
     base: &str,
     access_token: &str,
     path: &str,
-) -> Result<T, String> {
+) -> anyhow::Result<T> {
     if let Some(runner) = runner {
-        return decode_msgpack_bytes(&runner.cloud_get_msgpack(path).await.map_err(to_ui_error)?);
+        return decode_msgpack_bytes(&runner.cloud_get_msgpack(path).await?)
+            .map_err(anyhow::Error::msg);
     }
-    let response = reqwest::Client::new()
-        .get(endpoint(base, path))
-        .bearer_auth(access_token)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
-    decode_msgpack(response).await
+    let response = send_checked(
+        reqwest::Client::new()
+            .get(endpoint(base, path))
+            .bearer_auth(access_token)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE),
+    )
+    .await?;
+    decode_msgpack(response).await.map_err(anyhow::Error::msg)
 }
 
 async fn authenticated_post_msgpack(
@@ -237,25 +241,20 @@ async fn authenticated_post_msgpack(
     access_token: &str,
     path: &str,
     body: Vec<u8>,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
     if let Some(runner) = runner {
-        runner
-            .cloud_post_msgpack(path, body)
-            .await
-            .map_err(to_ui_error)?;
+        runner.cloud_post_msgpack(path, body).await?;
         return Ok(());
     }
-    reqwest::Client::new()
-        .post(endpoint(base, path))
-        .bearer_auth(access_token)
-        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .body(body)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
+    send_checked(
+        reqwest::Client::new()
+            .post(endpoint(base, path))
+            .bearer_auth(access_token)
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+            .body(body),
+    )
+    .await?;
     Ok(())
 }
 
@@ -280,14 +279,21 @@ async fn provision_device_and_spaces(
             encrypted_name,
             platform: "desktop",
         })?;
-        authenticated_post_msgpack(runner, base, access_token, "/devices", register_body).await?;
+        authenticated_post_msgpack(runner, base, access_token, "/devices", register_body)
+            .await
+            .map_err(to_ui_error)?;
     }
 
-    let records = reconcile_space_records(base, access_token, master_key, &secrets, runner).await?;
+    let previous = state.collections.read().await.clone();
+    let records =
+        reconcile_space_records(base, access_token, master_key, &secrets, runner, &previous)
+            .await?;
+    // Keychain steps that can fail come first, so a failure leaves the old state whole.
+    let dav_credentials = load_or_create_dav_credentials(base, username)?;
+    store_session_username_secure(base, username)?;
     *state.collections.write().await = records;
     *state.device_identity.write().await = Some(secrets.bridge_identity());
-    *state.dav_credentials.write().await = Some(load_or_create_dav_credentials(base, username)?);
-    store_session_username_secure(base, username)?;
+    *state.dav_credentials.write().await = Some(dav_credentials);
     state.set_username(Some(username.to_string())).await;
     Ok(())
 }
@@ -300,12 +306,16 @@ async fn reconcile_space_records(
     master_key: &[u8; 32],
     secrets: &DesktopDeviceSecrets,
     runner: Option<&LocalBridgeRunner>,
+    previous: &std::collections::HashMap<String, CollectionRecord>,
 ) -> Result<std::collections::HashMap<String, CollectionRecord>, String> {
     let spaces: ListSpacesResponse =
-        authenticated_get_msgpack(runner, base, access_token, "/spaces").await?;
+        authenticated_get_msgpack(runner, base, access_token, "/spaces")
+            .await
+            .map_err(to_ui_error)?;
     let recovery_packages: ListRecoveryKeyPackagesResponse =
         authenticated_get_msgpack(runner, base, access_token, "/spaces/recovery-key-packages")
-            .await?;
+            .await
+            .map_err(to_ui_error)?;
     let recovery_packages = recovery_packages
         .packages
         .into_iter()
@@ -318,31 +328,20 @@ async fn reconcile_space_records(
         .collect::<std::collections::HashMap<_, _>>();
     let mut records = std::collections::HashMap::new();
     for space in spaces.spaces {
-        let device_package = space.device_key_packages.iter().find(|package| {
-            package.device_id == secrets.device_id && package.key_epoch == space.key_epoch
-        });
-        let key = if let Some(package) = device_package {
-            let encrypted: EncryptedGroupKey =
-                rmp_serde::from_slice(&package.encrypted_key_package).map_err(to_ui_error)?;
-            crypto_core_lib::CryptoEngine::decrypt_group_key_from_peer(
-                &encrypted,
-                &secrets.hpke_private_key,
-            )
-            .map_err(to_ui_error)?
-        } else if let Some(package) = recovery_packages.get(&(space.space_id, space.key_epoch)) {
-            let encrypted: EncryptedGroupKey =
-                rmp_serde::from_slice(package).map_err(to_ui_error)?;
-            let recovery_identity =
-                crypto_core_lib::CryptoEngine::derive_account_recovery_keypair(master_key);
-            crypto_core_lib::CryptoEngine::decrypt_group_key_from_peer(
-                &encrypted,
-                &recovery_identity.private_key,
-            )
-            .map_err(to_ui_error)?
-        } else {
+        let Some((key, from_device_package)) =
+            usable_space_key(&space, secrets, &recovery_packages, master_key)
+        else {
+            // One space without a readable package must not end the update of the others.
+            let id = space.space_id.to_string();
+            if let Some(record) = previous.get(&id) {
+                warn!(space_id = %id, key_epoch = space.key_epoch, "kept the previous key of a space without a usable key package");
+                records.insert(id, record.clone());
+            } else {
+                warn!(space_id = %id, key_epoch = space.key_epoch, "skipped a space without a usable key package");
+            }
             continue;
         };
-        if device_package.is_none() {
+        if !from_device_package {
             let encrypted = crypto_core_lib::CryptoEngine::encrypt_group_key_for_peer(
                 &key,
                 &secrets.hpke_public_key,
@@ -356,27 +355,29 @@ async fn reconcile_space_records(
                         .map_err(to_ui_error)?,
                 },
             })?;
-            authenticated_post_msgpack(
+            let uploaded = authenticated_post_msgpack(
                 runner,
                 base,
                 access_token,
                 &format!("/spaces/{}/device-key-packages", space.space_id),
                 body,
             )
-            .await?;
+            .await;
+            tolerate_refusal(uploaded, space.space_id, "device")?;
         }
         let recovery_body = encode_msgpack(&PutRecoveryKeyPackageRequest {
             key_epoch: space.key_epoch,
             encrypted_key_package: wrap_recovery_space_key(master_key, &key)?,
         })?;
-        authenticated_post_msgpack(
+        let uploaded = authenticated_post_msgpack(
             runner,
             base,
             access_token,
             &format!("/spaces/{}/recovery-key-package", space.space_id),
             recovery_body,
         )
-        .await?;
+        .await;
+        tolerate_refusal(uploaded, space.space_id, "recovery")?;
         let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
             .ok()
             .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok());
@@ -396,6 +397,53 @@ async fn reconcile_space_records(
         );
     }
     Ok(records)
+}
+
+/// The current key of a space and whether this device's own package gave it. A
+/// missing, undecodable or undecryptable package is `None`, never an error.
+fn usable_space_key(
+    space: &SpaceSummary,
+    secrets: &DesktopDeviceSecrets,
+    recovery_packages: &std::collections::HashMap<(Uuid, u32), Vec<u8>>,
+    master_key: &[u8; 32],
+) -> Option<([u8; 32], bool)> {
+    let from_device = space
+        .device_key_packages
+        .iter()
+        .find(|package| {
+            package.device_id == secrets.device_id && package.key_epoch == space.key_epoch
+        })
+        .and_then(|package| {
+            let encrypted: EncryptedGroupKey =
+                rmp_serde::from_slice(&package.encrypted_key_package).ok()?;
+            CryptoEngine::decrypt_group_key_from_peer(&encrypted, &secrets.hpke_private_key).ok()
+        });
+    if let Some(key) = from_device {
+        return Some((key, true));
+    }
+    let encrypted: EncryptedGroupKey =
+        rmp_serde::from_slice(recovery_packages.get(&(space.space_id, space.key_epoch))?).ok()?;
+    let identity = CryptoEngine::derive_account_recovery_keypair(master_key);
+    CryptoEngine::decrypt_group_key_from_peer(&encrypted, &identity.private_key)
+        .ok()
+        .map(|key| (key, false))
+}
+
+/// A refusal to store one key package leaves the key usable and is retried at the
+/// next update; any other failure is temporary and ends the update.
+fn tolerate_refusal(result: anyhow::Result<()>, space_id: Uuid, what: &str) -> Result<(), String> {
+    match result {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<CloudError>(),
+                Some(CloudError::Refused { .. })
+            ) =>
+        {
+            warn!(%space_id, what, "the server refused to store a key package; trying again at the next update");
+            Ok(())
+        }
+        other => other.map_err(to_ui_error),
+    }
 }
 
 pub(super) async fn reconcile_device_and_spaces(
@@ -445,9 +493,6 @@ pub(super) async fn reconcile_device_and_spaces(
             .await
             .map_err(to_ui_error)?;
     }
-    state
-        .set_access_token(Some(runner.current_access_token().await))
-        .await;
     Ok(())
 }
 
@@ -504,6 +549,22 @@ where
 /// Restores a keychain-backed desktop session after process restart.
 #[tauri::command]
 pub async fn restore_session(state: State<'_, DesktopState>) -> Result<bool, String> {
+    restore(state.inner()).await
+}
+
+async fn restore(state: &DesktopState) -> Result<bool, String> {
+    let changes = &state.session_changes;
+    changes.restore(continue_session(state)).await
+}
+
+/// The caller has the turn in `state.session_changes` and may drop this at any request:
+/// the keychain and the cache know the attempt before it is sent.
+async fn continue_session(state: &DesktopState) -> Result<bool, String> {
+    // A reloaded window asks again. A running bridge has the session already, and both
+    // would rotate one token.
+    if state.bridge.lock().await.is_some() {
+        return Ok(true);
+    }
     let base = state.cloud_base_url().await;
     let refresh_credential = load_refresh_credential_secure(&base)?;
     let stored_username = load_session_username_secure(&base)?;
@@ -561,37 +622,36 @@ pub async fn restore_session(state: State<'_, DesktopState>) -> Result<bool, Str
         .refresh_token
         .filter(|token| !token.trim().is_empty())
         .ok_or_else(|| "refresh response did not contain a refresh token".to_string())?;
+    // Signing out finds it here if the rest is given up.
+    state.set_refresh_token(Some(rotated_refresh.clone())).await;
     let username = refreshed.username.trim().to_string();
-    if username.is_empty() {
+    let provisioned = async {
+        if username.is_empty() {
+            return Err("refresh response did not contain an account identity".to_string());
+        }
+        let access_token = &refreshed.access_token;
+        provision_device_and_spaces(
+            state,
+            &base,
+            &username,
+            access_token,
+            None,
+            &master_key,
+            None,
+        )
+        .await?;
+        store_refresh_token_secure(&base, &rotated_refresh)
+    };
+    if let Err(error) = provisioned.await {
         let _ = revoke_refresh_session(&base, &rotated_refresh).await;
-        clear_refresh_token_secure(&base)?;
-        clear_session_username_secure(&base)?;
-        return Err("refresh response did not contain an account identity".to_string());
-    }
-    if let Err(error) = provision_device_and_spaces(
-        state.inner(),
-        &base,
-        &username,
-        &refreshed.access_token,
-        None,
-        &master_key,
-        None,
-    )
-    .await
-    {
-        let _ = revoke_refresh_session(&base, &rotated_refresh).await;
-        clear_refresh_token_secure(&base)?;
-        clear_session_username_secure(&base)?;
-        return Err(error);
-    }
-    if let Err(error) = store_refresh_token_secure(&base, &rotated_refresh) {
-        let _ = revoke_refresh_session(&base, &rotated_refresh).await;
+        let bridge = state.bridge.lock().await;
+        forget_tokens(state).await;
+        drop(bridge);
         clear_refresh_token_secure(&base)?;
         clear_session_username_secure(&base)?;
         return Err(error);
     }
     state.set_access_token(Some(refreshed.access_token)).await;
-    state.set_refresh_token(Some(rotated_refresh)).await;
     Ok(true)
 }
 
@@ -602,6 +662,16 @@ async fn persist_fresh_session(
     access: &str,
     refresh: &str,
 ) -> Result<(), String> {
+    // The bridge of the session before must not store its token over the new one.
+    let retired = {
+        let mut bridge = state.bridge.lock().await;
+        let retired = retire_bridge(state, &mut bridge).await;
+        forget_tokens(state).await;
+        retired
+    };
+    if let Some(runner) = retired {
+        runner.stop().await.map_err(to_ui_error)?;
+    }
     let path = state.sqlite_cache_path().await;
     ensure_parent_dir(&path)?;
     let key = load_or_create_sqlite_key(&path)?;
@@ -614,6 +684,50 @@ async fn persist_fresh_session(
         refresh,
         credentials.begin(refresh).map_err(to_ui_error)?,
     )
+}
+
+/// What the server has issued to a user who just signed in.
+struct NewSession<'a> {
+    base: &'a str,
+    username: &'a str,
+    access_token: &'a str,
+    refresh_token: &'a str,
+    enrollment_token: &'a str,
+    master_key: &'a [u8; 32],
+}
+
+/// Continues with a new session. If that fails, the server forgets it again.
+async fn sign_in(state: &DesktopState, session: NewSession<'_>) -> Result<(), String> {
+    let provision = provision_device_and_spaces(
+        state,
+        session.base,
+        session.username,
+        session.access_token,
+        Some(session.enrollment_token),
+        session.master_key,
+        None,
+    );
+    let changes = &state.session_changes;
+    let adopted = changes.sign_in(provision, adopt(state, &session)).await;
+    let Err(error) = adopted else {
+        return Ok(());
+    };
+    // Without the turn: the next sign-in does not wait for this request.
+    let cleanup = revoke_refresh_session(session.base, session.refresh_token).await;
+    Err(match cleanup {
+        Ok(_) => error,
+        Err(cleanup_error) => {
+            format!("{error}; the incomplete server session could not be revoked: {cleanup_error}")
+        }
+    })
+}
+
+async fn adopt(state: &DesktopState, session: &NewSession<'_>) -> Result<(), String> {
+    let (access, refresh) = (session.access_token, session.refresh_token);
+    persist_fresh_session(state, session.base, session.username, access, refresh).await?;
+    state.set_access_token(Some(access.to_string())).await;
+    state.set_refresh_token(Some(refresh.to_string())).await;
+    Ok(())
 }
 
 /// Executes password login with OPAQUE under the hood.
@@ -661,38 +775,18 @@ pub async fn password_login(
             .device_enrollment_token
             .as_deref()
             .ok_or_else(|| "missing device enrollment capability".to_string())?;
-        if let Err(error) = provision_device_and_spaces(
+        sign_in(
             state.inner(),
-            &base,
-            &username,
-            &token,
-            Some(enrollment_token),
-            &master_key,
-            None,
+            NewSession {
+                base: &base,
+                username: &username,
+                access_token: &token,
+                refresh_token: &refresh_token,
+                enrollment_token,
+                master_key: &master_key,
+            },
         )
-        .await
-        {
-            let cleanup = revoke_refresh_session(&base, &refresh_token).await;
-            return Err(match cleanup {
-                Ok(_) => error,
-                Err(cleanup_error) => format!(
-                    "{error}; the incomplete server session could not be revoked: {cleanup_error}"
-                ),
-            });
-        }
-        if let Err(error) =
-            persist_fresh_session(state.inner(), &base, &username, &token, &refresh_token).await
-        {
-            let cleanup = revoke_refresh_session(&base, &refresh_token).await;
-            return Err(match cleanup {
-                Ok(_) => error,
-                Err(cleanup_error) => format!(
-                    "{error}; the server session created during login could not be revoked: {cleanup_error}"
-                ),
-            });
-        }
-        state.set_access_token(Some(token)).await;
-        state.set_refresh_token(Some(refresh_token)).await;
+        .await?;
         *state.pending_totp_login.lock().await = None;
         return Ok(response);
     }
@@ -845,45 +939,24 @@ pub async fn browser_login_poll(
             });
         }
     };
-    if let Err(error) = provision_device_and_spaces(
+    sign_in(
         state.inner(),
-        &base,
-        username,
-        access_token,
-        Some(enrollment_token),
-        &master_key,
-        None,
+        NewSession {
+            base: &base,
+            username,
+            access_token,
+            refresh_token: &refresh_token,
+            enrollment_token,
+            master_key: &master_key,
+        },
     )
-    .await
-    {
-        let cleanup = revoke_refresh_session(&base, &refresh_token).await;
-        return Err(match cleanup {
-            Ok(_) => error,
-            Err(cleanup_error) => format!(
-                "{error}; the incomplete server session could not be revoked: {cleanup_error}"
-            ),
-        });
-    }
-    if let Err(error) =
-        persist_fresh_session(state.inner(), &base, username, access_token, &refresh_token).await
-    {
-        let cleanup = revoke_refresh_session(&base, &refresh_token).await;
-        return Err(match cleanup {
-            Ok(_) => error,
-            Err(cleanup_error) => format!(
-                "{error}; the browser-authorized server session could not be revoked: {cleanup_error}"
-            ),
-        });
-    }
-
-    state.set_access_token(Some(access_token.to_string())).await;
-    state.set_username(Some(username.to_string())).await;
-    state.set_refresh_token(Some(refresh_token)).await;
+    .await?;
     Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{bridge::start_sync_task, session::sign_out};
     use super::*;
     use crypto_core_lib::local_bridge_runner::LocalBridgeConfig;
     use std::io::{Read, Write};
@@ -1156,7 +1229,8 @@ mod tests {
                 if authorized_current_epoch {
                     requests.push((
                         format!("/spaces/{space_id}/recovery-key-package"),
-                        Vec::new(),
+                        // What the server answers: PutRecoveryKeyPackageResponse.
+                        rmp_serde::to_vec_named(&serde_json::json!({"stored": true})).unwrap(),
                     ));
                 }
                 for (path, response) in requests {
@@ -1191,8 +1265,15 @@ mod tests {
                 std::env::temp_dir().join(format!("kamori-reconcile-{}.sqlite3", Uuid::new_v4()));
             let runner =
                 LocalBridgeRunner::new(LocalBridgeConfig::new(&path, &base, "access")).unwrap();
-            let records =
-                reconcile_space_records(&base, "access", &master, &secrets, Some(&runner)).await;
+            let records = reconcile_space_records(
+                &base,
+                "access",
+                &master,
+                &secrets,
+                Some(&runner),
+                &Default::default(),
+            )
+            .await;
             if authorized_current_epoch {
                 let records = records.unwrap();
                 let record = &records[&space_id.to_string()];
@@ -1201,14 +1282,422 @@ mod tests {
                 assert_eq!(record.key_epoch, 2);
                 assert_eq!(record.sync_start_seq, 23);
             } else {
+                // The old-epoch key must not unlock the space; without a previous
+                // record it is left out and the update itself succeeds.
                 assert!(
-                    records.is_err(),
+                    records.unwrap().is_empty(),
                     "an old epoch device key must not repair unavailable current recovery material"
                 );
             }
             server.join().unwrap();
             drop(runner);
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Answers every request from `answer(method, path)` until the process ends and
+    /// records the request lines.
+    fn route_server(
+        answer: impl Fn(&str, &str) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        body_server(move |method, path, _| answer(method, path))
+    }
+
+    fn body_server(
+        answer: impl Fn(&str, &str, &[u8]) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let answer = std::sync::Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (answer, recorded) = (answer.clone(), recorded.clone());
+                std::thread::spawn(move || {
+                    let (headers, body) = read_request(&mut stream);
+                    let line = headers.lines().next().unwrap().to_string();
+                    let mut parts = line.split(' ');
+                    let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                    recorded.lock().unwrap().push(format!("{method} {path}"));
+                    let (status, body) = answer(method, path, &body);
+                    respond(&mut stream, status, &body);
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    struct Fixture {
+        master: [u8; 32],
+        secrets: DesktopDeviceSecrets,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let identity = CryptoEngine::generate_x25519_keypair();
+            Self {
+                master: [21; 32],
+                secrets: DesktopDeviceSecrets {
+                    device_id: Uuid::new_v4(),
+                    hpke_private_key: identity.private_key,
+                    hpke_public_key: identity.public_key,
+                    signing_private_key: [42; 32],
+                },
+            }
+        }
+
+        fn device_package(&self, key: &[u8; 32], epoch: u32) -> DeviceKeyPackage {
+            DeviceKeyPackage {
+                device_id: self.secrets.device_id,
+                key_epoch: epoch,
+                encrypted_key_package: rmp_serde::to_vec_named(
+                    &CryptoEngine::encrypt_group_key_for_peer(key, &self.secrets.hpke_public_key)
+                        .unwrap(),
+                )
+                .unwrap(),
+            }
+        }
+
+        fn space(
+            &self,
+            id: Uuid,
+            epoch: u32,
+            start: u64,
+            key: &[u8; 32],
+            package: Option<DeviceKeyPackage>,
+        ) -> SpaceSummary {
+            SpaceSummary {
+                space_id: id,
+                key_epoch: epoch,
+                history_start_seq: start,
+                current_state_start_seq: 0,
+                encrypted_metadata: secret_vault::encrypt(
+                    key,
+                    &rmp_serde::to_vec_named(
+                        &serde_json::json!({"name": format!("Space {start}")}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                device_key_packages: package.into_iter().collect(),
+            }
+        }
+
+        fn damaged(&self, epoch: u32) -> DeviceKeyPackage {
+            DeviceKeyPackage {
+                device_id: self.secrets.device_id,
+                key_epoch: epoch,
+                encrypted_key_package: vec![1, 2, 3],
+            }
+        }
+
+        fn recovery(&self, id: Uuid, epoch: u32, key: &[u8; 32]) -> RecoverySpaceKeyPackage {
+            RecoverySpaceKeyPackage {
+                space_id: id,
+                key_epoch: epoch,
+                encrypted_key_package: wrap_recovery_space_key(&self.master, key).unwrap(),
+            }
+        }
+    }
+
+    fn record(id: Uuid, name: &str, key: [u8; 32], epoch: u32, start: u64) -> CollectionRecord {
+        CollectionRecord {
+            id: id.to_string(),
+            name: name.into(),
+            cmk: key,
+            key_epoch: epoch,
+            sync_start_seq: start,
+            synced_items: 4,
+        }
+    }
+
+    /// The server's side of one update: what `/spaces` lists and how the device
+    /// package upload of each space is answered (200 when absent).
+    fn cloud(
+        spaces: Vec<SpaceSummary>,
+        recovery: Vec<RecoverySpaceKeyPackage>,
+        uploads: Vec<(String, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let spaces = encode_msgpack(&ListSpacesResponse { spaces }).unwrap();
+        let recovery =
+            encode_msgpack(&ListRecoveryKeyPackagesResponse { packages: recovery }).unwrap();
+        route_server(move |_, path| {
+            if path == "/spaces" {
+                return ("200 OK", spaces.clone());
+            }
+            if path == "/spaces/recovery-key-packages" {
+                return ("200 OK", recovery.clone());
+            }
+            for (upload, status) in &uploads {
+                if path == upload {
+                    return match *status {
+                        "403 Forbidden" => (
+                            *status,
+                            rmp_serde::to_vec_named(
+                                &serde_json::json!({"code": "forbidden", "message": "m", "request_id": "r"}),
+                            )
+                            .unwrap(),
+                        ),
+                        // A captive portal's refusal is no answer of the server.
+                        "403 Portal" => ("403 Forbidden", b"<html>wifi</html>".to_vec()),
+                        _ => (*status, b"down".to_vec()),
+                    };
+                }
+            }
+            (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({"stored": true})).unwrap(),
+            )
+        })
+    }
+
+    /// Runs `check` once with a runner and once with the plain client.
+    async fn on_both_paths<F, Fut>(base: &str, check: F)
+    where
+        F: Fn(Option<LocalBridgeRunner>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let path = std::env::temp_dir().join(format!("kamori-keypkg-{}.sqlite3", Uuid::new_v4()));
+        check(None).await;
+        check(Some(
+            LocalBridgeRunner::new(LocalBridgeConfig::new(&path, base, "access")).unwrap(),
+        ))
+        .await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn one_damaged_key_package_keeps_the_other_spaces() {
+        let f = Fixture::new();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let keys = [[11; 32], [12; 32], [13; 32]];
+        let (base, _) = cloud(
+            vec![
+                f.space(ids[0], 2, 10, &keys[0], Some(f.device_package(&keys[0], 2))),
+                f.space(ids[1], 2, 50, &keys[1], Some(f.damaged(2))),
+                f.space(ids[2], 2, 30, &keys[2], Some(f.device_package(&keys[2], 2))),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let previous = (0..3)
+            .map(|i| {
+                (
+                    ids[i].to_string(),
+                    record(ids[i], "Old", [i as u8 + 1; 32], 1, 3),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        on_both_paths(&base, |runner| {
+            let (f, previous, base) = (&f, &previous, base.clone());
+            async move {
+                let records = reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    previous,
+                )
+                .await
+                .unwrap();
+                assert_eq!(records.len(), 3);
+                for i in [0, 2] {
+                    let record = &records[&ids[i].to_string()];
+                    assert_eq!((record.key_epoch, record.cmk), (2, keys[i]));
+                }
+                let kept = &records[&ids[1].to_string()];
+                assert_eq!(
+                    (kept.key_epoch, kept.cmk, kept.sync_start_seq),
+                    (1, [2; 32], 3)
+                );
+                assert_eq!((kept.name.as_str(), kept.synced_items), ("Old", 4));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_key_package_keeps_the_previous_record_or_skips_the_space() {
+        let f = Fixture::new();
+        let (kept, fresh, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (base, _) = cloud(
+            vec![
+                f.space(kept, 2, 50, &[22; 32], None),
+                f.space(fresh, 1, 7, &[44; 32], None),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let previous = std::collections::HashMap::from([
+            (kept.to_string(), record(kept, "Old", [2; 32], 1, 3)),
+            (gone.to_string(), record(gone, "Gone", [3; 32], 1, 3)),
+        ]);
+        on_both_paths(&base, |runner| {
+            let (f, previous, base) = (&f, &previous, base.clone());
+            async move {
+                let records = reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    previous,
+                )
+                .await
+                .unwrap();
+                assert_eq!(records.len(), 1);
+                let record = &records[&kept.to_string()];
+                assert_eq!(
+                    (record.key_epoch, record.cmk, record.sync_start_seq),
+                    (1, [2; 32], 3)
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refused_key_package_upload_keeps_the_space() {
+        let f = Fixture::new();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        let (base, seen) = cloud(
+            vec![f.space(id, 1, 4, &key, None)],
+            vec![f.recovery(id, 1, &key)],
+            vec![(format!("/spaces/{id}/device-key-packages"), "403 Forbidden")],
+        );
+        let upload = format!("POST /spaces/{id}/device-key-packages");
+        on_both_paths(&base, |runner| {
+            let (f, base, seen, upload) = (&f, base.clone(), seen.clone(), upload.clone());
+            async move {
+                let before = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                let records = reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(records[&id.to_string()].cmk, key);
+                // The next update sends the package again.
+                reconcile_space_records(
+                    &base,
+                    "access",
+                    &f.master,
+                    &f.secrets,
+                    runner.as_ref(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+                let after = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                assert_eq!(after - before, 2);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refused_recovery_key_package_upload_keeps_the_space() {
+        let f = Fixture::new();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        let upload = format!("/spaces/{id}/recovery-key-package");
+        let (base, seen) = cloud(
+            vec![f.space(id, 1, 4, &key, Some(f.device_package(&key, 1)))],
+            Vec::new(),
+            vec![(upload.clone(), "403 Forbidden")],
+        );
+        let upload = format!("POST {upload}");
+        on_both_paths(&base, |runner| {
+            let (f, base, seen, upload) = (&f, base.clone(), seen.clone(), upload.clone());
+            async move {
+                let before = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                for _ in 0..2 {
+                    let records = reconcile_space_records(
+                        &base,
+                        "access",
+                        &f.master,
+                        &f.secrets,
+                        runner.as_ref(),
+                        &Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(records[&id.to_string()].cmk, key);
+                }
+                let after = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| **line == upload)
+                    .count();
+                assert_eq!(after - before, 2);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn temporary_key_package_failure_changes_no_keys() {
+        let f = Fixture::new();
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let new = [[11; 32], [12; 32]];
+        let previous = (0..2)
+            .map(|i| {
+                (
+                    ids[i].to_string(),
+                    record(ids[i], "Old", [i as u8 + 1; 32], 1, 3),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        for failure in ["503 Service Unavailable", "403 Portal"] {
+            let (base, _) = cloud(
+                vec![
+                    f.space(ids[0], 2, 10, &new[0], Some(f.device_package(&new[0], 2))),
+                    f.space(ids[1], 2, 20, &new[1], None),
+                ],
+                vec![f.recovery(ids[1], 2, &new[1])],
+                vec![(format!("/spaces/{}/device-key-packages", ids[1]), failure)],
+            );
+            on_both_paths(&base, |runner| {
+                let (f, previous, base) = (&f, &previous, base.clone());
+                async move {
+                    let result = reconcile_space_records(
+                        &base,
+                        "access",
+                        &f.master,
+                        &f.secrets,
+                        runner.as_ref(),
+                        previous,
+                    )
+                    .await;
+                    // The caller replaces nothing when this is an error.
+                    assert!(result.is_err(), "{failure}");
+                }
+            })
+            .await;
         }
     }
 
@@ -1219,7 +1708,12 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
-            respond(&mut stream, "401 Unauthorized", &[]);
+            // The real server's 401 carries a Kamori error body.
+            let unauthenticated = rmp_serde::to_vec_named(
+                &serde_json::json!({"code": "unauthenticated", "message": "m", "request_id": "r"}),
+            )
+            .unwrap();
+            respond(&mut stream, "401 Unauthorized", &unauthenticated);
             let (mut stream, _) = listener.accept().unwrap();
             let (headers, body) = read_request(&mut stream);
             assert!(headers.starts_with("POST /auth/refresh "));
@@ -1471,5 +1965,328 @@ mod tests {
         .unwrap();
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn runner_reports_a_portal_answer_as_a_temporary_cloud_error() {
+        use crypto_core_lib::local_bridge_runner::CloudError;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            respond(&mut stream, "200 OK", b"<html>sign in to the wifi</html>");
+        });
+        let path = std::env::temp_dir().join(format!("kamori-portal-{}.sqlite3", Uuid::new_v4()));
+        let runner = LocalBridgeRunner::new(
+            LocalBridgeConfig::new(&path, &base, "access").with_sqlite_key([7; 32]),
+        )
+        .unwrap();
+        let error = runner.cloud_get_msgpack("/spaces").await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CloudError>(),
+            Some(CloudError::Unavailable)
+        ));
+        server.join().unwrap();
+        drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    type Arrivals = tokio::sync::mpsc::UnboundedReceiver<()>;
+
+    /// Issues the tokens `T1`, `T2` and so on, and knows no spaces.
+    struct SessionServer {
+        base: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        revoked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        held: std::sync::Arc<std::sync::Mutex<Option<Held>>>,
+    }
+
+    /// Requests to `path` announce themselves and wait until the sender is dropped.
+    #[derive(Clone)]
+    struct Held {
+        path: &'static str,
+        arrived: tokio::sync::mpsc::UnboundedSender<()>,
+        open: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl SessionServer {
+        fn start() -> Self {
+            let held = std::sync::Arc::new(std::sync::Mutex::new(None::<Held>));
+            let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let refreshes = std::sync::atomic::AtomicU32::new(0);
+            let (holding, revoking) = (held.clone(), revoked.clone());
+            let (base, seen) = body_server(move |_, path, body| {
+                let waiting = holding.lock().unwrap().clone();
+                if let Some(waiting) = waiting.filter(|waiting| waiting.path == path) {
+                    let _ = waiting.arrived.send(());
+                    let _ = waiting.open.lock().unwrap().recv();
+                }
+                let answer = match path {
+                    "/auth/logout" => {
+                        let body: serde_json::Value = rmp_serde::from_slice(body).unwrap();
+                        let token = body["refresh_token"].as_str().unwrap().to_string();
+                        revoking.lock().unwrap().push(token);
+                        serde_json::json!({"revoked": true})
+                    }
+                    "/auth/refresh" => {
+                        let next = 1 + refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        serde_json::json!({
+                            "access_token": format!("A{next}"), "username": "alice",
+                            "refresh_token": format!("T{next}"),
+                        })
+                    }
+                    "/spaces" => serde_json::json!({"spaces": []}),
+                    "/spaces/recovery-key-packages" => serde_json::json!({"packages": []}),
+                    _ => serde_json::json!({}),
+                };
+                ("200 OK", rmp_serde::to_vec_named(&answer).unwrap())
+            });
+            Self {
+                base,
+                seen,
+                revoked,
+                held,
+            }
+        }
+
+        fn hold(&self, path: &'static str) -> (Arrivals, std::sync::mpsc::Sender<()>) {
+            let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+            let (release, open) = std::sync::mpsc::channel();
+            *self.held.lock().unwrap() = Some(Held {
+                path,
+                arrived,
+                open: std::sync::Arc::new(std::sync::Mutex::new(open)),
+            });
+            (arrivals, release)
+        }
+
+        fn release(&self, release: std::sync::mpsc::Sender<()>) {
+            *self.held.lock().unwrap() = None;
+            drop(release);
+        }
+
+        fn count(&self, path: &str) -> usize {
+            let seen = self.seen.lock().unwrap();
+            seen.iter().filter(|line| line.ends_with(path)).count()
+        }
+
+        fn state(&self) -> DesktopState {
+            let name = format!("kamori-session-{}.sqlite3", Uuid::new_v4());
+            let path = std::env::temp_dir().join(name);
+            DesktopState::new(&self.base, path.display().to_string())
+        }
+
+        async fn sign_in(&self, state: &DesktopState, name: &str, token: &str) {
+            let session = NewSession {
+                base: &self.base,
+                username: name,
+                access_token: "A0",
+                refresh_token: token,
+                enrollment_token: "E0",
+                master_key: &[21; 32],
+            };
+            sign_in(state, session).await.unwrap();
+        }
+
+        /// A window that has just started, with the session of an earlier one.
+        async fn signed_in_before(&self) -> DesktopState {
+            let state = self.state();
+            self.sign_in(&state, "alice", "T0").await;
+            forget_tokens(&state).await;
+            state
+        }
+
+        async fn assert_signed_out(&self, state: &DesktopState) {
+            assert_eq!(state.refresh_token().await, None);
+            assert!(state.require_access_token().await.is_err());
+            assert_eq!(state.username().await, None);
+            assert!(
+                load_refresh_credential_secure(&self.base)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(load_session_username_secure(&self.base).unwrap(), None);
+        }
+    }
+
+    async fn at_once<T>(future: impl Future<Output = T>) -> T {
+        let limit = std::time::Duration::from_secs(1);
+        tokio::time::timeout(limit, future).await.expect("too slow")
+    }
+
+    /// Gives the other task time to do what it must not do.
+    async fn give_a_chance<T>(task: &mut tokio::task::JoinHandle<T>) {
+        let limit = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(limit, task).await.is_err(),
+            "the task did not wait for the sign-out"
+        );
+    }
+
+    fn signing_out(
+        state: &DesktopState,
+    ) -> tokio::task::JoinHandle<Result<crate::models::LogoutResult, String>> {
+        let state = state.clone();
+        tokio::spawn(async move { sign_out(&state).await })
+    }
+
+    fn restoring(state: &DesktopState) -> tokio::task::JoinHandle<Result<bool, String>> {
+        let state = state.clone();
+        tokio::spawn(async move { restore(&state).await })
+    }
+
+    #[tokio::test]
+    async fn window_reloaded_during_signout_finds_no_session() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (mut arrivals, release) = server.hold("/auth/logout");
+        let signed_out = signing_out(&state);
+        at_once(arrivals.recv()).await.unwrap();
+        let mut restored = restoring(&state);
+        give_a_chance(&mut restored).await;
+        server.release(release);
+        at_once(signed_out).await.unwrap().unwrap();
+        assert!(!at_once(restored).await.unwrap().unwrap());
+        assert_eq!(server.count("/auth/refresh"), 0);
+        server.assert_signed_out(&state).await;
+    }
+
+    #[tokio::test]
+    async fn second_signout_does_not_open_the_way_for_a_session_that_the_first_erases() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (mut arrivals, release) = server.hold("/auth/logout");
+        let first = signing_out(&state);
+        at_once(arrivals.recv()).await.unwrap();
+        let mut second = signing_out(&state);
+        give_a_chance(&mut second).await;
+        server.release(release);
+        at_once(first).await.unwrap().unwrap();
+        at_once(second).await.unwrap().unwrap();
+        assert_eq!(*server.revoked.lock().unwrap(), ["T0"]);
+        server.sign_in(&state, "bob", "U0").await;
+        assert_eq!(state.refresh_token().await.as_deref(), Some("U0"));
+    }
+
+    #[tokio::test]
+    async fn new_session_waits_until_the_old_one_is_erased() {
+        let server = std::sync::Arc::new(SessionServer::start());
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (mut arrivals, release) = server.hold("/auth/logout");
+        let signed_out = signing_out(&state);
+        at_once(arrivals.recv()).await.unwrap();
+        let mut signed_in = {
+            let (server, state) = (server.clone(), state.clone());
+            tokio::spawn(async move { server.sign_in(&state, "bob", "U0").await })
+        };
+        give_a_chance(&mut signed_in).await;
+        server.release(release);
+        at_once(signed_out).await.unwrap().unwrap();
+        at_once(signed_in).await.unwrap();
+        assert_eq!(state.refresh_token().await.as_deref(), Some("U0"));
+        assert_eq!(state.username().await.as_deref(), Some("bob"));
+        let stored = load_refresh_credential_secure(&server.base).unwrap();
+        assert_eq!(stored.unwrap().0, "U0");
+        let stored = load_session_username_secure(&server.base).unwrap();
+        assert_eq!(stored.as_deref(), Some("bob"));
+    }
+
+    /// The window shows the button while it restores the session.
+    #[tokio::test]
+    async fn signout_does_not_wait_for_a_restore_that_hangs() {
+        for (path, revoked) in [("/auth/refresh", "T0"), ("/spaces", "T1")] {
+            let server = SessionServer::start();
+            let state = server.signed_in_before().await;
+            let (mut arrivals, release) = server.hold(path);
+            let restored = restoring(&state);
+            at_once(arrivals.recv()).await.unwrap();
+            at_once(sign_out(&state)).await.unwrap();
+            server.release(release);
+            at_once(restored).await.unwrap().unwrap_err();
+            // The server ends only the session of exactly this token.
+            assert_eq!(*server.revoked.lock().unwrap(), [revoked], "{path}");
+            server.assert_signed_out(&state).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_request_takes_the_place_of_a_restore_that_hangs() {
+        for signs_in in [true, false] {
+            let server = SessionServer::start();
+            let state = server.signed_in_before().await;
+            let (mut arrivals, release) = server.hold("/auth/refresh");
+            let restored = restoring(&state);
+            at_once(arrivals.recv()).await.unwrap();
+            let expected = if signs_in {
+                at_once(server.sign_in(&state, "bob", "U0")).await;
+                server.release(release);
+                "U0"
+            } else {
+                // The window was reloaded, and the server answers again.
+                *server.held.lock().unwrap() = None;
+                assert!(at_once(restore(&state)).await.unwrap());
+                drop(release);
+                "T1"
+            };
+            at_once(restored).await.unwrap().unwrap_err();
+            assert_eq!(state.refresh_token().await.as_deref(), Some(expected));
+            let stored = load_refresh_credential_secure(&server.base).unwrap();
+            assert_eq!(stored.unwrap().0, expected);
+        }
+    }
+
+    /// A sign-in that hangs gives up as well. Its session is revoked after that.
+    #[tokio::test]
+    async fn signout_ends_a_signin_that_hangs() {
+        let server = SessionServer::start();
+        let state = server.state();
+        let (mut arrivals, release) = server.hold("/devices");
+        let signed_in = {
+            let (state, base) = (state.clone(), server.base.clone());
+            tokio::spawn(async move {
+                let session = NewSession {
+                    base: &base,
+                    username: "alice",
+                    access_token: "A0",
+                    refresh_token: "T0",
+                    enrollment_token: "E0",
+                    master_key: &[21; 32],
+                };
+                sign_in(&state, session).await
+            })
+        };
+        at_once(arrivals.recv()).await.unwrap();
+        at_once(sign_out(&state)).await.unwrap();
+        server.release(release);
+        at_once(signed_in).await.unwrap().unwrap_err();
+        assert_eq!(*server.revoked.lock().unwrap(), ["T0"]);
+        server.assert_signed_out(&state).await;
+    }
+
+    /// The task holds requests of the runner and wants the lock of the bridge afterwards.
+    #[tokio::test]
+    async fn signout_ends_the_sync_task_in_the_middle_of_a_request() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let path = state.sqlite_cache_path().await;
+        let config = LocalBridgeConfig::new(&path, &server.base, "A0")
+            .with_sqlite_key(load_or_create_sqlite_key(&path).unwrap())
+            .with_refresh_token("T0");
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        *state.bridge.lock().await = Some(runner.clone());
+        let (mut arrivals, release) = server.hold("/spaces");
+        start_sync_task(&state, runner).await;
+        at_once(arrivals.recv()).await.unwrap();
+        at_once(sign_out(&state)).await.unwrap();
+        server.release(release);
+        assert!(state.bridge.lock().await.is_none());
+        assert!(state.sync_task.lock().await.is_none());
+        assert_eq!(*server.revoked.lock().unwrap(), ["T0"]);
+        server.assert_signed_out(&state).await;
     }
 }

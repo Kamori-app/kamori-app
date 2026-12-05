@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     local_bridge_runner::{
-        DavResourceKind, LocalBridgeConfig, LocalBridgeRunner, MaterializedPimBranch,
+        DavResourceKind, LocalBridgeConfig, LocalBridgeRunner, MaterializedPimBranch, SyncStopReason,
     },
     pim::{PimResourceKind, PimValue},
 };
@@ -13,13 +13,59 @@ use super::{
         MOBILE_RUNNER, MOBILE_RUNTIME_LEASE, MOBILE_SYNC_STARTS,
     },
     types::{
-        MobileDeviceSecrets, MobileLabeledValue, MobilePimDraft, MobilePimItem, MobilePimTemporal,
-        MobilePostalAddress, MobileRecurrenceOverride, MobileSyncConfig,
+        MobileDeviceSecrets, MobileHeldEdit, MobileLabeledValue, MobilePimDraft, MobilePimItem,
+        MobilePimTemporal, MobilePostalAddress, MobileRecurrenceOverride, MobileSpaceStatus,
+        MobileSyncConfig, MobileSyncResult,
     },
 };
 
 pub(super) async fn mobile_runner() -> Result<LocalBridgeRunner, String> {
     ensure_runner(&mut *MOBILE_RUNNER.lock().await).await
+}
+
+/// Brings the statics up to the newest pair that the cache has for the known token, and
+/// to the attempt id that is stored for it.
+pub(super) async fn recover_credentials() -> Result<MobileSyncConfig, String> {
+    let mut config = MOBILE_BRIDGE_RUNTIME
+        .lock()
+        .await
+        .last_config
+        .clone()
+        .ok_or_else(|| "mobile sync has not been configured yet".to_string())?;
+    // On its own line: the lock is taken again below.
+    let known = MOBILE_REFRESH_TOKEN.lock().await.clone();
+    if let Some(imported) = known {
+        let store = crate::local_bridge_runner::RefreshCredentialStore::open(
+            config.sqlite_path.clone(),
+            config.sqlite_key,
+            &config.cloud_base_url,
+            &imported,
+            &config.username,
+        )
+        .map_err(|error| format!("Fresh sign-in required: {error}"))?;
+        let imported_id = super::state::mobile_refresh_rotation_request_id(&imported).await?;
+        let mut current = imported.clone();
+        if let Some((access, refresh)) = store
+            .recover(&imported)
+            .map_err(|error| error.to_string())?
+        {
+            config.access_token = access;
+            current = refresh;
+        }
+        // A pending native attempt wins over a stale OS-store request id. A
+        // new generation receives its own id, durably before any request.
+        let fallback = if current == imported {
+            imported_id
+        } else {
+            uuid::Uuid::new_v4()
+        };
+        let request_id = store
+            .begin_with_fallback(&current, fallback)
+            .map_err(|error| error.to_string())?;
+        super::state::import_mobile_refresh_credential(current, request_id).await;
+        MOBILE_BRIDGE_RUNTIME.lock().await.last_config = Some(config.clone());
+    }
+    Ok(config)
 }
 
 /// Returns the live runner or builds it from the statics. The caller keeps
@@ -31,44 +77,8 @@ pub(super) async fn ensure_runner(
     if let Some(runner) = live {
         return Ok(runner.clone());
     }
-    let mut config = MOBILE_BRIDGE_RUNTIME
-        .lock()
-        .await
-        .last_config
-        .clone()
-        .ok_or_else(|| "mobile sync has not been configured yet".to_string())?;
-    let mut refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    if let Some(imported) = refresh_token.clone() {
-        let store = crate::local_bridge_runner::RefreshCredentialStore::open(
-            config.sqlite_path.clone(),
-            config.sqlite_key,
-            &config.cloud_base_url,
-            &imported,
-            &config.username,
-        )
-        .map_err(|error| format!("Fresh sign-in required: {error}"))?;
-        let imported_id = super::state::mobile_refresh_rotation_request_id(&imported).await?;
-        if let Some((access, refresh)) = store
-            .recover(&imported)
-            .map_err(|error| error.to_string())?
-        {
-            config.access_token = access;
-            refresh_token = Some(refresh);
-        }
-        let current = refresh_token.as_deref().expect("imported credential");
-        // A pending native attempt wins over a stale OS-store request id. A
-        // new generation receives its own id, durably before any request.
-        let fallback = if current == imported {
-            imported_id
-        } else {
-            uuid::Uuid::new_v4()
-        };
-        let request_id = store
-            .begin_with_fallback(current, fallback)
-            .map_err(|error| error.to_string())?;
-        super::state::import_mobile_refresh_credential(current.to_string(), request_id).await;
-        MOBILE_BRIDGE_RUNTIME.lock().await.last_config = Some(config.clone());
-    }
+    let config = recover_credentials().await?;
+    let refresh_token = MOBILE_REFRESH_TOKEN.lock().await.clone();
     let mut local_config = LocalBridgeConfig::new(
         config.sqlite_path,
         config.cloud_base_url,
@@ -149,6 +159,7 @@ pub(super) async fn mobile_configure_sync_impl(
             .map_err(|error| format!("create sqlite cache folder: {error}"))?;
     }
     let mut live = MOBILE_RUNNER.lock().await;
+    super::state::retire_runner(&mut live).await;
     if fresh_session {
         let refresh = MOBILE_REFRESH_TOKEN
             .lock()
@@ -174,7 +185,6 @@ pub(super) async fn mobile_configure_sync_impl(
         sqlite_key,
     });
     drop(runtime);
-    live.take();
     if let Some(device) = device {
         *MOBILE_DEVICE_SECRETS.lock().await = Some(device);
     }
@@ -190,7 +200,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     // Locked until the reset ends, so that nobody rebuilds the runner meanwhile. The
     // configuration and the credentials stay: after a refusal the next call rebuilds it.
     let mut live = MOBILE_RUNNER.lock().await;
-    let runner = live.take();
+    let runner = super::state::retire_runner(&mut live).await;
     tokio::task::spawn_blocking(move || {
         // Our own runner would make the file count as in use.
         drop(runner);
@@ -201,15 +211,138 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     .map_err(|error| format!("{error:#}"))
 }
 
-pub(super) async fn mobile_sync_now_impl() -> Result<u64, String> {
+pub(super) async fn mobile_sync_now_impl() -> Result<MobileSyncResult, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     if MOBILE_COLLECTION_KEYS.lock().await.is_empty() {
         return Err("no collection keys are registered for sync".to_string());
     }
     let runner = mobile_runner().await?;
-    let result = runner.sync_once().await.map_err(|error| error.to_string());
+    let reports = runner.sync_spaces().await;
     persist_runner_refresh_token().await?;
-    result
+    sync_result(reports)
+}
+
+/// An ended session is an error, because the sign-in has to be repeated. Any other stop
+/// is shown at its space, and only a temporary one asks for another pass.
+pub(super) fn sync_result(
+    reports: std::collections::BTreeMap<uuid::Uuid, crate::local_bridge_runner::SpaceSyncReport>,
+) -> Result<MobileSyncResult, String> {
+    let mut result = MobileSyncResult {
+        applied: 0,
+        retry_later: false,
+    };
+    for report in reports.into_values() {
+        result.applied = result.applied.saturating_add(report.applied);
+        match report.stopped {
+            Some(stop) if stop.reason == SyncStopReason::SessionEnded => {
+                return Err(stop.message);
+            }
+            Some(stop) => {
+                result.retry_later |= matches!(
+                    stop.reason,
+                    SyncStopReason::Offline
+                        | SyncStopReason::RateLimited
+                        | SyncStopReason::Unavailable
+                );
+            }
+            None => {}
+        }
+    }
+    Ok(result)
+}
+
+pub(super) async fn mobile_space_statuses_impl() -> Result<Vec<MobileSpaceStatus>, String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let statuses = mobile_runner()
+        .await?
+        .space_statuses()
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(statuses
+        .into_iter()
+        .map(|status| MobileSpaceStatus {
+            space_id: status.space_id.to_string(),
+            available: status.available,
+            synced_at_ms: status.synced_at_ms,
+            stopped: status.stopped.map(|reason| reason.as_str().to_string()),
+            pending: status.pending,
+            blocked: status.blocked,
+            waiting_for_keys: status.waiting_for_keys,
+        })
+        .collect())
+}
+
+pub(super) async fn mobile_held_edits_impl() -> Result<Vec<MobileHeldEdit>, String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let edits = mobile_runner()
+        .await?
+        .held_edits()
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(edits
+        .into_iter()
+        .map(|edit| MobileHeldEdit {
+            space_id: edit.space_id.to_string(),
+            operation_id: edit.operation_id.to_string(),
+            title: edit.title,
+            deletes_item: edit.deletes_item,
+            state: edit.state.as_str().to_string(),
+            reason_code: edit.reason_code,
+            dependents: edit.dependents,
+        })
+        .collect())
+}
+
+pub(super) async fn mobile_release_blocked_edits_impl(space_id: String) -> Result<(), String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let space_id = parse_space_id(&space_id)?;
+    mobile_runner()
+        .await?
+        .release_blocked_edits(space_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+pub(super) async fn mobile_discard_blocked_edit_impl(
+    space_id: String,
+    operation_id: String,
+) -> Result<u32, String> {
+    let _lease = MOBILE_RUNTIME_LEASE.lock().await;
+    let space_id = parse_space_id(&space_id)?;
+    let operation_id = uuid::Uuid::parse_str(&operation_id)
+        .map_err(|error| format!("invalid operation id: {error}"))?;
+    mobile_runner()
+        .await?
+        .discard_blocked_edit(space_id, operation_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn parse_space_id(space_id: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(space_id).map_err(|error| format!("invalid security-space id: {error}"))
+}
+
+/// The error of a pass that has to be repeated at once. The app knows it by this text.
+pub(super) const SEND_AGAIN: &str = "send_again: saved edits are still waiting";
+
+/// Sends what is queued and leaves the statics alone, because it runs beside whoever
+/// holds the session. Without a live runner nothing can have been saved.
+pub(super) async fn mobile_send_pending_impl() -> Result<(), String> {
+    // The pass starts under the lock and keeps nothing of the runner, so whoever
+    // retires the runner can wait for the end of both.
+    let pass = match MOBILE_RUNNER.lock().await.as_ref() {
+        Some(runner) => runner.send_pending(),
+        None => return Ok(()),
+    };
+    let reports = pass.await;
+    if reports.values().any(|report| report.send_again) {
+        return Err(SEND_AGAIN.to_string());
+    }
+    let stops = reports.into_values().filter_map(|report| report.stopped);
+    match stops.map(|stop| stop.message).next() {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
 }
 
 fn materialize_mobile_item(branch: MaterializedPimBranch) -> Option<MobilePimItem> {
@@ -651,7 +784,6 @@ pub(super) async fn mobile_upsert_pim_item_impl(
             .await,
         _ => unreachable!("paired branch fields were validated"),
     };
-    persist_runner_refresh_token().await?;
     let head_operation_id = result.map_err(|error| error.to_string())?;
     runner
         .list_materialized_pim_branches(space_id)
@@ -679,7 +811,7 @@ pub(super) async fn mobile_delete_pim_item_impl(
     let head_operation_id = uuid::Uuid::parse_str(&head_operation_id)
         .map_err(|error| format!("invalid PIM branch head: {error}"))?;
     let runner = mobile_runner().await?;
-    let result = runner
+    runner
         .delete_pim_branch(
             space_id,
             resource_id,
@@ -687,10 +819,9 @@ pub(super) async fn mobile_delete_pim_item_impl(
             head_operation_id,
             kind,
         )
-        .await;
-    persist_runner_refresh_token().await?;
-    result.map_err(|error| error.to_string())?;
-    Ok(())
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 pub(super) async fn mobile_register_collection_key_impl(

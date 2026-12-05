@@ -101,7 +101,9 @@ impl Server {
                 }
                 let refresh = line.contains("/auth/refresh");
                 let authorized = (refresh && !fail_refresh) || line.contains("/auth/signin/") || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
-                let payload = if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
+                // The real server answers a 401 with a Kamori error body.
+                let payload = if !authorized { serde_json::json!({"code":"unauthenticated", "message":"m", "request_id":"r"}) }
+                    else if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
                     else if let Some((_, payload)) = responses.iter().find(|(part, _)| line.contains(part)) { payload.clone() }
                     else if line.contains("/devices") { serde_json::json!({"devices":[]}) }
                     else if line.contains("/operations") { serde_json::json!({"operations":[], "next_cursor":0}) }
@@ -992,6 +994,158 @@ async fn native_operations_reuse_one_runner() {
 }
 
 #[tokio::test]
+async fn native_statuses_are_read_from_the_cache_without_a_network() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = Uuid::new_v4();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "Buy milk"))
+        .await
+        .unwrap();
+    let requests_before = server.requests.lock().unwrap().len();
+
+    let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+    let [status] = statuses.as_slice() else {
+        panic!("one space expected: {statuses:?}");
+    };
+    assert_eq!(status.space_id, space.to_string());
+    assert!(status.available);
+    assert_eq!(status.synced_at_ms, None);
+    assert_eq!(status.stopped, None);
+    assert_eq!((status.pending, status.blocked, status.waiting_for_keys), (1, 0, 0));
+    assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
+    mobile_release_blocked_edits(lease.clone(), space.to_string())
+        .await
+        .unwrap();
+    let error = mobile_discard_blocked_edit(
+        lease.clone(),
+        space.to_string(),
+        Uuid::new_v4().to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("not blocked"), "{error}");
+    mobile_release_blocked_edits(lease.clone(), "not-a-uuid".into())
+        .await
+        .unwrap_err();
+    assert_eq!(server.requests.lock().unwrap().len(), requests_before);
+    finish(lease, &path).await;
+}
+
+/// An edit made offline in a space that the server no longer lists is held by the
+/// provisioning. Without a live runner nothing is held: the next provisioning does it.
+#[tokio::test]
+async fn native_provisioning_holds_the_edits_of_a_space_that_left_the_list() {
+    let (lease, server, path, space, device) = provisioned_offline_edit().await;
+    provision_without_spaces(&lease, &server, device).await.unwrap();
+
+    let held = mobile_held_edits(lease.clone()).await.unwrap();
+    let [edit] = held.as_slice() else {
+        panic!("one held edit expected: {held:?}");
+    };
+    assert_eq!((edit.state.as_str(), edit.reason_code.as_str()), ("blocked", "forbidden"));
+    let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+    assert_eq!((statuses[0].available, statuses[0].blocked), (false, 1));
+    // A second list changes nothing, and the edit can be deleted.
+    let again = mobile_held_edits(lease.clone()).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        mobile_discard_blocked_edit(lease.clone(), space.to_string(), edit.operation_id.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    finish(lease, &path).await;
+}
+
+/// One row that cannot be read must not keep every update of the account from ending.
+#[tokio::test]
+async fn native_provisioning_survives_an_edit_it_cannot_decode() {
+    let (lease, server, path, _space, device) = provisioned_offline_edit().await;
+    encrypted_cache(&path)
+        .execute(
+            "INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms, queue_order)
+             VALUES (?1, ?2, X'c1', 0, 1000000)",
+            [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    provision_without_spaces(&lease, &server, device).await.unwrap();
+    finish(lease, &path).await;
+}
+
+async fn provisioned_offline_edit() -> (
+    crate::frb_generated::RustOpaque<MobileSessionLease>,
+    Server,
+    String,
+    Uuid,
+    MobileDeviceSecrets,
+) {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = Uuid::new_v4();
+    let device = mobile_generate_device_secrets();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(device.clone()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, [8; 32])
+        .await
+        .unwrap();
+    mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "Offline"))
+        .await
+        .unwrap();
+    (lease, server, path, space, device)
+}
+
+/// The server lists no space.
+async fn provision_without_spaces(
+    lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    server: &Server,
+    device: MobileDeviceSecrets,
+) -> Result<MobileProvisionResult, String> {
+    mobile_provision_device_and_spaces(
+        lease.clone(),
+        server.endpoint.clone(),
+        "A1".into(),
+        [9; 32],
+        "android".into(),
+        None,
+        Some(device),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn native_rotation_during_sync_updates_credentials_without_a_new_runner() {
     let lease = session().await;
     let server = Server::new();
@@ -1159,15 +1313,20 @@ async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
     mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "After the invite"))
         .await
         .unwrap();
-    let sealed: Vec<_> = server
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(line, _)| line.starts_with("POST /operations"))
-        .map(|(_, body)| body["key_epoch"].clone())
-        .collect();
-    assert_eq!(sealed, [2]);
+    let sealed = || -> Vec<_> {
+        let requests = server.requests.lock().unwrap();
+        let appends = requests
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /operations"));
+        appends.map(|(_, body)| body["key_epoch"].clone()).collect()
+    };
+    // Nothing is sent before the space was received with the new key.
+    assert!(sealed().is_empty());
+    // This server has no answer to an upload: a space that stops is no error of the
+    // sync, and the pass is to be repeated.
+    let sync = mobile_sync_now(lease.clone()).await.unwrap();
+    assert!(sync.retry_later);
+    assert_eq!(sealed(), [2]);
     assert!(live_runner().await.same_instance(&runner));
     drop(runner);
     finish(lease, &path).await;
@@ -1211,6 +1370,8 @@ async fn native_redeemed_invite_gives_the_live_runner_the_key_of_the_new_space()
     mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "In the shared space"))
         .await
         .unwrap();
+    // This server has no answer to an upload.
+    mobile_send_pending().await.unwrap_err();
     let requests = server.requests.lock().unwrap().clone();
     let read: Vec<_> = requests
         .iter()
@@ -1247,6 +1408,107 @@ async fn native_failed_invite_keeps_the_pair_rotated_by_its_sync() {
     let failed = mobile_create_invite_code(lease.clone(), space, [8; 32], 60).await;
     assert!(failed.is_err());
     assert_exported_credentials(&lease, &server, &path, "T1").await;
+    finish(lease, &path).await;
+}
+
+fn rotations(server: &Server) -> usize {
+    let requests = server.requests.lock().unwrap();
+    let rotated = requests.iter().filter(|(line, _)| line.contains("/rotate-key"));
+    rotated.count()
+}
+
+#[tokio::test]
+async fn native_invite_ignores_other_stopped_spaces() {
+    let lease = session().await;
+    let key = [8; 32];
+    let metadata = crate::secret_vault::encrypt(&key, b"metadata").unwrap();
+    // Spaces are synced in the order of their ids, so the broken one comes first.
+    let (broken, space) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let summary = |space_id: Uuid| {
+        serde_json::json!({
+            "space_id": space_id, "workspace_id": Uuid::new_v4(), "role": "owner",
+            "key_epoch": 1, "history_start_seq": 0, "current_state_start_seq": 0,
+            "encrypted_metadata": metadata, "device_key_packages": [],
+            "created_at_unix_ms": 0,
+        })
+    };
+    let server = Server::with_responses(
+        false,
+        vec![
+            ("GET /spaces ", serde_json::json!({"spaces": [summary(broken), summary(space)]})),
+            // The answer of something that is not Kamori.
+            (
+                "/spaces/00000000-0000-0000-0000-000000000001/devices",
+                serde_json::json!({}),
+            ),
+            ("/members", serde_json::json!({"members": []})),
+            (
+                "/rotate-key",
+                serde_json::json!({"rotated": true, "key_epoch": 2}),
+            ),
+            ("POST /invite-codes", serde_json::json!({"id": Uuid::new_v4()})),
+        ],
+    );
+    let path = path();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A1".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    for space_id in [broken, space] {
+        mobile_register_collection_key(lease.clone(), space_id.to_string(), 1, 0, key)
+            .await
+            .unwrap();
+    }
+    let invite = |space_id: Uuid| {
+        let lease = lease.clone();
+        async move { mobile_create_invite_code(lease, space_id.to_string(), key, 60).await }
+    };
+    assert!(mobile_sync_now(lease.clone()).await.unwrap().retry_later);
+
+    let error = invite(broken).await.unwrap_err();
+    assert!(error.contains("temporarily unavailable"), "{error}");
+    assert_eq!(rotations(&server), 0);
+
+    // An edit that the server has not answered yet.
+    for title in ["Root", "Child"] {
+        let mut draft = task(&space.to_string(), title);
+        if let Some(item) = mobile_list_pim_items(lease.clone()).await.unwrap().pop() {
+            draft = renamed(&item, title);
+        }
+        mobile_upsert_pim_item(lease.clone(), draft).await.unwrap();
+    }
+    invite(space).await.unwrap_err();
+    assert_eq!(rotations(&server), 0);
+
+    // Only the first of the two edits is held, so the other one is still to be sent.
+    let conn = encrypted_cache(&path);
+    let hold = "INSERT INTO outbox_holds
+                    (space_id, client_op_id, root_op_id, state, reason_code, tried_at_ms)
+                SELECT space_id, client_op_id, client_op_id, 'blocked', 'payload_too_large', 1
+                FROM operation_outbox";
+    conn.execute(&format!("{hold} ORDER BY queue_order LIMIT 1"), [])
+        .unwrap();
+    let error = invite(space).await.unwrap_err();
+    assert!(error.contains("not been sent"), "{error}");
+    assert_eq!(rotations(&server), 0);
+
+    // Held edits may stay behind.
+    conn.execute(&format!("{hold} WHERE true ON CONFLICT DO NOTHING"), [])
+        .unwrap();
+    drop(conn);
+    assert_eq!(invite(space).await.unwrap().key_epoch, 2);
+    assert_eq!(rotations(&server), 1);
     finish(lease, &path).await;
 }
 
@@ -1666,4 +1928,1141 @@ async fn native_title_edit_keeps_a_floating_due_date() {
     assert!(payload.contains("SUMMARY:Pay the rent\r\n"), "{payload}");
     assert!(payload.contains("DUE:20260828T120000\r\n"), "{payload}");
     finish(lease, &path).await;
+}
+
+mod key_package_tests {
+    use super::*;
+    use crate::local_bridge_runner::cloud::test_server::{Reply, Server as CloudServer};
+    use crate::{CryptoEngine, secret_vault};
+    use std::collections::HashMap;
+    use transport::encode_msgpack;
+    use types::{
+        MobileCollection, MobileDeviceKeyPackage, MobileDeviceSecrets, MobileListRecoveryKeyPackagesResponse,
+        MobileListSpacesResponse, MobileRecoverySpaceKeyPackage, MobileSpaceSummary,
+    };
+
+    const MASTER: [u8; 32] = [9; 32];
+
+    /// What the synthetic server answers; tests change it between updates.
+    #[derive(Default)]
+    struct Cloud {
+        spaces: Vec<MobileSpaceSummary>,
+        recovery: Vec<MobileRecoverySpaceKeyPackage>,
+        /// Status for the device package upload of a space; 200 when absent.
+        device_upload: HashMap<Uuid, u16>,
+        /// The same for the recovery package upload.
+        recovery_upload: HashMap<Uuid, u16>,
+        /// Every `/operations` request line path, with its query.
+        operations: Vec<String>,
+        /// 401 for this bearer on everything but the refresh itself.
+        expired_bearer: Option<&'static str>,
+    }
+
+    struct World {
+        cloud: Arc<Mutex<Cloud>>,
+        server: CloudServer,
+        device: MobileDeviceSecrets,
+    }
+
+    fn world() -> World {
+        let cloud = Arc::new(Mutex::new(Cloud::default()));
+        let shared = cloud.clone();
+        let server = CloudServer::start(move |request| {
+            let mut cloud = shared.lock().unwrap();
+            let path = request.path.as_str();
+            if path == "/auth/refresh" {
+                return Reply::msgpack(
+                    200,
+                    &serde_json::json!({"access_token": "A1", "refresh_token": "T1"}),
+                );
+            }
+            if cloud.expired_bearer.is_some() && request.bearer.as_deref() == cloud.expired_bearer {
+                return Reply::kamori_error(401, "unauthenticated");
+            }
+            let msgpack = |bytes| Reply::new(200, "application/msgpack", bytes);
+            if path.starts_with("/operations") {
+                cloud.operations.push(path.to_string());
+                return Reply::msgpack(200, &serde_json::json!({"operations": [], "next_cursor": 0}));
+            }
+            if path == "/spaces" {
+                return msgpack(
+                    encode_msgpack(&MobileListSpacesResponse {
+                        spaces: cloud.spaces.clone(),
+                    })
+                    .unwrap(),
+                );
+            }
+            if path == "/spaces/recovery-key-packages" {
+                return msgpack(
+                    encode_msgpack(&MobileListRecoveryKeyPackagesResponse {
+                        packages: cloud.recovery.clone(),
+                    })
+                    .unwrap(),
+                );
+            }
+            let upload = |suffix: &str, answers: &HashMap<Uuid, u16>| {
+                let id = path.strip_prefix("/spaces/")?.strip_suffix(suffix)?;
+                answers.get(&id.parse::<Uuid>().unwrap()).copied()
+            };
+            for status in [
+                upload("/device-key-packages", &cloud.device_upload),
+                upload("/recovery-key-package", &cloud.recovery_upload),
+            ] {
+                match status.as_ref() {
+                    Some(503) => return Reply::new(503, "text/plain", b"down".to_vec()),
+                    Some(status) if *status != 200 => {
+                        return Reply::kamori_error(*status, "forbidden");
+                    }
+                    _ => {}
+                }
+            }
+            if path.ends_with("/devices") {
+                return Reply::msgpack(200, &serde_json::json!({"devices": []}));
+            }
+            Reply::msgpack(200, &serde_json::json!({"stored": true}))
+        });
+        World {
+            cloud,
+            server,
+            device: mobile_generate_device_secrets(),
+        }
+    }
+
+    impl World {
+        fn device_package(&self, key: &[u8; 32], epoch: u32) -> MobileDeviceKeyPackage {
+            let encrypted =
+                CryptoEngine::encrypt_group_key_for_peer(key, &self.device.hpke_public_key)
+                    .unwrap();
+            MobileDeviceKeyPackage {
+                device_id: Uuid::parse_str(&self.device.device_id).unwrap(),
+                key_epoch: epoch,
+                encrypted_key_package: rmp_serde::to_vec_named(&encrypted).unwrap(),
+            }
+        }
+
+        /// A space whose current key is `key`; the device package is the one the
+        /// caller passes (or none).
+        fn space(
+            &self,
+            id: Uuid,
+            epoch: u32,
+            start: u64,
+            key: &[u8; 32],
+            package: Option<MobileDeviceKeyPackage>,
+        ) -> MobileSpaceSummary {
+            let name = serde_json::json!({"name": format!("Space {start}")});
+            MobileSpaceSummary {
+                space_id: id,
+                workspace_id: Uuid::new_v4(),
+                role: "owner".into(),
+                key_epoch: epoch,
+                history_start_seq: start,
+                current_state_start_seq: 0,
+                encrypted_metadata: secret_vault::encrypt(
+                    key,
+                    &rmp_serde::to_vec_named(&name).unwrap(),
+                )
+                .unwrap(),
+                device_key_packages: package.into_iter().collect(),
+                created_at_unix_ms: 0,
+            }
+        }
+
+        fn recovery(&self, id: Uuid, epoch: u32, key: &[u8; 32]) -> MobileRecoverySpaceKeyPackage {
+            MobileRecoverySpaceKeyPackage {
+                space_id: id,
+                key_epoch: epoch,
+                encrypted_key_package: devices::wrap_recovery_space_key(&MASTER, key).unwrap(),
+            }
+        }
+
+        fn serve(&self, spaces: Vec<MobileSpaceSummary>, recovery: Vec<MobileRecoverySpaceKeyPackage>) {
+            let mut cloud = self.cloud.lock().unwrap();
+            cloud.spaces = spaces;
+            cloud.recovery = recovery;
+        }
+
+        async fn provision(
+            &self,
+            lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+        ) -> Result<MobileProvisionResult, String> {
+            mobile_provision_device_and_spaces(
+                lease.clone(),
+                self.server.endpoint.clone(),
+                "A0".into(),
+                MASTER,
+                "android".into(),
+                None,
+                Some(self.device.clone()),
+            )
+            .await
+        }
+    }
+
+    async fn clean_session() -> crate::frb_generated::RustOpaque<MobileSessionLease> {
+        let lease = session().await;
+        state::MOBILE_SYNC_STARTS.lock().await.clear();
+        lease
+    }
+
+    async fn kept_keys() -> (state::MobileCollectionKeys, HashMap<String, u64>) {
+        (
+            state::MOBILE_COLLECTION_KEYS.lock().await.clone(),
+            state::MOBILE_SYNC_STARTS.lock().await.clone(),
+        )
+    }
+
+    fn by_id(result: &MobileProvisionResult) -> HashMap<String, &MobileCollection> {
+        result
+            .collections
+            .iter()
+            .map(|collection| (collection.collection_id.clone(), collection))
+            .collect()
+    }
+
+    /// Three spaces at epoch 1 with usable device packages.
+    async fn three_spaces(
+        world: &World,
+        lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+    ) -> ([Uuid; 3], [[u8; 32]; 3]) {
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let keys = [[1; 32], [2; 32], [3; 32]];
+        let spaces = (0..3)
+            .map(|i| {
+                let package = world.device_package(&keys[i], 1);
+                world.space(ids[i], 1, i as u64 + 1, &keys[i], Some(package))
+            })
+            .collect();
+        world.serve(spaces, Vec::new());
+        assert_eq!(world.provision(lease).await.unwrap().collections.len(), 3);
+        (ids, keys)
+    }
+
+    #[tokio::test]
+    async fn one_damaged_key_package_keeps_the_other_spaces() {
+        let lease = clean_session().await;
+        let world = world();
+        let (ids, keys) = three_spaces(&world, &lease).await;
+
+        // The first and the third move to epoch 2; the second one's package is garbage.
+        let new = [[11; 32], [12; 32], [13; 32]];
+        let spaces = vec![
+            world.space(ids[0], 2, 10, &new[0], Some(world.device_package(&new[0], 2))),
+            world.space(
+                ids[1],
+                2,
+                50,
+                &new[1],
+                Some(MobileDeviceKeyPackage {
+                    device_id: Uuid::parse_str(&world.device.device_id).unwrap(),
+                    key_epoch: 2,
+                    encrypted_key_package: vec![1, 2, 3],
+                }),
+            ),
+            world.space(ids[2], 2, 30, &new[2], Some(world.device_package(&new[2], 2))),
+        ];
+        world.serve(spaces, Vec::new());
+        let result = world.provision(&lease).await.unwrap();
+
+        let records = by_id(&result);
+        assert_eq!(records.len(), 3);
+        for i in [0, 2] {
+            let record = records[&ids[i].to_string()];
+            assert_eq!((record.key_epoch, record.collection_key), (2, new[i]));
+        }
+        let kept = records[&ids[1].to_string()];
+        assert_eq!((kept.key_epoch, kept.collection_key), (1, keys[1]));
+        // Dart registers a record at its start fields; the new epoch's start must not leak in.
+        assert_eq!((kept.history_start_seq, kept.current_state_start_seq), (2, 2));
+        // The new metadata cannot be opened with the old key; Dart keeps the name it has.
+        assert_eq!(kept.name, "");
+        let (runtime_keys, starts) = kept_keys().await;
+        assert_eq!(runtime_keys[&ids[1].to_string()], (1, keys[1]));
+        assert_eq!(runtime_keys[&ids[0].to_string()], (2, new[0]));
+        assert_eq!(starts[&ids[1].to_string()], 2);
+        assert_eq!(starts[&ids[2].to_string()], 30);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn missing_key_package_keeps_the_previous_record_or_skips_the_space() {
+        let lease = clean_session().await;
+        let world = world();
+        let (ids, keys) = three_spaces(&world, &lease).await;
+
+        // The second space moved on without a package for this device; a new space has none either;
+        // the first is no longer listed.
+        let fresh = Uuid::new_v4();
+        world.serve(
+            vec![
+                world.space(ids[1], 2, 50, &[22; 32], None),
+                world.space(fresh, 1, 7, &[44; 32], None),
+            ],
+            Vec::new(),
+        );
+        let result = world.provision(&lease).await.unwrap();
+
+        let records = by_id(&result);
+        assert_eq!(records.len(), 1);
+        let kept = records[&ids[1].to_string()];
+        assert_eq!((kept.key_epoch, kept.collection_key), (1, keys[1]));
+        let (runtime_keys, starts) = kept_keys().await;
+        assert_eq!(runtime_keys.len(), 1);
+        assert_eq!(runtime_keys[&ids[1].to_string()], (1, keys[1]));
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[&ids[1].to_string()], 2);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn refused_key_package_upload_keeps_the_space_and_is_repeated() {
+        let lease = clean_session().await;
+        let world = world();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        // Only the recovery package exists, so the device package is uploaded.
+        world.serve(
+            vec![world.space(id, 1, 4, &key, None)],
+            vec![world.recovery(id, 1, &key)],
+        );
+        world.cloud.lock().unwrap().device_upload.insert(id, 403);
+        let upload = format!("/spaces/{id}/device-key-packages");
+
+        let result = world.provision(&lease).await.unwrap();
+        assert_eq!(result.collections.len(), 1);
+        assert_eq!(result.collections[0].collection_key, key);
+        assert_eq!(world.server.count(&upload), 1);
+        assert_eq!(kept_keys().await.0[&id.to_string()], (1, key));
+
+        world.cloud.lock().unwrap().device_upload.clear();
+        world.provision(&lease).await.unwrap();
+        assert_eq!(world.server.count(&upload), 2);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn refused_recovery_key_package_upload_keeps_the_space_and_is_repeated() {
+        let lease = clean_session().await;
+        let world = world();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        world.serve(
+            vec![world.space(id, 1, 4, &key, Some(world.device_package(&key, 1)))],
+            Vec::new(),
+        );
+        world.cloud.lock().unwrap().recovery_upload.insert(id, 403);
+        let upload = format!("/spaces/{id}/recovery-key-package");
+
+        let result = world.provision(&lease).await.unwrap();
+        assert_eq!(result.collections[0].collection_key, key);
+        assert_eq!(world.server.count(&upload), 1);
+        assert_eq!(kept_keys().await.0[&id.to_string()], (1, key));
+
+        world.cloud.lock().unwrap().recovery_upload.clear();
+        world.provision(&lease).await.unwrap();
+        assert_eq!(world.server.count(&upload), 2);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn temporary_key_package_failure_changes_no_keys() {
+        let lease = clean_session().await;
+        let world = world();
+        let (ids, _) = three_spaces(&world, &lease).await;
+        let before = kept_keys().await;
+        let listed_before = before.0.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+
+        // The first space has new keys; the second needs an upload that the server cannot take.
+        let new = [[11; 32], [12; 32]];
+        world.serve(
+            vec![
+                world.space(ids[0], 2, 10, &new[0], Some(world.device_package(&new[0], 2))),
+                world.space(ids[1], 2, 20, &new[1], None),
+            ],
+            vec![world.recovery(ids[1], 2, &new[1])],
+        );
+        world.cloud.lock().unwrap().device_upload.insert(ids[1], 503);
+        let error = world.provision(&lease).await.unwrap_err();
+
+        assert!(error.contains("unavailable"), "{error}");
+        let after = kept_keys().await;
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1, before.1);
+        assert_eq!(after.0.keys().cloned().collect::<std::collections::BTreeSet<_>>(), listed_before);
+        drop(lease);
+    }
+
+    async fn configure_live(
+        lease: &crate::frb_generated::RustOpaque<MobileSessionLease>,
+        world: &World,
+        path: &str,
+    ) -> LocalBridgeRunner {
+        mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        mobile_configure_sync(
+            lease.clone(),
+            world.server.endpoint.clone(),
+            path.into(),
+            "A0".into(),
+            [7; 32],
+            Some(world.device.clone()),
+            "alice".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        live_runner().await
+    }
+
+    #[tokio::test]
+    async fn failed_key_package_update_keeps_the_rotated_pair_and_no_keys() {
+        let lease = clean_session().await;
+        let world = world();
+        let path = path();
+        let id = Uuid::new_v4();
+        let key = [5; 32];
+        world.serve(
+            vec![world.space(id, 1, 4, &key, None)],
+            vec![world.recovery(id, 1, &key)],
+        );
+        {
+            let mut cloud = world.cloud.lock().unwrap();
+            cloud.expired_bearer = Some("A0");
+            cloud.device_upload.insert(id, 503);
+        }
+        let runner = configure_live(&lease, &world, &path).await;
+
+        // The token is rotated by the first request; the upload then fails.
+        world.provision(&lease).await.unwrap_err();
+
+        assert_eq!(
+            mobile_export_refresh_token(lease.clone()).await.unwrap().as_deref(),
+            Some("T1")
+        );
+        assert_eq!(runner.current_refresh_token().await.as_deref(), Some("T1"));
+        assert!(kept_keys().await.0.is_empty());
+        runner.unregister_collection_key(id.to_string()).await.unwrap_err();
+        drop(runner);
+        finish(lease, &path).await;
+    }
+
+    #[tokio::test]
+    async fn kept_key_package_record_keeps_the_runner_key_and_start() {
+        let lease = clean_session().await;
+        let world = world();
+        let path = path();
+        let runner = configure_live(&lease, &world, &path).await;
+        let (ids, keys) = three_spaces(&world, &lease).await;
+        assert_eq!(runner.space_cursor(ids[1]).await.unwrap(), 2);
+
+        // The second space moves to epoch 2 with a start far past the old one, but its
+        // package cannot be read.
+        let new = [12; 32];
+        world.serve(
+            vec![
+                world.space(ids[0], 1, 1, &keys[0], Some(world.device_package(&keys[0], 1))),
+                world.space(
+                    ids[1],
+                    2,
+                    50,
+                    &new,
+                    Some(MobileDeviceKeyPackage {
+                        device_id: Uuid::parse_str(&world.device.device_id).unwrap(),
+                        key_epoch: 2,
+                        encrypted_key_package: vec![9],
+                    }),
+                ),
+            ],
+            Vec::new(),
+        );
+        let result = world.provision(&lease).await.unwrap();
+
+        // Register the record the way the app does, then sync.
+        let kept = by_id(&result)[&ids[1].to_string()].clone();
+        let start = kept.history_start_seq.max(kept.current_state_start_seq);
+        assert_eq!(start, 2);
+        mobile_register_collection_key(
+            lease.clone(),
+            kept.collection_id.clone(),
+            kept.key_epoch,
+            start,
+            kept.collection_key,
+        )
+        .await
+        .unwrap();
+        assert_eq!(runner.space_cursor(ids[1]).await.unwrap(), 2);
+        mobile_sync_now(lease.clone()).await.unwrap();
+        let requested = world.cloud.lock().unwrap().operations.clone();
+        let own: Vec<_> = requested
+            .iter()
+            .filter(|path| path.contains(&ids[1].to_string()))
+            .collect();
+        assert!(!own.is_empty() && own.iter().all(|path| path.contains("since=2&")), "{requested:?}");
+        runner.unregister_collection_key(ids[1].to_string()).await.unwrap();
+        // The space that is no longer listed leaves the runner.
+        runner.unregister_collection_key(ids[2].to_string()).await.unwrap_err();
+        drop(runner);
+        finish(lease, &path).await;
+    }
+}
+
+/// Edits are sent without the session lease, at the same time as everything else.
+mod sending_tests {
+    use super::*;
+    use crate::local_bridge_runner::{
+        cloud::test_server::{Gate, Reply, Request, Server as CloudServer},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    type Lease = crate::frb_generated::RustOpaque<MobileSessionLease>;
+    type Sending = tokio::task::JoinHandle<Result<(), String>>;
+
+    /// Longer than any local work, and far from the 20 seconds that a request may take.
+    async fn soon<T>(future: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, future).await.expect("too slow")
+    }
+
+    /// For what must not wait for the server at all.
+    async fn at_once<T>(future: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(1);
+        tokio::time::timeout(limit, future).await.expect("too slow")
+    }
+
+    #[derive(Default)]
+    struct CloudState {
+        /// Access tokens below this number are refused.
+        valid_from: u64,
+        /// Requests to paths that start like this wait until the gate is opened.
+        held: Option<(&'static str, Gate)>,
+        /// The attempt ids that came with every refresh token.
+        attempts: BTreeMap<String, BTreeSet<String>>,
+        refreshes: usize,
+        uploads: u64,
+        signed_out: Vec<String>,
+        /// So many uploads fail before any is accepted or held back.
+        failing_uploads: usize,
+        sign_out_fails: bool,
+        /// Uploads are refused with this code.
+        refusal: Option<&'static str>,
+    }
+
+    struct Cloud {
+        state: Arc<Mutex<CloudState>>,
+        server: CloudServer,
+        path: String,
+        space: String,
+    }
+
+    fn number(token: &str) -> u64 {
+        token[1..].parse().unwrap()
+    }
+
+    fn answer(state: &Mutex<CloudState>, request: &Request) -> Reply {
+        if request.path == "/operations" {
+            let mut state = state.lock().unwrap();
+            if let Some(code) = state.refusal {
+                return Reply::kamori_error(403, code);
+            }
+            if state.failing_uploads > 0 {
+                state.failing_uploads -= 1;
+                return Reply::kamori_error(503, "unavailable");
+            }
+        }
+        let held = state.lock().unwrap().held.clone();
+        if let Some((path, gate)) = held
+            && request.path.starts_with(path)
+        {
+            gate.pass();
+        }
+        let mut state = state.lock().unwrap();
+        if request.path == "/auth/refresh" {
+            let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
+            let token = body["refresh_token"].as_str().unwrap().to_string();
+            let next = number(&token) + 1;
+            let attempt = body["rotation_request_id"].as_str().unwrap().to_string();
+            state.refreshes += 1;
+            state.attempts.entry(token).or_default().insert(attempt);
+            return Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "access_token": format!("A{next}"), "refresh_token": format!("T{next}"),
+                }),
+            );
+        }
+        if request.path == "/auth/logout" {
+            let body: serde_json::Value = rmp_serde::from_slice(&request.body).unwrap();
+            let token = body["refresh_token"].as_str().unwrap().to_string();
+            state.signed_out.push(token);
+            if state.sign_out_fails {
+                return Reply::kamori_error(503, "unavailable");
+            }
+            return Reply::msgpack(200, &serde_json::json!({"revoked": true}));
+        }
+        if request.path == "/auth/signin/totp" {
+            let wrapped = crate::account_keys::wrap(&[5; 64], &[6; 32]).unwrap();
+            return Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "access_token": "B0", "refresh_token": "U0", "totp_verified": true,
+                    "totp_continuation_token": null, "device_enrollment_token": "E1",
+                    "encrypted_master_key": wrapped, "public_key_bundle": [],
+                }),
+            );
+        }
+        if number(request.bearer.as_deref().unwrap()) < state.valid_from {
+            return Reply::kamori_error(401, "unauthenticated");
+        }
+        if request.path == "/operations" {
+            state.uploads += 1;
+            return Reply::msgpack(
+                200,
+                &serde_json::json!({
+                    "accepted": true, "duplicate": false, "space_seq": state.uploads,
+                }),
+            );
+        }
+        if request.path == "/spaces" {
+            return Reply::msgpack(200, &serde_json::json!({"spaces": []}));
+        }
+        if request.path == "/spaces/recovery-key-packages" {
+            return Reply::msgpack(200, &serde_json::json!({"packages": []}));
+        }
+        Reply::msgpack(
+            200,
+            &serde_json::json!({"devices": [], "operations": [], "next_cursor": 0}),
+        )
+    }
+
+    impl Cloud {
+        /// A signed-in device with one space that was received completely.
+        async fn start(lease: &Lease) -> Self {
+            let state = Arc::new(Mutex::new(CloudState::default()));
+            let shared = state.clone();
+            let cloud = Self {
+                state,
+                server: CloudServer::start(move |request| answer(&shared, request)),
+                path: path(),
+                space: Uuid::new_v4().to_string(),
+            };
+            import(lease, "T0").await.unwrap();
+            cloud.configure(lease).await.unwrap();
+            mobile_register_collection_key(lease.clone(), cloud.space.clone(), 1, 0, [8; 32])
+                .await
+                .unwrap();
+            mobile_sync_now(lease.clone()).await.unwrap();
+            cloud
+        }
+
+        async fn configure(&self, lease: &Lease) -> Result<(), String> {
+            let device = state::MOBILE_DEVICE_SECRETS.lock().await.clone();
+            mobile_configure_sync(
+                lease.clone(),
+                self.server.endpoint.clone(),
+                self.path.clone(),
+                "A0".into(),
+                [7; 32],
+                Some(device.unwrap_or_else(mobile_generate_device_secrets)),
+                "alice".into(),
+                false,
+            )
+            .await?;
+            let grace = live_runner().await.cloud().rotation_grace.clone();
+            *grace.lock().unwrap() = Duration::from_millis(100);
+            Ok(())
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, CloudState> {
+            self.state.lock().unwrap()
+        }
+
+        fn hold(&self, path: &'static str) -> Gate {
+            let gate = Gate::closed();
+            self.state().held = Some((path, gate.clone()));
+            gate
+        }
+
+        async fn save(&self, lease: &Lease, title: &str) {
+            let saved = mobile_upsert_pim_item(lease.clone(), task(&self.space, title));
+            soon(saved).await.unwrap();
+        }
+
+        /// Starts to send and returns when the server holds a request to `path` back.
+        async fn send_until(&self, path: &'static str) -> (Sending, Gate) {
+            let gate = self.hold(path);
+            let sending = tokio::spawn(mobile_send_pending());
+            gate.arrival().await;
+            (sending, gate)
+        }
+
+        fn count(&self, table: &str) -> u32 {
+            let count = format!("SELECT COUNT(*) FROM {table}");
+            let conn = encrypted_cache(&self.path);
+            conn.query_row(&count, [], |row| row.get(0)).unwrap()
+        }
+
+        fn assert_one_attempt_per_token(&self) {
+            for (token, attempts) in &self.state().attempts {
+                assert_eq!(attempts.len(), 1, "{token} was sent with {attempts:?}");
+            }
+        }
+    }
+
+    async fn exported(lease: &Lease) -> Option<String> {
+        mobile_export_refresh_token(lease.clone()).await.unwrap()
+    }
+
+    fn assert_interrupted(result: Result<(), String>) {
+        let error = result.unwrap_err();
+        assert!(error.contains(bridge::SEND_AGAIN), "{error}");
+    }
+
+    #[tokio::test]
+    async fn native_second_save_does_not_wait_for_the_first_to_be_sent() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "First").await;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        at_once(cloud.save(&lease, "Second")).await;
+        let items = soon(mobile_list_pim_items(lease.clone())).await.unwrap();
+        assert_eq!(items.len(), 2);
+        let item = items.iter().find(|item| item.title == "First").unwrap();
+        let deleted = mobile_delete_pim_item(
+            lease.clone(),
+            item.space_id.clone(),
+            item.resource_id.clone(),
+            item.projection_id.clone(),
+            item.head_operation_id.clone(),
+            item.resource_kind.clone(),
+        );
+        at_once(deleted).await.unwrap();
+        assert_eq!(cloud.count("operation_outbox"), 3);
+        assert_eq!(cloud.state().uploads, 0);
+
+        gate.open();
+        soon(sending).await.unwrap().unwrap();
+        assert_eq!(cloud.state().uploads, 3);
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_held_edit_is_listed_counted_and_deleted() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.state().refusal = Some("space_read_only");
+        let first = soon(mobile_upsert_pim_item(
+            lease.clone(),
+            task(&cloud.space, "Refused"),
+        ))
+        .await
+        .unwrap();
+        let mut again = task(&cloud.space, "Made from it");
+        again.resource_id = Some(first.resource_id.clone());
+        again.projection_id = Some(first.projection_id.clone());
+        again.head_operation_id = Some(first.head_operation_id.clone());
+        soon(mobile_upsert_pim_item(lease.clone(), again)).await.unwrap();
+        soon(mobile_send_pending()).await.unwrap();
+
+        let held = mobile_held_edits(lease.clone()).await.unwrap();
+        let [edit] = held.as_slice() else {
+            panic!("one root expected: {held:?}");
+        };
+        assert_eq!(edit.space_id, cloud.space);
+        assert_eq!(edit.operation_id, first.head_operation_id);
+        assert_eq!(edit.title, "Refused");
+        assert_eq!(edit.state, "blocked");
+        assert_eq!(edit.reason_code, "space_read_only");
+        assert_eq!((edit.deletes_item, edit.dependents), (false, 1));
+        let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+        assert_eq!(statuses[0].blocked, 2);
+        let nothing = mobile_discard_blocked_edit(
+            lease.clone(),
+            cloud.space.clone(),
+            Uuid::new_v4().to_string(),
+        )
+        .await;
+        assert!(nothing.is_err());
+
+        let lost = mobile_discard_blocked_edit(
+            lease.clone(),
+            cloud.space.clone(),
+            edit.operation_id.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lost, 2);
+        assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
+        let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
+        assert_eq!((statuses[0].blocked, statuses[0].pending), (0, 0));
+        assert!(mobile_list_pim_items(lease.clone()).await.unwrap().is_empty());
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    /// The update of the spaces holds the session and the runner. It must not wait for a
+    /// pass that waits for the server.
+    #[tokio::test]
+    async fn native_provisioning_does_not_wait_for_sending() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "In flight").await;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        let device = state::MOBILE_DEVICE_SECRETS.lock().await.clone().unwrap();
+        let provisioning = mobile_provision_device_and_spaces(
+            lease.clone(),
+            cloud.server.endpoint.clone(),
+            "A0".into(),
+            [9; 32],
+            "android".into(),
+            None,
+            Some(device),
+        );
+        at_once(provisioning).await.unwrap();
+        // The server took the edit meanwhile, and the hold went with it.
+        gate.open();
+        soon(sending).await.unwrap().unwrap();
+        assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_sending_without_a_session_does_nothing() {
+        let lease = session().await;
+        mobile_send_pending().await.unwrap();
+        assert!(state::MOBILE_RUNNER.lock().await.is_none());
+        drop(lease);
+    }
+
+    /// The pair is in the cache at once, and the next export finds it.
+    #[tokio::test]
+    async fn native_export_returns_the_pair_that_sending_got() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        for (round, token) in [(1, "T1"), (2, "T2")] {
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = round;
+            mobile_send_pending().await.unwrap();
+            assert_eq!(exported(&lease).await.as_deref(), Some(token));
+            let attempt = mobile_export_refresh_rotation_request_id(lease.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let store = RefreshCredentialStore::open(
+                &cloud.path, [7; 32], &cloud.server.endpoint, token, "alice",
+            )
+            .unwrap();
+            assert_eq!(store.begin(token).unwrap().to_string(), attempt);
+        }
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        cloud.assert_one_attempt_per_token();
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_signout_during_sending_leaves_no_credentials() {
+        // The server answers the refresh while the user signs out, or much later.
+        for answered in [true, false] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = 1;
+            let (sending, gate) = cloud.send_until("/auth/refresh").await;
+            let opened = async {
+                if answered {
+                    gate.open();
+                }
+            };
+            let (signed_out, ()) =
+                soon(async { tokio::join!(mobile_clear_refresh_token(lease.clone()), opened) })
+                    .await;
+            signed_out.unwrap();
+            gate.open();
+            assert_interrupted(soon(sending).await.unwrap());
+            assert!(state::MOBILE_REFRESH_TOKEN.lock().await.is_none());
+            assert_eq!(exported(&lease).await, None);
+            assert_eq!(cloud.count("runtime_credentials"), 0);
+            assert_eq!(cloud.count("refresh_rotation_attempt"), 0);
+            // The edit waits for the next session.
+            assert_eq!(cloud.count("operation_outbox"), 1);
+            mobile_send_pending().await.unwrap();
+            assert_eq!(cloud.state().uploads, 0);
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The app knows only the token that was stored before the pass.
+    #[tokio::test]
+    async fn native_revocation_names_the_token_that_sending_got() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "Edit").await;
+        cloud.state().valid_from = 1;
+        let (sending, gate) = cloud.send_until("/auth/refresh").await;
+        let revoked = mobile_revoke_refresh_session(
+            lease.clone(), cloud.server.endpoint.clone(), "T0".into(),
+        );
+        let (revoked, ()) = soon(async { tokio::join!(revoked, async { gate.open() }) }).await;
+        assert!(revoked.unwrap());
+        assert_interrupted(soon(sending).await.unwrap());
+        assert_eq!(cloud.state().signed_out, ["T1"]);
+        assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+        // A later pass must not be told that it was interrupted: it would be repeated.
+        mobile_send_pending().await.unwrap();
+
+        mobile_clear_refresh_token(lease.clone()).await.unwrap();
+        assert_eq!(cloud.count("runtime_credentials"), 0);
+        // The token of a session that ended long ago is taken as it is.
+        let old = mobile_revoke_refresh_session(
+            lease.clone(), cloud.server.endpoint.clone(), "T7".into(),
+        );
+        assert!(old.await.unwrap());
+        assert_eq!(cloud.state().signed_out, ["T1", "T7"]);
+        finish(lease, &cloud.path).await;
+    }
+
+    #[tokio::test]
+    async fn native_reconfigure_during_sending_never_repeats_a_token() {
+        for answered in [true, false] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = 1;
+            let (sending, gate) = cloud.send_until("/auth/refresh").await;
+            let opened = async {
+                if answered {
+                    gate.open();
+                }
+            };
+            let (configured, ()) =
+                soon(async { tokio::join!(cloud.configure(&lease), opened) }).await;
+            configured.unwrap();
+            gate.open();
+            assert_interrupted(soon(sending).await.unwrap());
+            soon(mobile_send_pending()).await.unwrap();
+            assert_eq!(cloud.count("operation_outbox"), 0);
+            assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+            assert_eq!(cloud.state().refreshes, if answered { 1 } else { 2 });
+
+            cloud.save(&lease, "Next").await;
+            cloud.state().valid_from = 2;
+            mobile_send_pending().await.unwrap();
+            assert_eq!(exported(&lease).await.as_deref(), Some("T2"));
+            cloud.assert_one_attempt_per_token();
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The pass of the session before ends before the new credentials are used.
+    #[tokio::test]
+    async fn native_new_session_ends_sending_of_the_one_before() {
+        for signs_in in [true, false] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            let (sending, gate) = cloud.send_until("/operations").await;
+            if signs_in {
+                *state::MOBILE_PENDING_TOTP_LOGIN.lock().await =
+                    Some(state::MobilePendingTotpLogin {
+                        username: "bob".into(),
+                        continuation_token: "C1".into(),
+                        export_key: vec![5; 64],
+                    });
+                let login = mobile_password_login(
+                    lease.clone(),
+                    cloud.server.endpoint.clone(),
+                    "bob".into(),
+                    "password".into(),
+                    Some("123456".into()),
+                );
+                soon(login).await.unwrap();
+            } else {
+                soon(import(&lease, "U0")).await.unwrap_err();
+            }
+            assert_interrupted(soon(sending).await.unwrap());
+            gate.open();
+            assert!(state::MOBILE_RUNNER.lock().await.is_none());
+            assert_eq!(exported(&lease).await.as_deref(), Some("U0"));
+            assert_eq!(cloud.count("operation_outbox"), 1);
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The space that comes first fails, and the app resumes during the upload of the
+    /// other one.
+    #[tokio::test]
+    async fn native_interrupted_pass_is_repeated_whatever_failed_before() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        let other = Uuid::new_v4().to_string();
+        mobile_register_collection_key(lease.clone(), other.clone(), 1, 0, [9; 32])
+            .await
+            .unwrap();
+        mobile_sync_now(lease.clone()).await.unwrap();
+        cloud.save(&lease, "One").await;
+        let saved = mobile_upsert_pim_item(lease.clone(), task(&other, "Two"));
+        soon(saved).await.unwrap();
+        cloud.state().failing_uploads = 1;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        soon(cloud.configure(&lease)).await.unwrap();
+        gate.open();
+        assert_interrupted(soon(sending).await.unwrap());
+        soon(mobile_send_pending()).await.unwrap();
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    /// The message of the failure names the rotation that could not begin.
+    #[tokio::test]
+    async fn native_pass_stopped_before_its_rotation_is_repeated() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "Edit").await;
+        cloud.state().valid_from = 1;
+        let stop = live_runner().await.cloud().stop_before_rotation.clone();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_interrupted(soon(mobile_send_pending()).await);
+        assert_eq!(cloud.state().refreshes, 0);
+        cloud.configure(&lease).await.unwrap();
+        soon(mobile_send_pending()).await.unwrap();
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    /// The revocation stopped the runner, and then the app could not sign out: it goes on
+    /// with the same session.
+    #[tokio::test]
+    async fn native_failed_signout_leaves_a_session_that_sends() {
+        for (answered, reconfigured) in [(true, false), (false, false), (true, true)] {
+            let lease = session().await;
+            let cloud = Cloud::start(&lease).await;
+            cloud.save(&lease, "Edit").await;
+            cloud.state().valid_from = 1;
+            cloud.state().sign_out_fails = true;
+            let (sending, gate) = cloud.send_until("/auth/refresh").await;
+            let revoked = mobile_revoke_refresh_session(
+                lease.clone(), cloud.server.endpoint.clone(), "T0".into(),
+            );
+            let opened = async {
+                if answered {
+                    gate.open();
+                }
+            };
+            let (revoked, ()) = soon(async { tokio::join!(revoked, opened) }).await;
+            revoked.unwrap_err();
+            gate.open();
+            assert_interrupted(soon(sending).await.unwrap());
+            let current = if answered { "T1" } else { "T0" };
+            assert_eq!(exported(&lease).await.as_deref(), Some(current));
+            // The direct transport may use the pair at once.
+            let attempt = mobile_export_refresh_rotation_request_id(lease.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let store = RefreshCredentialStore::open(
+                &cloud.path, [7; 32], &cloud.server.endpoint, current, "alice",
+            )
+            .unwrap();
+            assert_eq!(store.begin(current).unwrap().to_string(), attempt);
+            drop(store);
+
+            if reconfigured {
+                cloud.configure(&lease).await.unwrap();
+            }
+            import(&lease, "T0").await.unwrap();
+            soon(mobile_send_pending()).await.unwrap();
+            assert_eq!(cloud.count("operation_outbox"), 0);
+            assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+            cloud.state().valid_from = 2;
+            soon(mobile_sync_now(lease.clone())).await.unwrap();
+            assert_eq!(exported(&lease).await.as_deref(), Some("T2"));
+            cloud.assert_one_attempt_per_token();
+            finish(lease, &cloud.path).await;
+        }
+    }
+
+    /// The file counts as in use for as long as a pass has it open.
+    #[tokio::test]
+    async fn native_reset_waits_for_sending() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "Edit").await;
+        let (sending, gate) = cloud.send_until("/operations").await;
+        // Nobody can read the file with this key.
+        let reset = mobile_reset_unreadable_cache(lease.clone(), cloud.path.clone(), [2; 32]);
+        soon(reset).await.unwrap();
+        assert!(!std::path::Path::new(&cloud.path).exists());
+        assert_interrupted(soon(sending).await.unwrap());
+        gate.open();
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn native_sending_rotates_at_most_once_per_call() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.save(&lease, "First").await;
+        cloud.save(&lease, "Second").await;
+        cloud.state().valid_from = u64::MAX;
+        soon(mobile_send_pending()).await.unwrap_err();
+        assert_eq!(cloud.state().refreshes, 1);
+        assert_eq!(cloud.count("operation_outbox"), 2);
+        assert_eq!(exported(&lease).await.as_deref(), Some("T1"));
+
+        cloud.state().valid_from = 2;
+        soon(mobile_send_pending()).await.unwrap();
+        assert_eq!(cloud.state().refreshes, 2);
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        cloud.assert_one_attempt_per_token();
+        finish(lease, &cloud.path).await;
+    }
+}
+
+mod sync_result_tests {
+    use super::bridge::sync_result;
+    use crate::local_bridge_runner::{SpaceSyncReport, SyncStop, SyncStopReason};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    fn reports(stops: &[Option<SyncStopReason>]) -> BTreeMap<Uuid, SpaceSyncReport> {
+        stops
+            .iter()
+            .enumerate()
+            .map(|(number, reason)| {
+                let stopped = reason.map(|reason| SyncStop {
+                    reason,
+                    message: "stopped".into(),
+                });
+                let report = SpaceSyncReport {
+                    applied: 2,
+                    stopped,
+                    send_again: false,
+                };
+                (Uuid::from_u128(number as u128), report)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_temporary_stop_asks_for_another_pass() {
+        use SyncStopReason::*;
+        for reason in [AccessLost, SpaceTrashed, MissingKey, InvalidHistory, Storage] {
+            let result = sync_result(reports(&[None, Some(reason)])).unwrap();
+            assert!(!result.retry_later, "{reason:?}");
+            assert_eq!(result.applied, 4);
+        }
+        for reason in [Offline, RateLimited, Unavailable] {
+            let result = sync_result(reports(&[None, Some(reason)])).unwrap();
+            assert!(result.retry_later, "{reason:?}");
+        }
+        assert!(!sync_result(reports(&[None, None])).unwrap().retry_later);
+    }
+
+    #[test]
+    fn an_ended_session_is_still_an_error() {
+        let result = sync_result(reports(&[None, Some(SyncStopReason::SessionEnded)]));
+        assert_eq!(result.unwrap_err(), "stopped");
+    }
 }

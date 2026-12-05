@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -96,6 +99,59 @@ class BridgeController extends Notifier<BridgeState> {
     }
   }
 
+  bool _isSending = false;
+  bool _sendAgain = false;
+
+  /// Sends saved edits without making anyone wait, one pass at a time. However much is
+  /// saved during a pass, one more pass sends it.
+  void _sendInBackground() {
+    _sendAgain = true;
+    if (_isSending) return;
+    _isSending = true;
+    unawaited(_sendSavedEdits());
+  }
+
+  /// A failure is not shown: the edits stay queued, and the next save or sync sends
+  /// them.
+  Future<void> _sendSavedEdits() async {
+    try {
+      while (_sendAgain) {
+        _sendAgain = false;
+        var canGoOn = false;
+        try {
+          await _rustBridge.sendPending();
+        } catch (error) {
+          canGoOn = '$error'.contains(kSendAgain);
+        }
+        if (!ref.mounted) return;
+        // Each pass can replace the token once, also a failed one. The storage must not
+        // fall behind by two, so no other pass starts before this is done.
+        final isSignedIn = await _withSession(() async {
+          if (!ref.mounted || !state.isAuthenticated) return false;
+          try {
+            if (canGoOn) {
+              // A sign-out that failed has left a stopped runtime, which an import replaces.
+              await _hydrateRefreshTokenIntoRuntime();
+            } else {
+              await _persistRuntimeRefreshToken();
+            }
+          } finally {
+            // The pass may have refused or accepted edits that the screen shows, also if
+            // the token could not be stored.
+            await _reloadSpaceStates();
+          }
+          return ref.mounted;
+        });
+        if (canGoOn && isSignedIn) _sendAgain = true;
+      }
+    } catch (error) {
+      // The next save stores the token before it asks for another pass.
+      debugPrint('the token could not be stored after sending: $error');
+    } finally {
+      _isSending = false;
+    }
+  }
+
   Future<void> restorePersistedSession() =>
       _withSession(() => _restorePersistedSessionUnlocked());
 
@@ -137,6 +193,8 @@ class BridgeController extends Notifier<BridgeState> {
       );
       await _hydrateRefreshTokenIntoRuntime();
       await _configureSyncForActiveSession();
+      // Before the network, which may take long or fail: the cache says it already.
+      await _reloadSpaceStates();
       try {
         await _reconcileProvisioning();
       } catch (error) {
@@ -150,6 +208,7 @@ class BridgeController extends Notifier<BridgeState> {
         );
       }
       await _reloadPimItems();
+      await _reloadSpaceStates();
       await _loadProjectionSettings();
       await _projectSystemCopies(state.pimItems);
       if (state.backgroundSyncEnabled) {
@@ -163,6 +222,8 @@ class BridgeController extends Notifier<BridgeState> {
         clearUsername: true,
         collections: const <CollectionEntry>[],
         pimItems: const <PimItem>[],
+        spaceStatuses: const <SpaceStatus>[],
+        heldEdits: const <HeldEdit>[],
         cacheUnreadable: cacheUnreadable ? true : null,
         error: 'Failed to restore secure session: $error',
         // The sign-in screen has its own message for an unreadable cache.
@@ -245,6 +306,7 @@ class BridgeController extends Notifier<BridgeState> {
       await _persistRuntimeRefreshToken();
       await _completeAuthenticatedLogin(login);
       await _configureSyncForActiveSession();
+      await _reloadSpaceStates();
       await _loadProjectionSettings();
       if (state.backgroundSyncEnabled) {
         await _scheduleBackgroundSync();
@@ -267,6 +329,9 @@ class BridgeController extends Notifier<BridgeState> {
         clearAccessToken: true,
         clearUsername: true,
         collections: const <CollectionEntry>[],
+        // Read before the failure, and the next person must not start with them.
+        spaceStatuses: const <SpaceStatus>[],
+        heldEdits: const <HeldEdit>[],
         cacheUnreadable: cacheUnreadable ? true : null,
         error: message,
         clearError: message.isEmpty,
@@ -325,9 +390,14 @@ class BridgeController extends Notifier<BridgeState> {
           );
           await _refreshTokenStorage.deleteQueuedRevocation();
         } catch (error) {
+          // Sending may have replaced the stored token. The attempt to revoke it has
+          // ended sending, so this one is the last.
+          final current = await _rustBridge
+              .exportRefreshToken()
+              .catchError((Object _) => null);
           await _refreshTokenStorage.queueRevocation(
             cloudBaseUrl: state.cloudBaseUrl,
-            refreshToken: refreshToken,
+            refreshToken: current ?? refreshToken,
           );
           serverWarning =
               'Signed out locally. Server session revocation will retry when online.';
@@ -343,6 +413,8 @@ class BridgeController extends Notifier<BridgeState> {
         clearUsername: true,
         collections: const <CollectionEntry>[],
         pimItems: const <PimItem>[],
+        spaceStatuses: const <SpaceStatus>[],
+        heldEdits: const <HeldEdit>[],
         syncedItemsTotal: 0,
         clearLastSyncAt: true,
         calendarProjectionCollectionIds: const <String>{},
@@ -372,18 +444,26 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       await _reconcileProvisioning();
-      final synced = await _rustBridge.syncNow();
+      final result = await _rustBridge.syncNow();
       final pimItems = await _rustBridge.listPimItems();
       await _persistRuntimeRefreshToken();
+      await _reloadSpaceStates();
+      // A stopped space is shown at the space and is no error. If none of them got an
+      // answer, nothing was synced, and the time of the last sync stays.
+      final gaveUp = result.retryLater &&
+          state.spaceStatuses.isNotEmpty &&
+          state.spaceStatuses.every((status) => status.stopped != null);
       state = state.copyWith(
         isBusy: false,
-        syncedItemsTotal: state.syncedItemsTotal + synced,
-        lastSyncAt: _now(),
+        syncedItemsTotal: state.syncedItemsTotal + result.applied,
+        lastSyncAt: gaveUp ? null : _now(),
         pimItems: pimItems,
       );
       await _projectSystemCopies(pimItems);
     } catch (error) {
       state = state.copyWith(isBusy: false, error: 'Sync failed: $error');
+      // Spaces may have stopped or been held before the failure.
+      await _reloadSpaceStates();
     }
   }
 
@@ -395,6 +475,63 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       state = state.copyWith(error: 'Failed to load organizer items: $error');
     }
+  }
+
+  /// Reads the state of every space and the held edits from the local cache. It needs
+  /// no network, and a failure leaves what the screen shows.
+  Future<void> _reloadSpaceStates() async {
+    if (!ref.mounted) return;
+    try {
+      final statuses = await _rustBridge.spaceStatuses();
+      final held = await _rustBridge.heldEdits();
+      if (!ref.mounted) return;
+      state = state.copyWith(spaceStatuses: statuses, heldEdits: held);
+    } catch (error) {
+      debugPrint('the state of the spaces could not be read: $error');
+    }
+  }
+
+  /// Puts the blocked edits of a space back in the queue and sends them.
+  Future<void> releaseBlockedEdits(String spaceId) =>
+      _withSession(() => _releaseBlockedEditsUnlocked(spaceId));
+
+  Future<void> _releaseBlockedEditsUnlocked(String spaceId) async {
+    state = state.copyWith(clearError: true);
+    try {
+      await _hydrateRefreshTokenIntoRuntime();
+      await _rustBridge.releaseBlockedEdits(spaceId: spaceId);
+      _sendInBackground();
+    } catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: 'Failed to retry the edits: $error');
+    }
+    await _reloadSpaceStates();
+  }
+
+  /// Deletes a blocked edit from this phone, with the edits made from it.
+  Future<void> discardBlockedEdit(HeldEdit edit) =>
+      _withSession(() => _discardBlockedEditUnlocked(edit));
+
+  Future<void> _discardBlockedEditUnlocked(HeldEdit edit) async {
+    state = state.copyWith(clearError: true);
+    try {
+      await _rustBridge.discardBlockedEdit(
+        spaceId: edit.spaceId,
+        operationId: edit.operationId,
+      );
+    } catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: 'Failed to delete the edit: $error');
+    }
+    // The items change with the deleted edits, also after an error.
+    try {
+      await _reloadPimItems();
+      await _projectSystemCopies(state.pimItems);
+    } catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: 'Failed to load organizer items: $error');
+    }
+    await _reloadSpaceStates();
   }
 
   void clearError() {
@@ -415,7 +552,10 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       final item = await _rustBridge.upsertPimItem(draft: draft);
-      await _persistRuntimeRefreshToken();
+      // The edit waits now, and the pass that sends it can take long. Read first: the
+      // pass runs on its own and may end the controller meanwhile.
+      await _reloadSpaceStates();
+      _sendInBackground();
       final items = [...state.pimItems]
         ..removeWhere(
           (existing) =>
@@ -453,7 +593,8 @@ class BridgeController extends Notifier<BridgeState> {
     try {
       await _hydrateRefreshTokenIntoRuntime();
       await _rustBridge.deletePimItem(item: item);
-      await _persistRuntimeRefreshToken();
+      await _reloadSpaceStates();
+      _sendInBackground();
       state = state.copyWith(
         isBusy: false,
         pimItems: state.pimItems
@@ -503,6 +644,7 @@ class BridgeController extends Notifier<BridgeState> {
         collections: <CollectionEntry>[...state.collections, collection],
       );
       await _persistSyncRuntime();
+      await _reloadSpaceStates();
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
@@ -570,6 +712,7 @@ class BridgeController extends Notifier<BridgeState> {
         clearError: projectionWarning == null,
       );
       await _persistSyncRuntime();
+      await _reloadSpaceStates();
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
@@ -691,6 +834,7 @@ class BridgeController extends Notifier<BridgeState> {
 
       state = state.copyWith(isBusy: false, collections: current);
       await _persistSyncRuntime();
+      await _reloadSpaceStates();
       return redeemed;
     } catch (error) {
       state = state.copyWith(
@@ -877,6 +1021,8 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (_) {
       // best-effort lifecycle resume
     }
+    // The list of spaces may have changed, with edits held for the ones that left.
+    await _reloadSpaceStates();
   }
 
   /// Configures sync and re-registers all in-memory collection keys.
@@ -992,9 +1138,34 @@ class BridgeController extends Notifier<BridgeState> {
       isAuthenticated: true,
       accessToken: provisioned.accessToken,
       username: username,
-      collections: provisioned.collections,
+      collections: _withKnownNames(provisioned.collections),
     );
     await _persistRuntimeRefreshToken();
+  }
+
+  /// Rust returns an empty name for a space whose new metadata it cannot open yet.
+  /// The name the app already has stays; a space it has never seen gets the same
+  /// placeholder Rust uses.
+  List<CollectionEntry> _withKnownNames(List<CollectionEntry> provisioned) {
+    return provisioned.map((collection) {
+      if (collection.name.isNotEmpty) return collection;
+      var name =
+          'Space ${collection.id.substring(0, math.min(8, collection.id.length))}';
+      for (final known in state.collections) {
+        if (known.id == collection.id && known.name.isNotEmpty) {
+          name = known.name;
+        }
+      }
+      return CollectionEntry(
+        id: collection.id,
+        name: name,
+        cmk: collection.cmk,
+        keyEpoch: collection.keyEpoch,
+        historyStartSeq: collection.historyStartSeq,
+        currentStateStartSeq: collection.currentStateStartSeq,
+        role: collection.role,
+      );
+    }).toList(growable: false);
   }
 
   /// Rehydrates the account key into the Rust process before operations that
@@ -1029,19 +1200,19 @@ class BridgeController extends Notifier<BridgeState> {
       deviceEnrollmentToken: null,
       existingDevice: vault.device,
     );
+    final available = _withKnownNames(provisioned.collections);
     final collectionsById = <String, CollectionEntry>{
       for (final collection in state.collections) collection.id: collection,
-      for (final collection in provisioned.collections)
-        collection.id: collection,
+      for (final collection in available) collection.id: collection,
     };
     state = state.copyWith(
       accessToken: provisioned.accessToken,
-      collections: provisioned.collections.isEmpty
+      collections: available.isEmpty
           ? const <CollectionEntry>[]
           : collectionsById.values
               .where(
-                (collection) => provisioned.collections.any(
-                  (available) => available.id == collection.id,
+                (collection) => available.any(
+                  (candidate) => candidate.id == collection.id,
                 ),
               )
               .toList(growable: false),
@@ -1097,10 +1268,14 @@ class BridgeController extends Notifier<BridgeState> {
   }
 
   /// Imports refresh token from secure storage into Rust runtime state.
+  ///
+  /// The runtime may know its successor already. That is stored at once, because what
+  /// follows can replace the token again and fail.
   Future<void> _hydrateRefreshTokenIntoRuntime() async {
     final credential = await _refreshTokenStorage.readCredential(
       cloudBaseUrl: state.cloudBaseUrl,
     );
+    if (!ref.mounted) return;
     if (credential == null) {
       await _rustBridge.clearRefreshToken();
       return;
@@ -1109,17 +1284,25 @@ class BridgeController extends Notifier<BridgeState> {
       refreshToken: credential.refreshToken,
       rotationRequestId: credential.rotationRequestId,
     );
+    if (!ref.mounted) return;
+    final current = await _rustBridge.exportRefreshToken();
+    if (!ref.mounted) return;
+    if (current != null && current != credential.refreshToken) {
+      await _persistRuntimeRefreshToken();
+    }
   }
 
   /// Persists refresh token from Rust runtime into platform secure storage.
   Future<void> _persistRuntimeRefreshToken() async {
     final refreshToken = await _rustBridge.exportRefreshToken();
+    if (!ref.mounted) return;
     if (refreshToken == null || refreshToken.isEmpty) {
       await _refreshTokenStorage.delete(cloudBaseUrl: state.cloudBaseUrl);
       return;
     }
     final rotationRequestId =
         await _rustBridge.exportRefreshRotationRequestId();
+    if (!ref.mounted) return;
     if (rotationRequestId == null || rotationRequestId.isEmpty) {
       throw StateError(
           'Rust runtime did not expose a refresh rotation identity');

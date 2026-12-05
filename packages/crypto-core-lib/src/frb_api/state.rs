@@ -76,12 +76,25 @@ pub(super) async fn mobile_refresh_rotation_request_id(
     Ok(*request_id.get_or_insert_with(Uuid::new_v4))
 }
 
+/// Takes the live runner away, if there is one, and waits until it sends nothing more.
+/// From then on it neither uses its token nor stores a new one, so this comes before
+/// every change of the configuration or the credentials. The caller holds
+/// `MOBILE_RUNNER`, which keeps a new pass from starting.
+pub(super) async fn retire_runner(
+    live: &mut Option<LocalBridgeRunner>,
+) -> Option<LocalBridgeRunner> {
+    let runner = live.take()?;
+    runner.stop_sending().await;
+    Some(runner)
+}
+
 pub(super) async fn clear_mobile_runtime() -> Result<(), String> {
     let mut live = MOBILE_RUNNER.lock().await;
+    let retired = retire_runner(&mut live).await;
     // Under the runner lock, so that a rotation finishing now cannot bring the
     // signed-out token back.
     set_mobile_refresh_token(None).await;
-    let clear_result = if let Some(runner) = live.take() {
+    let clear_result = if let Some(runner) = retired {
         runner
             .clear_persisted_credentials()
             .await
@@ -131,18 +144,18 @@ pub(super) async fn persist_mobile_rotated_credentials(
 /// Makes the direct transport continue with the runner's credentials and with the
 /// attempt id the runner stored for them. The caller holds `MOBILE_RUNNER`.
 pub(super) async fn copy_runner_credentials(runner: &LocalBridgeRunner) -> Result<(), String> {
-    let Some(refresh_token) = runner.current_refresh_token().await else {
-        return Ok(());
-    };
-    let known = MOBILE_REFRESH_TOKEN.lock().await.clone();
-    if known.as_ref() == Some(&refresh_token) {
+    let current = runner.current_refresh_token().await;
+    if current.is_none() || current == *MOBILE_REFRESH_TOKEN.lock().await {
         return Ok(());
     }
-    let request_id = runner
-        .begin_refresh_rotation(&refresh_token)
+    // Read again as a whole: a pass in the background may be replacing the pair.
+    let credentials = runner
+        .begin_refresh_rotation()
         .await
         .map_err(|error| error.to_string())?;
-    let access_token = runner.current_access_token().await;
+    let Some((access_token, refresh_token, request_id)) = credentials else {
+        return Ok(());
+    };
     if let Some(config) = MOBILE_BRIDGE_RUNTIME.lock().await.last_config.as_mut() {
         config.access_token = access_token;
     }

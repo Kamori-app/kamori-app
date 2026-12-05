@@ -169,8 +169,36 @@ Future<void> mobileResetUnreadableCache(
     RustLib.instance.api.crateFrbApiMobileResetUnreadableCache(
         session: session, sqlitePath: sqlitePath, sqliteKey: sqliteKey);
 
-Future<BigInt> mobileSyncNow({required MobileSessionLease session}) =>
+Future<MobileSyncResult> mobileSyncNow({required MobileSessionLease session}) =>
     RustLib.instance.api.crateFrbApiMobileSyncNow(session: session);
+
+/// Reads the state of every space from the local cache. No network.
+Future<List<MobileSpaceStatus>> mobileSpaceStatuses(
+        {required MobileSessionLease session}) =>
+    RustLib.instance.api.crateFrbApiMobileSpaceStatuses(session: session);
+
+/// Reads the edits that are not being sent from the local cache. No network.
+Future<List<MobileHeldEdit>> mobileHeldEdits(
+        {required MobileSessionLease session}) =>
+    RustLib.instance.api.crateFrbApiMobileHeldEdits(session: session);
+
+/// Puts the blocked edits of a space back in the queue. Sending is a separate call.
+Future<void> mobileReleaseBlockedEdits(
+        {required MobileSessionLease session, required String spaceId}) =>
+    RustLib.instance.api.crateFrbApiMobileReleaseBlockedEdits(
+        session: session, spaceId: spaceId);
+
+/// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+Future<int> mobileDiscardBlockedEdit(
+        {required MobileSessionLease session,
+        required String spaceId,
+        required String operationId}) =>
+    RustLib.instance.api.crateFrbApiMobileDiscardBlockedEdit(
+        session: session, spaceId: spaceId, operationId: operationId);
+
+/// Sends the saved edits without the session lease, so that nobody waits for it.
+Future<void> mobileSendPending() =>
+    RustLib.instance.api.crateFrbApiMobileSendPending();
 
 Future<List<MobilePimItem>> mobileListPimItems(
         {required MobileSessionLease session}) =>

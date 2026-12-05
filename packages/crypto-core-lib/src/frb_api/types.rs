@@ -93,6 +93,42 @@ pub struct MobileLoginResult {
     pub account_master_key: Option<[u8; 32]>,
 }
 
+/// Result of a full sync pass. A space that stopped is no failure of the pass: its
+/// reason is in [`MobileSpaceStatus`]. `retry_later` asks for another pass soon.
+#[derive(Clone, Debug)]
+pub struct MobileSyncResult {
+    pub applied: u64,
+    pub retry_later: bool,
+}
+
+/// What is known about one space without asking the server.
+#[derive(Clone, Debug)]
+pub struct MobileSpaceStatus {
+    pub space_id: String,
+    /// False if its key is gone and only unsent edits are left.
+    pub available: bool,
+    pub synced_at_ms: Option<i64>,
+    /// Snake-case stop reason, for example `offline` or `missing_key`.
+    pub stopped: Option<String>,
+    pub pending: u32,
+    pub blocked: u32,
+    pub waiting_for_keys: u32,
+}
+
+/// An edit that is not being sent. Only the root of a chain is listed.
+#[derive(Clone, Debug)]
+pub struct MobileHeldEdit {
+    pub space_id: String,
+    pub operation_id: String,
+    /// Empty if it is not known any more.
+    pub title: String,
+    pub deletes_item: bool,
+    /// `blocked` or `waiting_for_keys`.
+    pub state: String,
+    pub reason_code: String,
+    pub dependents: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MobileDeviceSecrets {
     pub device_id: String,

@@ -1,13 +1,15 @@
+#[cfg(test)]
+use super::UpsertOutcome;
 use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
 use super::types::{CacheKey, CacheOpenError};
-use super::{DavResourceKind, LocalResource, UpsertOutcome};
+use super::{DavResourceKind, HoldState, LocalResource, SpaceStatus, SyncStopReason, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,6 +38,14 @@ pub(crate) struct CachedOperationState {
     pub(crate) seed_projection_resource_id: Option<String>,
 }
 
+/// The confirmed branches of one item.
+pub(crate) struct ConfirmedItem {
+    pub(crate) stream_id: Uuid,
+    pub(crate) branches: Vec<CachedOperationState>,
+    /// The newest version with contents, if every branch is deleted.
+    pub(crate) last_content: Option<CachedOperationState>,
+}
+
 fn normalize_sync_scope(scope: &str) -> &str {
     let trimmed = scope.trim();
     if trimmed.is_empty() {
@@ -62,6 +72,7 @@ pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connecti
     // proven, so a rejected open changes neither file.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .context("keep the wal untouched until the key is verified")?;
+    conn.busy_timeout(busy_timeout())?;
     if let Some(key) = key {
         // The literal form `x'<hex>'` is a ready key: SQLCipher skips PBKDF2.
         // Every buffer holding the key is zeroized, and the pragma is sized up
@@ -176,6 +187,45 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_outbox_queue_order
             ON operation_outbox (queue_order);
+
+        -- An edit without a row here simply waits to be sent. `root_op_id` is the
+        -- edit the server refused; the others depend on it.
+        CREATE TABLE IF NOT EXISTS outbox_holds (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            root_op_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('blocked', 'waiting_for_keys')),
+            reason_code TEXT NOT NULL,
+            tried_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id),
+            FOREIGN KEY (space_id, client_op_id)
+                REFERENCES operation_outbox (space_id, client_op_id) ON DELETE CASCADE
+        );
+
+        -- The newest snapshot applied to each item. Everything the server had
+        -- accepted up to this position is part of it.
+        CREATE TABLE IF NOT EXISTS stream_checkpoints (
+            collection_id TEXT NOT NULL,
+            stream_id TEXT NOT NULL,
+            covers_through_seq INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, stream_id)
+        );
+
+        -- The highest position that a space's cursor was raised to over a part of
+        -- the log this device never pulled.
+        CREATE TABLE IF NOT EXISTS skipped_log (
+            space_id TEXT PRIMARY KEY,
+            through_seq INTEGER NOT NULL
+        );
+
+        -- `synced_epoch` is the newest key that the whole log was received with.
+        -- `stopped_reason` is empty if the last cycle got to the end.
+        CREATE TABLE IF NOT EXISTS space_sync_status (
+            space_id TEXT PRIMARY KEY,
+            synced_epoch INTEGER,
+            synced_at_ms INTEGER,
+            stopped_reason TEXT
+        );
 
         CREATE TABLE IF NOT EXISTS quarantined_operations (
             space_id TEXT NOT NULL,
@@ -295,9 +345,22 @@ fn open_cache(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Other processes are not covered by our mutex and may hold the file briefly.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BUSY_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(BUSY_TIMEOUT) };
+}
+
+fn busy_timeout() -> Duration {
+    #[cfg(test)]
+    return TEST_BUSY_TIMEOUT.get();
+    #[cfg(not(test))]
+    BUSY_TIMEOUT
+}
+
 fn prepare_connection(conn: &mut Connection) -> Result<()> {
-    // Other processes are not covered by our mutex and may hold the file briefly.
-    conn.busy_timeout(Duration::from_secs(5))?;
     // Apple systems flush the drive's own cache only with `fullfsync`.
     conn.execute_batch(
         r#"
@@ -406,6 +469,8 @@ impl LocalCache {
         );
         self.write(|tx| {
             tx.execute("DELETE FROM refresh_rotation_attempt", [])?;
+            // The new session is the answer to this stop. Other reasons are still true.
+            tx.execute("UPDATE space_sync_status SET stopped_reason = NULL WHERE stopped_reason = 'session_ended'", [])?;
             tx.execute("INSERT INTO runtime_credentials (id, access_token, refresh_token, previous_refresh_hash) VALUES (1, ?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, previous_refresh_hash = excluded.previous_refresh_hash", params![access, refresh, Sha256::digest(refresh.as_bytes()).as_slice()])?;
             tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
             Ok(())
@@ -722,26 +787,18 @@ impl LocalCache {
         self.read(|conn| load_last_seq(conn, scope))
     }
 
+    #[cfg(test)]
     pub(crate) fn advance_last_seq(&self, scope: &str, seq: u64) -> Result<()> {
         self.write(|tx| advance_last_seq(tx, scope, seq))
     }
 
-    #[cfg(any(test, feature = "local-bridge"))]
+    #[cfg(test)]
     pub(crate) fn load_operation_state(
         &self,
         collection_id: &str,
         client_op_id: Uuid,
     ) -> Result<Option<CachedOperationState>> {
         self.read(|conn| load_operation_state(conn, collection_id, client_op_id))
-    }
-
-    pub(crate) fn acknowledge_operation(
-        &self,
-        collection_id: &str,
-        client_op_id: Uuid,
-        space_seq: u64,
-    ) -> Result<()> {
-        self.write(|tx| acknowledge_operation(tx, collection_id, client_op_id, space_seq))
     }
 
     pub(crate) fn list_materialized_head_states(
@@ -768,6 +825,77 @@ impl LocalCache {
                 .query_map(params![collection_id], map_operation_state)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into)
+        })
+    }
+
+    /// The state of every item as the server knows it, without the items this device
+    /// knows only in part. Branches are found and named without the unsent edits, so
+    /// the names are those on the other devices.
+    pub(crate) fn list_confirmed_items(
+        &self,
+        space_id: Uuid,
+        through_space_seq: u64,
+    ) -> Result<Vec<ConfirmedItem>> {
+        let collection_id = &space_id.to_string();
+        self.read(|conn| {
+            let incomplete = incomplete_streams(conn, space_id, through_space_seq)?;
+            let mut statement = conn.prepare(
+                r#"
+                SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
+                       stream_id, logical_resource_id
+                FROM operation_states
+                WHERE collection_id = ?1 AND space_seq > 0
+                ORDER BY space_seq
+                "#,
+            )?;
+            let mut rows = statement.query([collection_id])?;
+            // The name comes from the newest version, as after replaying the log.
+            let mut streams = BTreeMap::<Uuid, (String, Vec<PimBranchNodeV1>)>::new();
+            while let Some(row) = rows.next()? {
+                let node = map_branch_node(row)?;
+                let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
+                if incomplete.contains(&stream_id) {
+                    continue;
+                }
+                let (name, nodes) = streams.entry(stream_id).or_default();
+                *name = row.get(4)?;
+                nodes.push(node);
+            }
+            streams
+                .into_iter()
+                .map(|(stream_id, (name, nodes))| {
+                    let mut branches = Vec::new();
+                    for branch in assign_pim_branches(&name, &nodes)? {
+                        if !branch.head {
+                            continue;
+                        }
+                        let mut head =
+                            load_operation_state(conn, collection_id, branch.operation_id)?
+                                .context("PIM branch head operation is missing")?;
+                        head.materialized_resource_id = branch.projection_resource_id;
+                        branches.push(head);
+                    }
+                    branches.sort_by(|a, b| {
+                        a.materialized_resource_id.cmp(&b.materialized_resource_id)
+                    });
+                    let mut last_content = None;
+                    if branches.iter().all(|branch| branch.deleted) {
+                        for node in nodes.iter().rev() {
+                            let version =
+                                load_operation_state(conn, collection_id, node.operation_id)?;
+                            last_content = version.filter(|version| version.payload.is_some());
+                            if last_content.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(ConfirmedItem {
+                        stream_id,
+                        branches,
+                        last_content,
+                    })
+                })
+                .collect()
         })
     }
 
@@ -821,6 +949,7 @@ impl LocalCache {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn list_queued_operations(&self) -> Result<Vec<OperationEnvelopeV1>> {
         self.read(|conn| {
             let mut statement =
@@ -835,42 +964,16 @@ impl LocalCache {
         })
     }
 
-    pub(crate) fn remove_queued_operation(&self, space_id: Uuid, client_op_id: Uuid) -> Result<()> {
-        self.write(|tx| {
-            tx.execute(
-                "DELETE FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
-                params![space_id.to_string(), client_op_id.to_string()],
-            )?;
-            Ok(())
-        })
-    }
-
+    /// The items that a key rotation has to report instead of sending a snapshot.
     pub(crate) fn quarantined_stream_ids(
         &self,
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<Uuid>> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-            "SELECT envelope FROM quarantined_operations WHERE space_id = ?1 AND space_seq <= ?2",
-        )?;
-            let envelopes = statement.query_map(
-                params![
-                    space_id.to_string(),
-                    i64::try_from(through_space_seq).unwrap_or(i64::MAX)
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )?;
-            let mut streams = HashSet::new();
-            for encoded in envelopes {
-                let envelope: OperationEnvelopeV1 =
-                    rmp_serde::from_slice(&encoded?).context("decode quarantined envelope")?;
-                streams.insert(envelope.stream_id);
-            }
-            let mut streams = streams.into_iter().collect::<Vec<_>>();
-            streams.sort_unstable();
-            Ok(streams)
-        })
+        let incomplete = self.read(|conn| incomplete_streams(conn, space_id, through_space_seq))?;
+        let mut streams = Vec::from_iter(incomplete);
+        streams.sort_unstable();
+        Ok(streams)
     }
 
     #[cfg(test)]
@@ -936,6 +1039,237 @@ pub(super) fn advance_last_seq(conn: &Connection, scope: &str, seq: u64) -> Resu
     Ok(())
 }
 
+/// Raises the cursor of a space without pulling the log in between, and remembers
+/// how far. A device that has already pulled that far skips nothing.
+pub(super) fn skip_log(conn: &Connection, space_id: Uuid, through_seq: u64) -> Result<()> {
+    let scope = sync_scope(space_id);
+    if through_seq <= load_last_seq(conn, &scope)? {
+        return Ok(());
+    }
+    conn.execute(
+        r#"
+        INSERT INTO skipped_log (space_id, through_seq) VALUES (?1, ?2)
+        ON CONFLICT(space_id) DO UPDATE SET through_seq = excluded.through_seq
+        "#,
+        params![
+            space_id.to_string(),
+            i64::try_from(through_seq).unwrap_or(i64::MAX)
+        ],
+    )?;
+    advance_last_seq(conn, &scope, through_seq)
+}
+
+/// Where the last skipped part of a space's log ends, if there was one.
+pub(super) fn load_skipped_through(conn: &Connection, space_id: Uuid) -> Result<Option<u64>> {
+    let through: Option<i64> = conn
+        .query_row(
+            "SELECT through_seq FROM skipped_log WHERE space_id = ?1",
+            [space_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(through.map(|through| through.max(0) as u64))
+}
+
+/// Records that the whole log of a space was received with `key_epoch`.
+pub(super) fn store_synced(
+    conn: &Connection,
+    space_id: Uuid,
+    key_epoch: u32,
+    now_ms: i64,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO space_sync_status (space_id, synced_epoch, synced_at_ms, stopped_reason)
+        VALUES (?1, ?2, ?3, NULL)
+        ON CONFLICT(space_id) DO UPDATE SET
+            synced_epoch = excluded.synced_epoch,
+            synced_at_ms = excluded.synced_at_ms,
+            stopped_reason = NULL
+        "#,
+        params![space_id.to_string(), key_epoch, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Records why a space stopped. When it was last complete stays known.
+pub(super) fn store_stopped(
+    conn: &Connection,
+    space_id: Uuid,
+    reason: SyncStopReason,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO space_sync_status (space_id, stopped_reason) VALUES (?1, ?2)
+        ON CONFLICT(space_id) DO UPDATE SET stopped_reason = excluded.stopped_reason
+        "#,
+        params![space_id.to_string(), reason.as_str()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn load_synced_epoch(conn: &Connection, space_id: Uuid) -> Result<Option<u32>> {
+    let epoch = conn
+        .query_row(
+            "SELECT synced_epoch FROM space_sync_status WHERE space_id = ?1",
+            [space_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(epoch.flatten())
+}
+
+/// The status of the `registered` spaces and of the others that have queued edits.
+pub(super) fn space_statuses(
+    conn: &Connection,
+    registered: &BTreeSet<Uuid>,
+    author: Option<Uuid>,
+) -> Result<Vec<SpaceStatus>> {
+    let unknown = |space_id: Uuid| SpaceStatus {
+        space_id,
+        available: registered.contains(&space_id),
+        synced_at_ms: None,
+        stopped: None,
+        pending: 0,
+        blocked: 0,
+        waiting_for_keys: 0,
+    };
+    let mut statuses = registered
+        .iter()
+        .map(|space_id| (*space_id, unknown(*space_id)))
+        .collect::<BTreeMap<_, _>>();
+    // Waiting edits of a registered space are counted in SQL, without a look at them.
+    // Everything that could show somebody else's edit is decoded: the held ones, and
+    // every edit of a space without a key. The cache is shared by the accounts of the
+    // phone, and only this device's edits are ours to count there.
+    let mut statement = conn.prepare(
+        r#"
+        SELECT queued.space_id, count(*) FROM operation_outbox queued
+        WHERE NOT EXISTS (
+            SELECT 1 FROM outbox_holds held
+            WHERE held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        )
+        GROUP BY queued.space_id
+        "#,
+    )?;
+    let mut rows = statement.query([])?;
+    let mut unlisted = Vec::new();
+    while let Some(row) = rows.next()? {
+        let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        match statuses.get_mut(&space_id) {
+            Some(status) if registered.contains(&space_id) => status.pending = row.get(1)?,
+            _ => unlisted.push(space_id),
+        }
+    }
+    let count = |status: &mut SpaceStatus, state: Option<HoldState>| match state {
+        None => status.pending += 1,
+        Some(HoldState::Blocked) => status.blocked += 1,
+        Some(HoldState::WaitingForKeys) => status.waiting_for_keys += 1,
+    };
+    let own = |encoded: Vec<u8>| -> Result<bool> {
+        let envelope: OperationEnvelopeV1 =
+            rmp_serde::from_slice(&encoded).context("decode operation outbox item")?;
+        Ok(Some(envelope.author_device_id) == author)
+    };
+    let mut statement = conn.prepare(
+        r#"
+        SELECT queued.space_id, held.state, queued.envelope
+        FROM operation_outbox queued
+        JOIN outbox_holds held
+          ON held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        "#,
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        if own(row.get(2)?)? {
+            let status = statuses
+                .entry(space_id)
+                .or_insert_with(|| unknown(space_id));
+            count(status, row.get(1)?);
+        }
+    }
+    let mut statement = conn.prepare(
+        r#"
+        SELECT queued.envelope FROM operation_outbox queued
+        WHERE queued.space_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM outbox_holds held
+            WHERE held.space_id = queued.space_id AND held.client_op_id = queued.client_op_id
+        )
+        "#,
+    )?;
+    for space_id in unlisted {
+        let mut rows = statement.query(params![space_id.to_string()])?;
+        while let Some(row) = rows.next()? {
+            if own(row.get(0)?)? {
+                let status = statuses
+                    .entry(space_id)
+                    .or_insert_with(|| unknown(space_id));
+                count(status, None);
+            }
+        }
+    }
+    let mut statement =
+        conn.prepare("SELECT space_id, synced_at_ms, stopped_reason FROM space_sync_status")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let space_id = uuid_column(0, &row.get::<_, String>(0)?)?;
+        if let Some(status) = statuses.get_mut(&space_id) {
+            status.synced_at_ms = row.get(1)?;
+            let stopped: Option<String> = row.get(2)?;
+            status.stopped = stopped.as_deref().and_then(SyncStopReason::parse);
+        }
+    }
+    Ok(statuses.into_values().collect())
+}
+
+/// The streams whose state at `through_space_seq` this device knows only in part:
+/// something in quarantine, or a skipped part of the log, is newer than the last
+/// snapshot. Sent as the full state, they would erase versions on other devices.
+fn incomplete_streams(
+    conn: &Connection,
+    space_id: Uuid,
+    through_space_seq: u64,
+) -> Result<HashSet<Uuid>> {
+    let collection_id = space_id.to_string();
+    let mut streams = HashSet::new();
+    let mut statement = conn.prepare(
+        "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND space_seq <= ?2",
+    )?;
+    let mut rows = statement.query(params![
+        collection_id,
+        i64::try_from(through_space_seq).unwrap_or(i64::MAX)
+    ])?;
+    while let Some(row) = rows.next()? {
+        let envelope: OperationEnvelopeV1 = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(0)?)
+            .context("decode quarantined envelope")?;
+        let space_seq = row.get::<_, i64>(1)?.max(0) as u64;
+        if !is_covered(conn, &collection_id, envelope.stream_id, space_seq)? {
+            streams.insert(envelope.stream_id);
+        }
+    }
+    if let Some(skipped_through) = load_skipped_through(conn, space_id)? {
+        let mut statement = conn.prepare(
+            r#"
+            SELECT DISTINCT state.stream_id FROM operation_states state
+            LEFT JOIN stream_checkpoints checkpoint
+              ON checkpoint.collection_id = state.collection_id
+             AND checkpoint.stream_id = state.stream_id
+            WHERE state.collection_id = ?1 AND state.space_seq BETWEEN 1 AND ?2
+              AND COALESCE(checkpoint.covers_through_seq, 0) < ?2
+            "#,
+        )?;
+        let through = i64::try_from(skipped_through).unwrap_or(i64::MAX);
+        let skipped = statement.query_map(params![collection_id, through], |row| {
+            uuid_column(0, &row.get::<_, String>(0)?)
+        })?;
+        for stream_id in skipped {
+            streams.insert(stream_id?);
+        }
+    }
+    Ok(streams)
+}
+
 /// Persists an authenticated but unusable envelope so one poisoned entry
 /// cannot permanently block the space cursor. The local database is
 /// encrypted in production and no decrypted payload is retained here.
@@ -976,19 +1310,22 @@ pub(super) fn quarantine_operation(
 pub(super) fn quarantined_operations(
     conn: &Connection,
     space_id: Uuid,
-    reason_code: &str,
-) -> Result<Vec<(OperationEnvelopeV1, u64)>> {
+) -> Result<Vec<(OperationEnvelopeV1, u64, String)>> {
     let mut statement = conn.prepare(
-        "SELECT envelope, space_seq FROM quarantined_operations WHERE space_id = ?1 AND reason_code = ?2 ORDER BY space_seq, client_op_id",
+        "SELECT envelope, space_seq, reason_code FROM quarantined_operations WHERE space_id = ?1 ORDER BY space_seq, client_op_id",
     )?;
-    let rows = statement.query_map(params![space_id.to_string(), reason_code], |row| {
-        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    let rows = statement.query_map([space_id.to_string()], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get(2)?,
+        ))
     })?;
     let mut operations = Vec::new();
     for row in rows {
-        let (encoded, space_seq) = row?;
+        let (encoded, space_seq, reason_code) = row?;
         match rmp_serde::from_slice(&encoded) {
-            Ok(envelope) => operations.push((envelope, space_seq.max(0) as u64)),
+            Ok(envelope) => operations.push((envelope, space_seq.max(0) as u64, reason_code)),
             // It stays quarantined. Failing here would stop the whole space.
             Err(error) => tracing::warn!(%space_id, %error, "skipped an unreadable quarantine row"),
         }
@@ -1034,48 +1371,6 @@ pub(super) fn get_resource(
     Ok(row)
 }
 
-/// Applies an operation already ordered and authorized by the cloud log.
-/// Local wall-clock values are intentionally ignored because they are not
-/// comparable with server sequence cursors.
-pub(super) fn upsert_authoritative(
-    conn: &Connection,
-    resource: &LocalResource,
-) -> Result<UpsertOutcome> {
-    let table = resource.kind.table_name();
-    let payload_col = resource.kind.payload_column();
-    let exists_sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM {table} WHERE collection_id = ?1 AND resource_id = ?2)"
-    );
-    let exists: bool = conn.query_row(
-        &exists_sql,
-        params![resource.collection_id, resource.resource_id],
-        |row| row.get(0),
-    )?;
-    let sql = format!(
-        "INSERT INTO {table} (collection_id, resource_id, {payload_col}, etag, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(collection_id, resource_id) DO UPDATE SET \
-             {payload_col} = excluded.{payload_col}, etag = excluded.etag, \
-             updated_at_ms = excluded.updated_at_ms"
-    );
-    conn.execute(
-        &sql,
-        params![
-            resource.collection_id,
-            resource.resource_id,
-            resource.payload,
-            resource.etag,
-            resource.updated_at_ms
-        ],
-    )?;
-    record_dav_change(conn, resource, false)?;
-    Ok(if exists {
-        UpsertOutcome::Updated
-    } else {
-        UpsertOutcome::Inserted
-    })
-}
-
 pub(super) fn load_resource_head(
     conn: &Connection,
     collection_id: &str,
@@ -1110,6 +1405,25 @@ pub(super) fn load_operation_state(
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// Any version of a stream that has contents.
+pub(super) fn load_live_version(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+) -> Result<Option<CachedOperationState>> {
+    let operation_id: Option<String> = conn
+        .query_row(
+            "SELECT client_op_id FROM operation_states WHERE collection_id = ?1 AND stream_id = ?2 AND deleted = 0 AND payload IS NOT NULL LIMIT 1",
+            params![collection_id, stream_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(operation_id) = operation_id else {
+        return Ok(None);
+    };
+    load_operation_state(conn, collection_id, uuid_column(0, &operation_id)?)
 }
 
 pub(super) fn store_resource_head(
@@ -1147,6 +1461,105 @@ pub(super) fn acknowledge_operation(
         ],
     )?;
     Ok(())
+}
+
+/// The position covered by the newest snapshot of a stream, if there was one.
+pub(super) fn load_checkpoint(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+) -> Result<Option<u64>> {
+    let covered: Option<i64> = conn
+        .query_row(
+            "SELECT covers_through_seq FROM stream_checkpoints WHERE collection_id = ?1 AND stream_id = ?2",
+            params![collection_id, stream_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(covered.map(|covered| covered.max(0) as u64))
+}
+
+/// Whether the newest snapshot of a stream contains what happened at `space_seq`.
+pub(super) fn is_covered(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    space_seq: u64,
+) -> Result<bool> {
+    let covered = load_checkpoint(conn, collection_id, stream_id)?;
+    Ok(covered.is_some_and(|covered| space_seq <= covered))
+}
+
+pub(super) fn store_checkpoint(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    covers_through_seq: u64,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO stream_checkpoints (collection_id, stream_id, covers_through_seq)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(collection_id, stream_id) DO UPDATE SET
+            covers_through_seq = excluded.covers_through_seq
+        "#,
+        params![
+            collection_id,
+            stream_id.to_string(),
+            i64::try_from(covers_through_seq).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(())
+}
+
+/// The versions of a stream that the server confirmed no later than at `space_seq`.
+pub(super) fn confirmed_versions(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    space_seq: u64,
+) -> Result<Vec<Uuid>> {
+    let mut statement = conn.prepare(
+        "SELECT client_op_id FROM operation_states WHERE collection_id = ?1 AND stream_id = ?2 AND space_seq BETWEEN 1 AND ?3",
+    )?;
+    let ids = statement.query_map(
+        params![
+            collection_id,
+            stream_id.to_string(),
+            i64::try_from(space_seq).unwrap_or(i64::MAX)
+        ],
+        |row| uuid_column(0, &row.get::<_, String>(0)?),
+    )?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Changes the name that new conflict copies of an item are derived from.
+pub(super) fn rename_item(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+    logical_resource_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE operation_states SET logical_resource_id = ?3 WHERE collection_id = ?1 AND stream_id = ?2",
+        params![collection_id, stream_id.to_string(), logical_resource_id],
+    )?;
+    Ok(())
+}
+
+/// The names that the versions of a stream are stored under.
+pub(super) fn stream_names(
+    conn: &Connection,
+    collection_id: &str,
+    stream_id: Uuid,
+) -> Result<HashSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT materialized_resource_id FROM operation_states WHERE collection_id = ?1 AND stream_id = ?2",
+    )?;
+    let names = statement.query_map(params![collection_id, stream_id.to_string()], |row| {
+        row.get(0)
+    })?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Rebuilds one stream's projection rows from its complete known version
@@ -1348,16 +1761,9 @@ pub(super) fn load_validated_pim_stream(
     let mut statement = conn.prepare(PIM_GRAPH_SQL)?;
     let mut rows = statement.query(params![collection_id, stream_id.to_string()])?;
     while let Some(row) = rows.next()? {
-        let operation_id = uuid_column(0, &row.get::<_, String>(0)?)?;
-        nodes.push(PimBranchNodeV1 {
-            operation_id,
-            parent_operation_id: row
-                .get::<_, Option<String>>(1)?
-                .map(|value| uuid_column(1, &value))
-                .transpose()?,
-            seed_projection_resource_id: row.get(2)?,
-        });
-        stored_names.insert(operation_id, row.get(3)?);
+        let node = map_branch_node(row)?;
+        stored_names.insert(node.operation_id, row.get(3)?);
+        nodes.push(node);
     }
     assign_pim_branches(default_projection_resource_id, &nodes)?
         .into_iter()
@@ -1412,13 +1818,25 @@ pub(super) fn upsert_operation_state(
     Ok(())
 }
 
-fn uuid_column(column: usize, value: &str) -> rusqlite::Result<Uuid> {
+pub(super) fn uuid_column(column: usize, value: &str) -> rusqlite::Result<Uuid> {
     Uuid::parse_str(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             column,
             rusqlite::types::Type::Text,
             Box::new(error),
         )
+    })
+}
+
+/// Reads the id, the parent and the snapshot name from the first three columns.
+fn map_branch_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<PimBranchNodeV1> {
+    Ok(PimBranchNodeV1 {
+        operation_id: uuid_column(0, &row.get::<_, String>(0)?)?,
+        parent_operation_id: row
+            .get::<_, Option<String>>(1)?
+            .map(|value| uuid_column(1, &value))
+            .transpose()?,
+        seed_projection_resource_id: row.get(2)?,
     })
 }
 
@@ -1454,6 +1872,7 @@ fn map_operation_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedOperat
     })
 }
 
+#[cfg(test)]
 fn record_dav_change(conn: &Connection, resource: &LocalResource, deleted: bool) -> Result<()> {
     conn.execute(
         "INSERT INTO dav_changes (resource_kind, collection_id, resource_id, etag, deleted) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1472,7 +1891,7 @@ fn record_dav_change(conn: &Connection, resource: &LocalResource, deleted: bool)
 mod tests {
     use super::*;
     use crate::{
-        local_bridge_runner::{DavResourceKind, LocalResource, UpsertOutcome},
+        local_bridge_runner::{DavResourceKind, LocalResource, UpsertOutcome, outbox},
         operation_envelope::{EnvelopeCipherSuite, EnvelopeKind},
     };
     use std::{
@@ -2138,6 +2557,8 @@ mod tests {
 
     #[test]
     fn reset_refuses_a_busy_cache() {
+        // The reset keeps every other cache from being opened while it waits.
+        TEST_BUSY_TIMEOUT.set(Duration::from_millis(50));
         let db_path = temp_db_path("reset_busy");
         // Not opened through the registry, like a connection of another process.
         let other = open_keyed(&db_path, Some(&[1; 32])).unwrap();
@@ -2244,6 +2665,7 @@ mod tests {
 
     #[test]
     fn reset_refuses_a_busy_damaged_cache() {
+        TEST_BUSY_TIMEOUT.set(Duration::from_millis(50));
         let path = temp_db_path("damaged_busy");
         drop(LocalCache::new(path.clone(), Some([1; 32])).expect("cache"));
         damage_page(&path, READ_BY_THE_SCHEMA_SETUP);
@@ -2351,42 +2773,6 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_upsert_replaces_unconfirmed_wall_clock_version() {
-        let db_path = temp_db_path("authoritative_upsert");
-        let cache = LocalCache::new(db_path.clone(), None).expect("cache");
-        let local = LocalResource {
-            kind: DavResourceKind::Calendar,
-            collection_id: "space".to_string(),
-            resource_id: "event.ics".to_string(),
-            payload: "local".to_string(),
-            etag: "local-etag".to_string(),
-            updated_at_ms: 1_900_000_000_000,
-        };
-        cache.upsert_lww(&local).expect("local upsert");
-        let remote = LocalResource {
-            payload: "remote".to_string(),
-            etag: "remote-etag".to_string(),
-            updated_at_ms: 7,
-            ..local
-        };
-        assert_eq!(
-            cache
-                .write(|tx| upsert_authoritative(tx, &remote))
-                .expect("remote upsert"),
-            UpsertOutcome::Updated
-        );
-        assert_eq!(
-            cache
-                .get_resource(DavResourceKind::Calendar, "space", "event.ics")
-                .expect("read")
-                .expect("resource")
-                .payload,
-            "remote"
-        );
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
     fn sync_cursor_is_scoped_per_workspace() {
         let db_path = temp_db_path("sync_cursor_is_scoped_per_workspace");
         let cache = LocalCache::new(db_path.clone(), None).expect("cache");
@@ -2477,10 +2863,10 @@ mod tests {
             .expect("store same operation id in another space");
 
         cache
-            .acknowledge_operation("space", client_op_id, 42)
+            .write(|tx| acknowledge_operation(tx, "space", client_op_id, 42))
             .expect("acknowledge operation");
         cache
-            .acknowledge_operation("space", client_op_id, 7)
+            .write(|tx| acknowledge_operation(tx, "space", client_op_id, 7))
             .expect("ignore stale acknowledgement");
 
         let stored = cache
@@ -2519,7 +2905,7 @@ mod tests {
         assert!(queued.iter().any(|item| item.space_id == second.space_id));
 
         cache
-            .remove_queued_operation(first.space_id, client_op_id)
+            .write(|tx| outbox::confirm(tx, first.space_id, client_op_id, 1))
             .expect("remove only first space item");
         let remaining = cache
             .list_queued_operations()
@@ -2574,24 +2960,19 @@ mod tests {
                 .as_deref(),
             Some("invalid_operation")
         );
-        assert!(
-            cache
-                .read(|conn| quarantined_operations(conn, space_id, "unresolved_pim_graph"))
-                .expect("filter quarantine")
-                .is_empty()
-        );
         let pending = cache
-            .read(|conn| quarantined_operations(conn, space_id, "invalid_operation"))
+            .read(|conn| quarantined_operations(conn, space_id))
             .expect("list quarantine");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0.client_op_id, client_op_id);
         assert_eq!(pending[0].1, 7);
+        assert_eq!(pending[0].2, "invalid_operation");
         cache
             .write(|tx| remove_quarantined_operation(tx, space_id, client_op_id))
             .expect("remove quarantine");
         assert!(
             cache
-                .read(|conn| quarantined_operations(conn, space_id, "invalid_operation"))
+                .read(|conn| quarantined_operations(conn, space_id))
                 .expect("list removed quarantine")
                 .is_empty()
         );
