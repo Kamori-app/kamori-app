@@ -48,7 +48,7 @@
     "format": {
       "outputs": []
     },
-    "dav-bridge-desktop#test": {
+    "kamori-desktop#test": {
       "dependsOn": ["^test"],
       "inputs": [
         "$TURBO_DEFAULT$",
@@ -83,7 +83,7 @@
         "$TURBO_ROOT$/tests/fixtures/pim/**"
       ]
     },
-    "dav-bridge-mobile#test": {
+    "kamori-mobile#test": {
       "dependsOn": ["^test"],
       "inputs": [
         "$TURBO_DEFAULT$",

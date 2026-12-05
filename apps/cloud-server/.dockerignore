@@ -39,12 +39,12 @@ build
 **/build
 
 # Flutter artifacts
-apps/dav-bridge-mobile/.dart_tool
-apps/dav-bridge-mobile/build
-apps/dav-bridge-mobile/ios/Pods
-apps/dav-bridge-mobile/macos/Pods
-apps/dav-bridge-mobile/android/.gradle
-apps/dav-bridge-mobile/android/app/build
+apps/kamori-mobile/.dart_tool
+apps/kamori-mobile/build
+apps/kamori-mobile/ios/Pods
+apps/kamori-mobile/macos/Pods
+apps/kamori-mobile/android/.gradle
+apps/kamori-mobile/android/app/build
 
 # IDE / OS
 .vscode

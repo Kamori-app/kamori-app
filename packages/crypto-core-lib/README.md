@@ -5,8 +5,8 @@ Shared Rust core library for Kamori cryptography, signed operation sync, and loc
 ## What This Module Does
 
 `crypto-core-lib` is the common implementation consumed by:
-- `dav-bridge-desktop` (Tauri Rust side),
-- `dav-bridge-mobile` (through FRB bindings),
+- `kamori-desktop` (Tauri Rust side),
+- `kamori-mobile` (through FRB bindings),
 - web integration paths (WASM-capable feature set).
 
 Main responsibilities:
@@ -183,4 +183,4 @@ It is shipped inside client artifacts (desktop/mobile) and linked into those bui
 For release discipline:
 1. Regenerate FRB bindings when FRB API changes.
 2. Run `cargo test -p crypto-core-lib --features frb`.
-3. Rebuild dependent apps (`dav-bridge-desktop`, `dav-bridge-mobile`) before shipping.
+3. Rebuild dependent apps (`kamori-desktop`, `kamori-mobile`) before shipping.

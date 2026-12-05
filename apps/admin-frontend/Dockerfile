@@ -5,8 +5,8 @@ WORKDIR /workspace
 COPY package.json bun.lock ./
 COPY apps/admin-frontend/package.json apps/admin-frontend/package.json
 COPY apps/cloud-server/package.json apps/cloud-server/package.json
-COPY apps/dav-bridge-desktop/package.json apps/dav-bridge-desktop/package.json
-COPY apps/dav-bridge-mobile/package.json apps/dav-bridge-mobile/package.json
+COPY apps/kamori-desktop/package.json apps/kamori-desktop/package.json
+COPY apps/kamori-mobile/package.json apps/kamori-mobile/package.json
 COPY apps/web-frontend/package.json apps/web-frontend/package.json
 COPY packages/crypto-core-lib/package.json packages/crypto-core-lib/package.json
 COPY tests/acceptance/package.json tests/acceptance/package.json

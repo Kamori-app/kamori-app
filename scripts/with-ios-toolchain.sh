@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run an iOS build/test with a scoped Xcode selection, including Dart hooks.
-# Example (from apps/dav-bridge-mobile):
+# Example (from apps/kamori-mobile):
 #   ../../scripts/with-ios-toolchain.sh flutter build ios --release --no-codesign \
 #     --dart-define=KAMORI_USE_MOCK_RUST=false
 set -euo pipefail

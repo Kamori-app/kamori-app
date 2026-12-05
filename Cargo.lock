@@ -1322,37 +1322,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "dav-bridge-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "apple-native-keyring-store",
- "crypto-core-lib",
- "dbus-secret-service-keyring-store",
- "ed25519-dalek 3.0.0",
- "keyring-core",
- "opaque-ke",
- "open",
- "rand_core 0.6.4",
- "reqwest",
- "rmp-serde",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2 0.10.9",
- "sha2 0.11.3",
- "tauri",
- "tauri-build",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
- "uuid",
- "windows-native-keyring-store",
- "zeroize",
-]
-
-[[package]]
 name = "dbus"
 version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3215,6 +3184,37 @@ dependencies = [
  "serde",
  "serde_json",
  "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "kamori-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apple-native-keyring-store",
+ "crypto-core-lib",
+ "dbus-secret-service-keyring-store",
+ "ed25519-dalek 3.0.0",
+ "keyring-core",
+ "opaque-ke",
+ "open",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha2 0.11.3",
+ "tauri",
+ "tauri-build",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-native-keyring-store",
  "zeroize",
 ]
 

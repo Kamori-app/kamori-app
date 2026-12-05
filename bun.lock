@@ -29,8 +29,8 @@
       "name": "cloud-server",
       "version": "0.1.0",
     },
-    "apps/dav-bridge-desktop": {
-      "name": "dav-bridge-desktop",
+    "apps/kamori-desktop": {
+      "name": "kamori-desktop",
       "version": "0.1.0",
       "dependencies": {
         "@fontsource-variable/ibm-plex-sans": "^5.3.0",
@@ -51,8 +51,8 @@
         "vite": "^8.4.0",
       },
     },
-    "apps/dav-bridge-mobile": {
-      "name": "dav-bridge-mobile",
+    "apps/kamori-mobile": {
+      "name": "kamori-mobile",
       "version": "0.1.0",
     },
     "apps/web-frontend": {
@@ -319,9 +319,9 @@
 
     "crypto-core-lib": ["crypto-core-lib@workspace:packages/crypto-core-lib"],
 
-    "dav-bridge-desktop": ["dav-bridge-desktop@workspace:apps/dav-bridge-desktop"],
+    "kamori-desktop": ["kamori-desktop@workspace:apps/kamori-desktop"],
 
-    "dav-bridge-mobile": ["dav-bridge-mobile@workspace:apps/dav-bridge-mobile"],
+    "kamori-mobile": ["kamori-mobile@workspace:apps/kamori-mobile"],
 
     "deepmerge": ["deepmerge@4.3.1", "", {}, "sha512-3sUqbMEc77XqpdNO7FRyRog+eW3ph+GYCbj+rK+uYyRMuwsVy0rMiVtPn+QJlKFvWP/1PYpapqYn0Me2knFn+A=="],
 

@@ -25,8 +25,8 @@
         privacy: `${repository}/blob/main/docs/whitepapers/security-and-privacy.md`,
         privacyRu: `${repository}/blob/main/docs/whitepapers/security-and-privacy.ru.md`,
         selfHost: `${repository}/blob/main/apps/cloud-server/README.md`,
-        buildDesktop: `${repository}/blob/main/apps/dav-bridge-desktop/README.md`,
-        buildMobile: `${repository}/blob/main/apps/dav-bridge-mobile/README.md`,
+        buildDesktop: `${repository}/blob/main/apps/kamori-desktop/README.md`,
+        buildMobile: `${repository}/blob/main/apps/kamori-mobile/README.md`,
     };
 
     const copies = {

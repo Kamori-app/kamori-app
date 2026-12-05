@@ -17,14 +17,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY packages/crypto-core-lib/Cargo.toml packages/crypto-core-lib/Cargo.toml
 COPY apps/cloud-server/Cargo.toml apps/cloud-server/Cargo.toml
-COPY apps/dav-bridge-desktop/src-tauri/Cargo.toml apps/dav-bridge-desktop/src-tauri/Cargo.toml
+COPY apps/kamori-desktop/src-tauri/Cargo.toml apps/kamori-desktop/src-tauri/Cargo.toml
 RUN install -d packages/crypto-core-lib/src apps/cloud-server/src \
-        apps/dav-bridge-desktop/src-tauri/src \
+        apps/kamori-desktop/src-tauri/src \
     && printf 'pub fn dependency_cache_placeholder() {}\n' \
         > packages/crypto-core-lib/src/lib.rs \
     && printf 'fn main() {}\n' > apps/cloud-server/src/main.rs \
     && printf 'pub fn dependency_cache_placeholder() {}\n' \
-        > apps/dav-bridge-desktop/src-tauri/src/lib.rs \
+        > apps/kamori-desktop/src-tauri/src/lib.rs \
     && cargo build --locked -p cloud-server --release
 
 COPY packages/crypto-core-lib/src packages/crypto-core-lib/src

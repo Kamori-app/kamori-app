@@ -2,11 +2,11 @@
 members = [
   "packages/crypto-core-lib",
   "apps/cloud-server",
-  "apps/dav-bridge-desktop/src-tauri",
+  "apps/kamori-desktop/src-tauri",
 ]
 exclude = [
-  "apps/dav-bridge-desktop",
-  "apps/dav-bridge-mobile",
+  "apps/kamori-desktop",
+  "apps/kamori-mobile",
 ]
 resolver = "2"
 

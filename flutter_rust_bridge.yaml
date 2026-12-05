@@ -3,6 +3,6 @@ rust_root: packages/crypto-core-lib
 rust_output: packages/crypto-core-lib/src/frb_generated.rs
 rust_features:
   - frb
-dart_output: apps/dav-bridge-mobile/lib/src/rust/gen
-dart_root: apps/dav-bridge-mobile
+dart_output: apps/kamori-mobile/lib/src/rust/gen
+dart_root: apps/kamori-mobile
 auto_upgrade_dependency: false

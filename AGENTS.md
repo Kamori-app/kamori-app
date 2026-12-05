@@ -3,8 +3,8 @@
 ## Project Structure & Module Organization
 Kamori is a monorepo using Bun workspaces + Turborepo and a Rust Cargo workspace.
 - `apps/cloud-server/`: Rust Axum backend (`src/`, SQL migrations in `migrations/`).
-- `apps/dav-bridge-desktop/`: desktop bridge UI + Tauri wrapper (`src-tauri/`).
-- `apps/dav-bridge-mobile/`: Flutter mobile bridge (`lib/`, tests in `test/`).
+- `apps/kamori-desktop/`: Tauri desktop app: control center and local DAV bridge (`src-tauri/`).
+- `apps/kamori-mobile/`: Flutter Android/iOS PIM client (`lib/`, tests in `test/`).
 - `packages/crypto-core-lib/`: shared Rust crypto/runtime library (WASM + FRB surface).
 - `SPEC.md`: consolidated specification and historical iteration notes.
 
@@ -47,10 +47,10 @@ Rust-focused commands:
 - `bun run --filter crypto-core-lib fast`: quick compile/tests-check loop for FRB core.
 
 Flutter:
-- `cd apps/dav-bridge-mobile && flutter pub get`
-- `cd apps/dav-bridge-mobile && flutter analyze`
-- `cd apps/dav-bridge-mobile && flutter test`
-- `cd apps/dav-bridge-mobile && flutter create . --platforms=android,ios --overwrite` (only when regenerating platform scaffolding)
+- `cd apps/kamori-mobile && flutter pub get`
+- `cd apps/kamori-mobile && flutter analyze`
+- `cd apps/kamori-mobile && flutter test`
+- `cd apps/kamori-mobile && flutter create . --platforms=android,ios --overwrite` (only when regenerating platform scaffolding)
 
 Web frontend (targeted):
 - `bun run --filter web-frontend check`
@@ -59,7 +59,7 @@ Web frontend (targeted):
 
 FRB codegen:
 - `flutter_rust_bridge_codegen generate` (from repo root with current config)
-- Regenerated bindings in `apps/dav-bridge-mobile/lib/src/rust/gen/` and `packages/crypto-core-lib/src/frb_generated.rs` are committed.
+- Regenerated bindings in `apps/kamori-mobile/lib/src/rust/gen/` and `packages/crypto-core-lib/src/frb_generated.rs` are committed.
 
 ## Coding Style & Naming Conventions
 - Rust: follow `rustfmt` defaults (4-space indentation), keep clippy warnings at zero.
@@ -79,7 +79,7 @@ FRB codegen:
 
 ## Mobile Workflow Guardrails
 - Do not run `flutter create` in repository root.
-- Run `flutter create` only in `apps/dav-bridge-mobile`.
+- Run `flutter create` only in `apps/kamori-mobile`.
 - Use `--platforms=android,ios` to avoid generating unsupported platform directories.
 - Re-check `pubspec.yaml`, `lib/main.dart`, and `test/widget_test.dart` after `flutter create` because Flutter can overwrite app-specific files.
 - Flutter debug builds default to mock Rust bridge unless overridden. For real FRB runtime in debug, pass:
