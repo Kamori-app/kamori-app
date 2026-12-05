@@ -8,10 +8,10 @@ separate trademark policy.
 | --- | --- |
 | `apps/cloud-server` | AGPL-3.0-only |
 | `apps/web-frontend` | AGPL-3.0-only |
-| `apps/dav-bridge-desktop` | AGPL-3.0-only |
+| `apps/kamori-desktop` | AGPL-3.0-only |
 | `packages/crypto-core-lib` | Apache-2.0 |
 | public protocol schemas, types, and SDKs | Apache-2.0 |
-| `apps/dav-bridge-mobile` | Apache-2.0 |
+| `apps/kamori-mobile` | Apache-2.0 |
 | project documentation | CC-BY-SA-4.0 |
 
 Canonical license texts are distributed in `LICENSES/`. This split and the

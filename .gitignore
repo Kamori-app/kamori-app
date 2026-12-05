@@ -2,10 +2,10 @@
 # kamori-app — root .gitignore
 #
 # Covers all workspace members:
-#   - Rust (cargo workspace: cloud-server, dav-bridge-desktop, crypto-core-lib)
+#   - Rust (cargo workspace: cloud-server, kamori-desktop, crypto-core-lib)
 #   - Tauri v2 desktop (src-tauri/)
-#   - SvelteKit / Vite (web-app, dav-bridge-desktop frontend)
-#   - Flutter + flutter_rust_bridge (dav-bridge-mobile)
+#   - SvelteKit / Vite (web-app, kamori-desktop frontend)
+#   - Flutter + flutter_rust_bridge (kamori-mobile)
 #   - Turborepo + pnpm
 #   - CI, editors, OS artefacts
 #
@@ -146,9 +146,9 @@ yarn.lock
 **/dist/
 
 # Tauri validates frontendDist during Rust-only checks on a clean checkout.
-!apps/dav-bridge-desktop/dist/
-apps/dav-bridge-desktop/dist/*
-!apps/dav-bridge-desktop/dist/.gitkeep
+!apps/kamori-desktop/dist/
+apps/kamori-desktop/dist/*
+!apps/kamori-desktop/dist/.gitkeep
 
 # Vite cache
 **/.vite/
@@ -176,11 +176,11 @@ tests/acceptance/artifacts/
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Tauri generated bindings / capabilities helper files
-apps/dav-bridge-desktop/src-tauri/gen/
-apps/dav-bridge-desktop/src-tauri/target/
+apps/kamori-desktop/src-tauri/gen/
+apps/kamori-desktop/src-tauri/target/
 
 # Tauri bundle output (platform installers: .dmg, .exe, .deb, .AppImage, etc.)
-apps/dav-bridge-desktop/src-tauri/target/release/bundle/
+apps/kamori-desktop/src-tauri/target/release/bundle/
 
 # Tauri signing keys (NEVER commit)
 **/tauri-signing-private-key*
@@ -194,89 +194,89 @@ apps/dav-bridge-desktop/src-tauri/target/release/bundle/
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FLUTTER — dav-bridge-mobile
+# FLUTTER — kamori-mobile
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Flutter build outputs
-apps/dav-bridge-mobile/build/
-apps/dav-bridge-mobile/.dart_tool/
-apps/dav-bridge-mobile/.flutter-plugins
-apps/dav-bridge-mobile/.flutter-plugins-dependencies
-apps/dav-bridge-mobile/.packages
-apps/dav-bridge-mobile/.metadata
-apps/dav-bridge-mobile/pubspec_overrides.yaml
-apps/dav-bridge-mobile/.fvm/
-apps/dav-bridge-mobile/.gitignore
+apps/kamori-mobile/build/
+apps/kamori-mobile/.dart_tool/
+apps/kamori-mobile/.flutter-plugins
+apps/kamori-mobile/.flutter-plugins-dependencies
+apps/kamori-mobile/.packages
+apps/kamori-mobile/.metadata
+apps/kamori-mobile/pubspec_overrides.yaml
+apps/kamori-mobile/.fvm/
+apps/kamori-mobile/.gitignore
 
 # Flutter generated files (recreated by `flutter pub get`)
-apps/dav-bridge-mobile/.pub-cache/
+apps/kamori-mobile/.pub-cache/
 
 # Dart analysis server cache
-apps/dav-bridge-mobile/.dart_tool/
+apps/kamori-mobile/.dart_tool/
 
 # Android build artefacts
-apps/dav-bridge-mobile/android/.gradle/
-apps/dav-bridge-mobile/android/.kotlin/
-apps/dav-bridge-mobile/android/.cxx/
-apps/dav-bridge-mobile/android/**/externalNativeBuild/
-apps/dav-bridge-mobile/android/app/build/
-apps/dav-bridge-mobile/android/captures/
-apps/dav-bridge-mobile/android/local.properties
-apps/dav-bridge-mobile/android/key.properties
-apps/dav-bridge-mobile/android/*.jks
-apps/dav-bridge-mobile/android/*.keystore
+apps/kamori-mobile/android/.gradle/
+apps/kamori-mobile/android/.kotlin/
+apps/kamori-mobile/android/.cxx/
+apps/kamori-mobile/android/**/externalNativeBuild/
+apps/kamori-mobile/android/app/build/
+apps/kamori-mobile/android/captures/
+apps/kamori-mobile/android/local.properties
+apps/kamori-mobile/android/key.properties
+apps/kamori-mobile/android/*.jks
+apps/kamori-mobile/android/*.keystore
 
 # Android signing keys — NEVER commit
-apps/dav-bridge-mobile/android/app/upload-keystore.jks
-apps/dav-bridge-mobile/android/app/debug.keystore
+apps/kamori-mobile/android/app/upload-keystore.jks
+apps/kamori-mobile/android/app/debug.keystore
 
 # iOS build artefacts
-apps/dav-bridge-mobile/ios/Pods/
-apps/dav-bridge-mobile/ios/Flutter/Debug.xcconfig
-apps/dav-bridge-mobile/ios/Flutter/Generated.xcconfig
-apps/dav-bridge-mobile/ios/Flutter/app.flx
-apps/dav-bridge-mobile/ios/Flutter/ephemeral/
-apps/dav-bridge-mobile/ios/Flutter/flutter_assets/
-apps/dav-bridge-mobile/ios/Flutter/flutter_export_environment.sh
-apps/dav-bridge-mobile/ios/Runner.xcworkspace/xcshareddata/
-apps/dav-bridge-mobile/ios/Runner/GeneratedPluginRegistrant.m
-apps/dav-bridge-mobile/ios/Runner/GeneratedPluginRegistrant.h
-apps/dav-bridge-mobile/ios/.symlinks/
+apps/kamori-mobile/ios/Pods/
+apps/kamori-mobile/ios/Flutter/Debug.xcconfig
+apps/kamori-mobile/ios/Flutter/Generated.xcconfig
+apps/kamori-mobile/ios/Flutter/app.flx
+apps/kamori-mobile/ios/Flutter/ephemeral/
+apps/kamori-mobile/ios/Flutter/flutter_assets/
+apps/kamori-mobile/ios/Flutter/flutter_export_environment.sh
+apps/kamori-mobile/ios/Runner.xcworkspace/xcshareddata/
+apps/kamori-mobile/ios/Runner/GeneratedPluginRegistrant.m
+apps/kamori-mobile/ios/Runner/GeneratedPluginRegistrant.h
+apps/kamori-mobile/ios/.symlinks/
 
 # macOS Flutter desktop
-apps/dav-bridge-mobile/macos/Pods/
-apps/dav-bridge-mobile/macos/Flutter/GeneratedPluginRegistrant.swift
-apps/dav-bridge-mobile/macos/Flutter/Generated.xcconfig
-apps/dav-bridge-mobile/macos/Flutter/ephemeral/
-apps/dav-bridge-mobile/macos/.symlinks/
+apps/kamori-mobile/macos/Pods/
+apps/kamori-mobile/macos/Flutter/GeneratedPluginRegistrant.swift
+apps/kamori-mobile/macos/Flutter/Generated.xcconfig
+apps/kamori-mobile/macos/Flutter/ephemeral/
+apps/kamori-mobile/macos/.symlinks/
 
 # Unsupported Flutter targets in this repository (mobile app is Android + iOS)
-apps/dav-bridge-mobile/macos/
-apps/dav-bridge-mobile/linux/
-apps/dav-bridge-mobile/windows/
-apps/dav-bridge-mobile/web/
+apps/kamori-mobile/macos/
+apps/kamori-mobile/linux/
+apps/kamori-mobile/windows/
+apps/kamori-mobile/web/
 
 # Linux Flutter desktop
-apps/dav-bridge-mobile/linux/flutter/generated_plugin_registrant.cc
-apps/dav-bridge-mobile/linux/flutter/generated_plugin_registrant.h
-apps/dav-bridge-mobile/linux/flutter/generated_plugins.cmake
+apps/kamori-mobile/linux/flutter/generated_plugin_registrant.cc
+apps/kamori-mobile/linux/flutter/generated_plugin_registrant.h
+apps/kamori-mobile/linux/flutter/generated_plugins.cmake
 
 # Windows Flutter desktop
-apps/dav-bridge-mobile/windows/flutter/generated_plugin_registrant.cc
-apps/dav-bridge-mobile/windows/flutter/generated_plugin_registrant.h
-apps/dav-bridge-mobile/windows/flutter/generated_plugins.cmake
+apps/kamori-mobile/windows/flutter/generated_plugin_registrant.cc
+apps/kamori-mobile/windows/flutter/generated_plugin_registrant.h
+apps/kamori-mobile/windows/flutter/generated_plugins.cmake
 
 # flutter_rust_bridge v2 generated Dart bindings (regenerated by frb_codegen)
 # These ARE generated code but are typically committed so that `flutter pub get`
 # doesn't require the full Rust toolchain.
 # Uncomment the lines below if you prefer to regenerate them in CI instead:
-# apps/dav-bridge-mobile/lib/src/bridge/generated/
+# apps/kamori-mobile/lib/src/bridge/generated/
 
 # frb_codegen C header (regenerated by `flutter_rust_bridge_codegen generate`)
-apps/dav-bridge-mobile/ios/Runner/bridge_generated.h
+apps/kamori-mobile/ios/Runner/bridge_generated.h
 
 # Flutter test coverage
-apps/dav-bridge-mobile/coverage/
+apps/kamori-mobile/coverage/
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -565,12 +565,12 @@ massif.out.*
 !.github/**
 
 # Tauri icon assets (not build output — committed source)
-!apps/dav-bridge-desktop/src-tauri/icons/
+!apps/kamori-desktop/src-tauri/icons/
 
 # Tauri capabilities (security policy — must be reviewed and committed)
-!apps/dav-bridge-desktop/src-tauri/capabilities/
+!apps/kamori-desktop/src-tauri/capabilities/
 
 # flutter_rust_bridge generated bindings (committed for DX convenience)
-!apps/dav-bridge-mobile/lib/src/rust/gen/
-!apps/dav-bridge-mobile/lib/src/rust/gen/**
+!apps/kamori-mobile/lib/src/rust/gen/
+!apps/kamori-mobile/lib/src/rust/gen/**
 !packages/crypto-core-lib/src/frb_generated.rs

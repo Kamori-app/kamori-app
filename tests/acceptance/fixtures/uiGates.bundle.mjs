@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve, extname } from "node:path";
 const fixtures = dirname(new URL(import.meta.url).pathname);
 const kind = process.argv[2];
-const app = kind === "desktop" ? "dav-bridge-desktop" : kind === "admin" ? "admin-frontend" : "web-frontend";
+const app = kind === "desktop" ? "kamori-desktop" : kind === "admin" ? "admin-frontend" : "web-frontend";
 const requireApp = createRequire(new URL(`../../../apps/${app}/package.json`, import.meta.url));
 const { compile } = requireApp("svelte/compiler");
 const lib = resolve(fixtures, `../../../apps/${app}/src/lib`);

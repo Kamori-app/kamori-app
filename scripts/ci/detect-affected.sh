@@ -61,13 +61,13 @@ else
     esac
 
     case "$file" in
-      Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml|apps/cloud-server/*|packages/crypto-core-lib/*|apps/dav-bridge-desktop/src-tauri/*|scripts/cargo-*.sh)
+      Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml|apps/cloud-server/*|packages/crypto-core-lib/*|apps/kamori-desktop/src-tauri/*|scripts/cargo-*.sh)
         rust=true
         ;;
     esac
 
     case "$file" in
-      Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml|packages/crypto-core-lib/*|apps/*/Cargo.toml|apps/*/*/Cargo.toml|packages/*/Cargo.toml|scripts/web-crypto-wasm.mjs|scripts/web-crypto-wasm.test.mjs|scripts/frontend-server.mjs|scripts/frontend-server.test.mjs|package.json|bun.lock|bunfig.toml|turbo.json|apps/*/package.json|packages/*/package.json|tests/*/package.json|apps/web-frontend/*|apps/admin-frontend/*|apps/dav-bridge-desktop/*)
+      Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml|packages/crypto-core-lib/*|apps/*/Cargo.toml|apps/*/*/Cargo.toml|packages/*/Cargo.toml|scripts/web-crypto-wasm.mjs|scripts/web-crypto-wasm.test.mjs|scripts/frontend-server.mjs|scripts/frontend-server.test.mjs|package.json|bun.lock|bunfig.toml|turbo.json|apps/*/package.json|packages/*/package.json|tests/*/package.json|apps/web-frontend/*|apps/admin-frontend/*|apps/kamori-desktop/*)
         frontend=true
         ;;
       tests/acceptance/ui-gates.config.ts|tests/acceptance/specs/uiHost.ts|tests/acceptance/specs/*-ui.spec.ts|tests/acceptance/fixtures/uiGates.bundle.mjs|tests/acceptance/fixtures/*Ui.js|tests/acceptance/specs/pim-recurrence.spec.ts|tests/acceptance/fixtures/calendarCorpus.js|tests/acceptance/fixtures/taskEditor.bundle.mjs)
@@ -78,19 +78,19 @@ else
     esac
 
     case "$file" in
-      apps/dav-bridge-mobile/lib/*|apps/dav-bridge-mobile/test/*|apps/dav-bridge-mobile/pubspec.yaml|apps/dav-bridge-mobile/pubspec.lock|apps/dav-bridge-mobile/analysis_options.yaml)
+      apps/kamori-mobile/lib/*|apps/kamori-mobile/test/*|apps/kamori-mobile/pubspec.yaml|apps/kamori-mobile/pubspec.lock|apps/kamori-mobile/analysis_options.yaml)
         mobile=true
         android=true
         ios=true
         ;;
-      apps/dav-bridge-mobile/rust_builder/*|packages/crypto-core-lib/*|flutter_rust_bridge.yaml|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml)
+      apps/kamori-mobile/rust_builder/*|packages/crypto-core-lib/*|flutter_rust_bridge.yaml|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml)
         android=true
         ios=true
         ;;
-      apps/dav-bridge-mobile/android/*)
+      apps/kamori-mobile/android/*)
         android=true
         ;;
-      apps/dav-bridge-mobile/ios/*)
+      apps/kamori-mobile/ios/*)
         ios=true
         ;;
     esac

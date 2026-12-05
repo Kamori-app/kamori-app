@@ -114,8 +114,8 @@ acceptance_only=$(printf '%s\n' \
   'infrastructure=false')
 assert_case "unrelated acceptance spec" "$acceptance_only" tests/acceptance/specs/smoke.spec.ts
 assert_case "unrelated acceptance fixture" "$acceptance_only" tests/acceptance/fixtures/browserDurability.js
-assert_case "shared mobile Dart" "$mobile_shared" apps/dav-bridge-mobile/lib/main.dart
-assert_case "iOS platform" "$ios_only" apps/dav-bridge-mobile/ios/Runner/Info.plist
+assert_case "shared mobile Dart" "$mobile_shared" apps/kamori-mobile/lib/main.dart
+assert_case "iOS platform" "$ios_only" apps/kamori-mobile/ios/Runner/Info.plist
 assert_case "cloud server" "$cloud" apps/cloud-server/src/main.rs
 assert_case "host configuration" "$host_config" deploy/host-config/kamori-install-host-config
 assert_case "CI definition" "$all" .github/workflows/ci.yml
@@ -157,4 +157,4 @@ for guard_input in scripts/web-crypto-wasm.mjs scripts/web-crypto-wasm.test.mjs;
 done
 assert_case "cloud manifest also affects WASM graph" "${cloud/frontend=false/frontend=true}" apps/cloud-server/Cargo.toml
 assert_case "Cargo configuration" "$crypto_shared" .cargo/config.toml
-assert_case "desktop workspace manifest" "${cloud/frontend=false/frontend=true}" apps/dav-bridge-desktop/src-tauri/Cargo.toml
+assert_case "desktop workspace manifest" "${cloud/frontend=false/frontend=true}" apps/kamori-desktop/src-tauri/Cargo.toml

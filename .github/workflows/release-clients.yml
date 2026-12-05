@@ -43,9 +43,9 @@ jobs:
           fi
           version="${RELEASE_TAG#v}"
           test "$(jq -r .version package.json)" = "$version"
-          test "$(jq -r .version apps/dav-bridge-desktop/src-tauri/tauri.conf.json)" = "$version"
-          test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/dav-bridge-desktop/src-tauri/Cargo.toml | head -1)" = "$version"
-          test "$(sed -n 's/^version: \([^+]*\).*/\1/p' apps/dav-bridge-mobile/pubspec.yaml | head -1)" = "$version"
+          test "$(jq -r .version apps/kamori-desktop/src-tauri/tauri.conf.json)" = "$version"
+          test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/kamori-desktop/src-tauri/Cargo.toml | head -1)" = "$version"
+          test "$(sed -n 's/^version: \([^+]*\).*/\1/p' apps/kamori-mobile/pubspec.yaml | head -1)" = "$version"
       - name: Create or reuse draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,7 +147,7 @@ jobs:
               }
             }
           } | ConvertTo-Json -Depth 4
-          Set-Content -Path apps/dav-bridge-desktop/src-tauri/tauri.release.conf.json -Value $releaseConfig
+          Set-Content -Path apps/kamori-desktop/src-tauri/tauri.release.conf.json -Value $releaseConfig
       - name: Build and attach native bundles
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
@@ -159,7 +159,7 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          projectPath: apps/dav-bridge-desktop
+          projectPath: apps/kamori-desktop
           tagName: ${{ env.RELEASE_TAG }}
           releaseDraft: true
           args: ${{ matrix.tauri_args }}
@@ -173,8 +173,8 @@ jobs:
           test -n "$FLATPAK_GPG_PRIVATE_KEY"
           test -n "$FLATPAK_GPG_KEY_ID"
           flatpak install --user --noninteractive flathub org.gnome.Platform//50 org.gnome.Sdk//50
-          install -Dm755 target/release/dav-bridge-desktop packaging/flatpak/dist/kamori
-          install -Dm644 apps/dav-bridge-desktop/src-tauri/icons/icon.png packaging/flatpak/dist/icon.png
+          install -Dm755 target/release/kamori-desktop packaging/flatpak/dist/kamori
+          install -Dm644 apps/kamori-desktop/src-tauri/icons/icon.png packaging/flatpak/dist/icon.png
           printf '%s' "$FLATPAK_GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
           sign_args=("--gpg-sign=$FLATPAK_GPG_KEY_ID")
           flatpak-builder --user --force-clean --repo=flatpak-repo "${sign_args[@]}" flatpak-build packaging/flatpak/app.kamori.desktop.yml
@@ -200,9 +200,9 @@ jobs:
     environment: release
     defaults:
       run:
-        working-directory: apps/dav-bridge-mobile
+        working-directory: apps/kamori-mobile
     env:
-      KAMORI_ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/apps/dav-bridge-mobile/android/release-keystore.jks
+      KAMORI_ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/apps/kamori-mobile/android/release-keystore.jks
       KAMORI_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       KAMORI_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       KAMORI_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -262,9 +262,9 @@ jobs:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
-            apps/dav-bridge-mobile/build/app/outputs/bundle/release/app-release.aab
-            apps/dav-bridge-mobile/build/app/outputs/bundle/release/kamori.apks
-            apps/dav-bridge-mobile/build/app/outputs/flutter-apk/app-release.apk
+            apps/kamori-mobile/build/app/outputs/bundle/release/app-release.aab
+            apps/kamori-mobile/build/app/outputs/bundle/release/kamori.apks
+            apps/kamori-mobile/build/app/outputs/flutter-apk/app-release.apk
 
   ios:
     name: iOS signed IPA
@@ -276,7 +276,7 @@ jobs:
     environment: release
     defaults:
       run:
-        working-directory: apps/dav-bridge-mobile
+        working-directory: apps/kamori-mobile
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -345,7 +345,7 @@ jobs:
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
-          files: apps/dav-bridge-mobile/build/ios/ipa/*.ipa
+          files: apps/kamori-mobile/build/ios/ipa/*.ipa
       - name: Remove iOS signing material
         if: always()
         env:

@@ -30,10 +30,10 @@
     ]
   },
   "inputs": {
-    "Cargo.lock": "bec2652bcd4a97e4599bb95380df2ae8eb7ae5cdf9e2a0fde8647948940dca90",
-    "Cargo.toml": "f9dabfb8ca4b32ee8114b3434bf12362a78c7a2bd08cc07abb64aee9aefcf35d",
+    "Cargo.lock": "5a82207e4b5e52d7aef447f5d172266ffa283aa1419046b5edc9d2dcb57eb390",
+    "Cargo.toml": "0e94f85eb23895da9948b699c3419bc6cbac0c8faf002ccfb99fcf78b4156e7f",
     "apps/cloud-server/Cargo.toml": "d96be8891f3bd258d3dd1125010bb005a9e5b15d0a784269f44cfd5ab477e3a2",
-    "apps/dav-bridge-desktop/src-tauri/Cargo.toml": "118c50cc32c46a28f17cee5839414d4654bec615640d1a0028d6cfa24741915b",
+    "apps/kamori-desktop/src-tauri/Cargo.toml": "ff21d790091ca7b7e5f2b2490cfb7566e9e3cf92f9d59415e4f7bd2e92423eb0",
     "packages/crypto-core-lib/Cargo.toml": "7d145644be3f5011b0a63ed588ed139ff9503943e05e254948587a53fcb440fb",
     "packages/crypto-core-lib/src/account_keys.rs": "12f0c987b878852b2ba118673b70ded7beeb73edb1ae4079f128572318a3b6bb",
     "packages/crypto-core-lib/src/crypto.rs": "739ddc259980b7dcbac37ff77525ce83c2fed71a9bfc892eb1e7161291c3b274",
@@ -48,7 +48,7 @@
     "packages/crypto-core-lib/src/frb_api/state.rs": "b0d7f5953737158b7fd49da8bfe398c378a2a25387fb5413e29df8059d8caa8c",
     "packages/crypto-core-lib/src/frb_api/transport.rs": "4f5e8cb452d96ecee5a05fe482dfd4685695249296f81a47e8ab16e05e794304",
     "packages/crypto-core-lib/src/frb_api/types.rs": "89b4ee0c1578305d7766a3bda457658a1632e6fd3c33b57877990f6440bd846a",
-    "packages/crypto-core-lib/src/frb_generated.rs": "b24b893fa974f6bc2a1364a3f559eed50082731382ee943adf7ed39b9197c07a",
+    "packages/crypto-core-lib/src/frb_generated.rs": "6b40f42b0e8a8df3ea97119179d3a858b79311af3e0abdac5982666100134935",
     "packages/crypto-core-lib/src/lib.rs": "efd3321eedc149e28ce2982fc131fd57f22d73598855117344d57e9d6a655187",
     "packages/crypto-core-lib/src/local_bridge_runner/apply.rs": "a4bd8d3c543b2cbf5b0232514c10ca258c8ea18df4bf1b609294d947f51e4a0f",
     "packages/crypto-core-lib/src/local_bridge_runner/cache.rs": "1f3e9c6a8f7225f660a09b28d0af7a9ce26bf4732368cd59f66bdab645b50313",

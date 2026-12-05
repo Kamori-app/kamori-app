@@ -23,7 +23,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: pub
-    directory: /apps/dav-bridge-mobile
+    directory: /apps/kamori-mobile
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -32,7 +32,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: gradle
-    directory: /apps/dav-bridge-mobile/android
+    directory: /apps/kamori-mobile/android
     schedule:
       interval: weekly
     open-pull-requests-limit: 3

@@ -3430,14 +3430,14 @@ mod io {
     flutter_rust_bridge::frb_generated_boilerplate_io!();
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn frbgen_dav_bridge_mobile_rust_arc_increment_strong_count_RustOpaque_MobileSessionLease(
+    pub extern "C" fn frbgen_kamori_mobile_rust_arc_increment_strong_count_RustOpaque_MobileSessionLease(
         ptr: *const std::ffi::c_void,
     ) {
         MoiArc::<MobileSessionLease>::increment_strong_count(ptr as _);
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn frbgen_dav_bridge_mobile_rust_arc_decrement_strong_count_RustOpaque_MobileSessionLease(
+    pub extern "C" fn frbgen_kamori_mobile_rust_arc_decrement_strong_count_RustOpaque_MobileSessionLease(
         ptr: *const std::ffi::c_void,
     ) {
         MoiArc::<MobileSessionLease>::decrement_strong_count(ptr as _);

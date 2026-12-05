@@ -30,8 +30,8 @@ Do not treat an unsigned development build as a supported backup service.
 
 - `apps/cloud-server` — Rust/Axum API and background workers.
 - `apps/web-frontend` — SvelteKit landing and offline web client.
-- `apps/dav-bridge-desktop` — Tauri desktop control center and DAV bridge.
-- `apps/dav-bridge-mobile` — Flutter Android/iOS PIM client.
+- `apps/kamori-desktop` — Tauri desktop control center and DAV bridge.
+- `apps/kamori-mobile` — Flutter Android/iOS PIM client.
 - `packages/crypto-core-lib` — shared Rust crypto, protocol, sync, PIM, and DAV core.
 - `docs` — architecture decisions, roadmap, protocols, and guides.
 - `SPEC.md` — normative product contract.
@@ -94,9 +94,9 @@ Targeted applications:
 ```bash
 bun run --filter cloud-server dev
 bun run --filter web-frontend dev
-bun run --filter dav-bridge-desktop tauri:dev
+bun run --filter kamori-desktop tauri:dev
 
-cd apps/dav-bridge-mobile
+cd apps/kamori-mobile
 flutter pub get
 flutter run
 ```

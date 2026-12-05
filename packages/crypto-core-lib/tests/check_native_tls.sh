@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 # Inspect each package alone and exclude dev dependencies/cloud-server feature unification.
-for package in crypto-core-lib dav-bridge-desktop; do
+for package in crypto-core-lib kamori-desktop; do
   options=(-p "$package")
   if [[ "$package" == crypto-core-lib ]]; then
     options+=(--no-default-features --features frb)
