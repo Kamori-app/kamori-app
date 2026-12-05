@@ -279,6 +279,14 @@ pub async fn mobile_reset_unreadable_cache(
     .await?
 }
 
+/// Whether the local cache has any file: the main file, `-wal` or `-shm`. A key may
+/// be created only when it has none. A file that cannot be looked at is an error,
+/// never "no file".
+#[flutter_rust_bridge::frb]
+pub async fn mobile_cache_file_exists(sqlite_path: String) -> Result<bool, String> {
+    bridge::mobile_cache_file_exists_impl(sqlite_path).await
+}
+
 #[flutter_rust_bridge::frb]
 pub async fn mobile_sync_now(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,

@@ -276,9 +276,14 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   final List<({String path, List<int>? key})> cacheResets = [];
   Object? resetFailure;
   bool cacheFile = false;
+  Object? cacheFileFailure;
 
   @override
-  Future<bool> cacheFileExists({required String sqlitePath}) async => cacheFile;
+  Future<bool> cacheFileExists({required String sqlitePath}) async {
+    final failure = cacheFileFailure;
+    if (failure != null) throw failure;
+    return cacheFile;
+  }
 
   @override
   Future<String> resetUnreadableCache({
@@ -589,12 +594,19 @@ class _FailingRuntimeStorage extends _FakeSyncRuntimeStorage {
 class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
   List<int>? stored;
   final List<String> asideSuffixes = [];
+  Object? readFailure;
 
   @override
-  Future<List<int>?> read() async => stored;
+  Future<List<int>?> read() async {
+    final failure = readFailure;
+    if (failure != null) throw failure;
+    return stored;
+  }
 
   @override
   Future<List<int>?> readOrCreate({required bool cacheFileExists}) async {
+    final failure = readFailure;
+    if (failure != null) throw failure;
     if (stored == null && cacheFileExists) return null;
     return stored ??= List<int>.filled(32, 7);
   }
@@ -1592,6 +1604,45 @@ void main() {
         expect(cacheKeys.stored, isNull);
         expect(bridge.passwordLoginCalls, 0);
       });
+
+      test('missing key stops sign-in before the password is spent', () async {
+        configureFailure = null;
+        bridge.cacheFile = true;
+        // No restore: the check in sign-in itself must catch it.
+        await signIn();
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().isAuthenticated, isFalse);
+        expect(bridge.passwordLoginCalls, 0);
+        expect(cacheKeys.stored, isNull);
+      });
+
+      for (final kind in ['key store', 'file check']) {
+        test('$kind read error offers no reset and creates no key', () async {
+          configureFailure = null;
+          bridge.cacheFile = true;
+          if (kind == 'key store') {
+            cacheKeys.readFailure = PlatformException(code: 'keystore');
+          } else {
+            bridge.cacheFileFailure = 'look for the cache: stat error';
+          }
+          await controller().restorePersistedSession();
+
+          expect(state().cacheUnreadable, isFalse);
+          expect(state().isAuthenticated, isFalse);
+          expect(state().error, isNotNull);
+          expect(cacheKeys.stored, isNull);
+          expect(bridge.configureCalls, 0);
+          expect(bridge.cacheResets, isEmpty);
+
+          await controller().resetLocalCache();
+          expect(bridge.cacheResets, isEmpty);
+          await signIn();
+          expect(bridge.passwordLoginCalls, 0);
+          expect(cacheKeys.stored, isNull);
+          expect(bridge.cacheFile, isTrue);
+        });
+      }
 
       test('missing key resets the cache after confirmation', () async {
         configureFailure = null;

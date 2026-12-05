@@ -172,6 +172,13 @@ Future<String> mobileResetUnreadableCache(
     RustLib.instance.api.crateFrbApiMobileResetUnreadableCache(
         session: session, sqlitePath: sqlitePath, sqliteKey: sqliteKey);
 
+/// Whether the local cache has any file: the main file, `-wal` or `-shm`. A key may
+/// be created only when it has none. A file that cannot be looked at is an error,
+/// never "no file".
+Future<bool> mobileCacheFileExists({required String sqlitePath}) =>
+    RustLib.instance.api
+        .crateFrbApiMobileCacheFileExists(sqlitePath: sqlitePath);
+
 Future<MobileSyncResult> mobileSyncNow({required MobileSessionLease session}) =>
     RustLib.instance.api.crateFrbApiMobileSyncNow(session: session);
 

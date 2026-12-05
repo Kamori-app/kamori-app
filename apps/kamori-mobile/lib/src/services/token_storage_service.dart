@@ -52,7 +52,8 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
 
   static const String _refreshTokenKeyPrefix = 'kamori.refresh_token.';
   static const String _revocationKey = 'kamori.pending_revocation.v1';
-  static const AndroidOptions _androidOptions = AndroidOptions();
+  static const AndroidOptions _androidOptions =
+      AndroidOptions(resetOnError: false);
   static const IOSOptions _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );

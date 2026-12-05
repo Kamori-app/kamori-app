@@ -850,6 +850,28 @@ async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
 }
 
 #[tokio::test]
+async fn native_cache_file_exists_counts_sidecars_and_reports_errors() {
+    let path = path();
+    assert!(!mobile_cache_file_exists(path.clone()).await.unwrap());
+    // A leftover log alone is still data of a cache.
+    for end in ["-wal", "-shm"] {
+        let sidecar = format!("{path}{end}");
+        std::fs::write(&sidecar, b"x").unwrap();
+        assert!(mobile_cache_file_exists(path.clone()).await.unwrap(), "{end}");
+        std::fs::remove_file(sidecar).unwrap();
+    }
+    std::fs::write(&path, b"x").unwrap();
+    assert!(mobile_cache_file_exists(path.clone()).await.unwrap());
+    // A stat error is not "no file".
+    let under_a_file = format!("{path}/cache.sqlite3");
+    mobile_cache_file_exists(under_a_file).await.unwrap_err();
+    mobile_cache_file_exists("relative/cache".into())
+        .await
+        .unwrap_err();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn native_reset_rejects_a_relative_cache_path() {
     let lease = session().await;
     let relative = format!("relative-{}/.kamori/mobile-cache.sqlite3", Uuid::new_v4());

@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:kamori_mobile/src/models/bridge_models.dart';
@@ -241,8 +240,13 @@ class FrbRustBridgeApi implements RustBridgeApi {
   }
 
   @override
-  Future<bool> cacheFileExists({required String sqlitePath}) async =>
-      File(await resolveMobileCachePath(sqlitePath)).exists();
+  Future<bool> cacheFileExists({required String sqlitePath}) async {
+    await _ensureInitialized();
+    // Any cache file counts, and a file that cannot be looked at is an error.
+    return frb_api.mobileCacheFileExists(
+      sqlitePath: await resolveMobileCachePath(sqlitePath),
+    );
+  }
 
   /// Triggers one sync cycle and returns the applied events and whether to retry.
   @override

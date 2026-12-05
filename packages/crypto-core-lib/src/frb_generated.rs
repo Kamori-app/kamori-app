@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1155318780;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1898775810;
 
 // Section: executor
 
@@ -296,6 +296,43 @@ fn wire__crate__frb_api__mobile_acquire_session_lease_impl(
                         let output_ok = Ok::<_, ()>({
                             crate::frb_api::mobile_acquire_session_lease(api_session).await;
                         })?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__frb_api__mobile_cache_file_exists_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mobile_cache_file_exists",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sqlite_path = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::frb_api::mobile_cache_file_exists(api_sqlite_path).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2207,105 +2244,106 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        8 => {
+        8 => wire__crate__frb_api__mobile_cache_file_exists_impl(port, ptr, rust_vec_len, data_len),
+        9 => {
             wire__crate__frb_api__mobile_clear_refresh_token_impl(port, ptr, rust_vec_len, data_len)
         }
-        9 => wire__crate__frb_api__mobile_configure_sync_impl(port, ptr, rust_vec_len, data_len),
-        10 => {
+        10 => wire__crate__frb_api__mobile_configure_sync_impl(port, ptr, rust_vec_len, data_len),
+        11 => {
             wire__crate__frb_api__mobile_create_collection_impl(port, ptr, rust_vec_len, data_len)
         }
-        11 => {
+        12 => {
             wire__crate__frb_api__mobile_create_invite_code_impl(port, ptr, rust_vec_len, data_len)
         }
-        12 => wire__crate__frb_api__mobile_delete_pim_item_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__frb_api__mobile_discard_blocked_edit_impl(
+        13 => wire__crate__frb_api__mobile_delete_pim_item_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__frb_api__mobile_discard_blocked_edit_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        14 => wire__crate__frb_api__mobile_export_refresh_rotation_request_id_impl(
+        15 => wire__crate__frb_api__mobile_export_refresh_rotation_request_id_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        15 => wire__crate__frb_api__mobile_export_refresh_token_impl(
+        16 => wire__crate__frb_api__mobile_export_refresh_token_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        16 => wire__crate__frb_api__mobile_generate_device_secrets_impl(
+        17 => wire__crate__frb_api__mobile_generate_device_secrets_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        17 => wire__crate__frb_api__mobile_held_edits_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__frb_api__mobile_import_refresh_token_impl(
+        18 => wire__crate__frb_api__mobile_held_edits_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__frb_api__mobile_import_refresh_token_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        19 => wire__crate__frb_api__mobile_list_pim_items_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__frb_api__mobile_move_collection_to_trash_impl(
+        20 => wire__crate__frb_api__mobile_list_pim_items_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__frb_api__mobile_move_collection_to_trash_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        22 => wire__crate__frb_api__mobile_password_login_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__frb_api__mobile_provision_device_and_spaces_impl(
+        23 => wire__crate__frb_api__mobile_password_login_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__frb_api__mobile_provision_device_and_spaces_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        24 => {
+        25 => {
             wire__crate__frb_api__mobile_redeem_invite_code_impl(port, ptr, rust_vec_len, data_len)
         }
-        25 => wire__crate__frb_api__mobile_register_collection_key_impl(
+        26 => wire__crate__frb_api__mobile_register_collection_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        26 => wire__crate__frb_api__mobile_release_blocked_edits_impl(
+        27 => wire__crate__frb_api__mobile_release_blocked_edits_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        27 => wire__crate__frb_api__mobile_reset_unreadable_cache_impl(
+        28 => wire__crate__frb_api__mobile_reset_unreadable_cache_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        28 => wire__crate__frb_api__mobile_revoke_refresh_session_impl(
+        29 => wire__crate__frb_api__mobile_revoke_refresh_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        29 => wire__crate__frb_api__mobile_send_pending_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__frb_api__mobile_space_statuses_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__frb_api__mobile_sync_now_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__frb_api__types__mobile_sync_runtime_default_impl(
+        30 => wire__crate__frb_api__mobile_send_pending_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__frb_api__mobile_space_statuses_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__frb_api__mobile_sync_now_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__frb_api__types__mobile_sync_runtime_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        33 => wire__crate__frb_api__mobile_unregister_collection_key_impl(
+        34 => wire__crate__frb_api__mobile_unregister_collection_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        34 => wire__crate__frb_api__mobile_upsert_pim_item_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__frb_api__mobile_upsert_pim_item_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2318,7 +2356,7 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        21 => wire__crate__frb_api__mobile_new_session_lease_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__frb_api__mobile_new_session_lease_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

@@ -212,6 +212,26 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     .map_err(|error| format!("{error:#}"))
 }
 
+pub(super) async fn mobile_cache_file_exists_impl(sqlite_path: String) -> Result<bool, String> {
+    let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for end in ["", "-wal", "-shm"] {
+            let mut file = cache_file.clone().into_os_string();
+            file.push(end);
+            let file = std::path::PathBuf::from(file);
+            if file
+                .try_exists()
+                .map_err(|error| format!("look for {}: {error}", file.display()))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|error| format!("look for the local cache: {error}"))?
+}
+
 pub(super) async fn mobile_sync_now_impl() -> Result<MobileSyncResult, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     if MOBILE_COLLECTION_KEYS.lock().await.is_empty() {

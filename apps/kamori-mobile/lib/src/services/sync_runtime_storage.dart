@@ -84,7 +84,9 @@ class SecureDeviceVaultStorage implements DeviceVaultStorage {
       : _storage = storage ?? const FlutterSecureStorage();
 
   static const _legacyStorageKey = 'kamori.mobile.device_vault.v1';
-  static const _androidOptions = AndroidOptions();
+  // A read error must reach Dart: with the default, the plugin deletes what it
+  // could not read and answers "no entry".
+  static const _androidOptions = AndroidOptions(resetOnError: false);
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -268,7 +270,9 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
       : _storage = storage ?? const FlutterSecureStorage();
 
   static const _storageKey = 'kamori.mobile.local_cache_key.v1';
-  static const _androidOptions = AndroidOptions();
+  // A read error must reach Dart: with the default, the plugin deletes what it
+  // could not read and answers "no entry".
+  static const _androidOptions = AndroidOptions(resetOnError: false);
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -342,7 +346,9 @@ class SecureSyncRuntimeStorage implements SyncRuntimeStorage {
       : _storage = storage ?? const FlutterSecureStorage();
 
   static const _storageKey = 'kamori.mobile.sync_runtime.v1';
-  static const _androidOptions = AndroidOptions();
+  // A read error must reach Dart: with the default, the plugin deletes what it
+  // could not read and answers "no entry".
+  static const _androidOptions = AndroidOptions(resetOnError: false);
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
