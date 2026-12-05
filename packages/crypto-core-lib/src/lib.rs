@@ -16,7 +16,11 @@ pub use crypto::{
     CipherAlgorithm, CryptoEngine, CryptoError, EncryptedDeviceBootstrap, EncryptedGroupKey,
     EncryptedPayload, Keypair, SymmetricKey,
 };
-#[cfg(any(feature = "local-bridge", feature = "sync-runtime"))]
+#[cfg(any(
+    feature = "local-bridge",
+    feature = "sync-runtime",
+    feature = "web-runner"
+))]
 pub mod local_bridge_runner;
 
 #[cfg(feature = "wasm")]

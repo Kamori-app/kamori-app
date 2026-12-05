@@ -14,8 +14,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, SpaceStatus, SpaceSyncReport,
-    SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox, sync_scope,
+    CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, MaybeSend, SpaceStatus,
+    SpaceSyncReport, SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox,
+    sync_scope,
 };
 use crate::operation_envelope::OperationEnvelopeV1;
 
@@ -100,7 +101,7 @@ impl LocalBridgeRunner {
     /// its own before waiting for the end.
     pub fn send_pending(
         &self,
-    ) -> impl Future<Output = BTreeMap<Uuid, SpaceSyncReport>> + Send + use<> {
+    ) -> impl Future<Output = BTreeMap<Uuid, SpaceSyncReport>> + MaybeSend + use<> {
         let pass = self.state.begin_pass();
         async move {
             match pass {
@@ -219,6 +220,7 @@ impl LocalBridgeState {
     /// Sends what was saved, without making the caller wait. However much is saved
     /// during a pass, one more pass sends it.
     #[cfg(feature = "local-bridge")]
+    #[allow(clippy::disallowed_methods)] // Only the native DAV bridge sends in the background.
     pub(super) fn send_in_background(self: &Arc<Self>) {
         use BackgroundSending::{Again, Idle, Running};
         let mut background = self.background.lock().unwrap();
@@ -356,7 +358,7 @@ impl LocalBridgeState {
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.read(f)).await?
+        super::rt::spawn_blocking(move || cache.read(f)).await?
     }
 
     /// The caller holds `sync_cycle_lock`.

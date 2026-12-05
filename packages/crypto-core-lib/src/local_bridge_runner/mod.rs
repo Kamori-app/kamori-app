@@ -6,26 +6,30 @@ pub(crate) mod cloud;
 #[cfg(feature = "local-bridge")]
 mod dav;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod durability_tests;
 #[cfg(feature = "local-bridge")]
 mod listener;
 mod outbox;
+pub(crate) mod rt;
 pub(crate) mod sqlite;
 mod sync;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod sync_tests;
 mod types;
 
 pub use cache::{SetAside, reset_unreadable_cache};
 pub use cloud::{CloudError, cloud_http_client, send_checked};
 pub use outbox::HoldState;
+pub use rt::MaybeSend;
 pub use types::{
     CacheKey, CacheOpenError, DavResourceKind, EditChanged, HeldEdit, LocalBridgeConfig,
     LocalDeviceIdentity, LocalResource, MaterializedPimBranch, SpaceRecord, SpaceStatus,
     SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome,
 };
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use rt::now_unix_ms;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -292,6 +296,7 @@ impl LocalBridgeRunner {
     }
 
     #[cfg(feature = "local-bridge")]
+    #[allow(clippy::disallowed_methods)] // The DAV listener is native only.
     pub async fn start(&self) -> Result<()> {
         let mut lifecycle = self.lifecycle.lock().await;
         if lifecycle.handle.is_some() {
@@ -339,6 +344,7 @@ impl LocalBridgeRunner {
     /// their connections are closed. A write that still arrives is refused once
     /// [`Self::stop_sending`] was called, so a sign-out queues nothing after it.
     #[cfg(feature = "local-bridge")]
+    #[allow(clippy::disallowed_methods)] // The DAV listener is native only.
     pub async fn stop(&self) -> Result<()> {
         let mut lifecycle = self.lifecycle.lock().await;
         if let Some(tx) = lifecycle.shutdown_tx.take() {
@@ -420,10 +426,8 @@ impl LocalBridgeRunner {
             .or_default()
             .insert(key_epoch, key);
         let cache = self.state.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.write(|tx| cache::skip_log(tx, space_id, sync_start_seq))
-        })
-        .await??;
+        rt::spawn_blocking(move || cache.write(|tx| cache::skip_log(tx, space_id, sync_start_seq)))
+            .await??;
         Ok(())
     }
 
@@ -434,7 +438,7 @@ impl LocalBridgeRunner {
         let state = self.state.clone();
         let base_url = self.state.cloud.base_url().to_string();
         let rows: Vec<SpaceRecord> = spaces.to_vec();
-        tokio::task::spawn_blocking(move || {
+        rt::spawn_blocking(move || {
             state.cache.write(|tx| {
                 may_remember_spaces(tx, &state)?;
                 cache::replace_spaces(tx, &base_url, &rows)
@@ -450,7 +454,7 @@ impl LocalBridgeRunner {
         let state = self.state.clone();
         let base_url = self.state.cloud.base_url().to_string();
         let row = space.clone();
-        tokio::task::spawn_blocking(move || {
+        rt::spawn_blocking(move || {
             state.cache.write(|tx| {
                 may_remember_spaces(tx, &state)?;
                 cache::put_space(tx, &base_url, &row)
@@ -477,32 +481,27 @@ impl LocalBridgeRunner {
     pub async fn remembered_spaces(&self) -> Result<Vec<SpaceRecord>> {
         let cache = self.state.cache.clone();
         let base_url = self.state.cloud.base_url().to_string();
-        tokio::task::spawn_blocking(move || cache.read(|conn| cache::list_spaces(conn, &base_url)))
-            .await?
+        rt::spawn_blocking(move || cache.read(|conn| cache::list_spaces(conn, &base_url))).await?
     }
 
     /// Deletes the remembered spaces of the signed-in account. The queue stays.
     pub async fn forget_spaces(&self) -> Result<()> {
         let cache = self.state.cache.clone();
         let base_url = self.state.cloud.base_url().to_string();
-        tokio::task::spawn_blocking(move || cache.write(|tx| cache::delete_spaces(tx, &base_url)))
-            .await?
+        rt::spawn_blocking(move || cache.write(|tx| cache::delete_spaces(tx, &base_url))).await?
     }
 
     pub async fn set_dav_enabled(&self, on: bool) -> Result<()> {
         let cache = self.state.cache.clone();
         let base_url = self.state.cloud.base_url().to_string();
-        tokio::task::spawn_blocking(move || {
-            cache.write(|tx| cache::set_dav_enabled(tx, &base_url, on))
-        })
-        .await?
+        rt::spawn_blocking(move || cache.write(|tx| cache::set_dav_enabled(tx, &base_url, on)))
+            .await?
     }
 
     pub async fn dav_enabled(&self) -> Result<bool> {
         let cache = self.state.cache.clone();
         let base_url = self.state.cloud.base_url().to_string();
-        tokio::task::spawn_blocking(move || cache.read(|conn| cache::dav_enabled(conn, &base_url)))
-            .await?
+        rt::spawn_blocking(move || cache.read(|conn| cache::dav_enabled(conn, &base_url))).await?
     }
 
     pub async fn unregister_collection_key(&self, collection_id: impl AsRef<str>) -> Result<()> {
@@ -528,7 +527,7 @@ impl LocalBridgeRunner {
     /// account/backend switch.
     pub async fn clear_persisted_credentials(&self) -> Result<()> {
         let cache = self.state.cache.clone();
-        tokio::task::spawn_blocking(move || cache.clear_runtime_credentials()).await?
+        rt::spawn_blocking(move || cache.clear_runtime_credentials()).await?
     }
 
     /// Takes over a rotation another transport made with this runner's attempt id:
@@ -588,7 +587,7 @@ impl LocalBridgeRunner {
         refresh_token: String,
     ) -> Result<()> {
         let cache = self.state.cache.clone();
-        tokio::task::spawn_blocking(move || {
+        rt::spawn_blocking(move || {
             cache.store_rotated_credentials(&previous_refresh_token, &access_token, &refresh_token)
         })
         .await?
@@ -618,10 +617,8 @@ impl LocalBridgeRunner {
         through_space_seq: u64,
     ) -> Result<Vec<Uuid>> {
         let cache = self.state.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.quarantined_stream_ids(space_id, through_space_seq)
-        })
-        .await?
+        rt::spawn_blocking(move || cache.quarantined_stream_ids(space_id, through_space_seq))
+            .await?
     }
 
     /// Lists decrypted cached resources for a first-party client projection.
@@ -859,10 +856,9 @@ impl LocalBridgeState {
     ) -> Result<Vec<MaterializedPimBranch>> {
         let cache = self.cache.clone();
         let collection_id = space_id.to_string();
-        let states = tokio::task::spawn_blocking(move || {
-            cache.list_materialized_head_states(&collection_id)
-        })
-        .await??;
+        let states =
+            rt::spawn_blocking(move || cache.list_materialized_head_states(&collection_id))
+                .await??;
         let mut branch_counts = HashMap::<Uuid, usize>::new();
         for state in &states {
             *branch_counts.entry(state.stream_id).or_default() += 1;
@@ -888,7 +884,7 @@ impl LocalBridgeState {
         collection_id: String,
     ) -> Result<Vec<LocalResource>> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.list_resources(kind, &collection_id)).await?
+        rt::spawn_blocking(move || cache.list_resources(kind, &collection_id)).await?
     }
 
     #[cfg(feature = "local-bridge")]
@@ -908,7 +904,7 @@ impl LocalBridgeState {
         collection_id: String,
     ) -> Result<u64> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.latest_dav_revision(kind, &collection_id)).await?
+        rt::spawn_blocking(move || cache.latest_dav_revision(kind, &collection_id)).await?
     }
 
     #[cfg(feature = "local-bridge")]
@@ -919,10 +915,8 @@ impl LocalBridgeState {
         revision: u64,
     ) -> Result<Vec<types::DavChange>> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || {
-            cache.list_dav_changes_since(kind, &collection_id, revision)
-        })
-        .await?
+        rt::spawn_blocking(move || cache.list_dav_changes_since(kind, &collection_id, revision))
+            .await?
     }
 
     #[cfg(feature = "local-bridge")]
@@ -933,8 +927,7 @@ impl LocalBridgeState {
         resource_id: String,
     ) -> Result<Option<LocalResource>> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.get_resource(kind, &collection_id, &resource_id))
-            .await?
+        rt::spawn_blocking(move || cache.get_resource(kind, &collection_id, &resource_id)).await?
     }
 
     /// Runs `f` as one cache transaction, away from the async threads. Once it has
@@ -944,13 +937,13 @@ impl LocalBridgeState {
         f: impl FnOnce(&mut Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.write(f)).await?
+        rt::spawn_blocking(move || cache.write(f)).await?
     }
 
     async fn load_last_seq(&self, scope: &str) -> Result<u64> {
         let cache = self.cache.clone();
         let scope = scope.to_string();
-        tokio::task::spawn_blocking(move || cache.load_last_seq(&scope)).await?
+        rt::spawn_blocking(move || cache.load_last_seq(&scope)).await?
     }
 
     async fn build_rotation_snapshots(
@@ -962,7 +955,7 @@ impl LocalBridgeState {
         identity: &LocalDeviceIdentity,
     ) -> Result<Vec<OperationEnvelopeV1>> {
         let cache = self.cache.clone();
-        let items = tokio::task::spawn_blocking(move || {
+        let items = rt::spawn_blocking(move || {
             cache.list_confirmed_items(space_id, covers_through_space_seq)
         })
         .await??;
@@ -1225,7 +1218,7 @@ impl LocalBridgeState {
     pub(crate) async fn is_read_only_space(&self, space_id: Uuid) -> Result<bool> {
         let cache = self.cache.clone();
         let base_url = self.cloud.base_url().to_string();
-        tokio::task::spawn_blocking(move || {
+        rt::spawn_blocking(move || {
             cache.read(|conn| cache::space_is_read_only(conn, &base_url, space_id))
         })
         .await?
@@ -1550,13 +1543,6 @@ fn pim_kind_from_cached_state(state: &CachedOperationState) -> PimResourceKind {
 #[cfg(feature = "local-bridge")]
 fn stable_stream_id(space_id: Uuid, resource_id: &str) -> Uuid {
     Uuid::new_v5(&space_id, resource_id.as_bytes())
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 pub(crate) fn current_ical_utc() -> Result<String> {

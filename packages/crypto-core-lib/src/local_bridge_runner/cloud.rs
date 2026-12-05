@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::operation_envelope::OperationEnvelopeV1;
 
 const MSGPACK_CONTENT_TYPE: &str = "application/msgpack";
+#[cfg(not(target_arch = "wasm32"))]
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
 const HTTP_REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -100,18 +101,30 @@ struct ServerErrorBody {
 /// Classifies a failure to get any response. Anything but a refused connection
 /// (timeouts included) may still be a slow server, so it is not "offline".
 pub(crate) fn classify_transport_error(error: &reqwest::Error) -> CloudError {
-    if !error.is_timeout() && error.is_connect() {
+    if !error.is_timeout() && refused_connection(error) {
         CloudError::Offline
     } else {
         CloudError::Unavailable
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn refused_connection(error: &reqwest::Error) -> bool {
+    error.is_connect()
+}
+
+/// A failed `fetch` tells nothing about the cause, so only a browser that says it
+/// has no network counts as refused. Any other failure is a temporary one.
+#[cfg(target_arch = "wasm32")]
+fn refused_connection(_error: &reqwest::Error) -> bool {
+    super::rt::browser_offline()
+}
+
 /// Passes a successful response through and turns any other into a typed error.
 /// A refusal code, or a 401, counts only if the body decodes as a Kamori error;
 /// a status alone never makes one, so a proxy's 401 is a temporary failure.
 pub(crate) async fn check_response(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> Result<reqwest::Response, CloudError> {
     let status = response.status();
     if status.is_success() {
@@ -120,16 +133,9 @@ pub(crate) async fn check_response(
     if !status.is_client_error() {
         return Err(CloudError::Unavailable);
     }
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES => {
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            _ => return Err(CloudError::Unavailable),
-        }
-    }
+    let Some(body) = read_error_body(response).await else {
+        return Err(CloudError::Unavailable);
+    };
     let Ok(error) = rmp_serde::from_slice::<ServerErrorBody>(&body) else {
         return Err(CloudError::Unavailable);
     };
@@ -143,6 +149,30 @@ pub(crate) async fn check_response(
         status: status.as_u16(),
         code: error.code,
     })
+}
+
+/// The body of an error answer, unless it could not be read or is over
+/// [`MAX_ERROR_BODY_BYTES`]: then it is no Kamori error.
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Some(body),
+            _ => return None,
+        }
+    }
+}
+
+/// `fetch` in reqwest reads no chunks, so the whole body is read before the limit
+/// applies. The request timeout still bounds how long that takes.
+#[cfg(target_arch = "wasm32")]
+async fn read_error_body(response: reqwest::Response) -> Option<Vec<u8>> {
+    let body = response.bytes().await.ok()?;
+    (body.len() <= MAX_ERROR_BODY_BYTES).then(|| body.to_vec())
 }
 
 /// A refused token refresh is no answer to the request that needed the new token, so
@@ -175,7 +205,7 @@ pub(crate) fn request_failure(error: reqwest::Error, what: &str) -> anyhow::Erro
 /// Sends one request and types its failure like the runner does, for callers that
 /// have no runner yet. Only the status and the cause stay in the text, not the URL.
 pub async fn send_checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
-    let response = request
+    let response = with_request_timeout(request)
         .send()
         .await
         .map_err(|error| request_failure(error, "request"))?;
@@ -430,7 +460,7 @@ impl CloudSyncClient {
         check: impl FnOnce(Option<&str>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let tokens = self.tokens.clone().read_owned().await;
-        tokio::task::spawn_blocking(move || check(tokens.refresh_token.as_deref())).await?
+        super::rt::spawn_blocking(move || check(tokens.refresh_token.as_deref())).await?
     }
 
     pub(crate) async fn current_access_token(&self) -> String {
@@ -483,7 +513,7 @@ impl CloudSyncClient {
         let send = async |access_token: &str| -> Result<_> {
             let request = build_request(access_token);
             let answer = async {
-                let response = request.send().await;
+                let response = with_request_timeout(request).send().await;
                 let response = response.map_err(|error| request_failure(error, operation))?;
                 Ok(check_response(response).await)
             };
@@ -540,12 +570,13 @@ impl CloudSyncClient {
             rotation_request_id,
         })?;
         let answer = async {
-            let response = self
+            let request = self
                 .http
                 .post(self.endpoint("/auth/refresh"))
                 .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
                 .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-                .body(body)
+                .body(body);
+            let response = with_request_timeout(request)
                 .send()
                 .await
                 .map_err(|error| request_failure(error, "auth refresh"))?;
@@ -556,7 +587,7 @@ impl CloudSyncClient {
         };
         let too_late = async {
             self.stopping().await;
-            tokio::time::sleep(self.rotation_grace()).await;
+            super::rt::sleep(self.rotation_grace()).await;
         };
         let payload = tokio::select! {
             answer = answer => answer?,
@@ -603,7 +634,7 @@ impl CloudSyncClient {
             return Ok(());
         }
         let sink = self.rotation_sink.clone();
-        tokio::task::spawn_blocking(move || {
+        super::rt::spawn_blocking(move || {
             sink(&previous, &access, &refresh)?;
             tokens.access_token = access;
             tokens.refresh_token = Some(refresh);
@@ -625,7 +656,7 @@ impl CloudSyncClient {
             return Err(sending_stopped());
         }
         let attempt_source = self.rotation_attempt_source.clone();
-        tokio::task::spawn_blocking(move || {
+        super::rt::spawn_blocking(move || {
             let Some(refresh) = tokens.refresh_token.clone() else {
                 return Ok(None);
             };
@@ -736,18 +767,39 @@ pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Respo
     })
 }
 
-/// The client every request to the server goes through: connection timeout 5 s,
-/// request timeout 20 s.
+/// The client every request to the server goes through: request timeout 20 s, and
+/// natively a connection timeout of 5 s.
 pub fn cloud_http_client() -> Result<reqwest::Client> {
     cloud_http_client_builder()
         .build()
         .context("build cloud HTTP client")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cloud_http_client_builder() -> reqwest::ClientBuilder {
     crate::native_http::client_builder()
         .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
+}
+
+/// `fetch` has no client-wide or connection timeout: [`with_request_timeout`] gives
+/// each request its own.
+#[cfg(target_arch = "wasm32")]
+fn cloud_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+}
+
+/// Natively the client's own timeouts apply.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_request_timeout(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    request
+}
+
+/// In the browser reqwest aborts the `fetch` through an `AbortController` when the
+/// request timeout ends, connecting included.
+#[cfg(target_arch = "wasm32")]
+fn with_request_timeout(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    request.timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
 }
 
 #[cfg(test)]
@@ -759,6 +811,7 @@ mod tls_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod rotation_tests {
     use super::*;
     use std::{
@@ -935,6 +988,7 @@ mod rotation_tests {
 
 /// A scripted HTTP/1.1 keep-alive server for tests, so responses are exact.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 pub(crate) mod test_server {
     use std::{
         io::{Read, Write},
@@ -1133,6 +1187,7 @@ pub(crate) mod test_server {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod error_tests {
     use super::test_server::{Reply, Request, Server};
     use super::*;

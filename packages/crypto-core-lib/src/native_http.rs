@@ -38,6 +38,7 @@ fn android_client_builder_with_roots(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use super::*;
     use std::{sync::Arc, time::Duration};

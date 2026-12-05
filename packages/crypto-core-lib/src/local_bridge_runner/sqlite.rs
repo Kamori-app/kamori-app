@@ -1,7 +1,7 @@
 //! The only place that opens local SQLite databases and knows which are open.
 
 use super::types::CacheKey;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::Connection;
 use std::{
     collections::HashMap,
@@ -50,7 +50,9 @@ pub(super) fn open_caches() -> MutexGuard<'static, HashMap<PathBuf, Weak<CacheIn
 }
 
 /// One spelling per file. Only the folder is resolved: the file may not exist yet.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn registry_path(path: &Path) -> Result<PathBuf> {
+    use anyhow::Context;
     let describe = || format!("open sqlite db at {}", path.display());
     let name = path
         .file_name()
@@ -61,6 +63,13 @@ pub(super) fn registry_path(path: &Path) -> Result<PathBuf> {
         _ => Path::new("."),
     };
     Ok(folder.canonicalize().with_context(describe)?.join(name))
+}
+
+/// The browser's storage has flat names with nothing to resolve, and `canonicalize`
+/// is unsupported there: each name is its one spelling.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn registry_path(path: &Path) -> Result<PathBuf> {
+    Ok(path.to_path_buf())
 }
 
 #[cfg(test)]

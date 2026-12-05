@@ -201,7 +201,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     // configuration and the credentials stay: after a refusal the next call rebuilds it.
     let mut live = MOBILE_RUNNER.lock().await;
     let runner = super::state::retire_runner(&mut live).await;
-    tokio::task::spawn_blocking(move || {
+    crate::local_bridge_runner::rt::spawn_blocking(move || {
         // Our own runner would make the file count as in use.
         drop(runner);
         crate::local_bridge_runner::reset_unreadable_cache(&cache_file, sqlite_key)
@@ -214,7 +214,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
 
 pub(super) async fn mobile_cache_file_exists_impl(sqlite_path: String) -> Result<bool, String> {
     let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::local_bridge_runner::rt::spawn_blocking(move || {
         for end in ["", "-wal", "-shm"] {
             let mut file = cache_file.clone().into_os_string();
             file.push(end);

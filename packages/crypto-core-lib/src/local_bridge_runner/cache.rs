@@ -12,7 +12,7 @@ use rusqlite::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -343,12 +343,7 @@ pub fn reset_unreadable_cache(path: &Path, key: Option<CacheKey>) -> Result<SetA
     // Held to the end: nobody in this process can open the file between the checks
     // and the renames.
     let caches = open_caches();
-    let suffix = format!(
-        ".unreadable-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis())
-    );
+    let suffix = format!(".unreadable-{}", super::rt::now_unix_ms());
     let exists = |extra: &str| {
         let mut file = path.as_os_str().to_owned();
         file.push(extra);
@@ -1364,10 +1359,7 @@ pub(super) fn quarantine_operation(
     reason_code: &str,
 ) -> Result<()> {
     let encoded = rmp_serde::to_vec_named(envelope).context("encode quarantined envelope")?;
-    let quarantined_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
+    let quarantined_at_ms = super::rt::now_unix_ms();
     conn.execute(
         r#"
         INSERT INTO quarantined_operations (
@@ -1385,7 +1377,7 @@ pub(super) fn quarantine_operation(
             i64::try_from(space_seq).unwrap_or(i64::MAX),
             reason_code,
             encoded,
-            i64::try_from(quarantined_at_ms).unwrap_or(i64::MAX),
+            quarantined_at_ms,
         ],
     )?;
     Ok(())
@@ -2120,6 +2112,7 @@ pub(super) fn dav_enabled(conn: &Connection, server: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{
