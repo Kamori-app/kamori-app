@@ -1,6 +1,48 @@
 /* tslint:disable */
 /* eslint-disable */
 
+/**
+ * The sync engine of one account in this worker.
+ */
+export class WebEngine {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Stops sending, waits for the calls under way, closes the cache and lets go of
+     * the pool, so that another worker can open it. Closing twice does nothing.
+     */
+    close(): Promise<void>;
+    /**
+     * The items of one space, or of every space the engine knows, without deleted ones.
+     */
+    listItems(space_id?: string | null): Promise<any>;
+    /**
+     * The only way to open an engine: takes the account's pool in its current
+     * generation, opens the encrypted cache and starts the runner. A cache the key
+     * does not open is `cache_unreadable` and stays as it is.
+     */
+    static open(options: any): Promise<WebEngine>;
+    registerSpaceKey(space_id: string, epoch: number, key: Uint8Array | number[], sync_start_seq: string): Promise<void>;
+    /**
+     * Moves the account to a new generation when its cache cannot be read, so that
+     * the next `open` starts an empty one. The old generation is left as it is. A
+     * cache that the key opens is not set aside, and one that does not exist yet
+     * needs nothing. Answers the generation that `open` uses now.
+     */
+    static setAsideUnreadable(options: any): Promise<any>;
+    spaceStatuses(): Promise<any>;
+    /**
+     * Receives and sends one space. A space that stops says why in its report.
+     */
+    syncSpace(space_id: string): Promise<any>;
+    /**
+     * Saves an edit under `client_op_id`. A repeat with the same id changes nothing
+     * and answers what the first save wrote.
+     */
+    upsertItem(space_id: string, edit: any, client_op_id: string): Promise<any>;
+}
+
 export function assign_pim_branch_graph(default_projection_resource_id: string, nodes: any): any;
 
 export function decrypt_group_key_from_peer(encrypted: any, recipient_private_key: Uint8Array | number[]): Uint8Array;
@@ -64,6 +106,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_webengine_free: (a: number, b: number) => void;
     readonly assign_pim_branch_graph: (a: number, b: number, c: any) => [number, number, number];
     readonly decrypt_group_key_from_peer: (a: any, b: number, c: number) => [number, number, number, number];
     readonly decrypt_payload: (a: any, b: number, c: number, d: number, e: number) => [number, number, number, number];
@@ -88,6 +131,14 @@ export interface InitOutput {
     readonly seal_operation_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => [number, number, number];
     readonly unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
+    readonly webengine_close: (a: number) => any;
+    readonly webengine_listItems: (a: number, b: number, c: number) => any;
+    readonly webengine_open: (a: any) => any;
+    readonly webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly webengine_setAsideUnreadable: (a: any) => any;
+    readonly webengine_spaceStatuses: (a: number) => any;
+    readonly webengine_syncSpace: (a: number, b: number, c: number) => any;
+    readonly webengine_upsertItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
     readonly wrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly rust_sqlite_wasm_host_epoch_timestamp_in_ms: (a: number) => number;
     readonly rust_sqlite_wasm_host_sleep: (a: bigint, b: number) => void;
@@ -104,12 +155,16 @@ export interface InitOutput {
     readonly rust_sqlite_wasm_realloc: (a: number, b: number) => number;
     readonly sqlite3_os_end: () => number;
     readonly sqlite3_os_init: () => number;
+    readonly wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___js_sys_42789337d83ad10b___Function_fn_wasm_bindgen_ba9f48feb691d29d___JsValue_____wasm_bindgen_ba9f48feb691d29d___sys__Undefined___js_sys_42789337d83ad10b___Function_fn_wasm_bindgen_ba9f48feb691d29d___JsValue_____wasm_bindgen_ba9f48feb691d29d___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }

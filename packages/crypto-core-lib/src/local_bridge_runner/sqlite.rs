@@ -18,17 +18,39 @@ static SQLCIPHER_READY: Mutex<bool> = Mutex::new(false);
 /// skips the setup, and applying its key fails. The first in-memory open returns
 /// only after the setup is complete, so it runs alone under the lock.
 pub(crate) fn open_connection(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
-    {
-        let mut ready = SQLCIPHER_READY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !*ready {
-            Connection::open_in_memory()?;
-            *ready = true;
-        }
-    }
+    sqlcipher_ready()?;
     #[allow(clippy::disallowed_methods)]
     Connection::open(path)
+}
+
+fn sqlcipher_ready() -> rusqlite::Result<()> {
+    let mut ready = SQLCIPHER_READY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !*ready {
+        Connection::open_in_memory()?;
+        *ready = true;
+    }
+    Ok(())
+}
+
+/// Opens an existing database read-only as `immutable`: SQLite then neither locks
+/// nor writes it, and does not replay or delete a rollback journal left beside it.
+/// A missing file is an error (`CannotOpen`), never created.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
+    use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+    use rusqlite::OpenFlags;
+    // The characters that would end or change the path part of a URI filename.
+    const PATH: &AsciiSet = &CONTROLS.add(b'%').add(b'?').add(b'#');
+    sqlcipher_ready()?;
+    let path = path.to_string_lossy();
+    let uri = format!("file:{}?immutable=1", utf8_percent_encode(&path, PATH));
+    #[allow(clippy::disallowed_methods)]
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
 }
 
 /// The one connection this process has to a cache file, with the key that opened it.

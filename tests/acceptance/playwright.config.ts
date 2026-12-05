@@ -4,6 +4,8 @@ const webBaseUrl = process.env.KAMORI_ACCEPTANCE_WEB_URL ?? "http://127.0.0.1:14
 
 export default defineConfig({
   testDir: "./specs",
+  // The web engine has its own stand: `web-engine.config.ts`.
+  testIgnore: /web-engine\.spec\.ts$/,
   fullyParallel: false,
   workers: 1,
   retries: process.env.CI ? 1 : 0,

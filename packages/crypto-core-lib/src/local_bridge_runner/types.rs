@@ -71,7 +71,84 @@ impl DavResourceKind {
 }
 
 /// Raw SQLCipher key. A ready key skips the passphrase derivation on every open.
-pub type CacheKey = [u8; 32];
+///
+/// Without a salt, SQLCipher keeps the random one it wrote into a new file. The
+/// browser's storage gives a new file zeros there, so the web cache passes its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CacheKey {
+    key: [u8; 32],
+    salt: Option<[u8; 16]>,
+}
+
+impl CacheKey {
+    /// A key whose salt SQLCipher chooses and keeps in the file.
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self { key, salt: None }
+    }
+
+    /// A key with the salt of a new file, which the file then keeps.
+    pub const fn with_salt(key: [u8; 32], salt: [u8; 16]) -> Self {
+        Self {
+            key,
+            salt: Some(salt),
+        }
+    }
+
+    pub fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    pub fn salt(&self) -> Option<&[u8; 16]> {
+        self.salt.as_ref()
+    }
+}
+
+impl From<[u8; 32]> for CacheKey {
+    fn from(key: [u8; 32]) -> Self {
+        Self::new(key)
+    }
+}
+
+impl TryFrom<&[u8]> for CacheKey {
+    type Error = std::array::TryFromSliceError;
+
+    fn try_from(key: &[u8]) -> Result<Self, Self::Error> {
+        Ok(Self::new(key.try_into()?))
+    }
+}
+
+impl std::fmt::Debug for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheKey")
+            .field("key", &"<redacted>")
+            .field("salt", &self.salt.map(hex::encode))
+            .finish()
+    }
+}
+
+/// The head the user edited is not the head of the branch any more: it changed since
+/// the item was loaded. Nothing was written.
+#[derive(Debug, thiserror::Error)]
+#[error("PIM branch changed since it was loaded; sync and retry")]
+pub struct BranchChanged;
+
+/// The space has no key on this device, so nothing can be written to it.
+#[derive(Debug, thiserror::Error)]
+#[error("missing current key for security space {0}")]
+pub struct MissingSpaceKey(pub Uuid);
+
+/// This device has no approved identity to sign edits with.
+#[derive(Debug, thiserror::Error)]
+#[error("this device has not been approved for encrypted writes")]
+pub struct NotApproved;
+
+/// What a save or a deletion wrote, or wrote earlier under the same operation id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedEdit {
+    pub operation_id: Uuid,
+    pub item_id: Uuid,
+    pub projection_id: String,
+}
 
 /// The cache file exists but cannot be opened: the supplied key is wrong or the file
 /// is damaged. SQLCipher cannot always tell the two apart.
@@ -135,8 +212,8 @@ impl LocalBridgeConfig {
     }
 
     /// Sets SQLCipher key used for local cache encryption at rest.
-    pub fn with_sqlite_key(mut self, key: CacheKey) -> Self {
-        self.sqlite_key = Some(key);
+    pub fn with_sqlite_key(mut self, key: impl Into<CacheKey>) -> Self {
+        self.sqlite_key = Some(key.into());
         self
     }
 

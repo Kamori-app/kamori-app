@@ -58,7 +58,7 @@ const legacyAccountScope = (cloudBaseUrl: string, username: string): string =>
     username.trim().toLowerCase(),
   ]);
 
-const accountScope = async (
+export const accountScope = async (
   cloudBaseUrl: string,
   username: string,
 ): Promise<string> => {

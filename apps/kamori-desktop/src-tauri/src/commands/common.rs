@@ -562,7 +562,7 @@ pub(super) fn cache_key(state: &DesktopState, create: bool) -> Result<Option<Cac
                 error,
             )
         })?;
-    Ok(Some(key))
+    Ok(Some(CacheKey::new(key)))
 }
 
 /// Opens the cache once with its key, before anything is asked of the server: a cache
@@ -610,7 +610,7 @@ pub(super) fn cache_error(error: anyhow::Error) -> UiError {
 /// then removes it as the current key. Returns `false` when it could not be kept: then
 /// it stays the current key and still opens the files that were set aside.
 pub(super) fn keep_cache_key_aside(account: &str, suffix: &str, key: &CacheKey) -> bool {
-    let encoded = zeroize::Zeroizing::new(hex_encode(key));
+    let encoded = zeroize::Zeroizing::new(hex_encode(key.key()));
     let kept = cache_key_entry(&format!("{account}{suffix}"))
         .map_err(|error| error.message)
         .and_then(|entry| {
@@ -885,10 +885,13 @@ mod tests {
 
     #[test]
     fn sqlite_key_decodes_only_exactly_32_bytes() {
-        assert_eq!(decode_sqlite_key(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+        assert_eq!(
+            decode_sqlite_key(&"ab".repeat(32)).unwrap(),
+            CacheKey::new([0xab; 32])
+        );
         assert_eq!(
             decode_sqlite_key(&format!(" {}\n", "01".repeat(32))).unwrap(),
-            [1; 32]
+            CacheKey::new([1; 32])
         );
         for bad in [
             "".to_string(),

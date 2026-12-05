@@ -204,7 +204,7 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     crate::local_bridge_runner::rt::spawn_blocking(move || {
         // Our own runner would make the file count as in use.
         drop(runner);
-        crate::local_bridge_runner::reset_unreadable_cache(&cache_file, sqlite_key)
+        crate::local_bridge_runner::reset_unreadable_cache(&cache_file, sqlite_key.map(Into::into))
     })
     .await
     .map_err(|error| format!("reset the local cache: {error}"))?

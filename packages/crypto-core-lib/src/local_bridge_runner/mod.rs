@@ -19,14 +19,17 @@ mod sync;
 mod sync_tests;
 mod types;
 
-pub use cache::{SetAside, reset_unreadable_cache};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use cache::confirm_unreadable;
+pub use cache::{SetAside, reset_unreadable_cache, web_cache_key, web_cache_salt};
 pub use cloud::{CloudError, cloud_http_client, send_checked};
 pub use outbox::HoldState;
 pub use rt::MaybeSend;
 pub use types::{
-    CacheKey, CacheOpenError, DavResourceKind, EditChanged, HeldEdit, LocalBridgeConfig,
-    LocalDeviceIdentity, LocalResource, MaterializedPimBranch, SpaceRecord, SpaceStatus,
-    SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome,
+    BranchChanged, CacheKey, CacheOpenError, DavResourceKind, EditChanged, HeldEdit,
+    LocalBridgeConfig, LocalDeviceIdentity, LocalResource, MaterializedPimBranch, MissingSpaceKey,
+    NotApproved, SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
+    UpsertOutcome,
 };
 
 use rt::now_unix_ms;
@@ -133,7 +136,7 @@ pub struct RefreshCredentialStore {
 impl RefreshCredentialStore {
     pub fn open(
         path: impl Into<std::path::PathBuf>,
-        key: CacheKey,
+        key: impl Into<CacheKey>,
         endpoint: &str,
         trusted_token: &str,
         account: &str,
@@ -142,7 +145,7 @@ impl RefreshCredentialStore {
             !trusted_token.trim().is_empty(),
             "trusted refresh token is required"
         );
-        let cache = LocalCache::new(path.into(), Some(key))?;
+        let cache = LocalCache::new(path.into(), Some(key.into()))?;
         anyhow::ensure!(
             !account.trim().is_empty(),
             "stored account identity is required"
@@ -159,7 +162,7 @@ impl RefreshCredentialStore {
     /// PIM data and sync cursors are retained; credential replacement is atomic.
     pub fn start_session(
         path: impl Into<std::path::PathBuf>,
-        key: CacheKey,
+        key: impl Into<CacheKey>,
         endpoint: &str,
         account: &str,
         access: &str,
@@ -169,7 +172,7 @@ impl RefreshCredentialStore {
             !account.trim().is_empty() && !access.trim().is_empty() && !refresh.trim().is_empty(),
             "fresh session credentials are required"
         );
-        let cache = LocalCache::new(path.into(), Some(key))?;
+        let cache = LocalCache::new(path.into(), Some(key.into()))?;
         cache.start_refresh_session(
             &normalize_cloud_base_url(endpoint)?,
             account,
@@ -647,9 +650,18 @@ impl LocalBridgeRunner {
         resource_kind: PimResourceKind,
         fields: BTreeMap<String, PimValue>,
     ) -> Result<Uuid> {
-        self.state
-            .upsert_pim_item(space_id, resource_id, resource_kind, fields, None, None)
-            .await
+        let saved = self
+            .upsert_pim_branch_as(
+                space_id,
+                resource_id,
+                None,
+                None,
+                resource_kind,
+                fields,
+                Uuid::new_v4(),
+            )
+            .await?;
+        Ok(saved.operation_id)
     }
 
     /// Mutates one known materialized branch using optimistic concurrency.
@@ -662,14 +674,46 @@ impl LocalBridgeRunner {
         resource_kind: PimResourceKind,
         fields: BTreeMap<String, PimValue>,
     ) -> Result<Uuid> {
+        let saved = self
+            .upsert_pim_branch_as(
+                space_id,
+                resource_id,
+                Some(projection_resource_id),
+                Some(expected_head_operation_id),
+                resource_kind,
+                fields,
+                Uuid::new_v4(),
+            )
+            .await?;
+        Ok(saved.operation_id)
+    }
+
+    /// Saves an edit under the operation id the caller chose, so that the caller can
+    /// repeat a save whose answer it did not get. Without a projection the item's main
+    /// branch is meant, and without an expected head nothing is compared.
+    ///
+    /// An operation of the space with this id is the answer: then nothing is written,
+    /// whatever the head is now, and the edit is the one that was saved first.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_pim_branch_as(
+        &self,
+        space_id: Uuid,
+        resource_id: Uuid,
+        projection_resource_id: Option<String>,
+        expected_head_operation_id: Option<Uuid>,
+        resource_kind: PimResourceKind,
+        fields: BTreeMap<String, PimValue>,
+        client_op_id: Uuid,
+    ) -> Result<SavedEdit> {
         self.state
             .upsert_pim_item(
                 space_id,
                 resource_id,
                 resource_kind,
                 fields,
-                Some(projection_resource_id),
-                Some(expected_head_operation_id),
+                projection_resource_id,
+                expected_head_operation_id,
+                client_op_id,
             )
             .await
     }
@@ -681,9 +725,17 @@ impl LocalBridgeRunner {
         resource_id: Uuid,
         resource_kind: PimResourceKind,
     ) -> Result<Uuid> {
-        self.state
-            .delete_pim_item(space_id, resource_id, resource_kind, None, None)
-            .await
+        let saved = self
+            .delete_pim_branch_as(
+                space_id,
+                resource_id,
+                None,
+                None,
+                resource_kind,
+                Uuid::new_v4(),
+            )
+            .await?;
+        Ok(saved.operation_id)
     }
 
     /// Tombstones one known branch using optimistic concurrency.
@@ -695,15 +747,49 @@ impl LocalBridgeRunner {
         expected_head_operation_id: Uuid,
         resource_kind: PimResourceKind,
     ) -> Result<Uuid> {
+        let saved = self
+            .delete_pim_branch_as(
+                space_id,
+                resource_id,
+                Some(projection_resource_id),
+                Some(expected_head_operation_id),
+                resource_kind,
+                Uuid::new_v4(),
+            )
+            .await?;
+        Ok(saved.operation_id)
+    }
+
+    /// Tombstones a branch under the operation id the caller chose. A repeat is
+    /// answered as in [`Self::upsert_pim_branch_as`].
+    pub async fn delete_pim_branch_as(
+        &self,
+        space_id: Uuid,
+        resource_id: Uuid,
+        projection_resource_id: Option<String>,
+        expected_head_operation_id: Option<Uuid>,
+        resource_kind: PimResourceKind,
+        client_op_id: Uuid,
+    ) -> Result<SavedEdit> {
         self.state
             .delete_pim_item(
                 space_id,
                 resource_id,
                 resource_kind,
-                Some(projection_resource_id),
-                Some(expected_head_operation_id),
+                projection_resource_id,
+                expected_head_operation_id,
+                client_op_id,
             )
             .await
+    }
+
+    /// Starts a session of the web app for `account`: its spaces can be remembered
+    /// from now on. The page keeps the tokens, so none is stored.
+    pub async fn start_web_session(&self, account: &str) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let endpoint = self.state.cloud.base_url().to_string();
+        let account = account.to_string();
+        rt::spawn_blocking(move || cache.start_web_session(&endpoint, &account)).await?
     }
 
     /// Creates one signed encrypted current-state snapshot per active stream. Those
@@ -1008,6 +1094,7 @@ impl LocalBridgeState {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upsert_pim_item(
         &self,
         space_id: Uuid,
@@ -1016,24 +1103,25 @@ impl LocalBridgeState {
         mut fields: BTreeMap<String, PimValue>,
         projection_resource_id: Option<String>,
         expected_head_operation_id: Option<Uuid>,
-    ) -> Result<Uuid> {
+        client_op_id: Uuid,
+    ) -> Result<SavedEdit> {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
-        let (author_device_id, signing_key) = self
-            .operation_signer()
-            .await
-            .ok_or_else(|| anyhow!("this device has not been approved for encrypted writes"))?;
+        let (author_device_id, signing_key) = self.operation_signer().await.ok_or(NotApproved)?;
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
         validate_projection_resource_id(resource_kind, &projection_resource_id)?;
         self.write_cache(move |tx| {
             let collection_id = space_id.to_string();
+            if let Some(saved) = earlier_edit(tx, &collection_id, client_op_id, resource_id, false)?
+            {
+                return Ok(saved);
+            }
             let current_head =
                 cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
-            if let Some(expected_head) = expected_head_operation_id {
-                anyhow::ensure!(
-                    current_head == Some(expected_head),
-                    "PIM branch changed since it was loaded; sync and retry"
-                );
+            if let Some(expected_head) = expected_head_operation_id
+                && current_head != Some(expected_head)
+            {
+                return Err(BranchChanged.into());
             }
             let logical_resource_id = if let Some(head) = current_head {
                 let state = cache::load_operation_state(tx, &collection_id, head)?
@@ -1066,7 +1154,6 @@ impl LocalBridgeState {
                 existing.as_ref().map(|resource| resource.payload.as_str()),
             )?;
             let operation = PimOperationV1::Upsert(upsert);
-            let client_op_id = Uuid::new_v4();
             let envelope = OperationEnvelopeV1::seal_xchacha(
                 OperationSealContext {
                     space_id,
@@ -1089,7 +1176,7 @@ impl LocalBridgeState {
                     collection_id,
                     stream_id: resource_id,
                     logical_resource_id,
-                    materialized_resource_id: projection_resource_id,
+                    materialized_resource_id: projection_resource_id.clone(),
                     kind: dav_kind(resource_kind),
                     payload: Some(payload),
                     deleted: false,
@@ -1098,7 +1185,11 @@ impl LocalBridgeState {
                 },
                 now_unix_ms(),
             )?;
-            Ok(client_op_id)
+            Ok(SavedEdit {
+                operation_id: client_op_id,
+                item_id: resource_id,
+                projection_id: projection_resource_id,
+            })
         })
         .await
     }
@@ -1110,24 +1201,25 @@ impl LocalBridgeState {
         resource_kind: PimResourceKind,
         projection_resource_id: Option<String>,
         expected_head_operation_id: Option<Uuid>,
-    ) -> Result<Uuid> {
+        client_op_id: Uuid,
+    ) -> Result<SavedEdit> {
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
-        let (author_device_id, signing_key) = self
-            .operation_signer()
-            .await
-            .ok_or_else(|| anyhow!("this device has not been approved for encrypted writes"))?;
+        let (author_device_id, signing_key) = self.operation_signer().await.ok_or(NotApproved)?;
         let projection_resource_id = projection_resource_id
             .unwrap_or_else(|| default_resource_id(resource_kind, resource_id));
         validate_projection_resource_id(resource_kind, &projection_resource_id)?;
         self.write_cache(move |tx| {
             let collection_id = space_id.to_string();
+            if let Some(saved) = earlier_edit(tx, &collection_id, client_op_id, resource_id, true)?
+            {
+                return Ok(saved);
+            }
             let current_head =
                 cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
-            if let Some(expected_head) = expected_head_operation_id {
-                anyhow::ensure!(
-                    current_head == Some(expected_head),
-                    "PIM branch changed since it was loaded; sync and retry"
-                );
+            if let Some(expected_head) = expected_head_operation_id
+                && current_head != Some(expected_head)
+            {
+                return Err(BranchChanged.into());
             }
             let logical_resource_id = if let Some(head) = current_head {
                 let state = cache::load_operation_state(tx, &collection_id, head)?
@@ -1145,7 +1237,6 @@ impl LocalBridgeState {
                 dependencies,
                 projection_resource_id: Some(projection_resource_id.clone()),
             });
-            let client_op_id = Uuid::new_v4();
             let envelope = OperationEnvelopeV1::seal_xchacha(
                 OperationSealContext {
                     space_id,
@@ -1168,7 +1259,7 @@ impl LocalBridgeState {
                     collection_id,
                     stream_id: resource_id,
                     logical_resource_id,
-                    materialized_resource_id: projection_resource_id,
+                    materialized_resource_id: projection_resource_id.clone(),
                     kind: dav_kind(resource_kind),
                     payload: None,
                     deleted: true,
@@ -1177,7 +1268,11 @@ impl LocalBridgeState {
                 },
                 now_unix_ms(),
             )?;
-            Ok(client_op_id)
+            Ok(SavedEdit {
+                operation_id: client_op_id,
+                item_id: resource_id,
+                projection_id: projection_resource_id,
+            })
         })
         .await
     }
@@ -1444,7 +1539,7 @@ impl LocalBridgeState {
             .await
             .get(&space_id)
             .and_then(|keys| keys.last_key_value().map(|(epoch, key)| (*epoch, *key)))
-            .ok_or_else(|| anyhow!("missing current key for security space {space_id}"))
+            .ok_or_else(|| MissingSpaceKey(space_id).into())
     }
 }
 
@@ -1586,6 +1681,29 @@ fn validate_projection_resource_id(kind: PimResourceKind, value: &str) -> Result
     Ok(())
 }
 
+/// The edit saved earlier under `client_op_id`, if there is one. An id that belongs to
+/// another item, or to a save where a deletion is asked for, is refused.
+fn earlier_edit(
+    conn: &rusqlite::Connection,
+    collection_id: &str,
+    client_op_id: Uuid,
+    resource_id: Uuid,
+    deleted: bool,
+) -> Result<Option<SavedEdit>> {
+    let Some(state) = cache::load_operation_state(conn, collection_id, client_op_id)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        state.stream_id == resource_id && state.deleted == deleted,
+        "the operation id {client_op_id} belongs to another edit"
+    );
+    Ok(Some(SavedEdit {
+        operation_id: client_op_id,
+        item_id: state.stream_id,
+        projection_id: state.materialized_resource_id,
+    }))
+}
+
 fn dav_resource_id(upsert: &PimUpsertV1) -> String {
     match upsert.fields.get("dav_resource_id") {
         Some(PimValue::Text(value)) if !value.trim().is_empty() => value.clone(),
@@ -1696,6 +1814,242 @@ mod first_party_pim_tests {
         assert_eq!(child.dependencies, vec![queued[0].client_op_id]);
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    const SPACE: Uuid = Uuid::from_u128(0x51);
+    const SPACE_KEY: [u8; 32] = [9; 32];
+
+    /// An encrypted runner without a refresh token, as the web opens it.
+    async fn web_runner(name: &str) -> (LocalBridgeRunner, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("kamori-{name}-{}.sqlite3", Uuid::new_v4()));
+        let config = LocalBridgeConfig::new(path.clone(), "http://127.0.0.1:9", "web-access")
+            .with_sqlite_key(CacheKey::with_salt([3; 32], [4; 16]))
+            .with_device_identity(LocalDeviceIdentity {
+                device_id: Uuid::from_u128(0x52),
+                signing_private_key: [7; 32],
+            });
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        runner
+            .register_collection_key_epoch_from(SPACE.to_string(), 1, SPACE_KEY, 0)
+            .await
+            .unwrap();
+        (runner, path)
+    }
+
+    fn title(text: &str) -> BTreeMap<String, PimValue> {
+        BTreeMap::from([("title".to_string(), PimValue::Text(text.to_string()))])
+    }
+
+    async fn titles(runner: &LocalBridgeRunner) -> Vec<String> {
+        let mut titles: Vec<String> = runner
+            .list_materialized_pim_branches(SPACE)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|branch| !branch.deleted)
+            .filter_map(|branch| branch.payload)
+            .map(|payload| {
+                let line = payload
+                    .lines()
+                    .find(|line| line.starts_with("SUMMARY:"))
+                    .unwrap();
+                line.trim_start_matches("SUMMARY:").to_string()
+            })
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    fn queued(runner: &LocalBridgeRunner) -> Vec<Uuid> {
+        let queue = runner.state.cache.list_queued_operations().unwrap();
+        queue
+            .into_iter()
+            .map(|envelope| envelope.client_op_id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn web_session_lets_spaces_be_remembered() {
+        let (runner, path) = web_runner("web-session").await;
+        let space = SpaceRecord {
+            space_id: SPACE,
+            name: "Home".into(),
+            key_epoch: 1,
+            cmk: SPACE_KEY,
+            sync_start_seq: 0,
+            read_only: false,
+        };
+        let refused = runner.remember_spaces(vec![space.clone()]).await;
+        assert!(refused.is_err(), "no account has signed in yet");
+        let ended = SyncStop {
+            reason: SyncStopReason::SessionEnded,
+            message: "the session has ended".into(),
+        };
+        runner.state.store_stop(SPACE, &ended).await;
+
+        runner.start_web_session("alice").await.unwrap();
+        runner.remember_spaces(vec![space.clone()]).await.unwrap();
+
+        assert_eq!(runner.remembered_spaces().await.unwrap(), vec![space]);
+        let statuses = runner.space_statuses().await.unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            statuses[0].stopped, None,
+            "the new session answers that stop"
+        );
+        // Nothing but the account was written: no token is stored.
+        assert!(!runner.state.cache.has_runtime_credentials().unwrap());
+        drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_save_with_the_same_id_changes_nothing() {
+        let (runner, path) = web_runner("repeated-save").await;
+        let operation = Uuid::from_u128(0x61);
+        let item = Uuid::from_u128(0x62);
+        let kind = PimResourceKind::Task;
+        let first = runner
+            .upsert_pim_branch_as(SPACE, item, None, None, kind, title("Milk"), operation)
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            SavedEdit {
+                operation_id: operation,
+                item_id: item,
+                projection_id: format!("{item}.ics"),
+            }
+        );
+
+        let again = runner
+            .upsert_pim_branch_as(SPACE, item, None, None, kind, title("Bread"), operation)
+            .await
+            .unwrap();
+
+        assert_eq!(again, first);
+        assert_eq!(titles(&runner).await, ["Milk"]);
+        assert_eq!(queued(&runner), [operation]);
+        drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_delete_with_the_same_id_changes_nothing() {
+        let (runner, path) = web_runner("repeated-delete").await;
+        let item = Uuid::from_u128(0x71);
+        let kind = PimResourceKind::Task;
+        let created = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                None,
+                None,
+                kind,
+                title("Milk"),
+                Uuid::from_u128(0x72),
+            )
+            .await
+            .unwrap();
+        let deletion = Uuid::from_u128(0x73);
+        let projection = Some(created.projection_id.clone());
+        let head = Some(created.operation_id);
+        let first = runner
+            .delete_pim_branch_as(SPACE, item, projection.clone(), head, kind, deletion)
+            .await
+            .unwrap();
+        assert_eq!(first.operation_id, deletion);
+
+        let again = runner
+            .delete_pim_branch_as(SPACE, item, projection, head, kind, deletion)
+            .await
+            .unwrap();
+
+        assert_eq!(again, first);
+        assert!(titles(&runner).await.is_empty());
+        assert_eq!(queued(&runner), [created.operation_id, deletion]);
+        drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_after_the_head_moved_is_still_the_first_answer() {
+        let (runner, path) = web_runner("repeat-after-move").await;
+        let item = Uuid::from_u128(0x81);
+        let kind = PimResourceKind::Task;
+        let created = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                None,
+                None,
+                kind,
+                title("Milk"),
+                Uuid::from_u128(0x82),
+            )
+            .await
+            .unwrap();
+        let projection = Some(created.projection_id.clone());
+        let edit = Uuid::from_u128(0x83);
+        let first = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                projection.clone(),
+                Some(created.operation_id),
+                kind,
+                title("Oat milk"),
+                edit,
+            )
+            .await
+            .unwrap();
+        let later = Uuid::from_u128(0x84);
+        runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                projection.clone(),
+                Some(edit),
+                kind,
+                title("Rice milk"),
+                later,
+            )
+            .await
+            .unwrap();
+
+        let again = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                projection.clone(),
+                Some(created.operation_id),
+                kind,
+                title("Oat milk"),
+                edit,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(again, first);
+        assert_eq!(titles(&runner).await, ["Rice milk"]);
+        assert_eq!(queued(&runner), [created.operation_id, edit, later]);
+        // A new edit of the old head is refused as it always was.
+        let stale = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                projection,
+                Some(created.operation_id),
+                kind,
+                title("Soy milk"),
+                Uuid::from_u128(0x85),
+            )
+            .await
+            .unwrap_err();
+        assert!(stale.downcast_ref::<BranchChanged>().is_some(), "{stale:#}");
+        assert_eq!(titles(&runner).await, ["Rice milk"]);
+        drop(runner);
+        let _ = std::fs::remove_file(path);
     }
 }
 

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const KEY: CacheKey = [0x5a; 32];
+pub(super) const KEY: CacheKey = CacheKey::new([0x5a; 32]);
 const SPACE: Uuid = Uuid::from_u128(41);
 const RESOURCE: Uuid = Uuid::from_u128(42);
 const ATTEMPT: Uuid = Uuid::from_u128(43);

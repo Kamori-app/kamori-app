@@ -1554,7 +1554,7 @@ mod tests {
     #[test]
     fn cache_from_stage_2a_keeps_its_outbox() {
         let path = std::env::temp_dir().join(format!("kamori-outbox-{}.sqlite3", Uuid::new_v4()));
-        let key = Some([0x5a; 32]);
+        let key = Some(crate::local_bridge_runner::CacheKey::new([0x5a; 32]));
         let queued = envelope(ITEM, A);
         let conn = open_keyed(&path, key.as_ref()).unwrap();
         conn.execute_batch(STAGE_2A_SCHEMA).unwrap();

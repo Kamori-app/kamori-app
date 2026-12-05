@@ -110,7 +110,18 @@ sqlite-wasm-rs = { version = "=0.6.3", default-features = false, features = ["wa
 # The OPFS storage of the browser cache (`opfs-sahpool`).
 sqlite-wasm-vfs = { version = "=0.3.0", features = ["sahpool"], optional = true }
 js-sys = { version = "0.3", optional = true }
-web-sys = { version = "0.3", features = ["WorkerGlobalScope", "WorkerNavigator"], optional = true }
+web-sys = { version = "0.3", features = [
+  "DomException",
+  "FileSystemDirectoryHandle",
+  "FileSystemFileHandle",
+  "FileSystemGetDirectoryOptions",
+  "FileSystemGetFileOptions",
+  "FileSystemReadWriteOptions",
+  "FileSystemSyncAccessHandle",
+  "StorageManager",
+  "WorkerGlobalScope",
+  "WorkerNavigator",
+], optional = true }
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
