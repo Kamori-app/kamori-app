@@ -22,7 +22,7 @@
             title: "Kamori desktop",
             intro: "Your encrypted control center and optional CalDAV/CardDAV bridge. Registration stays in the web app.",
             signIn: "Sign in", username: "Username", password: "Password", totp: "TOTP (optional)",
-            loggingIn: "Signing in…", login: "Sign in", browserBusy: "Opening browser…", browser: "Continue in browser",
+            loggingIn: "Signing in…", login: "Sign in", browserBusy: "Opening browser…", browser: "Continue in browser", stop: "Stop signing in",
             passkey: "The trusted Kamori web origin handles passkeys. A new device needs your password once before browser-only sign-in can restore its keys.",
             usernameRequired: "Enter your username to continue.", passwordRequired: "Enter your password to continue.",
             signedPassword: "Signed in with password.", approve: (code: string) => `Approve code ${code} in the browser. Keep this window open.`,
@@ -53,7 +53,7 @@
             title: "Kamori для компьютера",
             intro: "Центр управления зашифрованными данными и необязательный мост CalDAV/CardDAV. Регистрация доступна в веб-приложении.",
             signIn: "Вход", username: "Имя пользователя", password: "Пароль", totp: "TOTP (необязательно)",
-            loggingIn: "Входим…", login: "Войти", browserBusy: "Открываем браузер…", browser: "Продолжить в браузере",
+            loggingIn: "Входим…", login: "Войти", browserBusy: "Открываем браузер…", browser: "Продолжить в браузере", stop: "Остановить вход",
             passkey: "Passkey обрабатывается на доверенном веб-домене Kamori. На новом устройстве пароль нужен один раз, чтобы затем восстанавливать ключи через браузер.",
             usernameRequired: "Введите имя пользователя.", passwordRequired: "Введите пароль.",
             signedPassword: "Вход по паролю выполнен.", approve: (code: string) => `Подтвердите код ${code} в браузере и не закрывайте это окно.`,
@@ -88,6 +88,14 @@
     let totpCode = "";
     let loading = false;
     let loadingMode: "password" | "passkey" | null = null;
+    /** The server waits for the second factor of a password sign-in. */
+    let awaitingTotp = false;
+    let stopping = false;
+    /**
+     * Counts the sign-ins this page began. One that a stop or a newer sign-in has
+     * replaced changes nothing on the page when its answer comes late.
+     */
+    let attempt = 0;
     let confirmReset = false;
     let resetting = false;
     let resetError = "";
@@ -151,6 +159,20 @@
         navigate("/dashboard");
     };
 
+    /** Begins a sign-in; the returned check says whether it is still the current one. */
+    const beginAttempt = (mode: "password" | "passkey") => {
+        const mine = ++attempt;
+        loading = true;
+        loadingMode = mode;
+        return () => mine === attempt;
+    };
+
+    const endAttempt = (current: () => boolean) => {
+        if (!current()) return;
+        loading = false;
+        loadingMode = null;
+    };
+
     const signInPassword = async () => {
         const user = username.trim();
 
@@ -163,8 +185,7 @@
             return;
         }
 
-        loading = true;
-        loadingMode = "password";
+        const current = beginAttempt("password");
 
         try {
             await configureBackend();
@@ -173,23 +194,26 @@
                 password,
                 totpCode.trim() || undefined,
             );
+            if (!current()) return;
+            awaitingTotp = false;
             await completeLogin(copy.signedPassword);
         } catch (error) {
+            if (!current()) return;
+            awaitingTotp = toUiError(error).code === "totp_required";
             showFailure(error);
         } finally {
-            loading = false;
-            loadingMode = null;
+            endAttempt(current);
         }
     };
 
     const signInBrowser = async () => {
-        loading = true;
-        loadingMode = "passkey";
+        const current = beginAttempt("passkey");
 
         try {
             await configureBackend();
 
             const start = await api.browserLoginStart();
+            if (!current()) return;
             loginNotice.set(
                 copy.approve(start.user_code),
             );
@@ -201,10 +225,12 @@
                         Math.max(start.poll_interval_seconds, 1) * 1000,
                     ),
                 );
+                if (!current()) return;
                 const result = await api.browserLoginPoll(
                     start.flow_id,
                     start.device_secret,
                 );
+                if (!current()) return;
                 if (result.status === "approved") {
                     await completeLogin(copy.signedBrowser);
                     return;
@@ -212,10 +238,30 @@
             }
             throw new Error(copy.expired);
         } catch (error) {
+            if (current()) showFailure(error);
+        } finally {
+            endAttempt(current);
+        }
+    };
+
+    /**
+     * Stops the sign-in in progress: the sign-out ends it in the desktop, also one that
+     * waits for the second factor or for the browser, and revokes what the server has
+     * issued for it. The page is ready for a new sign-in.
+     */
+    const stopSignIn = async () => {
+        attempt++;
+        loading = false;
+        loadingMode = null;
+        awaitingTotp = false;
+        stopping = true;
+        try {
+            await api.logout();
+            loginNotice.set(copy.errors.sign_in_cancelled ?? "");
+        } catch (error) {
             showFailure(error);
         } finally {
-            loading = false;
-            loadingMode = null;
+            stopping = false;
         }
     };
 </script>
@@ -303,6 +349,16 @@
                             ? copy.browserBusy
                             : copy.browser}
                     </Button>
+                    {#if loading || awaitingTotp || stopping}
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            disabled={stopping}
+                            on:click={stopSignIn}
+                        >
+                            {copy.stop}
+                        </Button>
+                    {/if}
                 </div>
                 <p class="mt-2 text-xs text-slate/70">
                     {copy.passkey}

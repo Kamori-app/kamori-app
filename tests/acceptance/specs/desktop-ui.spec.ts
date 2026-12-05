@@ -31,6 +31,9 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "restore_session": return restored;
       case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
+      case "browser_login_start": return { flow_id: "flow-1", device_secret: "synthetic-secret", user_code: "KMR-123", verification_uri: "https://kamori.app/device", expires_in_seconds: 600, poll_interval_seconds: 1 };
+      case "browser_login_poll": return { status: "pending" };
+      case "logout": restored = false; running = false; return { server_session_revoked: false };
       case "dashboard_snapshot": return { signed_in: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4, sync_problem: syncProblem };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
       case "stop_local_server": running = false; return { running, bind_addr: "127.0.0.1:8181" };
@@ -256,6 +259,60 @@ test("a sign-in ended by a sign-out says why, in English and in Russian", async 
   await page.getByRole("button", { name: "Войти", exact: true }).click();
   await expect(page.getByText("Вход прерван: вы вышли из аккаунта или начали другой вход.", { exact: false })).toBeVisible();
 });
+
+for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
+  const words = ru
+    ? { signIn: "Войти", signingIn: "Входим…", browser: "Продолжить в браузере", stop: "Остановить вход", stopped: "Вход прерван: вы вышли из аккаунта или начали другой вход.", approve: "Подтвердите код KMR-123 в браузере" }
+    : { signIn: "Sign in", signingIn: "Signing in…", browser: "Continue in browser", stop: "Stop signing in", stopped: "The sign-in was stopped: you signed out or started another sign-in.", approve: "Approve code KMR-123 in the browser." };
+  const fill = async (page: Page) => {
+    await page.locator("form input").nth(0).fill("alice");
+    await page.locator("form input").nth(1).fill("synthetic-password");
+  };
+  const stopsAndIsIdle = async (page: Page, ipc: Awaited<ReturnType<typeof desktop>>) => {
+    await page.getByRole("button", { name: words.stop, exact: true }).click();
+    await expect(page.getByText(words.stopped, { exact: false })).toBeVisible();
+    await expect(page.getByRole("button", { name: words.stop, exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: words.signIn, exact: true })).toBeEnabled();
+    await expect(page.getByRole("button", { name: words.browser, exact: true })).toBeEnabled();
+    expect(ipc.calls.filter(c => c.command === "logout")).toEqual([{ command: "logout", payload: {} }]);
+  };
+
+  test(`a password sign-in and its second factor can be stopped in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    await expect(page.getByRole("button", { name: words.stop, exact: true })).toHaveCount(0);
+    await fill(page);
+    ipc.holds.add("password_login");
+    await page.getByRole("button", { name: words.signIn, exact: true }).click();
+    await expect(page.getByRole("button", { name: words.signingIn, exact: true })).toBeDisabled();
+    await stopsAndIsIdle(page, ipc);
+    // The sign-in that was stopped answers late, and nothing of it is shown.
+    ipc.pending.get("password_login")!.resolve({ totp_verified: true });
+    await page.waitForTimeout(300);
+    await expect(page.getByRole("button", { name: words.signIn, exact: true })).toBeVisible();
+    await expect(page.getByText(words.stopped, { exact: false })).toBeVisible();
+
+    // The server asks for the second factor: the sign-in waits for it, and can be stopped.
+    ipc.holds.clear();
+    ipc.calls.length = 0;
+    ipc.failures.set("password_login", { code: "totp_required", message: "synthetic" });
+    await page.getByRole("button", { name: words.signIn, exact: true }).click();
+    await expect(page.getByRole("button", { name: words.stop, exact: true })).toBeVisible();
+    await stopsAndIsIdle(page, ipc);
+  });
+
+  test(`a browser sign-in that waits for approval can be stopped in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    await page.getByRole("button", { name: words.browser, exact: true }).click();
+    await expect(page.getByText(words.approve, { exact: false })).toBeVisible();
+    await expect.poll(() => ipc.calls.filter(c => c.command === "browser_login_poll").length).toBeGreaterThan(0);
+    await stopsAndIsIdle(page, ipc);
+    const polls = ipc.calls.filter(c => c.command === "browser_login_poll").length;
+    await page.waitForTimeout(1_500);
+    expect(ipc.calls.filter(c => c.command === "browser_login_poll").length).toBe(polls);
+  });
+}
 
 test("a restore without a network shows the dashboard and says that there is no network", async ({ page }) => {
   await desktop(page, true, true, undefined, "offline");
