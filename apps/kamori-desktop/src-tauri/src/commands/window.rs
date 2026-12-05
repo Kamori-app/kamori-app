@@ -178,8 +178,7 @@ pub(super) async fn configure(state: &DesktopState, cloud_base_url: &str) -> Res
     clear_refresh_token_secure(&previous_base_url)?;
     clear_session_username_secure(&previous_base_url)?;
     state.set_backend(normalized).await;
-    state.set_access_token(None).await;
-    state.set_refresh_token(None).await;
+    state.set_session_tokens(None).await;
     state.set_username(None).await;
     state.collections.write().await.clear();
     *state.device_identity.write().await = None;

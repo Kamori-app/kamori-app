@@ -29,6 +29,7 @@
             general: (code: string) => `Something went wrong (code ${code}).`,
             errors: {
                 totp_required: "Enter the code from your authenticator app and sign in again.",
+                sign_in_cancelled: "The sign-in was stopped: you signed out or started another sign-in. Sign in again to continue.",
                 cache_unreadable: "The local data on this computer cannot be opened. The system keychain has no key for it, or the file is damaged. You can set it aside and start over: your data on the server stays, but edits that were never sent stay only in the set-aside data.",
                 keychain_unavailable: "Kamori cannot read its key from the system keychain. Unlock the keychain or allow Kamori to use it, then restart Kamori. Nothing was changed.",
                 cache_unavailable: "Kamori cannot reach the folder of its local data. Check the disk, then restart Kamori. Nothing was changed.",
@@ -54,6 +55,7 @@
             general: (code: string) => `Что-то пошло не так (код ${code}).`,
             errors: {
                 totp_required: "Введите код из приложения-аутентификатора и войдите снова.",
+                sign_in_cancelled: "Вход прерван: вы вышли из аккаунта или начали другой вход. Войдите снова, чтобы продолжить.",
                 cache_unreadable: "Локальные данные на этом компьютере не открываются. Для них нет ключа в связке ключей, или файл повреждён. Их можно отложить и начать заново: данные на сервере сохранятся, а правки, которые не были отправлены, останутся только в отложенных данных.",
                 keychain_unavailable: "Kamori не может прочитать свой ключ из связки ключей. Разблокируйте связку ключей или разрешите Kamori доступ к ней и перезапустите Kamori. Ничего не изменено.",
                 cache_unavailable: "Kamori не может обратиться к папке своих локальных данных. Проверьте диск и перезапустите Kamori. Ничего не изменено.",

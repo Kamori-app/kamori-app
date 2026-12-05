@@ -42,10 +42,10 @@ async fn store_runner_tokens(
     };
     // In memory first: the server and the cache have moved on, so a sign-out must find
     // this pair even if the keychain cannot be written.
+    let access_token = runner.current_access_token().await;
     state
-        .set_access_token(Some(runner.current_access_token().await))
+        .set_session_tokens(Some((access_token, refresh_token.clone())))
         .await;
-    state.set_refresh_token(Some(refresh_token.clone())).await;
     let cloud_base_url = state.cloud_base_url().await;
     store_refresh_token_secure(&cloud_base_url, &refresh_token)
 }
@@ -75,8 +75,7 @@ pub(super) async fn retire_bridge(
 /// Keeps a bridge from being started with the session that is ending. The caller holds
 /// `state.bridge`.
 pub(super) async fn forget_tokens(state: &DesktopState) {
-    state.set_access_token(None).await;
-    state.set_refresh_token(None).await;
+    state.set_session_tokens(None).await;
 }
 
 /// The spaces of the session as the runner remembers them in the cache.

@@ -219,3 +219,18 @@ test("an unreadable cache found at sign-in offers the reset, and a second factor
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toBeVisible();
 });
+
+test("a sign-in ended by a sign-out says why, in English and in Russian", async ({ page }) => {
+  const ipc = await desktop(page);
+  await page.locator("form input").nth(0).fill("alice");
+  await page.locator("form input").nth(1).fill("synthetic-password");
+  ipc.failures.set("password_login", { code: "sign_in_cancelled", message: "synthetic" });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("The sign-in was stopped: you signed out or started another sign-in.", { exact: false })).toBeVisible();
+  await page.evaluate(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await page.reload();
+  await page.locator("form input").nth(0).fill("alice");
+  await page.locator("form input").nth(1).fill("synthetic-password");
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await expect(page.getByText("Вход прерван: вы вышли из аккаунта или начали другой вход.", { exact: false })).toBeVisible();
+});

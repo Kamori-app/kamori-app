@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock as StdRwLock},
 };
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -98,13 +98,68 @@ impl CloseBehavior {
 /// lock of [`DesktopState`], and whoever holds one of those never waits for it.
 ///
 /// Requests may hang, and nobody waits for that: something newer makes a restore give
-/// up, and a new decision of the user also a sign-in. Both can be dropped while they
+/// up, and a sign-out or a newer sign-in also a sign-in. Both can be dropped while they
 /// wait for the server.
-#[derive(Default)]
 pub struct SessionChanges {
     turn: Mutex<()>,
     end_restore: Notify,
-    end_sign_in: Notify,
+    /// Counts what ends the sign-ins that began before: a sign-out, or a sign-in that
+    /// goes on to store its session. A value, unlike a notification, is not missed by
+    /// a sign-in that looks only later.
+    sign_ins: watch::Sender<u64>,
+}
+
+impl Default for SessionChanges {
+    fn default() -> Self {
+        Self {
+            turn: Mutex::default(),
+            end_restore: Notify::new(),
+            sign_ins: watch::Sender::new(0),
+        }
+    }
+}
+
+/// One sign-in, from its first request until its session is stored. It ends when the
+/// user signs out or another sign-in stores its session.
+pub struct SignInAttempt {
+    began: u64,
+    sign_ins: watch::Receiver<u64>,
+}
+
+impl SignInAttempt {
+    /// Nothing has ended it yet.
+    pub fn is_current(&self) -> bool {
+        *self.sign_ins.borrow() == self.began
+    }
+
+    async fn ended(&self) {
+        let mut sign_ins = self.sign_ins.clone();
+        let began = self.began;
+        // A state that is gone ends it as well.
+        let _ = sign_ins.wait_for(|now| *now != began).await;
+    }
+
+    /// `work`, unless the attempt ends first: then `work` is dropped at once.
+    pub async fn unless_ended<T>(
+        &self,
+        work: impl Future<Output = Result<T, UiError>>,
+    ) -> Result<T, UiError> {
+        tokio::select! {
+            biased;
+            () = self.ended() => Err(sign_in_cancelled()),
+            done = work => done,
+        }
+    }
+}
+
+/// The code of a sign-in that a sign-out or another sign-in ended.
+pub const SIGN_IN_CANCELLED: &str = "sign_in_cancelled";
+
+pub fn sign_in_cancelled() -> UiError {
+    UiError::new(
+        SIGN_IN_CANCELLED,
+        "the sign-in was ended by a sign-out or by another sign-in",
+    )
 }
 
 impl SessionChanges {
@@ -126,24 +181,41 @@ impl SessionChanges {
         }
     }
 
+    /// Begins a sign-in, before its first request. Ending older ones is left to the one
+    /// that stores its session: a browser sign-in polls in the background and must not
+    /// end a password sign-in each time.
+    pub fn begin_sign_in(&self) -> SignInAttempt {
+        let sign_ins = self.sign_ins.subscribe();
+        let began = *sign_ins.borrow();
+        SignInAttempt { began, sign_ins }
+    }
+
     /// Only `provision` is given up. `adopt` replaces the stored session and is completed.
-    pub async fn sign_in<E: From<String>>(
+    /// Ends every other sign-in, unless this one has ended already.
+    pub async fn sign_in(
         &self,
-        provision: impl Future<Output = Result<(), E>>,
-        adopt: impl Future<Output = Result<(), E>>,
-    ) -> Result<(), E> {
+        attempt: &mut SignInAttempt,
+        provision: impl Future<Output = Result<(), UiError>>,
+        adopt: impl Future<Output = Result<(), UiError>>,
+    ) -> Result<(), UiError> {
         self.end_restore.notify_waiters();
-        self.end_sign_in.notify_waiters();
-        let newer = self.end_sign_in.notified();
+        let began = attempt.began;
+        let ends_the_others = self.sign_ins.send_if_modified(|now| {
+            let current = *now == began;
+            if current {
+                *now += 1;
+            }
+            current
+        });
+        if !ends_the_others {
+            return Err(sign_in_cancelled());
+        }
+        attempt.began = began + 1;
         let provision = async {
             let turn = self.turn.lock().await;
             provision.await.map(|()| turn)
         };
-        let _turn = tokio::select! {
-            biased;
-            () = newer => return Err(REPLACED.to_string().into()),
-            provisioned = provision => provisioned?,
-        };
+        let _turn = attempt.unless_ended(provision).await?;
         adopt.await
     }
 
@@ -155,9 +227,10 @@ impl SessionChanges {
         reset.await
     }
 
+    /// Ends every sign-in that has begun, before it waits for its turn.
     pub async fn sign_out<T>(&self, sign_out: impl Future<Output = T>) -> T {
         self.end_restore.notify_waiters();
-        self.end_sign_in.notify_waiters();
+        self.sign_ins.send_modify(|now| *now += 1);
         let _turn = self.turn.lock().await;
         sign_out.await
     }
@@ -367,24 +440,21 @@ impl DesktopState {
             .ok_or_else(|| anyhow::anyhow!("not authenticated"))
     }
 
-    pub async fn set_access_token(&self, token: Option<String>) {
-        let mut stored = self.access_token.write().await;
-        if let Some(current) = stored.as_mut() {
-            current.zeroize();
-        }
-        *stored = token;
-    }
-
     pub async fn refresh_token(&self) -> Option<String> {
         self.refresh_token.read().await.clone()
     }
 
-    pub async fn set_refresh_token(&self, token: Option<String>) {
-        let mut stored = self.refresh_token.write().await;
-        if let Some(current) = stored.as_mut() {
-            current.zeroize();
+    /// Replaces the tokens of the session, `(access, refresh)`. A refresh token is never
+    /// kept without its access token.
+    pub async fn set_session_tokens(&self, tokens: Option<(String, String)>) {
+        let mut access = self.access_token.write().await;
+        let mut refresh = self.refresh_token.write().await;
+        for stored in [&mut *access, &mut *refresh] {
+            if let Some(current) = stored.as_mut() {
+                current.zeroize();
+            }
         }
-        *stored = token;
+        (*access, *refresh) = tokens.unzip();
     }
 
     pub async fn username(&self) -> Option<String> {

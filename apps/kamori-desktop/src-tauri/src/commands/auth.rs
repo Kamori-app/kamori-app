@@ -4,7 +4,10 @@ use crate::{
         BrowserLoginPollResponse, BrowserLoginStartResponse, OpaqueSigninFinishResponse,
         OpaqueSigninStartResponse, UiError,
     },
-    state::{CollectionRecord, DesktopState, PendingBrowserLogin, PendingTotpLogin},
+    state::{
+        CollectionRecord, DesktopState, PendingBrowserLogin, PendingTotpLogin, SIGN_IN_CANCELLED,
+        SignInAttempt, sign_in_cancelled,
+    },
 };
 use crypto_core_lib::{
     CryptoEngine, EncryptedDeviceBootstrap, EncryptedGroupKey, account_keys,
@@ -122,17 +125,147 @@ struct PutDeviceKeyPackage {
 }
 
 struct DesktopOpaqueLogin {
-    response: OpaqueSigninFinishResponse,
+    issued: Issued<OpaqueSigninFinishResponse>,
     export_key: Vec<u8>,
 }
 
+/// A session the server has issued and this window has not stored. Dropped without
+/// [`Self::keep`], it is revoked in the background: a sign-in that is given up leaves no
+/// session at the server.
+struct IssuedSession {
+    http: reqwest::Client,
+    base: String,
+    refresh_token: Option<Zeroizing<String>>,
+}
+
+impl IssuedSession {
+    fn new(http: reqwest::Client, base: impl Into<String>, refresh_token: Option<&str>) -> Self {
+        let refresh_token = refresh_token
+            .filter(|token| !token.trim().is_empty())
+            .map(|token| Zeroizing::new(token.to_string()));
+        Self {
+            http,
+            base: base.into(),
+            refresh_token,
+        }
+    }
+
+    fn refresh_token(&self) -> Option<&str> {
+        self.refresh_token.as_deref().map(String::as_str)
+    }
+
+    /// The session is stored: from here on a sign-out revokes it.
+    fn keep(mut self) {
+        self.refresh_token = None;
+    }
+
+    /// Revokes the session now, and tells whether the server knew it.
+    async fn revoke(mut self) -> Result<bool, UiError> {
+        match self.refresh_token.take() {
+            Some(token) => revoke_refresh_session(&self.http, &self.base, &token).await,
+            None => Ok(false),
+        }
+    }
+}
+
+impl Drop for IssuedSession {
+    fn drop(&mut self) {
+        let Some(token) = self.refresh_token.take() else {
+            return;
+        };
+        let (http, base) = (self.http.clone(), std::mem::take(&mut self.base));
+        let revoke = async move {
+            if let Err(error) = revoke_refresh_session(&http, &base, &token).await {
+                warn!(%error, "a session that no sign-in stored could not be revoked");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn(revoke)),
+            Err(_) => drop(tauri::async_runtime::spawn(revoke)),
+        }
+    }
+}
+
+/// An answer that may issue a session.
+trait IssuesSession {
+    fn issued_refresh_token(&self) -> Option<&str>;
+}
+
+impl IssuesSession for OpaqueSigninFinishResponse {
+    fn issued_refresh_token(&self) -> Option<&str> {
+        self.refresh_token.as_deref()
+    }
+}
+
+impl IssuesSession for BrowserLoginPollResponse {
+    fn issued_refresh_token(&self) -> Option<&str> {
+        self.refresh_token.as_deref()
+    }
+}
+
+/// An answer, and the session it issued.
+struct Issued<T> {
+    answer: T,
+    session: IssuedSession,
+}
+
+/// Sends a request that issues a session, and reads its answer, in a task of its own.
+/// If `attempt` ends first, this returns at once; the task still waits for the answer or
+/// the timeout, and revokes the session in it, which nobody stores any more.
+async fn request_session<T>(
+    state: &DesktopState,
+    attempt: &SignInAttempt,
+    base: &str,
+    request: reqwest::RequestBuilder,
+) -> Result<Issued<T>, UiError>
+where
+    T: serde::de::DeserializeOwned + IssuesSession + Send + 'static,
+{
+    let (http, base) = (state.http().clone(), base.to_string());
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let issued = async {
+            let answer: T = decode_msgpack(send_sign_in(request).await?).await?;
+            let session = IssuedSession::new(http, base, answer.issued_refresh_token());
+            Ok::<_, UiError>(Issued { answer, session })
+        };
+        // When nobody waits any more, the session is dropped here, and so revoked. An
+        // answer already sent is dropped with the channel, and revoked as well.
+        let _ = answered.send(issued.await);
+    });
+    attempt
+        .unless_ended(async {
+            answer
+                .await
+                .map_err(|_| UiError::from("the request for a session ended without an answer"))?
+        })
+        .await
+}
+
+/// The failure of a sign-in after the server issued its session, which is revoked
+/// first. The code stays that of the failure.
+async fn revoke_incomplete(issued: IssuedSession, error: UiError) -> UiError {
+    match issued.revoke().await {
+        Ok(_) => error,
+        Err(cleanup) => UiError::new(
+            error.code,
+            format!(
+                "{}; the incomplete server session could not be revoked: {}",
+                error.message, cleanup.message
+            ),
+        ),
+    }
+}
+
 async fn execute_opaque_login_round(
-    http: &reqwest::Client,
+    state: &DesktopState,
+    attempt: &SignInAttempt,
     base: &str,
     username: &str,
     password: &str,
     totp_code: Option<String>,
 ) -> Result<DesktopOpaqueLogin, UiError> {
+    let http = state.http();
     let mut rng = OsRng;
     let start = ClientLogin::<DesktopOpaqueSuite>::start(&mut rng, password.as_bytes())
         .map_err(|e| format!("opaque client start failed: {e:?}"))?;
@@ -142,15 +275,18 @@ async fn execute_opaque_login_round(
         opaque_start_request: start.message.serialize().to_vec(),
     };
     let signin_start_body = encode_msgpack(&signin_start_request)?;
-    let signin_start_response = send_sign_in(
-        http.post(endpoint(base, "/auth/signin/start"))
-            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(signin_start_body),
-    )
-    .await?;
-    let signin_start_response: OpaqueSigninStartResponse =
-        decode_msgpack(signin_start_response).await?;
+    let signin_start_response: OpaqueSigninStartResponse = attempt
+        .unless_ended(async {
+            let response = send_sign_in(
+                http.post(endpoint(base, "/auth/signin/start"))
+                    .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+                    .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+                    .body(signin_start_body),
+            )
+            .await?;
+            decode_msgpack(response).await
+        })
+        .await?;
 
     let credential_response = CredentialResponse::<DesktopOpaqueSuite>::deserialize(
         &signin_start_response.opaque_server_message,
@@ -174,38 +310,46 @@ async fn execute_opaque_login_round(
         totp_code,
     };
     let signin_finish_body = encode_msgpack(&signin_finish_request)?;
-    let response = send_sign_in(
+    let issued = request_session(
+        state,
+        attempt,
+        base,
         http.post(endpoint(base, "/auth/signin/finish"))
             .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
             .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
             .body(signin_finish_body),
     )
     .await?;
-    let response: OpaqueSigninFinishResponse = decode_msgpack(response).await?;
 
     Ok(DesktopOpaqueLogin {
-        response,
+        issued,
         export_key: finish.export_key.as_slice().to_vec(),
     })
 }
 
 async fn execute_totp_continuation(
-    http: &reqwest::Client,
+    state: &DesktopState,
+    attempt: &SignInAttempt,
     base: &str,
     continuation_token: String,
     totp_code: String,
-) -> Result<OpaqueSigninFinishResponse, UiError> {
-    let response = send_sign_in(
-        http.post(endpoint(base, "/auth/signin/totp"))
+) -> Result<Issued<OpaqueSigninFinishResponse>, UiError> {
+    let body = encode_msgpack(&SigninTotpRequest {
+        continuation_token,
+        totp_code,
+    })?;
+    request_session(
+        state,
+        attempt,
+        base,
+        state
+            .http()
+            .post(endpoint(base, "/auth/signin/totp"))
             .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
             .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(encode_msgpack(&SigninTotpRequest {
-                continuation_token,
-                totp_code,
-            })?),
+            .body(body),
     )
-    .await?;
-    decode_msgpack(response).await
+    .await
 }
 
 /// Failures carry `CloudError` in the chain on both paths, so callers can tell a
@@ -658,8 +802,9 @@ async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
         .refresh_token
         .filter(|token| !token.trim().is_empty())
         .ok_or_else(|| "refresh response did not contain a refresh token".to_string())?;
-    // Signing out finds it here if the rest is given up.
-    state.set_refresh_token(Some(rotated_refresh.clone())).await;
+    // Signing out finds them here if the rest is given up.
+    let tokens = (refreshed.access_token.clone(), rotated_refresh.clone());
+    state.set_session_tokens(Some(tokens)).await;
     let username = refreshed.username.trim().to_string();
     let provisioned = async {
         if username.is_empty() {
@@ -689,9 +834,6 @@ async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
         clear_session_username_secure(&base)?;
         return Err(error);
     }
-    state
-        .set_access_token(Some(refreshed.access_token.clone()))
-        .await;
     if let Err(error) = begin_session_runner(state, &refreshed.access_token, &rotated_refresh).await
     {
         // The session stays in the keychain for the next start; this window has none.
@@ -751,8 +893,13 @@ struct NewSession<'a> {
     master_key: &'a [u8; 32],
 }
 
-/// Continues with a new session. If that fails, the server forgets it again.
-async fn sign_in(state: &DesktopState, session: NewSession<'_>) -> Result<(), UiError> {
+/// Continues with a new session, `issued`. If that fails, the server forgets it again.
+async fn sign_in(
+    state: &DesktopState,
+    attempt: &mut SignInAttempt,
+    session: NewSession<'_>,
+    issued: IssuedSession,
+) -> Result<(), UiError> {
     let provision = provision_device_and_spaces(
         state,
         session.base,
@@ -763,23 +910,19 @@ async fn sign_in(state: &DesktopState, session: NewSession<'_>) -> Result<(), Ui
         None,
     );
     let changes = &state.session_changes;
-    let adopted = changes.sign_in(provision, adopt(state, &session)).await;
-    let Err(error) = adopted else {
-        return Ok(());
-    };
-    // Without the turn: the next sign-in does not wait for this request.
-    let cleanup = revoke_refresh_session(state.http(), session.base, session.refresh_token).await;
-    Err(match cleanup {
-        Ok(_) => error,
-        // The reason of the failure stays the code.
-        Err(cleanup_error) => UiError::new(
-            error.code,
-            format!(
-                "{}; the incomplete server session could not be revoked: {}",
-                error.message, cleanup_error.message
-            ),
-        ),
-    })
+    match changes
+        .sign_in(attempt, provision, adopt(state, &session))
+        .await
+    {
+        Ok(()) => {
+            issued.keep();
+            Ok(())
+        }
+        // At once: dropped, the session is revoked in the background.
+        Err(error) if error.code == SIGN_IN_CANCELLED => Err(error),
+        // Without the turn: the next sign-in does not wait for this request.
+        Err(error) => Err(revoke_incomplete(issued, error).await),
+    }
 }
 
 async fn adopt(state: &DesktopState, session: &NewSession<'_>) -> Result<(), UiError> {
@@ -791,8 +934,8 @@ async fn adopt(state: &DesktopState, session: &NewSession<'_>) -> Result<(), UiE
         let _ = clear_session_username_secure(session.base);
         return Err(error);
     }
-    state.set_access_token(Some(access.to_string())).await;
-    state.set_refresh_token(Some(refresh.to_string())).await;
+    let tokens = (access.to_string(), refresh.to_string());
+    state.set_session_tokens(Some(tokens)).await;
     Ok(())
 }
 
@@ -823,6 +966,8 @@ async fn password_sign_in(
         return Err("password is required".to_string().into());
     }
 
+    // A sign-out from here on ends this sign-in.
+    let mut attempt = state.session_changes.begin_sign_in();
     let base = state.cloud_base_url().await;
     // Before the first request: a cache that cannot be used must not cost a session.
     check_cache(state, &base, true)?;
@@ -833,56 +978,78 @@ async fn password_sign_in(
                 .to_string()
                 .into());
         }
-        let response =
-            execute_totp_continuation(state.http(), &base, pending.continuation_token, code)
-                .await?;
+        let continuation = pending.continuation_token;
+        let issued = execute_totp_continuation(state, &attempt, &base, continuation, code).await?;
         DesktopOpaqueLogin {
-            response,
+            issued,
             export_key: pending.export_key,
         }
     } else {
-        execute_opaque_login_round(state.http(), &base, &username, &password, totp_code).await?
+        execute_opaque_login_round(state, &attempt, &base, &username, &password, totp_code).await?
     };
-    finish_password_login(state, username, &base, login).await
+    finish_password_login(state, &mut attempt, username, &base, login).await
+}
+
+/// What a password sign-in needs of an answer that issued a session: its refresh token,
+/// the master key and the enrollment token.
+fn password_session<'a>(
+    response: &'a OpaqueSigninFinishResponse,
+    export_key: &[u8],
+    issued: &IssuedSession,
+) -> Result<(Zeroizing<String>, [u8; 32], &'a str), UiError> {
+    let refresh_token = issued
+        .refresh_token()
+        .map(|token| Zeroizing::new(token.to_string()))
+        .ok_or_else(|| "missing refresh token in signin response".to_string())?;
+    let master_key =
+        account_keys::unwrap(export_key, &response.encrypted_master_key).map_err(to_ui_error)?;
+    let enrollment_token = response
+        .device_enrollment_token
+        .as_deref()
+        .ok_or_else(|| "missing device enrollment capability".to_string())?;
+    Ok((refresh_token, master_key, enrollment_token))
 }
 
 async fn finish_password_login(
     state: &DesktopState,
+    attempt: &mut SignInAttempt,
     username: String,
     base: &str,
     login: DesktopOpaqueLogin,
 ) -> Result<OpaqueSigninFinishResponse, UiError> {
-    let response = login.response;
+    let Issued {
+        answer: response,
+        session: issued,
+    } = login.issued;
 
-    if let Some(token) = response.access_token.clone() {
-        let refresh_token = response
-            .refresh_token
-            .clone()
-            .ok_or_else(|| "missing refresh token in signin response".to_string())?;
-        let master_key = account_keys::unwrap(&login.export_key, &response.encrypted_master_key)
-            .map_err(to_ui_error)?;
-        let enrollment_token = response
-            .device_enrollment_token
-            .as_deref()
-            .ok_or_else(|| "missing device enrollment capability".to_string())?;
-        sign_in(
-            state,
-            NewSession {
-                base,
-                username: &username,
-                access_token: &token,
-                refresh_token: &refresh_token,
-                enrollment_token,
-                master_key: &master_key,
-            },
-        )
-        .await?;
+    if let Some(access_token) = response.access_token.as_deref() {
+        let (refresh_token, master_key, enrollment_token) =
+            match password_session(&response, &login.export_key, &issued) {
+                Ok(checked) => checked,
+                Err(error) => return Err(revoke_incomplete(issued, error).await),
+            };
+        let session = NewSession {
+            base,
+            username: &username,
+            access_token,
+            refresh_token: &refresh_token,
+            enrollment_token,
+            master_key: &master_key,
+        };
+        sign_in(state, attempt, session, issued).await?;
         *state.pending_totp_login.lock().await = None;
         return Ok(response);
     }
-
     if let Some(continuation_token) = response.totp_continuation_token.clone() {
-        *state.pending_totp_login.lock().await = Some(PendingTotpLogin {
+        // An answer that asks for the code issues no session: one it carries anyway is
+        // revoked as `issued` is dropped.
+        drop(issued);
+        let mut pending = state.pending_totp_login.lock().await;
+        // A sign-out has erased what this sign-in kept; nothing of it comes back.
+        if !attempt.is_current() {
+            return Err(sign_in_cancelled());
+        }
+        *pending = Some(PendingTotpLogin {
             username,
             continuation_token,
             export_key: login.export_key,
@@ -893,7 +1060,8 @@ async fn finish_password_login(
         ));
     }
 
-    Err("Password login failed.".to_string().into())
+    let error = "Password login failed.".to_string().into();
+    Err(revoke_incomplete(issued, error).await)
 }
 
 /// Starts device authorization and opens the trusted web origin in the system browser.
@@ -908,6 +1076,8 @@ async fn start_browser_login(
     state: &DesktopState,
     launch: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<BrowserLoginStartResponse, UiError> {
+    // A sign-out from here on ends this sign-in: no flow of it is kept or opened.
+    let attempt = state.session_changes.begin_sign_in();
     let base = state.cloud_base_url().await;
     check_cache(state, &base, true)?;
     let url = endpoint(&base, "/auth/device-authorization/start");
@@ -917,20 +1087,31 @@ async fn start_browser_login(
         hpke_public_key: bootstrap_identity.public_key.to_vec(),
     };
     let body = encode_msgpack(&request)?;
-    let response = send_sign_in(
-        state
-            .http()
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(body),
-    )
-    .await?;
-    let response: BrowserLoginStartResponse = decode_msgpack(response).await?;
-    *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
-        flow_id: response.flow_id,
-        hpke_private_key: Zeroizing::new(bootstrap_identity.private_key),
-    });
+    let response: BrowserLoginStartResponse = attempt
+        .unless_ended(async {
+            let response = send_sign_in(
+                state
+                    .http()
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+                    .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+                    .body(body),
+            )
+            .await?;
+            decode_msgpack(response).await
+        })
+        .await?;
+    {
+        let mut pending = state.pending_browser_login.lock().await;
+        // A sign-out has erased the flows of this window; nothing of it comes back.
+        if !attempt.is_current() {
+            return Err(sign_in_cancelled());
+        }
+        *pending = Some(PendingBrowserLogin {
+            flow_id: response.flow_id,
+            hpke_private_key: Zeroizing::new(bootstrap_identity.private_key),
+        });
+    }
     launch_browser_login(state, &response.verification_uri, launch).await?;
     Ok(response)
 }
@@ -962,6 +1143,8 @@ async fn poll_browser_login(
     flow_id: String,
     device_secret: String,
 ) -> Result<BrowserLoginPollResponse, UiError> {
+    // A sign-out from here on ends this sign-in.
+    let mut attempt = state.session_changes.begin_sign_in();
     let base = state.cloud_base_url().await;
     check_cache(state, &base, true)?;
     let url = endpoint(&base, "/auth/device-authorization/token");
@@ -982,25 +1165,56 @@ async fn poll_browser_login(
         device_secret,
     };
     let body = encode_msgpack(&request)?;
-    let response = send_sign_in(
-        state
-            .http()
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(body),
-    )
-    .await?;
-    let response: BrowserLoginPollResponse = decode_msgpack(response).await?;
+    let request = state
+        .http()
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+        .body(body);
+    let Issued {
+        answer: response,
+        session: issued,
+    } = request_session::<BrowserLoginPollResponse>(state, &attempt, &base, request).await?;
+    // A waiting answer issues no session: one it carries anyway is revoked as `issued`
+    // is dropped.
     if response.status == "pending" {
         return Ok(response);
     }
-    let pending = state
-        .pending_browser_login
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| "browser authorization key is no longer available".to_string())?;
+    let pending = state.pending_browser_login.lock().await.take();
+    let checked = browser_session(&response, pending.as_ref(), flow_id, &issued);
+    let checked = match checked {
+        Ok(checked) => checked,
+        Err(error) => return Err(revoke_incomplete(issued, error).await),
+    };
+    let session = NewSession {
+        base: &base,
+        username: checked.username,
+        access_token: checked.access_token,
+        refresh_token: &checked.refresh_token,
+        enrollment_token: checked.enrollment_token,
+        master_key: &checked.master_key,
+    };
+    sign_in(state, &mut attempt, session, issued).await?;
+    Ok(response)
+}
+
+/// What a browser sign-in needs of an answer that issued a session.
+struct BrowserSession<'a> {
+    username: &'a str,
+    access_token: &'a str,
+    refresh_token: Zeroizing<String>,
+    enrollment_token: &'a str,
+    master_key: [u8; 32],
+}
+
+fn browser_session<'a>(
+    response: &'a BrowserLoginPollResponse,
+    pending: Option<&PendingBrowserLogin>,
+    flow_id: Uuid,
+    issued: &IssuedSession,
+) -> Result<BrowserSession<'a>, UiError> {
+    let pending =
+        pending.ok_or_else(|| "browser authorization key is no longer available".to_string())?;
     let username = response
         .username
         .as_deref()
@@ -1009,56 +1223,29 @@ async fn poll_browser_login(
         .access_token
         .as_deref()
         .ok_or_else(|| "browser authorization returned no access token".to_string())?;
-    let refresh_token = response
-        .refresh_token
-        .clone()
+    let refresh_token = issued
+        .refresh_token()
+        .map(|token| Zeroizing::new(token.to_string()))
         .ok_or_else(|| "browser authorization returned no refresh token".to_string())?;
     let enrollment_token = response.device_enrollment_token.as_deref().ok_or_else(|| {
         "browser authorization returned no device enrollment capability".to_string()
     })?;
-    let encrypted_master_key: EncryptedDeviceBootstrap = match rmp_serde::from_slice(
-        &response.encrypted_master_key_package,
-    ) {
-        Ok(package) => package,
-        Err(_) => {
-            let cleanup = revoke_refresh_session(state.http(), &base, &refresh_token).await;
-            return Err(match cleanup {
-                Ok(_) => "browser authorization returned an invalid encrypted key".to_string().into(),
-                Err(cleanup_error) => format!(
-                    "browser authorization returned an invalid encrypted key; the incomplete server session could not be revoked: {cleanup_error}"
-                ).into(),
-            });
-        }
-    };
-    let master_key = match CryptoEngine::decrypt_device_bootstrap(
+    let encrypted_master_key: EncryptedDeviceBootstrap =
+        rmp_serde::from_slice(&response.encrypted_master_key_package)
+            .map_err(|_| "browser authorization returned an invalid encrypted key".to_string())?;
+    let master_key = CryptoEngine::decrypt_device_bootstrap(
         &encrypted_master_key,
         &pending.hpke_private_key,
         flow_id,
-    ) {
-        Ok(master_key) => master_key,
-        Err(error) => {
-            let cleanup = revoke_refresh_session(state.http(), &base, &refresh_token).await;
-            return Err(match cleanup {
-                Ok(_) => format!("browser authorization key could not be decrypted: {error}").into(),
-                Err(cleanup_error) => format!(
-                    "browser authorization key could not be decrypted: {error}; the incomplete server session could not be revoked: {cleanup_error}"
-                ).into(),
-            });
-        }
-    };
-    sign_in(
-        state,
-        NewSession {
-            base: &base,
-            username,
-            access_token,
-            refresh_token: &refresh_token,
-            enrollment_token,
-            master_key: &master_key,
-        },
     )
-    .await?;
-    Ok(response)
+    .map_err(|error| format!("browser authorization key could not be decrypted: {error}"))?;
+    Ok(BrowserSession {
+        username,
+        access_token,
+        refresh_token,
+        enrollment_token,
+        master_key,
+    })
 }
 
 #[cfg(test)]
@@ -1417,15 +1604,26 @@ mod tests {
     fn body_server(
         answer: impl Fn(&str, &str, &[u8]) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        body_server_between(answer, |_| {})
+    }
+
+    /// As [`body_server`]; `between(path)` runs after the status line and the headers of
+    /// the answer are sent, before its body.
+    fn body_server_between(
+        answer: impl Fn(&str, &str, &[u8]) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
+        between: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = seen.clone();
         let answer = std::sync::Arc::new(answer);
+        let between = std::sync::Arc::new(between);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let (answer, recorded) = (answer.clone(), recorded.clone());
+                let between = between.clone();
                 std::thread::spawn(move || {
                     let (headers, body) = read_request(&mut stream);
                     let line = headers.lines().next().unwrap().to_string();
@@ -1433,7 +1631,11 @@ mod tests {
                     let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                     recorded.lock().unwrap().push(format!("{method} {path}"));
                     let (status, body) = answer(method, path, &body);
-                    respond(&mut stream, status, &body);
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/msgpack\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    stream.flush().unwrap();
+                    between(path);
+                    // The client may have given up meanwhile.
+                    let _ = stream.write_all(&body);
                 });
             }
         });
@@ -2125,8 +2327,50 @@ mod tests {
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         revoked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         held: std::sync::Arc<std::sync::Mutex<Option<Held>>>,
+        /// As `held`, but the status and the headers of the answer are already sent.
+        withheld: std::sync::Arc<std::sync::Mutex<Option<Held>>>,
+        /// Bodies a test sets for the answers to some paths.
+        answers: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<&'static str, Vec<u8>>>>,
+        /// The OPAQUE setup and the password file of the one account that can sign in.
+        opaque: std::sync::Arc<std::sync::Mutex<Option<OpaqueAccount>>>,
         spaces: std::sync::Arc<std::sync::Mutex<Vec<SpaceSummary>>>,
         operations_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    type OpaqueSetup = opaque_ke::ServerSetup<DesktopOpaqueSuite>;
+    /// The setup of the server and the password file of the account.
+    type OpaqueAccount = (OpaqueSetup, Vec<u8>);
+
+    /// What the server reads of `/auth/signin/start`.
+    #[derive(serde::Deserialize)]
+    struct SigninStartBody {
+        username: String,
+        #[serde(with = "serde_bytes")]
+        opaque_start_request: Vec<u8>,
+    }
+
+    /// The answer of the OPAQUE server to `/auth/signin/start`.
+    fn opaque_start(opaque: &OpaqueAccount, body: &[u8]) -> Vec<u8> {
+        let body: SigninStartBody = decode_msgpack_bytes(body).unwrap();
+        let file = opaque_ke::ServerRegistration::<DesktopOpaqueSuite>::deserialize(&opaque.1);
+        let request = opaque_ke::CredentialRequest::<DesktopOpaqueSuite>::deserialize(
+            &body.opaque_start_request,
+        );
+        let started = opaque_ke::ServerLogin::start(
+            &mut OsRng,
+            &opaque.0,
+            Some(file.unwrap()),
+            request.unwrap(),
+            body.username.as_bytes(),
+            opaque_ke::ServerLoginParameters::default(),
+        )
+        .unwrap();
+        encode_msgpack(&OpaqueSigninStartResponse {
+            opaque_flow_id: Uuid::new_v4(),
+            opaque_server_message: started.message.serialize().to_vec(),
+            next_step: "finish".into(),
+        })
+        .unwrap()
     }
 
     /// What creating a space sends, as far as the listing needs it.
@@ -2206,6 +2450,12 @@ mod tests {
     impl SessionServer {
         fn start() -> Self {
             let held = std::sync::Arc::new(std::sync::Mutex::new(None::<Held>));
+            let withheld = std::sync::Arc::new(std::sync::Mutex::new(None::<Held>));
+            let answers = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                &str,
+                Vec<u8>,
+            >::new()));
+            let opaque = std::sync::Arc::new(std::sync::Mutex::new(None));
             let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let refreshes = std::sync::atomic::AtomicU32::new(0);
             let spaces = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2213,11 +2463,28 @@ mod tests {
             let appended = std::sync::atomic::AtomicU64::new(0);
             let (holding, revoking) = (held.clone(), revoked.clone());
             let (listing, down) = (spaces.clone(), operations_down.clone());
-            let (base, seen) = body_server(move |method, path, body| {
+            let (answering, signing_in) = (answers.clone(), opaque.clone());
+            let withholding = withheld.clone();
+            let between = move |path: &str| {
+                let waiting = withholding.lock().unwrap().clone();
+                if let Some(waiting) = waiting.filter(|waiting| waiting.path == path) {
+                    let _ = waiting.arrived.send(());
+                    let _ = waiting.open.lock().unwrap().recv();
+                }
+            };
+            let answer = move |method: &str, path: &str, body: &[u8]| {
                 let waiting = holding.lock().unwrap().clone();
                 if let Some(waiting) = waiting.filter(|waiting| waiting.path == path) {
                     let _ = waiting.arrived.send(());
                     let _ = waiting.open.lock().unwrap().recv();
+                }
+                if let Some(answer) = answering.lock().unwrap().get(path) {
+                    return ("200 OK", answer.clone());
+                }
+                if path == "/auth/signin/start"
+                    && let Some(opaque) = signing_in.lock().unwrap().as_ref()
+                {
+                    return ("200 OK", opaque_start(opaque, body));
                 }
                 let down = down.load(std::sync::atomic::Ordering::SeqCst);
                 if let Some(answer) =
@@ -2243,21 +2510,38 @@ mod tests {
                     _ => serde_json::json!({}),
                 };
                 ("200 OK", rmp_serde::to_vec_named(&answer).unwrap())
-            });
+            };
+            let (base, seen) = body_server_between(answer, between);
             Self {
                 base,
                 seen,
                 revoked,
                 held,
+                withheld,
+                answers,
+                opaque,
                 spaces,
                 operations_down,
             }
         }
 
         fn hold(&self, path: &'static str) -> (Arrivals, std::sync::mpsc::Sender<()>) {
+            Self::wait_at(&self.held, path)
+        }
+
+        /// The answer to `path` is on its way: its status and headers are sent, and its
+        /// body waits until the sender is dropped.
+        fn withhold_body(&self, path: &'static str) -> (Arrivals, std::sync::mpsc::Sender<()>) {
+            Self::wait_at(&self.withheld, path)
+        }
+
+        fn wait_at(
+            slot: &std::sync::Mutex<Option<Held>>,
+            path: &'static str,
+        ) -> (Arrivals, std::sync::mpsc::Sender<()>) {
             let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
             let (release, open) = std::sync::mpsc::channel();
-            *self.held.lock().unwrap() = Some(Held {
+            *slot.lock().unwrap() = Some(Held {
                 path,
                 arrived,
                 open: std::sync::Arc::new(std::sync::Mutex::new(open)),
@@ -2267,7 +2551,70 @@ mod tests {
 
         fn release(&self, release: std::sync::mpsc::Sender<()>) {
             *self.held.lock().unwrap() = None;
+            *self.withheld.lock().unwrap() = None;
             drop(release);
+        }
+
+        fn answer(&self, path: &'static str, body: Vec<u8>) {
+            self.answers.lock().unwrap().insert(path, body);
+        }
+
+        /// Registers `username` with `password`; returns the export key of OPAQUE.
+        fn register(&self, username: &str, password: &str) -> Vec<u8> {
+            use opaque_ke::{ClientRegistration, ClientRegistrationFinishParameters};
+            let setup = OpaqueSetup::new(&mut OsRng);
+            let client =
+                ClientRegistration::<DesktopOpaqueSuite>::start(&mut OsRng, password.as_bytes())
+                    .unwrap();
+            let server = opaque_ke::ServerRegistration::<DesktopOpaqueSuite>::start(
+                &setup,
+                client.message,
+                username.as_bytes(),
+            )
+            .unwrap();
+            let finished = client
+                .state
+                .finish(
+                    &mut OsRng,
+                    password.as_bytes(),
+                    server.message,
+                    ClientRegistrationFinishParameters::default(),
+                )
+                .unwrap();
+            let file =
+                opaque_ke::ServerRegistration::<DesktopOpaqueSuite>::finish(finished.message);
+            *self.opaque.lock().unwrap() = Some((setup, file.serialize().to_vec()));
+            finished.export_key.to_vec()
+        }
+
+        /// Waits until the server has revoked exactly `tokens`, and a moment longer
+        /// for anything more.
+        async fn revokes_exactly(&self, tokens: &[&str]) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.revoked.lock().unwrap().len() < tokens.len()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(*self.revoked.lock().unwrap(), tokens);
+        }
+
+        /// No token of the sign-in is kept: not in memory, not in the keychain, not in
+        /// the cache.
+        async fn assert_nothing_kept(&self, state: &DesktopState) {
+            self.assert_signed_out(state).await;
+            assert!(state.bridge.lock().await.is_none());
+            let Some(key) = stored_cache_key(state).unwrap() else {
+                return;
+            };
+            if !state.cache_path().exists() {
+                return;
+            }
+            let store =
+                RefreshCredentialStore::open(state.cache_path(), key, &self.base, "T0", "alice")
+                    .unwrap();
+            assert_eq!(store.recover("T0").unwrap(), None, "the cache keeps T0");
         }
 
         fn count(&self, path: &str) -> usize {
@@ -2294,7 +2641,7 @@ mod tests {
                 enrollment_token: "E0",
                 master_key: &[21; 32],
             };
-            sign_in(state, session).await.unwrap();
+            sign_in_with(state, session).await.unwrap();
         }
 
         /// A window that has just started, with the session of an earlier one.
@@ -2338,6 +2685,17 @@ mod tests {
             runner.stop().await.unwrap();
         }
         forget_tokens(state).await;
+    }
+
+    /// A sign-in of `session`, as the server has just issued it.
+    async fn sign_in_with(state: &DesktopState, session: NewSession<'_>) -> Result<(), UiError> {
+        let mut attempt = state.session_changes.begin_sign_in();
+        let issued = IssuedSession::new(
+            state.http().clone(),
+            session.base,
+            Some(session.refresh_token),
+        );
+        sign_in(state, &mut attempt, session, issued).await
     }
 
     async fn at_once<T>(future: impl Future<Output = T>) -> T {
@@ -2469,13 +2827,14 @@ mod tests {
         }
     }
 
-    /// A sign-in that hangs gives up as well. Its session is revoked after that.
+    /// A sign-in that hangs while it stores its session gives up as well, at once. Its
+    /// session is revoked after that.
     #[tokio::test]
     async fn signout_ends_a_signin_that_hangs() {
         let server = SessionServer::start();
         let state = server.state();
         let (mut arrivals, release) = server.hold("/devices");
-        let signed_in = {
+        let mut signed_in = {
             let (state, base) = (state.clone(), server.base.clone());
             tokio::spawn(async move {
                 let session = NewSession {
@@ -2486,15 +2845,320 @@ mod tests {
                     enrollment_token: "E0",
                     master_key: &[21; 32],
                 };
-                sign_in(&state, session).await
+                sign_in_with(&state, session).await
             })
         };
         at_once(arrivals.recv()).await.unwrap();
         at_once(sign_out(&state)).await.unwrap();
+        assert_code(at_once(&mut signed_in).await.unwrap(), "sign_in_cancelled");
         server.release(release);
-        at_once(signed_in).await.unwrap().unwrap_err();
-        assert_eq!(*server.revoked.lock().unwrap(), ["T0"]);
-        server.assert_signed_out(&state).await;
+        server.revokes_exactly(&["T0"]).await;
+        server.assert_nothing_kept(&state).await;
+    }
+
+    // --- A sign-out ends any sign-in, and what the server issued is revoked. ---
+
+    /// The answer to a password sign-in that issues `T0`; the master key is wrapped with
+    /// `export_key`.
+    fn password_answer(export_key: &[u8]) -> OpaqueSigninFinishResponse {
+        OpaqueSigninFinishResponse {
+            access_token: Some("A0".into()),
+            refresh_token: Some("T0".into()),
+            refresh_token_id: None,
+            totp_verified: true,
+            encrypted_master_key: account_keys::wrap(export_key, &[21; 32]).unwrap(),
+            public_key_bundle: Vec::new(),
+            totp_continuation_token: None,
+            device_enrollment_token: Some("E0".into()),
+        }
+    }
+
+    /// The answer to a browser sign-in of `flow_id` that issues `T0`.
+    fn browser_answer(flow_id: Uuid, public_key: &[u8; 32]) -> BrowserLoginPollResponse {
+        let package = CryptoEngine::encrypt_device_bootstrap(&[21; 32], public_key, flow_id);
+        BrowserLoginPollResponse {
+            status: "approved".into(),
+            username: Some("alice".into()),
+            access_token: Some("A0".into()),
+            refresh_token: Some("T0".into()),
+            refresh_token_id: None,
+            device_enrollment_token: Some("E0".into()),
+            encrypted_master_key_package: rmp_serde::to_vec_named(&package.unwrap()).unwrap(),
+        }
+    }
+
+    /// A browser sign-in started in this window: its flow and its public key.
+    async fn browser_flow(state: &DesktopState) -> (Uuid, [u8; 32]) {
+        let identity = CryptoEngine::generate_x25519_keypair();
+        let flow_id = Uuid::new_v4();
+        *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
+            flow_id,
+            hpke_private_key: Zeroizing::new(identity.private_key),
+        });
+        (flow_id, identity.public_key)
+    }
+
+    /// A password sign-in that waits for the TOTP code.
+    async fn waiting_for_totp(state: &DesktopState, export_key: &[u8]) {
+        *state.pending_totp_login.lock().await = Some(PendingTotpLogin {
+            username: "alice".into(),
+            continuation_token: "C0".into(),
+            export_key: export_key.to_vec(),
+        });
+    }
+
+    /// The three requests whose answer issues a session.
+    #[derive(Clone, Copy, Debug)]
+    enum Issuing {
+        Password,
+        Totp,
+        Browser,
+    }
+
+    impl Issuing {
+        fn path(self) -> &'static str {
+            match self {
+                Self::Password => "/auth/signin/finish",
+                Self::Totp => "/auth/signin/totp",
+                Self::Browser => "/auth/device-authorization/token",
+            }
+        }
+    }
+
+    /// Starts a sign-in whose answer to `kind` issues `T0`.
+    async fn signing_in_with(
+        server: &SessionServer,
+        state: &DesktopState,
+        kind: Issuing,
+    ) -> tokio::task::JoinHandle<Result<(), UiError>> {
+        let state = state.clone();
+        match kind {
+            Issuing::Password => {
+                let export_key = server.register("alice", "pw");
+                let answer = encode_msgpack(&password_answer(&export_key)).unwrap();
+                server.answer(kind.path(), answer);
+                tokio::spawn(async move {
+                    password_sign_in(&state, "alice".into(), "pw".into(), None)
+                        .await
+                        .map(drop)
+                })
+            }
+            Issuing::Totp => {
+                let export_key = [1; 64];
+                waiting_for_totp(&state, &export_key).await;
+                let answer = encode_msgpack(&password_answer(&export_key)).unwrap();
+                server.answer(kind.path(), answer);
+                tokio::spawn(async move {
+                    let code = Some("123456".into());
+                    password_sign_in(&state, "alice".into(), "pw".into(), code)
+                        .await
+                        .map(drop)
+                })
+            }
+            Issuing::Browser => {
+                let (flow_id, public_key) = browser_flow(&state).await;
+                let answer = encode_msgpack(&browser_answer(flow_id, &public_key)).unwrap();
+                server.answer(kind.path(), answer);
+                tokio::spawn(async move {
+                    poll_browser_login(&state, flow_id.to_string(), "secret".into())
+                        .await
+                        .map(drop)
+                })
+            }
+        }
+    }
+
+    /// The request that issues the session hangs; the user signs out meanwhile.
+    async fn signout_ends_a_sign_in_whose_request_hangs(kind: Issuing) {
+        let server = SessionServer::start();
+        let state = server.state();
+        let (mut arrivals, release) = server.hold(kind.path());
+        let mut signed_in = signing_in_with(&server, &state, kind).await;
+        within_five_seconds("the request", arrivals.recv())
+            .await
+            .unwrap();
+
+        at_once(sign_out(&state)).await.unwrap();
+
+        assert_code(at_once(&mut signed_in).await.unwrap(), "sign_in_cancelled");
+        // The server answers after all, with a session nobody adopts.
+        server.release(release);
+        server.revokes_exactly(&["T0"]).await;
+        server.assert_nothing_kept(&state).await;
+    }
+
+    #[tokio::test]
+    async fn signout_ends_a_password_signin_that_hangs() {
+        signout_ends_a_sign_in_whose_request_hangs(Issuing::Password).await;
+    }
+
+    #[tokio::test]
+    async fn signout_ends_a_browser_login_poll_that_hangs() {
+        signout_ends_a_sign_in_whose_request_hangs(Issuing::Browser).await;
+    }
+
+    /// A browser flow that starts after the sign-out is not one the user still wants.
+    #[tokio::test]
+    async fn signout_ends_a_browser_login_start_that_hangs() {
+        let server = SessionServer::start();
+        let answer = BrowserLoginStartResponse {
+            flow_id: Uuid::new_v4(),
+            device_secret: "secret".into(),
+            user_code: "ABCD".into(),
+            verification_uri: "https://portal.kamori.app/device".into(),
+            expires_in_seconds: 600,
+            poll_interval_seconds: 5,
+        };
+        let path = "/auth/device-authorization/start";
+        server.answer(path, encode_msgpack(&answer).unwrap());
+        let state = server.state();
+        let (mut arrivals, release) = server.hold(path);
+        let mut started = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                start_browser_login(&state, |_| panic!("no browser after the sign-out")).await
+            })
+        };
+        at_once(arrivals.recv()).await.unwrap();
+
+        at_once(sign_out(&state)).await.unwrap();
+
+        assert_code(at_once(&mut started).await.unwrap(), "sign_in_cancelled");
+        server.release(release);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(state.pending_browser_login.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn signin_given_up_after_the_server_answered_revokes_the_session() {
+        for kind in [Issuing::Password, Issuing::Totp, Issuing::Browser] {
+            let server = SessionServer::start();
+            let state = server.state();
+            let (mut arrivals, release) = server.withhold_body(kind.path());
+            let mut signed_in = signing_in_with(&server, &state, kind).await;
+            // The status and the headers have arrived; the body is on its way.
+            within_five_seconds("the answer", arrivals.recv())
+                .await
+                .unwrap();
+
+            at_once(sign_out(&state)).await.unwrap();
+
+            let given_up = at_once(&mut signed_in).await.unwrap();
+            assert_eq!(given_up.unwrap_err().code, "sign_in_cancelled", "{kind:?}");
+            server.release(release);
+            server.revokes_exactly(&["T0"]).await;
+            server.assert_nothing_kept(&state).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_browser_login_answer_revokes_the_session() {
+        type Change = fn(&mut BrowserLoginPollResponse, Uuid);
+        let cases: [(&str, Change, &[&str]); 5] = [
+            // Nothing names the session: `/auth/logout` needs its refresh token.
+            (
+                "no refresh token",
+                |answer, _| answer.refresh_token = None,
+                &[],
+            ),
+            (
+                "no access token",
+                |answer, _| answer.access_token = None,
+                &["T0"],
+            ),
+            (
+                "no enrollment",
+                |answer, _| answer.device_enrollment_token = None,
+                &["T0"],
+            ),
+            ("no username", |answer, _| answer.username = None, &["T0"]),
+            (
+                "master key for another key",
+                |answer, flow_id| {
+                    let other = CryptoEngine::generate_x25519_keypair().public_key;
+                    *answer = browser_answer(flow_id, &other);
+                },
+                &["T0"],
+            ),
+        ];
+        for (case, change, revoked) in cases {
+            let server = SessionServer::start();
+            let state = server.state();
+            let (flow_id, public_key) = browser_flow(&state).await;
+            let mut answer = browser_answer(flow_id, &public_key);
+            change(&mut answer, flow_id);
+            server.answer(Issuing::Browser.path(), encode_msgpack(&answer).unwrap());
+
+            let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into()).await;
+
+            assert!(polled.is_err(), "{case}");
+            server.revokes_exactly(revoked).await;
+            server.assert_nothing_kept(&state).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_password_login_answer_revokes_the_session() {
+        type Change = fn(&mut OpaqueSigninFinishResponse);
+        let cases: [(&str, Change, &[&str]); 4] = [
+            // Nothing names the session: `/auth/logout` needs its refresh token.
+            (
+                "no refresh token",
+                |answer| answer.refresh_token = None,
+                &[],
+            ),
+            (
+                "no enrollment",
+                |answer| answer.device_enrollment_token = None,
+                &["T0"],
+            ),
+            (
+                "master key for another password",
+                |answer| {
+                    answer.encrypted_master_key = password_answer(&[2; 64]).encrypted_master_key;
+                },
+                &["T0"],
+            ),
+            (
+                "no access token and no TOTP step",
+                |answer| answer.access_token = None,
+                &["T0"],
+            ),
+        ];
+        for (case, change, revoked) in cases {
+            let server = SessionServer::start();
+            let state = server.state();
+            let export_key = [1; 64];
+            waiting_for_totp(&state, &export_key).await;
+            let mut answer = password_answer(&export_key);
+            change(&mut answer);
+            server.answer(Issuing::Totp.path(), encode_msgpack(&answer).unwrap());
+
+            let code = Some("123456".into());
+            let signed_in = password_sign_in(&state, "alice".into(), "pw".into(), code).await;
+
+            assert!(signed_in.is_err(), "{case}");
+            server.revokes_exactly(revoked).await;
+            server.assert_nothing_kept(&state).await;
+        }
+
+        // The answer to the first step, without a second factor, as well.
+        let server = SessionServer::start();
+        let state = server.state();
+        let export_key = server.register("alice", "pw");
+        let mut answer = password_answer(&export_key);
+        answer.device_enrollment_token = None;
+        server.answer(Issuing::Password.path(), encode_msgpack(&answer).unwrap());
+
+        let signed_in = password_sign_in(&state, "alice".into(), "pw".into(), None).await;
+
+        assert!(
+            signed_in.is_err(),
+            "the answer to {}",
+            Issuing::Password.path()
+        );
+        server.revokes_exactly(&["T0"]).await;
+        server.assert_nothing_kept(&state).await;
     }
 
     /// The task holds requests of the runner and wants the lock of the bridge afterwards.
@@ -2911,12 +3575,17 @@ mod tests {
             totp_continuation_token: Some("continue".into()),
             device_enrollment_token: None,
         };
+        let session = IssuedSession::new(state.http().clone(), &base, None);
         let login = DesktopOpaqueLogin {
-            response,
+            issued: Issued {
+                answer: response,
+                session,
+            },
             export_key: vec![1; 64],
         };
+        let mut attempt = state.session_changes.begin_sign_in();
         assert_code(
-            finish_password_login(&state, "alice".into(), &base, login).await,
+            finish_password_login(&state, &mut attempt, "alice".into(), &base, login).await,
             "totp_required",
         );
         assert!(state.pending_totp_login.lock().await.is_some());
@@ -3014,7 +3683,7 @@ mod tests {
             master_key: &[21; 32],
         };
 
-        let error = sign_in(&state, session).await.unwrap_err();
+        let error = sign_in_with(&state, session).await.unwrap_err();
 
         assert_eq!(error.code, "keychain_unavailable", "{error}");
         // No session is kept, here or at the server.

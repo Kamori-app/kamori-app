@@ -303,8 +303,9 @@ mod tests {
         store_refresh_credential_secure(base, "T0", credentials.begin("T0").unwrap()).unwrap();
         store_session_username_secure(base, "alice").unwrap();
         state.set_username(Some("alice".into())).await;
-        state.set_access_token(Some("A0".into())).await;
-        state.set_refresh_token(Some("T0".into())).await;
+        state
+            .set_session_tokens(Some(("A0".into(), "T0".into())))
+            .await;
         let config = crypto_core_lib::local_bridge_runner::LocalBridgeConfig::new(
             state.cache_path(),
             base,
