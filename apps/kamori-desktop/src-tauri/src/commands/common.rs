@@ -1,5 +1,8 @@
 //! Shared command helpers and request payload models.
-use crypto_core_lib::local_bridge_runner::{CacheKey, LocalBridgeConfig};
+use crate::{models::UiError, state::DesktopState};
+use crypto_core_lib::local_bridge_runner::{
+    CacheKey, CacheOpenError, LocalBridgeConfig, send_checked,
+};
 use keyring_core::{Entry, Error as KeyringError};
 use opaque_ke::{
     Ristretto255, argon2::Argon2, ciphersuite::CipherSuite, key_exchange::tripledh::TripleDh,
@@ -10,6 +13,7 @@ use sha2::{Digest, Sha256};
 use sha2_opaque::Sha512;
 use std::{path::Path, sync::LazyLock};
 use tauri::{AppHandle, Manager};
+use tracing::warn;
 use uuid::Uuid;
 
 /// Main window label used by runtime and tray interactions.
@@ -115,17 +119,39 @@ pub(super) fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
-/// Decodes a MessagePack response into the expected model.
+/// Decodes a MessagePack response into the expected model. A body that cannot be read
+/// or decoded is no answer of the server, so it is a temporary failure.
 pub(super) async fn decode_msgpack<T: DeserializeOwned>(
     response: reqwest::Response,
-) -> Result<T, String> {
-    let bytes = response.bytes().await.map_err(to_ui_error)?;
+) -> Result<T, UiError> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| UiError::transport(&error))?;
     decode_msgpack_bytes(&bytes)
 }
 
-pub(super) fn decode_msgpack_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+pub(super) fn decode_msgpack_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, UiError> {
     let mut deserializer = rmp_serde::Deserializer::new(bytes).with_human_readable();
-    T::deserialize(&mut deserializer).map_err(to_ui_error)
+    T::deserialize(&mut deserializer).map_err(UiError::not_an_answer)
+}
+
+/// Sends one request. A failure arrives with the code of `CloudError`.
+pub(super) async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, UiError> {
+    send_checked(request).await.map_err(UiError::from)
+}
+
+/// Sends a request that asks for a sign-in. Its 401 is a refusal of the person, not the
+/// end of a session.
+pub(super) async fn send_sign_in(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, UiError> {
+    send(request).await.map_err(|mut error| {
+        if error.code == "session_ended" {
+            error.code = "unauthenticated".to_string();
+        }
+        error
+    })
 }
 
 pub(super) fn wrap_recovery_space_key(
@@ -141,24 +167,21 @@ pub(super) fn wrap_recovery_space_key(
 
 /// Revokes a body-transport refresh session without depending on a live access token.
 pub(super) async fn revoke_refresh_session(
+    http: &reqwest::Client,
     cloud_base_url: &str,
     refresh_token: &str,
-) -> Result<bool, String> {
+) -> Result<bool, UiError> {
     let body = encode_msgpack(&LogoutRequest {
         refresh_token: Some(refresh_token.to_string()),
     })?;
-    let response = reqwest::Client::new()
-        .post(endpoint(cloud_base_url, "/auth/logout"))
-        // Signing out waits for this before it erases the local credentials.
-        .timeout(std::time::Duration::from_secs(20))
-        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .body(body)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
+    // Signing out waits for this before it erases the local credentials.
+    let response = send(
+        http.post(endpoint(cloud_base_url, "/auth/logout"))
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+            .body(body),
+    )
+    .await?;
     Ok(decode_msgpack::<LogoutResponse>(response).await?.revoked)
 }
 
@@ -169,17 +192,6 @@ pub(super) fn endpoint(base: &str, path: &str) -> String {
         base.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
-}
-
-/// Ensures that parent directory for a target file path exists.
-pub(super) fn ensure_parent_dir(path: &str) -> Result<(), String> {
-    let parent = Path::new(path).parent();
-    if let Some(dir) = parent
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir).map_err(to_ui_error)?;
-    }
-    Ok(())
 }
 
 fn hex_encode(input: &[u8]) -> String {
@@ -247,34 +259,111 @@ fn entry_after_store_init<T>(
     create()
 }
 
-pub(super) fn load_or_create_device_secrets(
-    cloud_base_url: &str,
-    username: &str,
-) -> Result<DesktopDeviceSecrets, String> {
-    let entry = secure_entry(
+fn device_secrets_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
+    secure_entry(
         "app.kamori.desktop.device",
         &scoped_keychain_account("device", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?;
-    match entry.get_password() {
-        Ok(encoded) => rmp_serde::from_slice(&hex_decode(encoded.trim())?).map_err(to_ui_error),
-        Err(KeyringError::NoEntry) => {
-            let hpke = crypto_core_lib::CryptoEngine::generate_x25519_keypair();
-            let mut signing_private_key = [0_u8; 32];
-            OsRng.fill_bytes(&mut signing_private_key);
-            let secrets = DesktopDeviceSecrets {
-                device_id: Uuid::new_v4(),
-                signing_private_key,
-                hpke_private_key: hpke.private_key,
-                hpke_public_key: hpke.public_key,
-            };
-            let encoded = rmp_serde::to_vec_named(&secrets).map_err(to_ui_error)?;
-            entry
-                .set_password(&hex_encode(&encoded))
-                .map_err(to_ui_error)?;
-            Ok(secrets)
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
+}
+
+/// The device identity of `username`, `None` only when the keychain answered that it has
+/// none. Nothing is created: an identity this device made without the server could not be
+/// approved, and the edits the old one signed would be left behind.
+pub(super) fn load_device_secrets(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<Option<DesktopDeviceSecrets>, UiError> {
+    match device_secrets_entry(cloud_base_url, username)?.get_password() {
+        Ok(encoded) => {
+            let unusable =
+                |error: String| keychain_unavailable("the device identity cannot be used", error);
+            let bytes = hex_decode(encoded.trim()).map_err(unusable)?;
+            rmp_serde::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| unusable(error.to_string()))
         }
-        Err(error) => Err(format!("failed to load device identity: {error}")),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(keychain_unavailable(
+            "failed to load device identity",
+            error,
+        )),
+    }
+}
+
+/// As [`load_device_secrets`]; a sign-in creates the identity the keychain does not have.
+pub(super) fn load_or_create_device_secrets(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<DesktopDeviceSecrets, UiError> {
+    if let Some(secrets) = load_device_secrets(cloud_base_url, username)? {
+        return Ok(secrets);
+    }
+    let hpke = crypto_core_lib::CryptoEngine::generate_x25519_keypair();
+    let mut signing_private_key = [0_u8; 32];
+    OsRng.fill_bytes(&mut signing_private_key);
+    let secrets = DesktopDeviceSecrets {
+        device_id: Uuid::new_v4(),
+        signing_private_key,
+        hpke_private_key: hpke.private_key,
+        hpke_public_key: hpke.public_key,
+    };
+    let encoded = rmp_serde::to_vec_named(&secrets).map_err(to_ui_error)?;
+    device_secrets_entry(cloud_base_url, username)?
+        .set_password(&hex_encode(&encoded))
+        .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
+    Ok(secrets)
+}
+
+/// Removes the device identity of `username` from the keychain, as a keychain that lost
+/// it would.
+#[cfg(test)]
+pub(super) fn forget_device_secrets(cloud_base_url: &str, username: &str) {
+    match device_secrets_entry(cloud_base_url, username)
+        .unwrap()
+        .delete_credential()
+    {
+        Ok(()) | Err(KeyringError::NoEntry) => {}
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// Whether the keychain holds a device identity of `username`.
+#[cfg(test)]
+pub(super) fn device_secrets_stored(cloud_base_url: &str, username: &str) -> bool {
+    load_device_secrets(cloud_base_url, username)
+        .unwrap()
+        .is_some()
+}
+
+fn account_master_key_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
+    secure_entry(
+        "app.kamori.desktop.account-master",
+        &scoped_keychain_account("account-master", cloud_base_url, username),
+    )
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
+}
+
+/// The next call for the account key of `username` fails as a locked keychain does.
+#[cfg(test)]
+pub(super) fn fail_next_account_master_key_call(cloud_base_url: &str, username: &str) {
+    let entry = account_master_key_entry(cloud_base_url, username).unwrap();
+    let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+    cred.set_error(KeyringError::NoStorageAccess(Box::new(
+        std::io::Error::other("synthetic locked keychain"),
+    )));
+}
+
+/// Removes the account key of `username` from the keychain, as a keychain that lost it
+/// would.
+#[cfg(test)]
+pub(super) fn forget_account_master_key(cloud_base_url: &str, username: &str) {
+    match account_master_key_entry(cloud_base_url, username)
+        .unwrap()
+        .delete_credential()
+    {
+        Ok(()) | Err(KeyringError::NoEntry) => {}
+        Err(error) => panic!("{error}"),
     }
 }
 
@@ -282,71 +371,96 @@ pub(super) fn store_account_master_key_secure(
     cloud_base_url: &str,
     username: &str,
     master_key: &[u8; 32],
-) -> Result<(), String> {
-    secure_entry(
-        "app.kamori.desktop.account-master",
-        &scoped_keychain_account("account-master", cloud_base_url, username),
-    )
-    .map_err(to_ui_error)?
-    .set_password(&hex_encode(master_key))
-    .map_err(|error| format!("failed to store account master key: {error}"))
+) -> Result<(), UiError> {
+    account_master_key_entry(cloud_base_url, username)?
+        .set_password(&hex_encode(master_key))
+        .map_err(|error| keychain_unavailable("failed to store account master key", error))
 }
 
+/// The account key of `username`, `None` only when the keychain answered that it has
+/// none: then only a sign-in with the password brings it back. Every other failure is
+/// `keychain_unavailable`.
 pub(super) fn load_account_master_key_secure(
     cloud_base_url: &str,
     username: &str,
-) -> Result<[u8; 32], String> {
-    let value = secure_entry(
-        "app.kamori.desktop.account-master",
-        &scoped_keychain_account("account-master", cloud_base_url, username),
-    )
-    .map_err(to_ui_error)?
-    .get_password()
-    .map_err(|error| format!("unlock this device once with your password: {error}"))?;
-    hex_decode(value.trim())?
+) -> Result<Option<[u8; 32]>, UiError> {
+    let value = match account_master_key_entry(cloud_base_url, username)?.get_password() {
+        Ok(value) => value,
+        Err(KeyringError::NoEntry) => return Ok(None),
+        Err(error) => {
+            return Err(keychain_unavailable(
+                "failed to load the account master key",
+                error,
+            ));
+        }
+    };
+    hex_decode(value.trim())
+        .map_err(|error| keychain_unavailable("the account master key cannot be used", error))?
         .try_into()
-        .map_err(|_| "stored account master key has invalid length".to_string())
+        .map(Some)
+        .map_err(|_| {
+            keychain_unavailable("the account master key cannot be used", "invalid length")
+        })
 }
 
-pub(super) fn load_or_create_dav_credentials(
-    cloud_base_url: &str,
-    username: &str,
-) -> Result<(String, String), String> {
-    let entry = secure_entry(
+/// The keychain has lost the account key of the session. Restarting does not bring it
+/// back, so the session is over: the user signs in again with the password.
+pub(super) fn no_account_master_key() -> UiError {
+    UiError::new(
+        "session_ended",
+        "the keychain has no account key of this account: sign in again",
+    )
+}
+
+fn dav_credentials_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
+    secure_entry(
         "app.kamori.desktop.dav",
         &scoped_keychain_account("dav", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?;
-    match entry.get_password() {
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
+}
+
+/// The DAV credentials of `username`, `None` only when the keychain answered that it has
+/// none. Nothing is created.
+pub(super) fn load_dav_credentials(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<Option<(String, String)>, UiError> {
+    match dav_credentials_entry(cloud_base_url, username)?.get_password() {
         Ok(value) => value
             .split_once(':')
             .map(|(username, password)| (username.to_string(), password.to_string()))
             .filter(|(_, password)| password.len() >= 32)
-            .ok_or_else(|| "stored DAV credential is invalid".to_string()),
-        Err(KeyringError::NoEntry) => {
-            let credentials = new_dav_credentials();
-            entry
-                .set_password(&format!("{}:{}", credentials.0, credentials.1))
-                .map_err(to_ui_error)?;
-            Ok(credentials)
-        }
-        Err(error) => Err(format!("failed to load DAV credential: {error}")),
+            .map(Some)
+            .ok_or_else(|| keychain_unavailable("the DAV credential cannot be used", "invalid")),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(keychain_unavailable("failed to load DAV credential", error)),
     }
+}
+
+/// As [`load_dav_credentials`]; a sign-in creates those the keychain does not have.
+pub(super) fn load_or_create_dav_credentials(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<(String, String), UiError> {
+    if let Some(credentials) = load_dav_credentials(cloud_base_url, username)? {
+        return Ok(credentials);
+    }
+    let credentials = new_dav_credentials();
+    dav_credentials_entry(cloud_base_url, username)?
+        .set_password(&format!("{}:{}", credentials.0, credentials.1))
+        .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
+    Ok(credentials)
 }
 
 pub(super) fn rotate_dav_credentials(
     cloud_base_url: &str,
     username: &str,
-) -> Result<(String, String), String> {
-    let entry = secure_entry(
-        "app.kamori.desktop.dav",
-        &scoped_keychain_account("dav", cloud_base_url, username),
-    )
-    .map_err(to_ui_error)?;
+) -> Result<(String, String), UiError> {
     let credentials = new_dav_credentials();
-    entry
+    dav_credentials_entry(cloud_base_url, username)?
         .set_password(&format!("{}:{}", credentials.0, credentials.1))
-        .map_err(to_ui_error)?;
+        .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     Ok(credentials)
 }
 
@@ -367,31 +481,154 @@ fn decode_sqlite_key(value: &str) -> Result<CacheKey, String> {
     key
 }
 
-/// Loads or creates a persistent SQLCipher key in the system keychain.
-pub(super) fn load_or_create_sqlite_key(sqlite_path: &str) -> Result<CacheKey, String> {
-    const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.local-sqlite";
+/// The keychain service of the cache key.
+const CACHE_KEY_SERVICE: &str = "app.kamori.desktop.local-sqlite";
 
-    let account_digest = Sha256::digest(sqlite_path.as_bytes());
-    let account = format!("sqlite-cache-key:{}", hex_encode(&account_digest));
+pub(super) fn cache_key_entry(account: &str) -> Result<Entry, UiError> {
+    secure_entry(CACHE_KEY_SERVICE, account).map_err(|error| {
+        UiError::new(
+            "keychain_unavailable",
+            format!("failed to initialize system keychain entry: {error}"),
+        )
+    })
+}
 
-    let entry = secure_entry(KEYCHAIN_SERVICE, &account)
-        .map_err(|error| format!("failed to initialize system keychain entry: {error}"))?;
+fn keychain_unavailable(what: &str, error: impl std::fmt::Display) -> UiError {
+    UiError::new("keychain_unavailable", format!("{what}: {error}"))
+}
 
+/// The key in the keychain, `None` only when the keychain answered that it has none.
+/// Every other answer, a value that is no key among them, is `keychain_unavailable`:
+/// the key may still be there, so nothing may be reset or created.
+pub(super) fn stored_cache_key(state: &DesktopState) -> Result<Option<CacheKey>, UiError> {
+    state.require_single_instance()?;
+    let entry = cache_key_entry(state.cache_key_account())?;
     match entry.get_password() {
-        Ok(value) => decode_sqlite_key(&zeroize::Zeroizing::new(value)),
-        Err(KeyringError::NoEntry) => {
-            let mut key = [0_u8; 32];
-            OsRng.fill_bytes(&mut key);
-            let encoded = zeroize::Zeroizing::new(hex_encode(&key));
-            entry.set_password(&encoded).map_err(|error| {
-                format!("failed to store sqlite key in system keychain: {error}")
-            })?;
-            Ok(key)
-        }
-        Err(error) => Err(format!(
-            "failed to read sqlite key from system keychain: {error}"
+        Ok(value) => decode_sqlite_key(&zeroize::Zeroizing::new(value))
+            .map(Some)
+            .map_err(|error| keychain_unavailable("the cache key cannot be used", error)),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(keychain_unavailable(
+            "failed to read the cache key from the system keychain",
+            error,
         )),
     }
+}
+
+/// Whether the cache has any file: the main file, `-wal` or `-shm`. A file that cannot
+/// be looked at is an error, never "no file".
+pub(super) fn cache_files_exist(path: &Path) -> Result<bool, UiError> {
+    for ending in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(ending);
+        let file = std::path::PathBuf::from(file);
+        let exists = file.try_exists().map_err(|error| {
+            UiError::new(
+                "cache_unavailable",
+                format!("look for {}: {error}", file.display()),
+            )
+        })?;
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The key of the cache. Without a key in the keychain, an existing cache can never be
+/// opened again: that is `cache_unreadable`, and no key is created next to it. A new key
+/// is created only when `create` and the cache has no file at all.
+pub(super) fn cache_key(state: &DesktopState, create: bool) -> Result<Option<CacheKey>, UiError> {
+    if let Some(key) = stored_cache_key(state)? {
+        return Ok(Some(key));
+    }
+    if cache_files_exist(state.cache_path())? {
+        return Err(UiError::new(
+            "cache_unreadable",
+            "the local cache exists, but the keychain has no key for it",
+        ));
+    }
+    if !create {
+        return Ok(None);
+    }
+    let mut key = [0_u8; 32];
+    OsRng.fill_bytes(&mut key);
+    let encoded = zeroize::Zeroizing::new(hex_encode(&key));
+    cache_key_entry(state.cache_key_account())?
+        .set_password(&encoded)
+        .map_err(|error| {
+            keychain_unavailable(
+                "failed to store the cache key in the system keychain",
+                error,
+            )
+        })?;
+    Ok(Some(key))
+}
+
+/// Opens the cache once with its key, before anything is asked of the server: a cache
+/// that cannot be used must not cost a session. Without `create`, a cache that has no
+/// file is left so (nothing to check), and so is the key.
+pub(super) fn check_cache(state: &DesktopState, base: &str, create: bool) -> Result<(), UiError> {
+    let Some(key) = cache_key(state, create)? else {
+        return Ok(());
+    };
+    if !create && !cache_files_exist(state.cache_path())? {
+        return Ok(());
+    }
+    if let Some(folder) = state.cache_path().parent() {
+        std::fs::create_dir_all(folder).map_err(|error| {
+            UiError::new(
+                "cache_unavailable",
+                format!("create {}: {error}", folder.display()),
+            )
+        })?;
+    }
+    // A runner that is never started opens the cache and writes no credentials.
+    let config =
+        LocalBridgeConfig::new(state.cache_path(), base, "cache-check").with_sqlite_key(key);
+    crypto_core_lib::local_bridge_runner::LocalBridgeRunner::new(config)
+        .map(drop)
+        .map_err(cache_error)
+}
+
+/// `cache_unreadable` when the key does not open the cache, or the cache is damaged.
+pub(super) fn cache_error(error: anyhow::Error) -> UiError {
+    let unreadable = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<CacheOpenError>(),
+            Some(CacheOpenError::Unreadable)
+        )
+    });
+    if unreadable {
+        UiError::new("cache_unreadable", format!("{error:#}"))
+    } else {
+        UiError::from(format!("{error:#}"))
+    }
+}
+
+/// Keeps the key of a cache that was set aside under the suffix of its files, and only
+/// then removes it as the current key. Returns `false` when it could not be kept: then
+/// it stays the current key and still opens the files that were set aside.
+pub(super) fn keep_cache_key_aside(account: &str, suffix: &str, key: &CacheKey) -> bool {
+    let encoded = zeroize::Zeroizing::new(hex_encode(key));
+    let kept = cache_key_entry(&format!("{account}{suffix}"))
+        .map_err(|error| error.message)
+        .and_then(|entry| {
+            entry
+                .set_password(&encoded)
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = kept {
+        warn!(%error, suffix, "the cache key stays the current key of the set-aside cache");
+        return false;
+    }
+    match cache_key_entry(account).map(|entry| entry.delete_credential()) {
+        Ok(Ok(()) | Err(KeyringError::NoEntry)) => {}
+        // Harmless: the next cache is created with the same key.
+        Ok(Err(error)) => warn!(%error, "the old cache key stays the current key as well"),
+        Err(error) => warn!(%error, "the old cache key stays the current key as well"),
+    }
+    true
 }
 
 fn refresh_token_account(cloud_base_url: &str) -> String {
@@ -400,11 +637,12 @@ fn refresh_token_account(cloud_base_url: &str) -> String {
     format!("refresh-token:{}", hex_encode(&digest))
 }
 
-fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, String> {
+pub(super) fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
     const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.refresh-token";
     let account = refresh_token_account(cloud_base_url);
-    secure_entry(KEYCHAIN_SERVICE, &account)
-        .map_err(|error| format!("failed to initialize refresh token keychain entry: {error}"))
+    secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {
+        keychain_unavailable("failed to initialize refresh token keychain entry", error)
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -414,16 +652,16 @@ struct StoredRefreshCredential {
     rotation_request_id: Uuid,
 }
 
-fn encode_refresh_credential(token: &str, rotation_request_id: Uuid) -> Result<String, String> {
+fn encode_refresh_credential(token: &str, rotation_request_id: Uuid) -> Result<String, UiError> {
     serde_json::to_string(&StoredRefreshCredential {
         version: 1,
         refresh_token: token.to_string(),
         rotation_request_id,
     })
-    .map_err(|error| format!("failed to encode refresh credential: {error}"))
+    .map_err(|error| UiError::from(format!("failed to encode refresh credential: {error}")))
 }
 
-fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredential>, String> {
+fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredential>, UiError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -436,25 +674,32 @@ fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredenti
         }));
     }
     let credential: StoredRefreshCredential = serde_json::from_str(trimmed)
-        .map_err(|error| format!("failed to decode refresh credential: {error}"))?;
+        .map_err(|error| keychain_unavailable("failed to decode refresh credential", error))?;
     if credential.version != 1 || credential.refresh_token.trim().is_empty() {
-        return Err("stored refresh credential is invalid".to_string());
+        return Err(keychain_unavailable(
+            "the refresh credential cannot be used",
+            "invalid",
+        ));
     }
     Ok(Some(credential))
 }
 
-fn session_username_entry(cloud_base_url: &str) -> Result<Entry, String> {
+fn session_username_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
     const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.session-username";
     let account = refresh_token_account(cloud_base_url);
-    secure_entry(KEYCHAIN_SERVICE, &account)
-        .map_err(|error| format!("failed to initialize session username keychain entry: {error}"))
+    secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {
+        keychain_unavailable(
+            "failed to initialize session username keychain entry",
+            error,
+        )
+    })
 }
 
 /// Stores refresh token in OS secure keychain storage.
-pub(super) fn store_refresh_token_secure(cloud_base_url: &str, token: &str) -> Result<(), String> {
+pub(super) fn store_refresh_token_secure(cloud_base_url: &str, token: &str) -> Result<(), UiError> {
     let token = token.trim();
     if token.is_empty() {
-        return Err("refresh token must not be empty".to_string());
+        return Err("refresh token must not be empty".to_string().into());
     }
     store_refresh_credential_secure(cloud_base_url, token, Uuid::new_v4())
 }
@@ -463,21 +708,24 @@ pub(super) fn store_refresh_credential_secure(
     cloud_base_url: &str,
     token: &str,
     rotation_request_id: Uuid,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     entry
         .set_password(&encode_refresh_credential(token, rotation_request_id)?)
-        .map_err(|error| format!("failed to store refresh credential in keychain: {error}"))
+        .map_err(|error| {
+            keychain_unavailable("failed to store refresh credential in keychain", error)
+        })
 }
 
 /// Loads refresh token from OS secure keychain storage.
-pub(super) fn load_refresh_token_secure(cloud_base_url: &str) -> Result<Option<String>, String> {
+pub(super) fn load_refresh_token_secure(cloud_base_url: &str) -> Result<Option<String>, UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     match entry.get_password() {
         Ok(value) => Ok(decode_refresh_credential(&value)?.map(|value| value.refresh_token)),
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "failed to read refresh credential from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to read refresh credential from keychain",
+            error,
         )),
     }
 }
@@ -486,7 +734,7 @@ pub(super) fn load_refresh_token_secure(cloud_base_url: &str) -> Result<Option<S
 /// Legacy plain-token entries are upgraded before the caller sends a request.
 pub(super) fn load_refresh_credential_secure(
     cloud_base_url: &str,
-) -> Result<Option<(String, Uuid)>, String> {
+) -> Result<Option<(String, Uuid)>, UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     match entry.get_password() {
         Ok(value) => {
@@ -501,7 +749,10 @@ pub(super) fn load_refresh_credential_secure(
                         credential.rotation_request_id,
                     )?)
                     .map_err(|error| {
-                        format!("failed to upgrade refresh credential in keychain: {error}")
+                        keychain_unavailable(
+                            "failed to upgrade refresh credential in keychain",
+                            error,
+                        )
                     })?;
             }
             Ok(Some((
@@ -510,19 +761,21 @@ pub(super) fn load_refresh_credential_secure(
             )))
         }
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "failed to read refresh credential from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to read refresh credential from keychain",
+            error,
         )),
     }
 }
 
 /// Removes refresh token from OS secure keychain storage. Idempotent.
-pub(super) fn clear_refresh_token_secure(cloud_base_url: &str) -> Result<(), String> {
+pub(super) fn clear_refresh_token_secure(cloud_base_url: &str) -> Result<(), UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     match entry.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(format!(
-            "failed to remove refresh token from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to remove refresh token from keychain",
+            error,
         )),
     }
 }
@@ -530,34 +783,40 @@ pub(super) fn clear_refresh_token_secure(cloud_base_url: &str) -> Result<(), Str
 pub(super) fn store_session_username_secure(
     cloud_base_url: &str,
     username: &str,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let username = username.trim();
     if username.is_empty() {
-        return Err("session username must not be empty".to_string());
+        return Err("session username must not be empty".to_string().into());
     }
     session_username_entry(cloud_base_url)?
         .set_password(username)
-        .map_err(|error| format!("failed to store session username in keychain: {error}"))
+        .map_err(|error| {
+            keychain_unavailable("failed to store session username in keychain", error)
+        })
 }
 
-pub(super) fn load_session_username_secure(cloud_base_url: &str) -> Result<Option<String>, String> {
+pub(super) fn load_session_username_secure(
+    cloud_base_url: &str,
+) -> Result<Option<String>, UiError> {
     match session_username_entry(cloud_base_url)?.get_password() {
         Ok(value) => {
             let username = value.trim().to_string();
             Ok((!username.is_empty()).then_some(username))
         }
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "failed to read session username from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to read session username from keychain",
+            error,
         )),
     }
 }
 
-pub(super) fn clear_session_username_secure(cloud_base_url: &str) -> Result<(), String> {
+pub(super) fn clear_session_username_secure(cloud_base_url: &str) -> Result<(), UiError> {
     match session_username_entry(cloud_base_url)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(format!(
-            "failed to remove session username from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to remove session username from keychain",
+            error,
         )),
     }
 }

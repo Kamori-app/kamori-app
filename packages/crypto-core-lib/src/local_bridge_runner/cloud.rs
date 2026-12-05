@@ -37,6 +37,18 @@ pub(crate) fn met_rotation_limit() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a [`CloudSyncClient`] is stopped, for code that cannot hold the client.
+#[cfg(feature = "local-bridge")]
+#[derive(Clone)]
+pub(crate) struct StopSignal(Arc<watch::Sender<bool>>);
+
+#[cfg(feature = "local-bridge")]
+impl StopSignal {
+    pub(crate) fn is_stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
 /// The queue stays as it is, as after any other temporary failure.
 fn sending_stopped() -> anyhow::Error {
     anyhow::Error::from(CloudError::Unavailable).context("the session is being replaced")
@@ -59,6 +71,19 @@ pub enum CloudError {
     SessionEnded,
     #[error("the server refused the request: {code}")]
     Refused { status: u16, code: String },
+}
+
+impl CloudError {
+    /// The server's code for a refusal, otherwise a stable word for the failure.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Offline => "offline",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::SessionEnded => "session_ended",
+            Self::Refused { code, .. } => code,
+        }
+    }
 }
 
 /// The body every Kamori error carries. All three fields are required, so a
@@ -280,6 +305,12 @@ impl CloudSyncClient {
         *self.stopped.borrow()
     }
 
+    /// Tells whether this client is stopped, also inside a blocking task.
+    #[cfg(feature = "local-bridge")]
+    pub(crate) fn stop_signal(&self) -> StopSignal {
+        StopSignal(self.stopped.clone())
+    }
+
     /// Completes when the client is stopped.
     async fn stopping(&self) {
         // The sender lives as long as `self`.
@@ -294,6 +325,10 @@ impl CloudSyncClient {
             () = self.stopping() => Err(sending_stopped()),
             answer = request => Ok(answer),
         }
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -455,10 +490,13 @@ impl CloudSyncClient {
             self.unless_stopped(answer).await?
         };
         let access_token = self.tokens.read().await.access_token.clone();
-        match send(&access_token).await? {
-            Ok(response) => return Ok(response),
-            Err(CloudError::SessionEnded) => {}
-            Err(error) => return Err(with_operation(error, operation)),
+        // Without an access token the refresh comes first: an empty one is never sent.
+        if !access_token.is_empty() {
+            match send(&access_token).await? {
+                Ok(response) => return Ok(response),
+                Err(CloudError::SessionEnded) => {}
+                Err(error) => return Err(with_operation(error, operation)),
+            }
         }
         self.try_refresh_tokens(&access_token)
             .await
@@ -696,6 +734,14 @@ pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Respo
         let text = format!("decode msgpack payload: {kind}");
         anyhow::Error::new(error).context(kind).context(text)
     })
+}
+
+/// The client every request to the server goes through: connection timeout 5 s,
+/// request timeout 20 s.
+pub fn cloud_http_client() -> Result<reqwest::Client> {
+    cloud_http_client_builder()
+        .build()
+        .context("build cloud HTTP client")
 }
 
 fn cloud_http_client_builder() -> reqwest::ClientBuilder {

@@ -53,11 +53,12 @@ class _UnreadableCacheBridge extends MockRustBridgeApi {
       throw 'cache_unreadable: the local cache cannot be opened';
 
   @override
-  Future<void> resetUnreadableCache({
+  Future<String> resetUnreadableCache({
     required String sqlitePath,
-    required List<int> sqliteKey,
+    required List<int>? sqliteKey,
   }) async {
     resetCalls += 1;
+    return '.unreadable-1';
   }
 }
 
@@ -120,7 +121,8 @@ void main() {
     expect(
       find.text(
         'Data will be downloaded again after you sign in. Edits that were not '
-        'sent from this device will be lost.',
+        'sent from this device will not appear in the app; the old files stay '
+        'on the device.',
       ),
       findsOneWidget,
     );

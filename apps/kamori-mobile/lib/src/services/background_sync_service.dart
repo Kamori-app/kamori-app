@@ -61,6 +61,16 @@ Future<bool> runBackgroundSync({
     if (refreshCredential == null) {
       return false;
     }
+    // Without the key of an existing cache file nothing is done: a new key would
+    // never open that file, and the app offers the reset.
+    final cacheKey = await cacheKeyStorage.readOrCreate(
+      cacheFileExists: await bridge.cacheFileExists(
+        sqlitePath: snapshot.sqlitePath,
+      ),
+    );
+    if (cacheKey == null) {
+      return false;
+    }
     var refreshToken = refreshCredential.refreshToken;
     await bridge.importRefreshToken(
       refreshToken: refreshCredential.refreshToken,
@@ -83,7 +93,7 @@ Future<bool> runBackgroundSync({
       cloudBaseUrl: snapshot.cloudBaseUrl,
       sqlitePath: snapshot.sqlitePath,
       accessToken: snapshot.accessToken,
-      sqliteKey: await cacheKeyStorage.readOrCreate(),
+      sqliteKey: cacheKey,
       device: vault.device,
       username: vault.username,
     );

@@ -3,16 +3,19 @@
   import { route, navigate } from './lib/router';
   import {
     backendSettings,
+    blockingError,
     loginNotice,
     saveBackendSettings,
     saveWindowPreferences,
     session,
+    sessionFromSnapshot,
     windowPreferences,
   } from './lib/stores/app';
-  import { api } from './lib/tauri';
+  import { api, describeError, toUiError } from './lib/tauri';
   import LoginPage from './lib/pages/LoginPage.svelte';
   import DashboardPage from './lib/pages/DashboardPage.svelte';
   import CollectionsPage from './lib/pages/CollectionsPage.svelte';
+  import SpaceStatesPage from './lib/pages/SpaceStatesPage.svelte';
   import TopNav from './lib/components/TopNav.svelte';
   import Modal from './lib/components/ui/Modal.svelte';
   import Input from './lib/components/ui/Input.svelte';
@@ -21,13 +24,15 @@
 
   const copies = {
     en: {
-      openSettings: 'Open desktop settings', settings: 'Desktop settings', cloudUrl: 'Kamori service URL', cache: 'SQLite cache path', fixed: 'fixed',
+      openSettings: 'Open desktop settings', settings: 'Desktop settings', cloudUrl: 'Kamori service URL', cache: 'SQLite cache path', fixed: 'in the app data folder, fixed',
+      general: (code: string) => `Something went wrong (code ${code}).`, alreadyRunning: 'Kamori is already open. Use the window that is already running.',
       closeBehavior: 'When the window closes', hide: 'Keep running in background', minimize: 'Minimize the window', quit: 'Quit Kamori', tray: 'Show tray icon',
       save: 'Save settings', saved: 'Settings saved.', savedTray: 'Settings saved. The tray icon was enabled because background mode needs it.', failed: 'Failed to save settings.',
       unsaved: 'Unsaved changes', unsavedBody: 'You have unsaved settings changes. Closing now will discard them.', keep: 'Keep editing', discard: 'Discard changes',
     },
     ru: {
-      openSettings: 'Открыть настройки приложения', settings: 'Настройки приложения', cloudUrl: 'Адрес сервиса Kamori', cache: 'Путь к кешу SQLite', fixed: 'неизменяемый',
+      openSettings: 'Открыть настройки приложения', settings: 'Настройки приложения', cloudUrl: 'Адрес сервиса Kamori', cache: 'Путь к кешу SQLite', fixed: 'в папке данных приложения, неизменяемый',
+      general: (code: string) => `Что-то пошло не так (код ${code}).`, alreadyRunning: 'Kamori уже открыт. Перейдите в уже открытое окно.',
       closeBehavior: 'При закрытии окна', hide: 'Продолжать работу в фоне', minimize: 'Свернуть окно', quit: 'Завершить Kamori', tray: 'Показывать значок в трее',
       save: 'Сохранить настройки', saved: 'Настройки сохранены.', savedTray: 'Настройки сохранены. Значок в трее включён для фонового режима.', failed: 'Не удалось сохранить настройки.',
       unsaved: 'Несохранённые изменения', unsavedBody: 'Настройки изменены. Если закрыть окно сейчас, изменения будут потеряны.', keep: 'Продолжить редактирование', discard: 'Отменить изменения',
@@ -147,8 +152,8 @@
       }, 5000);
       closeSettingsImmediately();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      settingsSaveError = message || copy.failed;
+      const known = { already_running: copy.alreadyRunning } as Partial<Record<string, string>>;
+      settingsSaveError = describeError(error, known, copy.general) || copy.failed;
     }
   };
 
@@ -162,18 +167,14 @@
       );
 
       const snap = await api.dashboardSnapshot();
-      session.set({
-        hasSession: snap.has_access_token,
-        serverRunning: snap.server.running,
-        bindAddr: snap.server.bind_addr,
-        collectionsTotal: snap.collections_total,
-        syncedItemsTotal: snap.synced_items_total,
-      });
+      session.set(sessionFromSnapshot(snap));
 
-      if (snap.has_access_token && $route === '/login') {
+      if (snap.signed_in && $route === '/login') {
         navigate('/dashboard');
       }
-    } catch {
+    } catch (error) {
+      // The sign-in page explains it, and offers what can be done.
+      blockingError.set(toUiError(error));
       navigate('/login');
     }
   });
@@ -189,7 +190,7 @@
 <svelte:window on:keydown|capture={onAppKeydown} />
 
 <main class="min-h-screen px-4 py-6 md:px-8">
-  <div class="fixed right-4 top-4 z-40 flex items-center gap-2">
+  <div class="mx-auto mb-3 flex max-w-6xl items-center justify-end gap-2">
   <button
     class="inline-flex h-11 w-11 items-center justify-center border border-slate/20 bg-paper text-slate transition hover:bg-sand/50"
     on:click={openSettings}
@@ -220,6 +221,8 @@
       <TopNav />
       {#if $route === '/dashboard'}
         <DashboardPage />
+      {:else if $route === '/states'}
+        <SpaceStatesPage />
       {:else}
         <CollectionsPage />
       {/if}

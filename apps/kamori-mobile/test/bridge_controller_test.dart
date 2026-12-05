@@ -273,17 +273,28 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     lastAccessToken = accessToken;
   }
 
-  final List<({String path, List<int> key})> cacheResets = [];
+  final List<({String path, List<int>? key})> cacheResets = [];
   Object? resetFailure;
+  bool cacheFile = false;
+  Object? cacheFileFailure;
 
   @override
-  Future<void> resetUnreadableCache({
+  Future<bool> cacheFileExists({required String sqlitePath}) async {
+    final failure = cacheFileFailure;
+    if (failure != null) throw failure;
+    return cacheFile;
+  }
+
+  @override
+  Future<String> resetUnreadableCache({
     required String sqlitePath,
-    required List<int> sqliteKey,
+    required List<int>? sqliteKey,
   }) async {
     cacheResets.add((path: sqlitePath, key: sqliteKey));
     final failure = resetFailure;
     if (failure != null) throw failure;
+    cacheFile = false;
+    return '.unreadable-1';
   }
 
   bool syncRetryLater = false;
@@ -582,12 +593,29 @@ class _FailingRuntimeStorage extends _FakeSyncRuntimeStorage {
 
 class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
   List<int>? stored;
+  final List<String> asideSuffixes = [];
+  Object? readFailure;
 
   @override
-  Future<List<int>?> read() async => stored;
+  Future<List<int>?> read() async {
+    final failure = readFailure;
+    if (failure != null) throw failure;
+    return stored;
+  }
 
   @override
-  Future<List<int>> readOrCreate() async => stored ??= List<int>.filled(32, 7);
+  Future<List<int>?> readOrCreate({required bool cacheFileExists}) async {
+    final failure = readFailure;
+    if (failure != null) throw failure;
+    if (stored == null && cacheFileExists) return null;
+    return stored ??= List<int>.filled(32, 7);
+  }
+
+  @override
+  Future<void> setAside(String suffix) async {
+    asideSuffixes.add(suffix);
+    stored = null;
+  }
 }
 
 class _FakeRefreshTokenStorage implements RefreshTokenStorage {
@@ -1540,7 +1568,10 @@ void main() {
 
         expect(
             bridge.cacheResets.single.path, '.kamori/restored-cache.sqlite3');
-        expect(bridge.cacheResets.single.key, cacheKeys.stored);
+        expect(bridge.cacheResets.single.key, List<int>.filled(32, 7));
+        // The old key is kept under the suffix of the reset, not reused.
+        expect(cacheKeys.asideSuffixes, ['.unreadable-1']);
+        expect(cacheKeys.stored, isNull);
         expect(state().cacheUnreadable, isFalse);
         expect(state().isAuthenticated, isFalse);
         expect(state().isBusy, isFalse);
@@ -1557,15 +1588,78 @@ void main() {
         expect(state().error, contains('the local cache is in use'));
       });
 
-      test('is not reset with a newly created key', () async {
-        await signIn();
-        cacheKeys.stored = null;
-        await controller().resetLocalCache();
+      test('missing key with a cache file creates no key', () async {
+        configureFailure = null;
+        bridge.cacheFile = true;
+        await controller().restorePersistedSession();
 
-        expect(bridge.cacheResets, isEmpty);
-        expect(cacheKeys.stored, isNull);
         expect(state().cacheUnreadable, isTrue);
-        expect(state().error, isNotNull);
+        expect(state().isAuthenticated, isFalse);
+        expect(state().error, isNull);
+        expect(cacheKeys.stored, isNull);
+        expect(bridge.configureCalls, 0);
+
+        // Sign-in does not spend the password either.
+        await signIn();
+        expect(cacheKeys.stored, isNull);
+        expect(bridge.passwordLoginCalls, 0);
+      });
+
+      test('missing key stops sign-in before the password is spent', () async {
+        configureFailure = null;
+        bridge.cacheFile = true;
+        // No restore: the check in sign-in itself must catch it.
+        await signIn();
+
+        expect(state().cacheUnreadable, isTrue);
+        expect(state().isAuthenticated, isFalse);
+        expect(bridge.passwordLoginCalls, 0);
+        expect(cacheKeys.stored, isNull);
+      });
+
+      for (final kind in ['key store', 'file check']) {
+        test('$kind read error offers no reset and creates no key', () async {
+          configureFailure = null;
+          bridge.cacheFile = true;
+          if (kind == 'key store') {
+            cacheKeys.readFailure = PlatformException(code: 'keystore');
+          } else {
+            bridge.cacheFileFailure = 'look for the cache: stat error';
+          }
+          await controller().restorePersistedSession();
+
+          expect(state().cacheUnreadable, isFalse);
+          expect(state().isAuthenticated, isFalse);
+          expect(state().error, isNotNull);
+          expect(cacheKeys.stored, isNull);
+          expect(bridge.configureCalls, 0);
+          expect(bridge.cacheResets, isEmpty);
+
+          await controller().resetLocalCache();
+          expect(bridge.cacheResets, isEmpty);
+          await signIn();
+          expect(bridge.passwordLoginCalls, 0);
+          expect(cacheKeys.stored, isNull);
+          expect(bridge.cacheFile, isTrue);
+        });
+      }
+
+      test('missing key resets the cache after confirmation', () async {
+        configureFailure = null;
+        bridge.cacheFile = true;
+        await controller().restorePersistedSession();
+        expect(state().cacheUnreadable, isTrue);
+
+        await controller().resetLocalCache();
+        expect(bridge.cacheResets.single.key, isNull);
+        expect(cacheKeys.asideSuffixes, isEmpty);
+        expect(state().cacheUnreadable, isFalse);
+        expect(state().error, isNull);
+
+        // The file is gone, so the next sign-in creates a key and a new cache.
+        await signIn();
+        expect(state().isAuthenticated, isTrue);
+        expect(cacheKeys.stored, List<int>.filled(32, 7));
       });
 
       test('stops sign-in, also with empty fields, until it is reset',
@@ -2527,6 +2621,41 @@ void backgroundTests() {
             hpkePrivateKey: List.filled(32, 3),
             hpkePublicKey: List.filled(32, 4)),
       );
+
+  test('background sync with a missing key does nothing', () async {
+    final bridge = _FakeRustBridgeApi()..cacheFile = true;
+    final runtime = _FakeSyncRuntimeStorage()
+      ..snapshot = const MobileSyncRuntimeSnapshot(
+        cloudBaseUrl: base,
+        username: 'alice',
+        sqlitePath: '.kamori/mobile-cache.sqlite3',
+        accessToken: 'access',
+        collections: <CollectionEntry>[],
+        backgroundSyncEnabled: true,
+      );
+    final vaults = _FakeDeviceVaultStorage()..vault = vault();
+    final tokens = _FakeRefreshTokenStorage();
+    await tokens.write(
+        cloudBaseUrl: base,
+        refreshToken: 'before',
+        rotationRequestId: 'before-request');
+    final keys = _FakeLocalCacheKeyStorage();
+
+    final done = await runBackgroundSync(
+      bridge: bridge,
+      runtimeStorage: runtime,
+      vaultStorage: vaults,
+      cacheKeyStorage: keys,
+      tokenStorage: tokens,
+      projection: _FakeSystemProjectionService(),
+    );
+
+    expect(done, isFalse);
+    expect(keys.stored, isNull);
+    expect(bridge.configureCalls, 0);
+    expect(bridge.syncCalls, 0);
+    expect(await tokens.read(cloudBaseUrl: base), 'before');
+  });
 
   group('background runner', () {
     late _FakeRustBridgeApi bridge;

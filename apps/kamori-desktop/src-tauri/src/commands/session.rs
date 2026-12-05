@@ -3,14 +3,18 @@ use tauri::State;
 use zeroize::Zeroize;
 
 use crate::{
-    models::{DashboardSnapshot, LogoutResult},
+    models::{DashboardSnapshot, LogoutResult, SetAsideView, UiError},
     state::DesktopState,
 };
 
 use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
-    clear_refresh_token_secure, clear_session_username_secure, load_refresh_token_secure,
-    revoke_refresh_session, to_ui_error,
+    cache_files_exist, clear_refresh_token_secure, clear_session_username_secure,
+    keep_cache_key_aside, load_refresh_token_secure, revoke_refresh_session, stored_cache_key,
+    to_ui_error,
+};
+use crypto_core_lib::local_bridge_runner::{
+    LocalBridgeConfig, LocalBridgeRunner, reset_unreadable_cache,
 };
 
 /// Returns a dashboard snapshot used by SPA cards.
@@ -21,22 +25,111 @@ pub async fn dashboard_snapshot(
     Ok(state.snapshot().await)
 }
 
+/// Sets aside a local cache that cannot be opened, after the user confirmed it.
+/// Nothing is deleted: the files and the old key keep the returned suffix.
+#[tauri::command]
+pub async fn reset_local_cache(state: State<'_, DesktopState>) -> Result<SetAsideView, UiError> {
+    reset_cache(state.inner()).await
+}
+
+/// Only the window that holds the instance lock, only while nobody is signed in, and only
+/// a cache that the stored key does not open (or that has no key: the keychain said so).
+pub(super) async fn reset_cache(state: &DesktopState) -> Result<SetAsideView, UiError> {
+    state.require_single_instance()?;
+    let changes = &state.session_changes;
+    changes.reset_cache(set_cache_aside(state)).await
+}
+
+/// The caller has the turn in `state.session_changes`.
+async fn set_cache_aside(state: &DesktopState) -> Result<SetAsideView, UiError> {
+    // Held to the end: no runner starts meanwhile.
+    let bridge = state.bridge.lock().await;
+    if bridge.is_some()
+        || state.access_token.read().await.is_some()
+        || state.refresh_token().await.is_some()
+        || state.username().await.is_some()
+    {
+        return Err(UiError::new(
+            "signed_in",
+            "sign out before setting the local cache aside",
+        ));
+    }
+    let key = stored_cache_key(state)?;
+    let path = state.cache_path().to_path_buf();
+    let refused = |error: String| UiError::new("reset_refused", error);
+    let aside = tokio::task::spawn_blocking(move || reset_unreadable_cache(&path, key))
+        .await
+        .map_err(|error| refused(error.to_string()))?
+        .map_err(|error| refused(format!("{error:#}")))?;
+    // From here on the reset has happened: a key that cannot be kept under the suffix is
+    // reported with it, never as a reset that failed.
+    let key_not_kept = match key {
+        Some(key) if set_aside_files_exist(state.cache_path(), &aside.suffix) => {
+            !keep_cache_key_aside(state.cache_key_account(), &aside.suffix, &key)
+        }
+        _ => false,
+    };
+    drop(bridge);
+    Ok(SetAsideView {
+        suffix: aside.suffix,
+        key_not_kept,
+    })
+}
+
+/// A cache without files moves nothing, and its key stays. When in doubt, the key is
+/// kept under the suffix as well.
+fn set_aside_files_exist(path: &std::path::Path, suffix: &str) -> bool {
+    ["", "-wal", "-shm"].iter().any(|ending| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(ending);
+        file.push(suffix);
+        std::fs::symlink_metadata(std::path::PathBuf::from(file)).map_or_else(
+            |error| error.kind() != std::io::ErrorKind::NotFound,
+            |_| true,
+        )
+    })
+}
+
 /// Clears active session and stops local server.
 #[tauri::command]
-pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, String> {
+pub async fn logout(state: State<'_, DesktopState>) -> Result<LogoutResult, UiError> {
     sign_out(state.inner()).await
 }
 
-pub(super) async fn sign_out(state: &DesktopState) -> Result<LogoutResult, String> {
+pub(super) async fn sign_out(state: &DesktopState) -> Result<LogoutResult, UiError> {
+    // The session in the keychain belongs to the window that holds the instance lock.
+    state.require_single_instance()?;
     let changes = &state.session_changes;
-    changes.sign_out(end_session(state)).await
+    let signed_out = changes
+        .sign_out(async {
+            let signed_out = end_session(state).await;
+            // The user ended it: there is nothing to explain.
+            state.sync_status().problem = None;
+            signed_out
+        })
+        .await;
+    Ok(signed_out?)
 }
 
+/// Ends the session of this window: the runner and its listener, the session at the
+/// server, and what the keychain, the cache and the memory keep of it. The queue stays.
+///
 /// The caller has the turn in `state.session_changes`, until everything is erased.
-async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
+pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     let cloud_base_url = state.cloud_base_url().await;
     let mut bridge = state.bridge.lock().await;
     let retired = retire_bridge(state, &mut bridge).await;
+    let mut local_warnings = Vec::new();
+    // Before anything is forgotten: the DAV bridge treats a space without a remembered
+    // role as writable, so no DAV app may reach it from here on.
+    if let Some(runner) = &retired
+        && let Err(error) = runner.stop().await
+    {
+        local_warnings.push(format!(
+            "The local DAV bridge could not be stopped cleanly: {}",
+            to_ui_error(error)
+        ));
+    }
     // The server ends only the session of exactly this token, and the runner may have
     // replaced the one that was stored last.
     let refresh_token = match &retired {
@@ -48,42 +141,27 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
         refresh_token.or_else(|| load_refresh_token_secure(&cloud_base_url).ok().flatten());
     forget_tokens(state).await;
     drop(bridge);
-    let server_result = match refresh_token.as_deref() {
-        Some(refresh_token) => revoke_refresh_session(&cloud_base_url, refresh_token).await,
-        None => Ok(false),
-    };
-
-    let mut local_warnings = Vec::new();
-    if let Some(runner) = retired {
-        if let Err(error) = runner.clear_persisted_credentials().await {
-            local_warnings.push(format!(
-                "Encrypted cached credentials could not be removed: {}",
-                to_ui_error(error)
-            ));
-        }
-        if let Err(error) = runner.stop().await {
-            local_warnings.push(format!(
-                "The local DAV bridge could not be stopped cleanly: {}",
-                to_ui_error(error)
-            ));
-        }
-    }
+    // Before the request, which may take 20 s: Kamori quit meanwhile must find neither
+    // the session at its next start nor the spaces of the account, with their keys, in
+    // the cache. The token to revoke is in hand.
     let keychain_warning = clear_refresh_token_secure(&cloud_base_url).err();
     let username_keychain_warning = clear_session_username_secure(&cloud_base_url).err();
-    state.set_username(None).await;
-    let mut collections = state.collections.write().await;
-    for (_, mut collection) in collections.drain() {
-        collection.name.zeroize();
-        collection.cmk.zeroize();
+    match retired {
+        Some(runner) => local_warnings.extend(forget_session_in_cache(&runner).await),
+        // A restore that was given up, or none at all: the cache still has the session.
+        None => match open_cache_of_ended_session(state, &cloud_base_url) {
+            Ok(Some(cache)) => local_warnings.extend(forget_session_in_cache(&cache).await),
+            Ok(None) => {}
+            Err(warning) => local_warnings.push(warning),
+        },
     }
-    drop(collections);
-    if let Some(mut identity) = state.device_identity.write().await.take() {
-        identity.signing_private_key.zeroize();
-    }
-    if let Some((mut username, mut password)) = state.dav_credentials.write().await.take() {
-        username.zeroize();
-        password.zeroize();
-    }
+    let server_result = match refresh_token.as_deref() {
+        Some(refresh_token) => {
+            revoke_refresh_session(state.http(), &cloud_base_url, refresh_token).await
+        }
+        None => Ok(false),
+    };
+    state.forget_session_in_memory().await;
     if let Some(mut pending) = state.pending_totp_login.lock().await.take() {
         pending.username.zeroize();
         pending.continuation_token.zeroize();
@@ -118,4 +196,47 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
         server_session_revoked,
         warning,
     })
+}
+
+/// Forgets the remembered spaces, with their keys, and the tokens of the session that
+/// ends. The queue stays: the edits are sent after the next sign-in.
+async fn forget_session_in_cache(runner: &LocalBridgeRunner) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // First: the account is known only until the credentials are cleared.
+    if let Err(error) = runner.forget_spaces().await {
+        warnings.push(format!(
+            "The keys of the spaces could not be removed from this computer: {}",
+            to_ui_error(error)
+        ));
+    }
+    if let Err(error) = runner.clear_persisted_credentials().await {
+        warnings.push(format!(
+            "Encrypted cached credentials could not be removed: {}",
+            to_ui_error(error)
+        ));
+    }
+    warnings
+}
+
+/// The cache of a session that has no runner, opened only to forget the session. Only
+/// with the key the keychain has, and only a cache that is there: nothing is created.
+fn open_cache_of_ended_session(
+    state: &DesktopState,
+    base: &str,
+) -> Result<Option<LocalBridgeRunner>, String> {
+    let cannot = |error: String| {
+        format!("The keys of the spaces could not be removed from this computer: {error}")
+    };
+    let Some(key) = stored_cache_key(state).map_err(|error| cannot(error.message))? else {
+        return Ok(None);
+    };
+    if !cache_files_exist(state.cache_path()).map_err(|error| cannot(error.message))? {
+        return Ok(None);
+    }
+    // Never started and given no refresh token: it neither sends nor rotates anything.
+    let config =
+        LocalBridgeConfig::new(state.cache_path(), base, "signed-out").with_sqlite_key(key);
+    LocalBridgeRunner::new(config)
+        .map(Some)
+        .map_err(|error| cannot(format!("{error:#}")))
 }

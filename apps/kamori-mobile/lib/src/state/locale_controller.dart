@@ -1,3 +1,4 @@
+import 'package:kamori_mobile/src/services/secure_storage_options.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -26,7 +27,10 @@ class SecureLocalePreferenceStorage implements LocalePreferenceStorage {
 
   @override
   Future<AppLanguagePreference?> read() async {
-    final value = await _storage.read(key: _key);
+    final value = await _storage.read(
+      key: _key,
+      aOptions: kSecureAndroidOptions,
+    );
     for (final preference in AppLanguagePreference.values) {
       if (preference.name == value) return preference;
     }
@@ -34,8 +38,11 @@ class SecureLocalePreferenceStorage implements LocalePreferenceStorage {
   }
 
   @override
-  Future<void> write(AppLanguagePreference value) =>
-      _storage.write(key: _key, value: value.name);
+  Future<void> write(AppLanguagePreference value) => _storage.write(
+        key: _key,
+        value: value.name,
+        aOptions: kSecureAndroidOptions,
+      );
 }
 
 final localePreferenceStorageProvider = Provider<LocalePreferenceStorage>(

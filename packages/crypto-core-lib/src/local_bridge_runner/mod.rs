@@ -7,6 +7,8 @@ pub(crate) mod cloud;
 mod dav;
 #[cfg(test)]
 mod durability_tests;
+#[cfg(feature = "local-bridge")]
+mod listener;
 mod outbox;
 pub(crate) mod sqlite;
 mod sync;
@@ -14,13 +16,13 @@ mod sync;
 mod sync_tests;
 mod types;
 
-pub use cache::reset_unreadable_cache;
-pub use cloud::{CloudError, send_checked};
+pub use cache::{SetAside, reset_unreadable_cache};
+pub use cloud::{CloudError, cloud_http_client, send_checked};
 pub use outbox::HoldState;
 pub use types::{
-    CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
-    LocalResource, MaterializedPimBranch, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
-    UpsertOutcome,
+    CacheKey, CacheOpenError, DavResourceKind, EditChanged, HeldEdit, LocalBridgeConfig,
+    LocalDeviceIdentity, LocalResource, MaterializedPimBranch, SpaceRecord, SpaceStatus,
+    SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,7 +46,11 @@ use rusqlite::Transaction;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 #[cfg(feature = "local-bridge")]
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 use tracing::warn;
 #[cfg(feature = "local-bridge")]
 use tracing::{error, info};
@@ -62,6 +68,16 @@ use crate::{
 #[cfg(feature = "local-bridge")]
 const MAX_DAV_REQUEST_BYTES: usize = 960 * 1024;
 
+/// How long a stop of the DAV listener waits for the requests that have begun. A DAV
+/// app that sends its body slowly, or never ends it, must not hold a sign-out: after
+/// this the listener closes their connections.
+#[cfg(feature = "local-bridge")]
+pub const DAV_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a stop waits, after it closed the connections, for the listener to end.
+#[cfg(feature = "local-bridge")]
+const DAV_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(feature = "local-bridge")]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DavWriteError {
@@ -71,6 +87,10 @@ pub(crate) enum DavWriteError {
     PreconditionFailed,
     #[error("DAV resource was not found")]
     NotFound,
+    #[error("the signed-in account may only read this space")]
+    ReadOnlySpace,
+    #[error("the session of this DAV bridge is ending")]
+    Stopped,
 }
 
 #[cfg(feature = "local-bridge")]
@@ -178,8 +198,8 @@ impl RefreshCredentialStore {
 
 impl LocalBridgeRunner {
     pub fn new(config: LocalBridgeConfig) -> Result<Self> {
-        if config.cloud_base_url.trim().is_empty() || config.access_token.trim().is_empty() {
-            return Err(anyhow!("cloud URL and access token are required"));
+        if config.cloud_base_url.trim().is_empty() {
+            return Err(anyhow!("cloud URL is required"));
         }
         let LocalBridgeConfig {
             sqlite_path,
@@ -203,6 +223,9 @@ impl LocalBridgeRunner {
             .recover_rotated_credentials(refresh_token.as_deref())?
             .unwrap_or((access_token, refresh_token.unwrap_or_default()));
         let refresh_token = (!refresh_token.is_empty()).then_some(refresh_token);
+        if access_token.trim().is_empty() && refresh_token.is_none() {
+            return Err(anyhow!("an access token or a refresh token is required"));
+        }
         let attempt_cache = cache.clone();
         let rotation_attempt_source =
             Arc::new(move |refresh: &str| attempt_cache.begin_refresh_rotation(refresh));
@@ -229,13 +252,23 @@ impl LocalBridgeRunner {
                 background: std::sync::Mutex::default(),
                 clock: sync::Clock::default(),
                 #[cfg(feature = "local-bridge")]
-                dav_credentials: dav_username.zip(dav_password),
+                dav_credentials: std::sync::RwLock::new(dav_username.zip(dav_password)),
             }),
             #[cfg(feature = "local-bridge")]
             bind_addr,
             #[cfg(feature = "local-bridge")]
             lifecycle: Arc::new(Mutex::new(ServerLifecycle::default())),
         })
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub fn set_dav_credentials(&self, username: String, password: String) {
+        let mut credentials = self
+            .state
+            .dav_credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *credentials = Some((username, password));
     }
 
     #[cfg(all(test, feature = "frb"))]
@@ -264,7 +297,7 @@ impl LocalBridgeRunner {
         if lifecycle.handle.is_some() {
             return Ok(());
         }
-        if self.state.dav_credentials.is_none() {
+        if self.state.dav_credentials().is_none() {
             return Err(anyhow!("dedicated DAV credentials are required"));
         }
         if !self.bind_addr.ip().is_loopback() {
@@ -282,6 +315,8 @@ impl LocalBridgeRunner {
             .layer(DefaultBodyLimit::max(MAX_DAV_REQUEST_BYTES))
             .with_state(self.state.clone());
         let (tx, rx) = oneshot::channel::<()>();
+        let (close_connections, closed) = watch::channel(false);
+        let listener = listener::DavListener::new(listener, closed);
         let handle = tokio::spawn(async move {
             info!(%addr, "local DAV bridge started");
             if let Err(error) = axum::serve(listener, app)
@@ -294,19 +329,38 @@ impl LocalBridgeRunner {
             }
         });
         lifecycle.shutdown_tx = Some(tx);
+        lifecycle.close_connections = Some(close_connections);
         lifecycle.handle = Some(handle);
         lifecycle.local_addr = Some(addr);
         Ok(())
     }
 
+    /// Stops the listener. Requests that have begun get [`DAV_STOP_GRACE`] to end; then
+    /// their connections are closed. A write that still arrives is refused once
+    /// [`Self::stop_sending`] was called, so a sign-out queues nothing after it.
     #[cfg(feature = "local-bridge")]
     pub async fn stop(&self) -> Result<()> {
         let mut lifecycle = self.lifecycle.lock().await;
         if let Some(tx) = lifecycle.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = lifecycle.handle.take() {
-            let _ = handle.await;
+        let close_connections = lifecycle.close_connections.take();
+        if let Some(mut handle) = lifecycle.handle.take()
+            && tokio::time::timeout(DAV_STOP_GRACE, &mut handle)
+                .await
+                .is_err()
+        {
+            warn!("requests to the local DAV bridge did not end in time: closing them");
+            if let Some(close) = &close_connections {
+                close.send_replace(true);
+            }
+            if tokio::time::timeout(DAV_CLOSE_WAIT, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
         lifecycle.local_addr = None;
         Ok(())
@@ -371,6 +425,84 @@ impl LocalBridgeRunner {
         })
         .await??;
         Ok(())
+    }
+
+    /// Replaces the spaces remembered for the signed-in account and registers their
+    /// keys the way [`Self::register_collection_key_epoch_from`] does. Refused once the
+    /// runner is stopped or the cache has no signed-in account.
+    pub async fn remember_spaces(&self, spaces: Vec<SpaceRecord>) -> Result<()> {
+        let state = self.state.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        let rows: Vec<SpaceRecord> = spaces.to_vec();
+        tokio::task::spawn_blocking(move || {
+            state.cache.write(|tx| {
+                may_remember_spaces(tx, &state)?;
+                cache::replace_spaces(tx, &base_url, &rows)
+            })
+        })
+        .await??;
+        self.register_space_keys(&spaces).await
+    }
+
+    /// Remembers one more space, for example one just created. Refused as
+    /// [`Self::remember_spaces`] is.
+    pub async fn remember_space(&self, space: SpaceRecord) -> Result<()> {
+        let state = self.state.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        let row = space.clone();
+        tokio::task::spawn_blocking(move || {
+            state.cache.write(|tx| {
+                may_remember_spaces(tx, &state)?;
+                cache::put_space(tx, &base_url, &row)
+            })
+        })
+        .await??;
+        self.register_space_keys(std::slice::from_ref(&space)).await
+    }
+
+    async fn register_space_keys(&self, spaces: &[SpaceRecord]) -> Result<()> {
+        for space in spaces {
+            self.register_collection_key_epoch_from(
+                space.space_id.to_string(),
+                space.key_epoch,
+                space.cmk,
+                space.sync_start_seq,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The spaces remembered for the signed-in account of this cache, and nobody else's.
+    pub async fn remembered_spaces(&self) -> Result<Vec<SpaceRecord>> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || cache.read(|conn| cache::list_spaces(conn, &base_url)))
+            .await?
+    }
+
+    /// Deletes the remembered spaces of the signed-in account. The queue stays.
+    pub async fn forget_spaces(&self) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || cache.write(|tx| cache::delete_spaces(tx, &base_url)))
+            .await?
+    }
+
+    pub async fn set_dav_enabled(&self, on: bool) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || {
+            cache.write(|tx| cache::set_dav_enabled(tx, &base_url, on))
+        })
+        .await?
+    }
+
+    pub async fn dav_enabled(&self) -> Result<bool> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || cache.read(|conn| cache::dav_enabled(conn, &base_url)))
+            .await?
     }
 
     pub async fn unregister_collection_key(&self, collection_id: impl AsRef<str>) -> Result<()> {
@@ -645,6 +777,8 @@ pub fn normalize_cloud_base_url(value: &str) -> Result<String> {
 #[derive(Default)]
 struct ServerLifecycle {
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// Closes every connection of the listener, also those with a request in progress.
+    close_connections: Option<watch::Sender<bool>>,
     handle: Option<JoinHandle<()>>,
     local_addr: Option<std::net::SocketAddr>,
 }
@@ -667,6 +801,32 @@ pub(crate) struct DavPutRequest {
     pub(crate) require_absence: bool,
 }
 
+/// A sign-out stops the runner before it stops the DAV listener, whose connections may
+/// still deliver a write. Checked in the transaction that would queue it, so a write that
+/// comes after the stop is refused.
+#[cfg(feature = "local-bridge")]
+fn refuse_once_stopped(stop: &cloud::StopSignal) -> Result<()> {
+    if stop.is_stopped() {
+        return Err(DavWriteError::Stopped.into());
+    }
+    Ok(())
+}
+
+/// A sign-out stops the runner first and then forgets its spaces and the account of the
+/// cache. Space rows written by a request of that runner afterwards would never be
+/// deleted, so they are refused, in the transaction that would write them.
+fn may_remember_spaces(tx: &rusqlite::Connection, state: &LocalBridgeState) -> Result<()> {
+    anyhow::ensure!(
+        !state.cloud.is_stopped(),
+        "the runner is stopped: its spaces are not remembered"
+    );
+    anyhow::ensure!(
+        cache::has_signed_in_account(tx)?,
+        "the cache has no signed-in account: no space is remembered"
+    );
+    Ok(())
+}
+
 pub(crate) struct LocalBridgeState {
     cache: LocalCache,
     collection_keys: RwLock<HashMap<Uuid, BTreeMap<u32, [u8; 32]>>>,
@@ -680,10 +840,19 @@ pub(crate) struct LocalBridgeState {
     background: std::sync::Mutex<sync::BackgroundSending>,
     clock: sync::Clock,
     #[cfg(feature = "local-bridge")]
-    dav_credentials: Option<(String, String)>,
+    dav_credentials: std::sync::RwLock<Option<(String, String)>>,
 }
 
 impl LocalBridgeState {
+    /// The pair the listener accepts now; a replacement takes effect at the next request.
+    #[cfg(feature = "local-bridge")]
+    fn dav_credentials(&self) -> Option<(String, String)> {
+        let credentials = self.dav_credentials.read();
+        credentials
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     async fn list_materialized_pim_branches(
         &self,
         space_id: Uuid,
@@ -1020,6 +1189,48 @@ impl LocalBridgeState {
         .await
     }
 
+    /// The DAV write paths refuse a space the account may only read, before anything
+    /// is queued. The first-party paths leave the role to their interfaces.
+    #[cfg(feature = "local-bridge")]
+    async fn ensure_may_write(&self, space_id: Uuid) -> Result<()> {
+        if self.is_read_only_space(space_id).await? {
+            return Err(DavWriteError::ReadOnlySpace.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub(crate) async fn is_read_only_collection(&self, collection_id: &str) -> Result<bool> {
+        match Uuid::parse_str(collection_id) {
+            Ok(id) => self.is_read_only_space(id).await,
+            Err(_) => Ok(false),
+        }
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub(crate) async fn read_only_collection_ids(
+        &self,
+        collection_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut read_only = std::collections::HashSet::new();
+        for id in collection_ids {
+            if self.is_read_only_collection(id).await? {
+                read_only.insert(id.clone());
+            }
+        }
+        Ok(read_only)
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub(crate) async fn is_read_only_space(&self, space_id: Uuid) -> Result<bool> {
+        let cache = self.cache.clone();
+        let base_url = self.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || {
+            cache.read(|conn| cache::space_is_read_only(conn, &base_url, space_id))
+        })
+        .await?
+    }
+
     #[cfg(feature = "local-bridge")]
     pub(crate) async fn put_resource(&self, request: DavPutRequest) -> Result<PutResult> {
         let DavPutRequest {
@@ -1032,14 +1243,17 @@ impl LocalBridgeState {
             require_absence,
         } = request;
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
+        self.ensure_may_write(space_id).await?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self
             .operation_signer()
             .await
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
         let response_etag = compute_etag(payload.as_bytes());
+        let stop = self.cloud.stop_signal();
         let outcome = self
             .write_cache(move |tx| {
+                refuse_once_stopped(&stop)?;
                 let existing_resource =
                     cache::get_resource(tx, kind, &collection_id, &resource_id)?;
                 match existing_resource.as_ref() {
@@ -1155,12 +1369,15 @@ impl LocalBridgeState {
         if_match: DavIfMatch,
     ) -> Result<()> {
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
+        self.ensure_may_write(space_id).await?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self
             .operation_signer()
             .await
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
+        let stop = self.cloud.stop_signal();
         self.write_cache(move |tx| {
+            refuse_once_stopped(&stop)?;
             let existing = cache::get_resource(tx, kind, &collection_id, &resource_id)?
                 .ok_or(DavWriteError::NotFound)?;
             if !if_match.matches(&existing.etag) {

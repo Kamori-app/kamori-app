@@ -1,5 +1,8 @@
 //! Window and tray preference commands.
-use crate::state::{CloseBehavior, DesktopState};
+use crate::{
+    models::UiError,
+    state::{CloseBehavior, DesktopState},
+};
 use std::sync::mpsc;
 use tauri::{
     AppHandle, State,
@@ -150,23 +153,32 @@ fn sync_activation_policy(
 pub async fn configure_backend(
     state: State<'_, DesktopState>,
     cloud_base_url: String,
-) -> Result<(), String> {
-    let normalized = normalize_cloud_base_url(&cloud_base_url)?;
+) -> Result<(), UiError> {
+    configure(state.inner(), &cloud_base_url).await
+}
+
+pub(super) async fn configure(state: &DesktopState, cloud_base_url: &str) -> Result<(), UiError> {
+    // It may erase the session in the keychain, which belongs to the other window.
+    state.require_single_instance()?;
+    let normalized = normalize_cloud_base_url(cloud_base_url)?;
     let previous_base_url = normalize_cloud_base_url(&state.cloud_base_url().await)?;
     if normalized == previous_base_url {
         return Ok(());
     }
-    if state.require_access_token().await.is_ok()
+    // Signed in means a runner; tokens or a name without one are a session as well.
+    if state.bridge.lock().await.is_some()
+        || state.access_token.read().await.is_some()
         || state.refresh_token().await.is_some()
         || state.username().await.is_some()
     {
-        return Err("sign out before changing the Kamori service URL".to_string());
+        return Err("sign out before changing the Kamori service URL"
+            .to_string()
+            .into());
     }
     clear_refresh_token_secure(&previous_base_url)?;
     clear_session_username_secure(&previous_base_url)?;
     state.set_backend(normalized).await;
-    state.set_access_token(None).await;
-    state.set_refresh_token(None).await;
+    state.set_session_tokens(None).await;
     state.set_username(None).await;
     state.collections.write().await.clear();
     *state.device_identity.write().await = None;

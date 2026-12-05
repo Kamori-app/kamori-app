@@ -1,3 +1,4 @@
+use crypto_core_lib::local_bridge_runner::CloudError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -82,14 +83,155 @@ pub struct CollectionSummary {
 /// Combined snapshot for dashboard cards.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
-    pub has_access_token: bool,
+    /// The session has its runner: from the sign-in or restore to the sign-out.
+    pub signed_in: bool,
     pub server: LocalServerStatus,
     pub collections_total: usize,
     pub synced_items_total: u64,
+    /// Why the last sync cycle did not complete, as the code of its error: `offline`,
+    /// `unavailable`, a stop reason of a space, and so on. `None` after a complete one.
+    /// After the server ended the session it stays `session_ended`.
+    pub sync_problem: Option<String>,
+}
+
+/// What the window shows of one space: the counts of the edits and why the space stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpaceState {
+    pub space_id: String,
+    /// Empty when the key of the space is gone and only its unsent edits are left.
+    pub name: String,
+    pub available: bool,
+    /// The account reads this space and cannot change it.
+    pub read_only: bool,
+    /// When everything the server had was last received, in Unix milliseconds. The core
+    /// keeps it in the cache, so it outlives a restart.
+    pub synced_at_ms: Option<i64>,
+    /// The code of why the last sync of the space stopped.
+    pub stopped: Option<String>,
+    pub pending: u32,
+    pub blocked: u32,
+    pub waiting_for_keys: u32,
+}
+
+/// An edit that is not being sent, as the window lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldEditView {
+    pub space_id: String,
+    /// Empty when the space is no longer known.
+    pub space_name: String,
+    pub operation_id: String,
+    pub title: String,
+    pub deletes_item: bool,
+    /// `blocked` or `waiting_for_keys`.
+    pub state: String,
+    /// Why the server refused the edit, as its own code.
+    pub reason_code: String,
+    pub dependents: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogoutResult {
     pub server_session_revoked: bool,
     pub warning: Option<String>,
+}
+
+/// An error as the window receives it: `code` is stable and chooses the text the window
+/// shows; `message` explains it in English and is shown only for an unknown code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiError {
+    pub code: String,
+    pub message: String,
+}
+
+impl UiError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl UiError {
+    /// A failure to get an answer: nothing is "unknown" about it. A refused connection
+    /// is `offline`, anything else (a timeout included) `unavailable`.
+    pub fn transport(error: &reqwest::Error) -> Self {
+        let code = if !error.is_timeout() && error.is_connect() {
+            "offline"
+        } else {
+            "unavailable"
+        };
+        // The text names no URL.
+        let mut text = error.to_string();
+        if let Some(url) = error.url() {
+            text = text.replace(url.as_str(), "the server");
+        }
+        Self::new(code, text)
+    }
+
+    /// The answer of the server is not what Kamori sends (a portal's page, for one).
+    pub fn not_an_answer(error: impl std::fmt::Display) -> Self {
+        Self::new(
+            "unavailable",
+            format!("the answer of the server cannot be read: {error}"),
+        )
+    }
+}
+
+/// A failure of the server's answer carries `CloudError` in the chain, and its code is
+/// the code of the window. Failures of the transport that carry none are classified as
+/// transport; the rest has no code yet.
+impl From<anyhow::Error> for UiError {
+    fn from(error: anyhow::Error) -> Self {
+        if let Some(cloud) = error.downcast_ref::<CloudError>() {
+            return Self::new(cloud.code(), format!("{error:#}"));
+        }
+        if let Some(transport) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        {
+            return Self::transport(transport);
+        }
+        Self::new("unknown", format!("{error:#}"))
+    }
+}
+
+impl From<CloudError> for UiError {
+    fn from(error: CloudError) -> Self {
+        Self::new(error.code(), error.to_string())
+    }
+}
+
+/// Errors that have no code yet.
+impl From<String> for UiError {
+    fn from(message: String) -> Self {
+        Self::new("unknown", message)
+    }
+}
+
+impl From<&str> for UiError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+impl From<UiError> for String {
+    fn from(error: UiError) -> Self {
+        format!("{}: {}", error.code, error.message)
+    }
+}
+
+impl std::fmt::Display for UiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Where a reset put the old cache: every file name now ends with `suffix`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetAsideView {
+    pub suffix: String,
+    /// The files were set aside, but their key could not be stored under the suffix.
+    /// It stays the current key, so it still opens them.
+    pub key_not_kept: bool,
 }

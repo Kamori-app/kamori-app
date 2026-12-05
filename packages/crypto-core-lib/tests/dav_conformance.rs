@@ -50,6 +50,15 @@ impl TestBridge {
         })
         .with_dav_credentials(DAV_USERNAME, DAV_PASSWORD);
         let runner = LocalBridgeRunner::new(config).expect("create local bridge");
+        // Signed in, as a sign-in leaves the cache: a remembered space belongs to the
+        // account. The test cache has no key, so the row is written directly.
+        rusqlite::Connection::open(&database_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, 'alice')",
+                ["http://127.0.0.1:9"],
+            )
+            .unwrap();
         runner
             .register_collection_key_epoch(space_id.to_string(), 1, [11_u8; 32])
             .await;
@@ -1189,5 +1198,483 @@ async fn imported_corpus_survives_first_party_edits_and_dav_with_one_linear_outb
             Some(fixture.file.as_str())
         );
     }
+    bridge.stop().await;
+}
+
+// ---- Remembered spaces and the reader role ----
+
+use crypto_core_lib::local_bridge_runner::{RefreshCredentialStore, SpaceRecord};
+
+const CACHE_KEY: [u8; 32] = [0x33; 32];
+const ENDPOINT: &str = "http://127.0.0.1:9";
+
+fn space(space_id: Uuid, read_only: bool) -> SpaceRecord {
+    SpaceRecord {
+        space_id,
+        name: "Family".to_string(),
+        key_epoch: 1,
+        cmk: [11_u8; 32],
+        sync_start_seq: 0,
+        read_only,
+    }
+}
+
+fn keyed_runner(path: &Path, refresh: &str) -> LocalBridgeRunner {
+    LocalBridgeRunner::new(
+        LocalBridgeConfig::new(path.to_path_buf(), ENDPOINT, "A0")
+            .with_sqlite_key(CACHE_KEY)
+            .with_refresh_token(refresh)
+            .with_device_identity(LocalDeviceIdentity {
+                device_id: Uuid::from_u128(5),
+                signing_private_key: [7_u8; 32],
+            }),
+    )
+    .expect("create keyed runner")
+}
+
+fn raw_count(path: &Path, table: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "PRAGMA key = \"x'{}'\";",
+            CACHE_KEY
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ))
+        .unwrap();
+    connection
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn remembered_spaces_survive_a_restart() {
+    let path = temporary_database_path();
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A0", "T0").unwrap();
+    let id = Uuid::new_v4();
+    let runner = keyed_runner(&path, "T0");
+    runner
+        .remember_spaces(vec![space(id, true), space(Uuid::new_v4(), false)])
+        .await
+        .unwrap();
+    drop(runner);
+
+    let restarted = keyed_runner(&path, "T0");
+    let spaces = restarted.remembered_spaces().await.unwrap();
+    assert_eq!(spaces.len(), 2);
+    let found = spaces.iter().find(|s| s.space_id == id).unwrap();
+    assert!(found.read_only);
+    assert_eq!(found.cmk, [11_u8; 32]);
+    assert_eq!(found.name, "Family");
+
+    // The list is replaced, not appended to.
+    restarted
+        .remember_spaces(vec![space(id, false)])
+        .await
+        .unwrap();
+    let spaces = restarted.remembered_spaces().await.unwrap();
+    assert_eq!(spaces.len(), 1);
+    assert!(!spaces[0].read_only);
+    cleanup_database(&path);
+}
+
+#[tokio::test]
+async fn remembered_spaces_of_another_account_are_not_returned() {
+    let path = temporary_database_path();
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A0", "T0").unwrap();
+    let runner = keyed_runner(&path, "T0");
+    runner
+        .remember_space(space(Uuid::new_v4(), false))
+        .await
+        .unwrap();
+    drop(runner);
+
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "bob", "B0", "U0").unwrap();
+    let bob = keyed_runner(&path, "U0");
+    assert!(bob.remembered_spaces().await.unwrap().is_empty());
+    bob.forget_spaces().await.unwrap();
+    drop(bob);
+
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A1", "T1").unwrap();
+    let alice = keyed_runner(&path, "T1");
+    assert_eq!(alice.remembered_spaces().await.unwrap().len(), 1);
+    cleanup_database(&path);
+}
+
+#[tokio::test]
+async fn sign_out_leaves_no_space_key_in_the_cache() {
+    let path = temporary_database_path();
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A0", "T0").unwrap();
+    let runner = keyed_runner(&path, "T0");
+    let id = Uuid::new_v4();
+    runner
+        .remember_spaces(vec![space(id, false)])
+        .await
+        .unwrap();
+    runner
+        .upsert_pim_item(
+            id,
+            Uuid::new_v4(),
+            PimResourceKind::Task,
+            BTreeMap::from([("title".into(), PimValue::Text("Queued".into()))]),
+        )
+        .await
+        .unwrap();
+    let queued = raw_count(&path, "operation_outbox");
+    assert_eq!(queued, 1);
+    assert_eq!(raw_count(&path, "remembered_spaces"), 1);
+
+    runner.forget_spaces().await.unwrap();
+    runner.clear_persisted_credentials().await.unwrap();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 0);
+    assert_eq!(raw_count(&path, "operation_outbox"), queued);
+
+    // Clearing the credentials alone also takes the keys of the leaving account.
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A1", "T1").unwrap();
+    let runner = keyed_runner(&path, "T1");
+    runner
+        .remember_spaces(vec![space(id, false)])
+        .await
+        .unwrap();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 1);
+    runner.clear_persisted_credentials().await.unwrap();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 0);
+    cleanup_database(&path);
+}
+
+/// A runner that a sign-out has stopped, or a cache whose session is gone, would store
+/// keys that no sign-out deletes any more.
+#[tokio::test]
+async fn a_stopped_runner_or_a_cache_without_an_account_remembers_no_space() {
+    let path = temporary_database_path();
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A0", "T0").unwrap();
+    let runner = keyed_runner(&path, "T0");
+    runner.stop_sending().await;
+    runner
+        .remember_spaces(vec![space(Uuid::new_v4(), false)])
+        .await
+        .unwrap_err();
+    runner
+        .remember_space(space(Uuid::new_v4(), false))
+        .await
+        .unwrap_err();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 0);
+    drop(runner);
+
+    let runner = keyed_runner(&path, "T0");
+    runner.clear_persisted_credentials().await.unwrap();
+    runner
+        .remember_spaces(vec![space(Uuid::new_v4(), false)])
+        .await
+        .unwrap_err();
+    runner
+        .remember_space(space(Uuid::new_v4(), false))
+        .await
+        .unwrap_err();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 0);
+    cleanup_database(&path);
+}
+
+#[tokio::test]
+async fn dav_enabled_survives_a_restart() {
+    let path = temporary_database_path();
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A0", "T0").unwrap();
+    let runner = keyed_runner(&path, "T0");
+    assert!(!runner.dav_enabled().await.unwrap());
+    runner.set_dav_enabled(true).await.unwrap();
+    drop(runner);
+    let restarted = keyed_runner(&path, "T0");
+    assert!(restarted.dav_enabled().await.unwrap());
+    drop(restarted);
+
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "bob", "B0", "U0").unwrap();
+    assert!(!keyed_runner(&path, "U0").dav_enabled().await.unwrap());
+    cleanup_database(&path);
+}
+
+async fn reader_bridge(route: &str, kind: PimResourceKind) -> (TestBridge, String, String) {
+    let bridge = TestBridge::start().await;
+    let stream = Uuid::new_v4();
+    let mut fields = BTreeMap::from([("title".into(), PimValue::Text("Original".into()))]);
+    if kind == PimResourceKind::Contact {
+        fields.insert("full_name".into(), PimValue::Text("Original".into()));
+    }
+    bridge
+        .runner
+        .upsert_pim_item(bridge.space_id, stream, kind, fields)
+        .await
+        .unwrap();
+    let suffix = if route == "caldav" { "ics" } else { "vcf" };
+    let path = format!("/{route}/{}/{stream}.{suffix}", bridge.space_id);
+    let get = bridge.send("GET", &path).await;
+    assert_eq!(get.status(), StatusCode::OK);
+    let etag = header_string(&get, ETAG);
+    bridge
+        .runner
+        .remember_space(space(bridge.space_id, true))
+        .await
+        .unwrap();
+    (bridge, path, etag)
+}
+
+const KINDS: [(&str, PimResourceKind); 2] = [
+    ("caldav", PimResourceKind::Task),
+    ("carddav", PimResourceKind::Contact),
+];
+
+#[tokio::test]
+async fn reader_put_is_forbidden_and_queues_nothing() {
+    for (route, kind) in KINDS {
+        let (bridge, path, etag) = reader_bridge(route, kind).await;
+        let before = queued_operations(&bridge);
+        let projection = bridge.send("GET", &path).await.text().await.unwrap();
+        let edited = projection.replace("Original", "Edited");
+        let update = bridge
+            .request("PUT", &path)
+            .header(IF_MATCH, &etag)
+            .body(edited)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::FORBIDDEN, "{route} update");
+        let create_path = path.replace(
+            path.rsplit('/').next().unwrap(),
+            &format!("new-{}", path.rsplit('/').next().unwrap()),
+        );
+        let create_body = if route == "caldav" {
+            CALENDAR_V1
+        } else {
+            CONTACT
+        };
+        let create = bridge
+            .request("PUT", &create_path)
+            .header(IF_NONE_MATCH, "*")
+            .body(create_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::FORBIDDEN, "{route} create");
+        assert_eq!(queued_operations(&bridge), before);
+        assert_eq!(
+            bridge.send("GET", &path).await.text().await.unwrap(),
+            projection
+        );
+        assert_eq!(
+            bridge.send("GET", &create_path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        bridge.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn reader_delete_is_forbidden_and_queues_nothing() {
+    for (route, kind) in KINDS {
+        let (bridge, path, etag) = reader_bridge(route, kind).await;
+        let before = queued_operations(&bridge);
+        let projection = bridge.send("GET", &path).await.text().await.unwrap();
+        let deleted = bridge
+            .request("DELETE", &path)
+            .header(IF_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::FORBIDDEN, "{route} delete");
+        assert_eq!(queued_operations(&bridge), before);
+        assert_eq!(
+            bridge.send("GET", &path).await.text().await.unwrap(),
+            projection
+        );
+        bridge.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn editor_again_may_write() {
+    for (route, kind) in KINDS {
+        let (bridge, path, etag) = reader_bridge(route, kind).await;
+        let projection = bridge.send("GET", &path).await.text().await.unwrap();
+        let denied = bridge
+            .request("PUT", &path)
+            .header(IF_MATCH, &etag)
+            .body(projection.replace("Original", "Edited"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let before = queued_operations(&bridge).len();
+        bridge
+            .runner
+            .remember_space(space(bridge.space_id, false))
+            .await
+            .unwrap();
+        let update = bridge
+            .request("PUT", &path)
+            .header(IF_MATCH, &etag)
+            .body(projection.replace("Original", "Edited"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            update.status(),
+            StatusCode::NO_CONTENT,
+            "{route} after role change"
+        );
+        assert_eq!(queued_operations(&bridge).len(), before + 1);
+        bridge.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn propfind_reports_read_only_privileges() {
+    let bridge = TestBridge::start().await;
+    let reader = Uuid::new_v4();
+    bridge
+        .runner
+        .remember_space(space(reader, true))
+        .await
+        .unwrap();
+    let editor = bridge.space_id;
+    for home in ["caldav", "carddav"] {
+        for (id, expected) in [
+            (reader, vec!["read"]),
+            (
+                editor,
+                vec!["read", "write", "write-content", "bind", "unbind"],
+            ),
+        ] {
+            let body = propfind(&bridge, &format!("/{home}/{id}/"), "0").await;
+            let set = xml_element(&body, "d:current-user-privilege-set")
+                .unwrap_or_else(|| panic!("{home} {id} has no privilege set: {body}"));
+            let found: Vec<&str> = set
+                .split("<d:privilege>")
+                .skip(1)
+                .map(|p| p.trim_start_matches("<d:").split("/>").next().unwrap())
+                .collect();
+            assert_eq!(found, expected, "{home} {id}");
+        }
+        // The home listing carries the same privileges for each collection.
+        let listing = propfind(&bridge, &format!("/{home}/"), "1").await;
+        assert_eq!(listing.matches("<d:current-user-privilege-set>").count(), 2);
+    }
+    bridge.stop().await;
+}
+
+/// Between the sign-out's stop of the runner and the stop of its listener, a DAV app
+/// may still write. Nothing it writes is queued: the session is ending.
+#[tokio::test]
+async fn a_stopped_runner_queues_no_dav_write() {
+    let bridge = TestBridge::start().await;
+    let path = format!("/caldav/{}/event-1.ics", bridge.space_id);
+    let created = bridge
+        .request("PUT", &path)
+        .header(IF_NONE_MATCH, "*")
+        .body(CALENDAR_V1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let etag = header_string(&created, ETAG);
+    let before = queued_operations(&bridge);
+
+    bridge.runner.stop_sending().await;
+
+    let update = bridge
+        .request("PUT", &path)
+        .header(IF_MATCH, &etag)
+        .body(CALENDAR_V2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), StatusCode::SERVICE_UNAVAILABLE, "update");
+    let create = bridge
+        .request("PUT", &format!("/caldav/{}/event-2.ics", bridge.space_id))
+        .header(IF_NONE_MATCH, "*")
+        .body(CALENDAR_V3.replace("event-1", "event-2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::SERVICE_UNAVAILABLE, "create");
+    let delete = bridge
+        .request("DELETE", &path)
+        .header(IF_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), StatusCode::SERVICE_UNAVAILABLE, "delete");
+    assert_eq!(queued_operations(&bridge), before);
+    assert_eq!(
+        bridge.send("GET", &path).await.text().await.unwrap(),
+        CALENDAR_V1
+    );
+    bridge.stop().await;
+}
+
+/// A DAV app has begun a `PUT` and never sends the rest of its body. The sign-out stops
+/// the listener anyway, within a bounded time, and closes that connection: the rest of
+/// the body, sent afterwards, queues nothing.
+#[tokio::test]
+async fn stop_closes_a_put_whose_body_never_ends() {
+    use crypto_core_lib::local_bridge_runner::DAV_STOP_GRACE;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bridge = TestBridge::start().await;
+    let before = queued_operations(&bridge);
+    let address = bridge.base_url.trim_start_matches("http://").to_string();
+    let body = CALENDAR_V1.as_bytes();
+    let (first, rest) = body.split_at(body.len() / 2);
+    let mut connection = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let head = format!(
+        "PUT /caldav/{}/half.ics HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {}\r\nContent-Type: text/calendar\r\nIf-None-Match: *\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        bridge.space_id,
+        "a2Ftb3JpLWRhdjpsb2NhbC1vbmx5LXRlc3Qtc2VjcmV0",
+        body.len()
+    );
+    connection.write_all(head.as_bytes()).await.unwrap();
+    // The listener asks for the body only once the request is being handled.
+    let mut answer = [0_u8; 64];
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connection.read(&mut answer),
+    )
+    .await
+    .expect("the listener did not ask for the body")
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&answer[..read]).starts_with("HTTP/1.1 100"),
+        "{}",
+        String::from_utf8_lossy(&answer[..read])
+    );
+    connection.write_all(first).await.unwrap();
+
+    bridge.runner.stop_sending().await;
+    tokio::time::timeout(
+        DAV_STOP_GRACE + std::time::Duration::from_secs(2),
+        bridge.runner.stop(),
+    )
+    .await
+    .expect("the stop waited for the request")
+    .unwrap();
+    assert!(bridge.runner.local_addr().await.is_none());
+
+    // The connection is closed, not left waiting for the rest of the body.
+    let mut answer = Vec::new();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connection.read_to_end(&mut answer),
+    )
+    .await
+    .expect("the connection is still open");
+    assert!(
+        closed.is_err() || !String::from_utf8_lossy(&answer).contains(" 201 "),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let _ = connection.write_all(rest).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(queued_operations(&bridge), before);
     bridge.stop().await;
 }

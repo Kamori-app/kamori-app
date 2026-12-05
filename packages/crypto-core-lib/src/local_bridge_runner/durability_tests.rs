@@ -1491,7 +1491,7 @@ fn next_sendable(runner: &LocalBridgeRunner) -> Option<Uuid> {
     let next = runner
         .state
         .cache
-        .read(|conn| outbox::next_sendable(conn, SPACE));
+        .read(|conn| outbox::next_sendable(conn, SPACE, Uuid::from_u128(44)));
     next.unwrap().map(|edit| edit.client_op_id)
 }
 
@@ -1925,7 +1925,7 @@ async fn edit_from_another_device_confirms_the_edit_it_was_made_from() {
     let discarded = runner
         .state
         .cache
-        .write(|tx| outbox::discard(tx, SPACE, F, None));
+        .write(|tx| outbox::discard(tx, SPACE, F, None, None));
     assert_eq!(discarded.unwrap(), [F]);
     assert_eq!(
         visible_titles(&runner).await,

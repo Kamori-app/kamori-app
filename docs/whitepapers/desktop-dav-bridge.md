@@ -23,7 +23,7 @@ unless another desktop application needs CalDAV or CardDAV.
 1. Sign in to the Kamori desktop application.
 2. Create or join at least one space.
 3. Open **Dashboard** and choose **Start DAV Bridge**.
-4. Choose **Show DAV Setup**. Kamori reveals the setup details for 60 seconds.
+4. Choose **Set up a DAV app**. Kamori reveals the setup details for 60 seconds.
 5. In your calendar or contacts application, choose the option for a custom or
    advanced CalDAV/CardDAV account.
 6. Copy the direct Calendar URL or Address Book URL for the space you want.
@@ -61,33 +61,66 @@ a third-party DAV client.
 
 ## Starting, stopping, and background sync
 
-Starting the bridge also starts a periodic encrypted sync loop. **Sync Now**
-runs an immediate cycle. Stopping the bridge stops both the localhost listener
-and that background loop; the encrypted local cache remains available for the
-next start.
+Kamori syncs in the background every minute while you are signed in, whether
+the bridge runs or not. **Sync Now** runs an immediate cycle. Stopping the
+bridge stops only the localhost listener; the encrypted local cache remains
+available for the next start.
 
 If you configure Kamori to hide or minimize on close, the bridge keeps running.
 Choosing the normal quit behavior exits the process and therefore stops it.
+
+## Where the cache lives, offline, readers and reset
+
+The local cache is a file `.kamori/local-cache.sqlite3` in the application's
+own data folder (on macOS `~/Library/Application Support/app.kamori.desktop/`),
+not in whatever folder the app happened to be launched from. Only one Kamori
+window can open it: a second launch says that Kamori is already running and
+does not touch the cache.
+
+After you have signed in once, Kamori starts without a network. It shows the
+spaces it has, says that it is offline, and, if the bridge was on, listens
+again so that your calendar application keeps working. Changes made through
+the bridge wait in a queue and are sent when the network returns. A network
+fault, a timeout, an error of the service or a captive portal never signs you
+out. Kamori signs you out only when the service says that your session has
+ended, or when the system keychain has lost what the session needs: the device
+identity, the account key or the bridge credentials. Then you sign in again.
+
+If you are a reader of a space, the bridge shows it to your DAV client as
+read-only and refuses changes with `403`. Nothing is queued. If your role
+changes to editor, writing works again after the next sync with the server
+(within about a minute), without reconnecting the client.
+
+If the key of the cache is lost, Kamori does not create a new key next to the old
+file and does not delete anything. After you confirm a reset, the old files
+are set aside next to the cache under a name ending in `.unreadable-` and a
+number, and you sign in with an empty cache. If the system keychain itself is
+unavailable, Kamori offers no reset: fix the keychain and start again. The
+state screen shows every space and the edits that are stuck, and lets you retry
+or delete a blocked edit.
 
 ## Password rotation
 
 If a DAV password was exposed or copied to the wrong application:
 
-1. Stop the bridge.
-2. Open **Show DAV Setup**.
-3. Choose **Rotate Password** and confirm.
-4. Update every DAV client that should retain access.
-5. Start the bridge again.
+1. Open **Set up a DAV app**.
+2. Choose **Rotate password** and confirm.
+3. Update every DAV client that should retain access.
 
-The old password stops working as soon as the bridge is restarted. Rotation
-does not change your Kamori account password, encryption keys, or recovery kit.
+The old password stops working at once, also while the bridge is running; you
+do not need to restart it. Rotation does not change your Kamori account
+password, encryption keys, or recovery kit.
 
 ## Safe removal
 
 Remove the CalDAV/CardDAV account from the third-party application first if you
 also want that application's plaintext cache removed. Then stop the bridge.
-Logging out of Kamori stops the bridge, locks local account state, and attempts
-to revoke the current refresh session on the Kamori service.
+Signing out of Kamori stops the bridge and the background sync, removes the
+session from the system keychain and the spaces' keys from the local cache, and
+asks the Kamori service to revoke the session. Your data stays on this computer
+in the encrypted local cache, whose key stays in the system keychain, and edits
+that were not sent yet stay in the queue until you sign in again: signing out
+loses nothing.
 
 Deleting a third-party DAV account does not delete the canonical Kamori space.
 Deleting an individual resource while the bridge is connected does create a

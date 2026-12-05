@@ -735,7 +735,7 @@ async fn native_reset_lets_the_next_sign_in_create_a_new_cache() {
         .await
         .unwrap_err();
 
-    mobile_reset_unreadable_cache(lease.clone(), path.clone(), [2; 32])
+    mobile_reset_unreadable_cache(lease.clone(), path.clone(), Some([2; 32]))
         .await
         .unwrap();
     assert!(!std::path::Path::new(&path).exists());
@@ -747,6 +747,30 @@ async fn native_reset_lets_the_next_sign_in_create_a_new_cache() {
             .as_deref(),
         Some("T0")
     );
+    configure_with_key(&lease, &server, &path, [2; 32], true)
+        .await
+        .unwrap();
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn native_reset_without_a_key_sets_the_cache_aside() {
+    let path = path();
+    let server = Server::new();
+    let lease = session().await;
+    configure_with_key(&lease, &server, &path, [1; 32], true)
+        .await
+        .unwrap();
+    drop(lease);
+    let lease = session().await;
+    let before = std::fs::read(&path).unwrap();
+
+    let suffix = mobile_reset_unreadable_cache(lease.clone(), path.clone(), None)
+        .await
+        .unwrap();
+    assert!(suffix.starts_with(".unreadable-"), "{suffix}");
+    assert!(!std::path::Path::new(&path).exists());
+    assert_eq!(std::fs::read(format!("{path}{suffix}")).unwrap(), before);
     configure_with_key(&lease, &server, &path, [2; 32], true)
         .await
         .unwrap();
@@ -774,7 +798,7 @@ async fn native_damaged_cache_is_reported_and_can_be_reset() {
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
     }
 
-    mobile_reset_unreadable_cache(lease.clone(), path.clone(), [1; 32])
+    mobile_reset_unreadable_cache(lease.clone(), path.clone(), Some([1; 32]))
         .await
         .unwrap();
     assert!(!std::path::Path::new(&path).exists());
@@ -813,7 +837,7 @@ async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
         .unwrap();
 
     // The live runner is closed first, so the answer is about the key.
-    let error = mobile_reset_unreadable_cache(lease.clone(), path.clone(), [7; 32])
+    let error = mobile_reset_unreadable_cache(lease.clone(), path.clone(), Some([7; 32]))
         .await
         .unwrap_err();
     assert!(error.contains("can be opened"), "{error}");
@@ -826,10 +850,54 @@ async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
 }
 
 #[tokio::test]
+async fn native_reset_sets_leftover_sidecars_aside() {
+    let path = path();
+    let lease = session().await;
+    for end in ["-wal", "-shm"] {
+        std::fs::write(format!("{path}{end}"), b"synthetic leftover").unwrap();
+    }
+    assert!(mobile_cache_file_exists(path.clone()).await.unwrap());
+
+    let suffix = mobile_reset_unreadable_cache(lease.clone(), path.clone(), None)
+        .await
+        .unwrap();
+    // Otherwise the phone would offer the reset again at the next start.
+    assert!(!mobile_cache_file_exists(path.clone()).await.unwrap());
+    for end in ["-wal", "-shm"] {
+        let moved = std::fs::read(format!("{path}{end}{suffix}")).unwrap();
+        assert_eq!(moved, b"synthetic leftover");
+        std::fs::remove_file(format!("{path}{end}{suffix}")).unwrap();
+    }
+    drop(lease);
+}
+
+#[tokio::test]
+async fn native_cache_file_exists_counts_sidecars_and_reports_errors() {
+    let path = path();
+    assert!(!mobile_cache_file_exists(path.clone()).await.unwrap());
+    // A leftover log alone is still data of a cache.
+    for end in ["-wal", "-shm"] {
+        let sidecar = format!("{path}{end}");
+        std::fs::write(&sidecar, b"x").unwrap();
+        assert!(mobile_cache_file_exists(path.clone()).await.unwrap(), "{end}");
+        std::fs::remove_file(sidecar).unwrap();
+    }
+    std::fs::write(&path, b"x").unwrap();
+    assert!(mobile_cache_file_exists(path.clone()).await.unwrap());
+    // A stat error is not "no file".
+    let under_a_file = format!("{path}/cache.sqlite3");
+    mobile_cache_file_exists(under_a_file).await.unwrap_err();
+    mobile_cache_file_exists("relative/cache".into())
+        .await
+        .unwrap_err();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn native_reset_rejects_a_relative_cache_path() {
     let lease = session().await;
     let relative = format!("relative-{}/.kamori/mobile-cache.sqlite3", Uuid::new_v4());
-    let error = mobile_reset_unreadable_cache(lease.clone(), relative, [7; 32])
+    let error = mobile_reset_unreadable_cache(lease.clone(), relative, Some([7; 32]))
         .await
         .unwrap_err();
     assert!(error.contains("absolute"), "{error}");
@@ -1508,6 +1576,77 @@ async fn native_invite_ignores_other_stopped_spaces() {
         .unwrap();
     drop(conn);
     assert_eq!(invite(space).await.unwrap().key_epoch, 2);
+    assert_eq!(rotations(&server), 1);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
+async fn invite_guard_ignores_the_edits_of_another_account() {
+    let lease = session().await;
+    let space = Uuid::new_v4();
+    let key = [8; 32];
+    let metadata = crate::secret_vault::encrypt(&key, b"metadata").unwrap();
+    let server = Server::with_responses(
+        false,
+        vec![
+            (
+                "GET /spaces ",
+                serde_json::json!({"spaces": [{
+                    "space_id": space, "workspace_id": Uuid::new_v4(), "role": "owner",
+                    "key_epoch": 1, "history_start_seq": 0, "current_state_start_seq": 0,
+                    "encrypted_metadata": metadata, "device_key_packages": [],
+                    "created_at_unix_ms": 0,
+                }]}),
+            ),
+            ("/members", serde_json::json!({"members": []})),
+            (
+                "/rotate-key",
+                serde_json::json!({"rotated": true, "key_epoch": 2}),
+            ),
+            ("POST /invite-codes", serde_json::json!({"id": Uuid::new_v4()})),
+        ],
+    );
+    let path = path();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A0".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, key)
+        .await
+        .unwrap();
+    // An edit that another account of this phone signed and has not sent yet. It is
+    // not Alice's to send, so it cannot keep her from rotating the key.
+    let conn = encrypted_cache(&path);
+    let other = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms, queue_order)
+         VALUES (?1, ?2, X'c1', 0, 1)",
+        rusqlite::params![space.to_string(), other],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbox_authors (space_id, client_op_id, author_device_id)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![space.to_string(), other, Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let issued = mobile_create_invite_code(lease.clone(), space.to_string(), key, 60)
+        .await
+        .unwrap();
+    assert_eq!(issued.key_epoch, 2);
     assert_eq!(rotations(&server), 1);
     finish(lease, &path).await;
 }
@@ -2991,7 +3130,7 @@ mod sending_tests {
         cloud.save(&lease, "Edit").await;
         let (sending, gate) = cloud.send_until("/operations").await;
         // Nobody can read the file with this key.
-        let reset = mobile_reset_unreadable_cache(lease.clone(), cloud.path.clone(), [2; 32]);
+        let reset = mobile_reset_unreadable_cache(lease.clone(), cloud.path.clone(), Some([2; 32]));
         soon(reset).await.unwrap();
         assert!(!std::path::Path::new(&cloud.path).exists());
         assert_interrupted(soon(sending).await.unwrap());

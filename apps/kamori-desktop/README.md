@@ -41,7 +41,24 @@ Key Rust command modules:
 
 Security/behavior notes:
 - Tauri command ACL is explicit in [`src-tauri/permissions/default.toml`](./src-tauri/permissions/default.toml).
-- SQLite cache path is fixed (non-editable): `.kamori/local-cache.sqlite3`.
+- SQLite cache path is fixed (non-editable): `.kamori/local-cache.sqlite3`,
+  relative to `app_local_data_dir()` (`app.kamori.desktop`; on macOS
+  `~/Library/Application Support/app.kamori.desktop/`), never the working
+  directory. Its key lives in the keychain account `local-cache-key`.
+- One instance: `.kamori/desktop.lock` is taken at launch; a second instance
+  does not open the cache.
+- Offline start: after a previous sign-in the app starts without a network,
+  shows cached spaces with the reason, and restarts the DAV listener if it was
+  on. The app signs the user out only when the server says the session has
+  ended, or when the keychain has lost what the session needs (device
+  identity, account key, DAV credentials); network faults, timeouts, server
+  errors and captive portals never sign out. Sign-out keeps the encrypted
+  cache and the queue of unsent edits.
+- A lost cache key or unreadable cache is never deleted: a confirmed reset
+  renames the files to `<name>.unreadable-<unix ms>`. An unavailable keychain
+  offers no reset.
+- A reader of a space is read-only in DAV (`403`, `current-user-privilege-set`).
+- The state screen lists every space and the edits that are stuck.
 - Hide-on-close keeps Dock icon visible by design (macOS upstream behavior constraints).
 
 ## Token Usage

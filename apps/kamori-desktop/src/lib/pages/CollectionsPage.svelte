@@ -3,39 +3,45 @@
   import Card from '../components/ui/Card.svelte';
   import Button from '../components/ui/Button.svelte';
   import Input from '../components/ui/Input.svelte';
-  import { api, type CollectionSummary } from '../tauri';
-  import { session } from '../stores/app';
+  import { api, describeError, type CollectionSummary } from '../tauri';
+  import { session, sessionFromSnapshot } from '../stores/app';
   import { locale } from '../i18n';
 
   const copies = {
-    en: { title: 'Spaces', intro: 'Create encrypted spaces for calendars, tasks, and contacts. DAV can project compatible data locally.', name: 'Space name', placeholder: 'Personal', create: 'Create space', synced: 'Synced items' },
-    ru: { title: 'Пространства', intro: 'Создавайте зашифрованные пространства для календарей, задач и контактов. Совместимые данные можно локально проецировать через DAV.', name: 'Название пространства', placeholder: 'Личное', create: 'Создать пространство', synced: 'Синхронизировано' },
+    en: { title: 'Spaces', intro: 'Create encrypted spaces for calendars, tasks, and contacts. DAV can project compatible data locally.', name: 'Space name', placeholder: 'Personal', create: 'Create space', synced: 'Synced items', general: (code: string) => `Something went wrong (code ${code}).` },
+    ru: { title: 'Пространства', intro: 'Создавайте зашифрованные пространства для календарей, задач и контактов. Совместимые данные можно локально проецировать через DAV.', name: 'Название пространства', placeholder: 'Личное', create: 'Создать пространство', synced: 'Синхронизировано', general: (code: string) => `Что-то пошло не так (код ${code}).` },
   } as const;
   $: copy = copies[$locale];
 
   let collectionName = '';
   let collections: CollectionSummary[] = [];
+  let operationError = '';
 
   const refresh = async () => {
     collections = await api.listCollections();
     const snap = await api.dashboardSnapshot();
-    session.set({
-      hasSession: snap.has_access_token,
-      serverRunning: snap.server.running,
-      bindAddr: snap.server.bind_addr,
-      collectionsTotal: snap.collections_total,
-      syncedItemsTotal: snap.synced_items_total,
-    });
+    session.set(sessionFromSnapshot(snap));
   };
 
   const createCollection = async () => {
     if (!collectionName.trim()) return;
-    await api.createCollection(collectionName.trim());
-    collectionName = '';
-    await refresh();
+    operationError = '';
+    try {
+      await api.createCollection(collectionName.trim());
+      collectionName = '';
+      await refresh();
+    } catch (error) {
+      operationError = describeError(error, {}, copy.general);
+    }
   };
 
-  onMount(refresh);
+  onMount(async () => {
+    try {
+      await refresh();
+    } catch (error) {
+      operationError = describeError(error, {}, copy.general);
+    }
+  });
 </script>
 
 <section class="animate-fade-slide">
@@ -54,6 +60,9 @@
       </div>
       <Button on:click={createCollection}>{copy.create}</Button>
     </div>
+    {#if operationError}
+      <p class="mt-3 text-sm text-rose-700">{operationError}</p>
+    {/if}
   </Card>
 
   <div class="mt-5 grid gap-4 md:grid-cols-2">

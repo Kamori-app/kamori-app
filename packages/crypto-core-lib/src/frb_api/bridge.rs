@@ -193,8 +193,8 @@ pub(super) async fn mobile_configure_sync_impl(
 
 pub(super) async fn mobile_reset_unreadable_cache_impl(
     sqlite_path: String,
-    sqlite_key: [u8; 32],
-) -> Result<(), String> {
+    sqlite_key: Option<[u8; 32]>,
+) -> Result<String, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
     // Locked until the reset ends, so that nobody rebuilds the runner meanwhile. The
@@ -208,7 +208,28 @@ pub(super) async fn mobile_reset_unreadable_cache_impl(
     })
     .await
     .map_err(|error| format!("reset the local cache: {error}"))?
+    .map(|aside| aside.suffix)
     .map_err(|error| format!("{error:#}"))
+}
+
+pub(super) async fn mobile_cache_file_exists_impl(sqlite_path: String) -> Result<bool, String> {
+    let cache_file = absolute_cache_path(&sqlite_path)?.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for end in ["", "-wal", "-shm"] {
+            let mut file = cache_file.clone().into_os_string();
+            file.push(end);
+            let file = std::path::PathBuf::from(file);
+            if file
+                .try_exists()
+                .map_err(|error| format!("look for {}: {error}", file.display()))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|error| format!("look for the local cache: {error}"))?
 }
 
 pub(super) async fn mobile_sync_now_impl() -> Result<MobileSyncResult, String> {
@@ -311,9 +332,11 @@ pub(super) async fn mobile_discard_blocked_edit_impl(
     let space_id = parse_space_id(&space_id)?;
     let operation_id = uuid::Uuid::parse_str(&operation_id)
         .map_err(|error| format!("invalid operation id: {error}"))?;
+    // Only the user of the phone adds edits, and not while the dialog is open: nothing
+    // can make the chain longer than the dialog said.
     mobile_runner()
         .await?
-        .discard_blocked_edit(space_id, operation_id)
+        .discard_blocked_edit(space_id, operation_id, None)
         .await
         .map_err(|error| format!("{error:#}"))
 }

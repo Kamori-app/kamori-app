@@ -8,7 +8,8 @@ import 'package:path_provider/path_provider.dart';
 /// after an app update, so the absolute path is computed on every call.
 Future<String> resolveMobileCachePath(
   String relativePath, {
-  Future<Directory> Function() supportDirectory = getApplicationSupportDirectory,
+  Future<Directory> Function() supportDirectory =
+      getApplicationSupportDirectory,
 }) async {
   final root = await supportDirectory();
   return '${root.path}/$relativePath';

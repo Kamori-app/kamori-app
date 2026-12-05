@@ -4,6 +4,7 @@ use std::{
     path::PathBuf,
 };
 use uuid::Uuid;
+use zeroize::ZeroizeOnDrop;
 
 use super::outbox::HoldState;
 
@@ -255,6 +256,11 @@ impl SyncStopReason {
         Self::Storage,
     ];
 
+    /// The stable code the app shows and stores.
+    pub fn code(&self) -> &str {
+        self.as_str()
+    }
+
     /// The form the cache and the app use.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -321,4 +327,56 @@ pub struct HeldEdit {
     pub reason_code: String,
     /// How many other edits are discarded together with this one.
     pub dependents: u32,
+}
+
+/// A blocked edit that was not discarded because edits were made from it, or left the
+/// queue, after the user was shown how many would be deleted with it. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditChanged {
+    /// The number of edits made from it that the user was shown.
+    pub shown: u32,
+    /// The number there is now.
+    pub found: u32,
+}
+
+impl std::fmt::Display for EditChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the edit changed and was not discarded: {} edits were made from it, not {}",
+            self.found, self.shown
+        )
+    }
+}
+
+impl std::error::Error for EditChanged {}
+
+/// A security space the signed-in account remembers in the encrypted cache, so that
+/// the DAV bridge can serve it without the network. The key is wiped on drop.
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
+pub struct SpaceRecord {
+    #[zeroize(skip)]
+    pub space_id: Uuid,
+    #[zeroize(skip)]
+    pub name: String,
+    #[zeroize(skip)]
+    pub key_epoch: u32,
+    pub cmk: [u8; 32],
+    #[zeroize(skip)]
+    pub sync_start_seq: u64,
+    #[zeroize(skip)]
+    pub read_only: bool,
+}
+
+impl std::fmt::Debug for SpaceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceRecord")
+            .field("space_id", &self.space_id)
+            .field("name", &self.name)
+            .field("key_epoch", &self.key_epoch)
+            .field("cmk", &"<redacted>")
+            .field("sync_start_seq", &self.sync_start_seq)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
