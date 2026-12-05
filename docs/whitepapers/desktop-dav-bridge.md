@@ -23,7 +23,7 @@ unless another desktop application needs CalDAV or CardDAV.
 1. Sign in to the Kamori desktop application.
 2. Create or join at least one space.
 3. Open **Dashboard** and choose **Start DAV Bridge**.
-4. Choose **Show DAV Setup**. Kamori reveals the setup details for 60 seconds.
+4. Choose **Set up a DAV app**. Kamori reveals the setup details for 60 seconds.
 5. In your calendar or contacts application, choose the option for a custom or
    advanced CalDAV/CardDAV account.
 6. Copy the direct Calendar URL or Address Book URL for the space you want.
@@ -103,8 +103,8 @@ or delete a blocked edit.
 
 If a DAV password was exposed or copied to the wrong application:
 
-1. Open **Show DAV Setup**.
-2. Choose **Rotate Password** and confirm.
+1. Open **Set up a DAV app**.
+2. Choose **Rotate password** and confirm.
 3. Update every DAV client that should retain access.
 
 The old password stops working at once, also while the bridge is running; you

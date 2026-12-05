@@ -37,7 +37,6 @@ pub(crate) fn met_rotation_limit() -> bool {
         .unwrap_or(false)
 }
 
-/// The queue stays as it is, as after any other temporary failure.
 /// Whether a [`CloudSyncClient`] is stopped, for code that cannot hold the client.
 #[cfg(feature = "local-bridge")]
 #[derive(Clone)]
@@ -50,6 +49,7 @@ impl StopSignal {
     }
 }
 
+/// The queue stays as it is, as after any other temporary failure.
 fn sending_stopped() -> anyhow::Error {
     anyhow::Error::from(CloudError::Unavailable).context("the session is being replaced")
 }
