@@ -540,9 +540,11 @@ for (const [language, ru] of [["en", false], ["ru", true]] as const) {
       heldEdit({ operation_id: "op-2", space_id: "c", space_name: ru ? "Проект" : "Project", title: ru ? "Встреча" : "Meeting", deletes_item: true, reason_code: "quota_exceeded" }),
       heldEdit({ operation_id: "op-3", space_id: "d", space_name: ru ? "Соседи" : "Neighbours", title: ru ? "Собрание" : "Gathering", state: "waiting_for_keys", reason_code: "stale_key_epoch" }),
     ]);
-    await openStates(page, ru);
     // The gate serves no stylesheet; the report's shots use the one that `vite build` made.
     if (process.env.KAMORI_SCREENSHOT_CSS) await page.addStyleTag({ content: readFileSync(process.env.KAMORI_SCREENSHOT_CSS, "utf8") });
+    await page.waitForTimeout(800); // the page fades in
+    await page.screenshot({ path: `${process.env.KAMORI_SCREENSHOT_DIR}/dashboard-${language}.png`, fullPage: true });
+    await openStates(page, ru);
     await expect(page.getByText(ru ? "Собрание" : "Gathering")).toBeVisible();
     await page.waitForTimeout(800); // the page fades in
     await page.screenshot({ path: `${process.env.KAMORI_SCREENSHOT_DIR}/states-${language}.png`, fullPage: true });
