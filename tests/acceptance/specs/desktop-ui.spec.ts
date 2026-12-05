@@ -317,6 +317,23 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
     await stopsAndIsIdle(page, ipc);
   });
 
+  test(`the sign-in buttons wait while a stop runs in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    await fill(page);
+    ipc.holds.add("password_login");
+    await page.getByRole("button", { name: words.signIn, exact: true }).click();
+    ipc.holds.add("logout");
+    await page.getByRole("button", { name: words.stop, exact: true }).click();
+    await expect.poll(() => ipc.pending.has("logout")).toBe(true);
+    await expect(page.getByRole("button", { name: words.signIn, exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: words.browser, exact: true })).toBeDisabled();
+    ipc.pending.get("logout")!.resolve({ server_session_revoked: false });
+    await expect(page.getByText(words.stopped, { exact: false })).toBeVisible();
+    await expect(page.getByRole("button", { name: words.signIn, exact: true })).toBeEnabled();
+    await expect(page.getByRole("button", { name: words.browser, exact: true })).toBeEnabled();
+  });
+
   test(`a browser sign-in that waits for approval can be stopped in ${language}`, async ({ page }) => {
     if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
     const ipc = await desktop(page);

@@ -336,13 +336,13 @@
 
             <div class="pt-2">
                 <div class="flex flex-wrap items-center gap-3">
-                    <Button type="submit" disabled={loading}>
+                    <Button type="submit" disabled={loading || stopping}>
                         {loadingMode === "password" ? copy.loggingIn : copy.login}
                     </Button>
                     <Button
                         type="button"
                         variant="secondary"
-                        disabled={loading}
+                        disabled={loading || stopping}
                         on:click={signInBrowser}
                     >
                         {loadingMode === "passkey"
