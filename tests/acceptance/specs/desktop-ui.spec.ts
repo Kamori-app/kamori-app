@@ -206,6 +206,22 @@ test("the reset confirmation is in Russian as well and defaults to Отмена"
   expect(ipc.calls.filter(c => c.command === "reset_local_cache")).toEqual([]);
 });
 
+// The reset is offered also when the keychain has lost the key: nothing promises a key
+// that may not exist.
+for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
+  const words = ru
+    ? { action: "Отложить локальные данные…", kept: "Ничего не удаляется: старые данные остаются в папке приложения под новым именем, а их ключ — тоже, если он ещё есть в связке ключей.", promise: "вместе со своим ключом" }
+    : { action: "Set local data aside…", kept: "Nothing is deleted: the old data is kept in the app folder under a new name, and so is its key if the keychain still has one.", promise: "together with its key" };
+  test(`the reset confirmation keeps the key only if there is one in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    await desktop(page, false, false, { code: "cache_unreadable", message: "the local cache exists, but the keychain has no key for it" });
+    await page.getByRole("button", { name: words.action, exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText(words.kept);
+    await expect(dialog).not.toContainText(words.promise);
+  });
+}
+
 test("a locked keychain is explained without offering a reset", async ({ page }) => {
   await desktop(page, false, false, { code: "keychain_unavailable", message: "synthetic locked keychain" });
   await expect(page.getByText("Kamori cannot read its key from the system keychain.", { exact: false })).toBeVisible();
