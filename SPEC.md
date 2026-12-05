@@ -238,8 +238,28 @@ without changing this envelope or tying durable history to MLS messages.
   On the phone the path is relative to Application Support (iOS) or the app's
   internal files folder (Android), resolved at every launch; the cache is
   excluded from device backups and transfers.
-- Desktop uses `.kamori/local-cache.sqlite3`, protected by a key held in the
-  operating-system credential store.
+- Desktop uses `.kamori/local-cache.sqlite3` under the application's local data
+  folder (never the working directory, so a launch from Finder or a shortcut
+  finds the same cache), protected by a key held in the operating-system
+  credential store under the account `local-cache-key`. Only one Kamori
+  instance opens the cache: a lock file `.kamori/desktop.lock` next to it is
+  taken at launch, and a second instance reports that Kamori is already
+  running and leaves the cache untouched.
+- A desktop that was signed in before starts without a network: it shows the
+  cached spaces with the reason "offline", the DAV bridge listens again if it
+  was on, and edits made through DAV wait in the queue until the network
+  returns. A temporary server fault at launch (no connection, timeout, 5xx,
+  429, a captive-portal page) never signs the user out; only an ended session
+  does (a 401 with a Kamori error body on the token refresh or on the request
+  after it).
+- A cache whose key is lost, or that cannot be opened with its key, is never
+  deleted and never gets a new key next to it. If the credential store itself
+  is unavailable, nothing is offered or changed. Otherwise the user can confirm
+  a reset, which sets the cache file, its `-wal` and `-shm` files and its key
+  aside as `<name>.unreadable-<unix ms>`; Kamori does not delete them.
+- The desktop shows the state of every space (receiving, waiting for keys,
+  stopped and why) and the edits that are stuck, with retry and delete for
+  blocked edits; an edit that waits for new keys cannot be deleted.
 
 Local writes are materialized immediately and queued before upload. On the
 phone and in the DAV bridge saving ends after the local write, and the edits
@@ -386,6 +406,12 @@ SQLite change journal produces opaque sync tokens and tombstones.
 
 `MKCOL`, `MKCALENDAR`, and `PROPPATCH` return an honest unsupported response.
 Query filtering is currently broad and outbound scheduling/iMIP is absent.
+A space where the user is a reader is read-only in DAV: its collections report
+a `current-user-privilege-set` without write privileges, and `PUT`, `DELETE`
+and other changes answer `403` without touching the queue or the cache. A role
+the bridge does not recognise is treated as read-only. The bridge remembers its
+on/off state, so after a restart it listens again without a manual start, also
+when the network is down.
 Compatibility is promised only for clients in a subsequently executed release
 matrix. See `docs/whitepapers/desktop-dav-bridge.md`.
 

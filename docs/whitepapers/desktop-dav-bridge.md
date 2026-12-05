@@ -69,6 +69,32 @@ next start.
 If you configure Kamori to hide or minimize on close, the bridge keeps running.
 Choosing the normal quit behavior exits the process and therefore stops it.
 
+## Where the cache lives, offline, readers and reset
+
+The local cache is a file `.kamori/local-cache.sqlite3` in the application's
+own data folder (on macOS `~/Library/Application Support/app.kamori.desktop/`),
+not in whatever folder the app happened to be launched from. Only one Kamori
+window can open it: a second launch says that Kamori is already running and
+does not touch the cache.
+
+After you have signed in once, Kamori starts without a network. It shows the
+spaces it has, says that it is offline, and, if the bridge was on, listens
+again so that your calendar application keeps working. Changes made through
+the bridge wait in a queue and are sent when the network returns. A temporary
+fault of the service never signs you out; only an ended session does.
+
+If you are a reader of a space, the bridge shows it to your DAV client as
+read-only and refuses changes with `403`. Nothing is queued. If your role
+changes to editor, writing works again without reconnecting the client.
+
+If the key of the cache is lost, Kamori does not create a new key next to the old
+file and does not delete anything. After you confirm a reset, the old files
+are set aside next to the cache under a name ending in `.unreadable-` and a
+number, and you sign in with an empty cache. If the system keychain itself is
+unavailable, Kamori offers no reset: fix the keychain and start again. The
+state screen shows every space and the edits that are stuck, and lets you retry
+or delete a blocked edit.
+
 ## Password rotation
 
 If a DAV password was exposed or copied to the wrong application:
