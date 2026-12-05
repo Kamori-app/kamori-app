@@ -1562,3 +1562,119 @@ async fn propfind_reports_read_only_privileges() {
     }
     bridge.stop().await;
 }
+
+/// Between the sign-out's stop of the runner and the stop of its listener, a DAV app
+/// may still write. Nothing it writes is queued: the session is ending.
+#[tokio::test]
+async fn a_stopped_runner_queues_no_dav_write() {
+    let bridge = TestBridge::start().await;
+    let path = format!("/caldav/{}/event-1.ics", bridge.space_id);
+    let created = bridge
+        .request("PUT", &path)
+        .header(IF_NONE_MATCH, "*")
+        .body(CALENDAR_V1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let etag = header_string(&created, ETAG);
+    let before = queued_operations(&bridge);
+
+    bridge.runner.stop_sending().await;
+
+    let update = bridge
+        .request("PUT", &path)
+        .header(IF_MATCH, &etag)
+        .body(CALENDAR_V2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), StatusCode::SERVICE_UNAVAILABLE, "update");
+    let create = bridge
+        .request("PUT", &format!("/caldav/{}/event-2.ics", bridge.space_id))
+        .header(IF_NONE_MATCH, "*")
+        .body(CALENDAR_V3.replace("event-1", "event-2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::SERVICE_UNAVAILABLE, "create");
+    let delete = bridge
+        .request("DELETE", &path)
+        .header(IF_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), StatusCode::SERVICE_UNAVAILABLE, "delete");
+    assert_eq!(queued_operations(&bridge), before);
+    assert_eq!(
+        bridge.send("GET", &path).await.text().await.unwrap(),
+        CALENDAR_V1
+    );
+    bridge.stop().await;
+}
+
+/// A DAV app has begun a `PUT` and never sends the rest of its body. The sign-out stops
+/// the listener anyway, within a bounded time, and closes that connection: the rest of
+/// the body, sent afterwards, queues nothing.
+#[tokio::test]
+async fn stop_closes_a_put_whose_body_never_ends() {
+    use crypto_core_lib::local_bridge_runner::DAV_STOP_GRACE;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bridge = TestBridge::start().await;
+    let before = queued_operations(&bridge);
+    let address = bridge.base_url.trim_start_matches("http://").to_string();
+    let body = CALENDAR_V1.as_bytes();
+    let (first, rest) = body.split_at(body.len() / 2);
+    let mut connection = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let head = format!(
+        "PUT /caldav/{}/half.ics HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {}\r\nContent-Type: text/calendar\r\nIf-None-Match: *\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        bridge.space_id,
+        "a2Ftb3JpLWRhdjpsb2NhbC1vbmx5LXRlc3Qtc2VjcmV0",
+        body.len()
+    );
+    connection.write_all(head.as_bytes()).await.unwrap();
+    // The listener asks for the body only once the request is being handled.
+    let mut answer = [0_u8; 64];
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connection.read(&mut answer),
+    )
+    .await
+    .expect("the listener did not ask for the body")
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&answer[..read]).starts_with("HTTP/1.1 100"),
+        "{}",
+        String::from_utf8_lossy(&answer[..read])
+    );
+    connection.write_all(first).await.unwrap();
+
+    bridge.runner.stop_sending().await;
+    tokio::time::timeout(
+        DAV_STOP_GRACE + std::time::Duration::from_secs(2),
+        bridge.runner.stop(),
+    )
+    .await
+    .expect("the stop waited for the request")
+    .unwrap();
+    assert!(bridge.runner.local_addr().await.is_none());
+
+    // The connection is closed, not left waiting for the rest of the body.
+    let mut answer = Vec::new();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connection.read_to_end(&mut answer),
+    )
+    .await
+    .expect("the connection is still open");
+    assert!(
+        closed.is_err() || !String::from_utf8_lossy(&answer).contains(" 201 "),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let _ = connection.write_all(rest).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(queued_operations(&bridge), before);
+    bridge.stop().await;
+}

@@ -7,6 +7,8 @@ pub(crate) mod cloud;
 mod dav;
 #[cfg(test)]
 mod durability_tests;
+#[cfg(feature = "local-bridge")]
+mod listener;
 mod outbox;
 pub(crate) mod sqlite;
 mod sync;
@@ -44,7 +46,11 @@ use rusqlite::Transaction;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 #[cfg(feature = "local-bridge")]
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 use tracing::warn;
 #[cfg(feature = "local-bridge")]
 use tracing::{error, info};
@@ -62,6 +68,16 @@ use crate::{
 #[cfg(feature = "local-bridge")]
 const MAX_DAV_REQUEST_BYTES: usize = 960 * 1024;
 
+/// How long a stop of the DAV listener waits for the requests that have begun. A DAV
+/// app that sends its body slowly, or never ends it, must not hold a sign-out: after
+/// this the listener closes their connections.
+#[cfg(feature = "local-bridge")]
+pub const DAV_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a stop waits, after it closed the connections, for the listener to end.
+#[cfg(feature = "local-bridge")]
+const DAV_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(feature = "local-bridge")]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DavWriteError {
@@ -73,6 +89,8 @@ pub(crate) enum DavWriteError {
     NotFound,
     #[error("the signed-in account may only read this space")]
     ReadOnlySpace,
+    #[error("the session of this DAV bridge is ending")]
+    Stopped,
 }
 
 #[cfg(feature = "local-bridge")]
@@ -297,6 +315,8 @@ impl LocalBridgeRunner {
             .layer(DefaultBodyLimit::max(MAX_DAV_REQUEST_BYTES))
             .with_state(self.state.clone());
         let (tx, rx) = oneshot::channel::<()>();
+        let (close_connections, closed) = watch::channel(false);
+        let listener = listener::DavListener::new(listener, closed);
         let handle = tokio::spawn(async move {
             info!(%addr, "local DAV bridge started");
             if let Err(error) = axum::serve(listener, app)
@@ -309,19 +329,38 @@ impl LocalBridgeRunner {
             }
         });
         lifecycle.shutdown_tx = Some(tx);
+        lifecycle.close_connections = Some(close_connections);
         lifecycle.handle = Some(handle);
         lifecycle.local_addr = Some(addr);
         Ok(())
     }
 
+    /// Stops the listener. Requests that have begun get [`DAV_STOP_GRACE`] to end; then
+    /// their connections are closed. A write that still arrives is refused once
+    /// [`Self::stop_sending`] was called, so a sign-out queues nothing after it.
     #[cfg(feature = "local-bridge")]
     pub async fn stop(&self) -> Result<()> {
         let mut lifecycle = self.lifecycle.lock().await;
         if let Some(tx) = lifecycle.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = lifecycle.handle.take() {
-            let _ = handle.await;
+        let close_connections = lifecycle.close_connections.take();
+        if let Some(mut handle) = lifecycle.handle.take()
+            && tokio::time::timeout(DAV_STOP_GRACE, &mut handle)
+                .await
+                .is_err()
+        {
+            warn!("requests to the local DAV bridge did not end in time: closing them");
+            if let Some(close) = &close_connections {
+                close.send_replace(true);
+            }
+            if tokio::time::timeout(DAV_CLOSE_WAIT, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
         lifecycle.local_addr = None;
         Ok(())
@@ -738,6 +777,8 @@ pub fn normalize_cloud_base_url(value: &str) -> Result<String> {
 #[derive(Default)]
 struct ServerLifecycle {
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// Closes every connection of the listener, also those with a request in progress.
+    close_connections: Option<watch::Sender<bool>>,
     handle: Option<JoinHandle<()>>,
     local_addr: Option<std::net::SocketAddr>,
 }
@@ -758,6 +799,17 @@ pub(crate) struct DavPutRequest {
     pub(crate) updated_at_ms: i64,
     pub(crate) if_match: Option<DavIfMatch>,
     pub(crate) require_absence: bool,
+}
+
+/// A sign-out stops the runner before it stops the DAV listener, whose connections may
+/// still deliver a write. Checked in the transaction that would queue it, so a write that
+/// comes after the stop is refused.
+#[cfg(feature = "local-bridge")]
+fn refuse_once_stopped(stop: &cloud::StopSignal) -> Result<()> {
+    if stop.is_stopped() {
+        return Err(DavWriteError::Stopped.into());
+    }
+    Ok(())
 }
 
 /// A sign-out stops the runner first and then forgets its spaces and the account of the
@@ -1198,8 +1250,10 @@ impl LocalBridgeState {
             .await
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
         let response_etag = compute_etag(payload.as_bytes());
+        let stop = self.cloud.stop_signal();
         let outcome = self
             .write_cache(move |tx| {
+                refuse_once_stopped(&stop)?;
                 let existing_resource =
                     cache::get_resource(tx, kind, &collection_id, &resource_id)?;
                 match existing_resource.as_ref() {
@@ -1321,7 +1375,9 @@ impl LocalBridgeState {
             .operation_signer()
             .await
             .ok_or_else(|| anyhow!("this DAV bridge device has not been approved"))?;
+        let stop = self.cloud.stop_signal();
         self.write_cache(move |tx| {
+            refuse_once_stopped(&stop)?;
             let existing = cache::get_resource(tx, kind, &collection_id, &resource_id)?
                 .ok_or(DavWriteError::NotFound)?;
             if !if_match.matches(&existing.etag) {

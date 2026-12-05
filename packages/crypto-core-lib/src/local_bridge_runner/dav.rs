@@ -450,6 +450,9 @@ async fn handle_put(
         Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::ReadOnlySpace)) => {
             return Ok(read_only_response());
         }
+        Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::Stopped)) => {
+            return Ok(stopped_response());
+        }
         Err(error) => return Err(error),
     };
     state.send_in_background();
@@ -518,6 +521,9 @@ async fn handle_delete(
         Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::ReadOnlySpace)) => {
             return Ok(read_only_response());
         }
+        Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::Stopped)) => {
+            return Ok(stopped_response());
+        }
         Err(error) => return Err(error),
     }
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -527,6 +533,15 @@ fn read_only_response() -> Response {
     (
         StatusCode::FORBIDDEN,
         "this account may only read this space",
+    )
+        .into_response()
+}
+
+/// The session of the bridge is ending: nothing is written any more.
+fn stopped_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Kamori is signing out: the change was not saved",
     )
         .into_response()
 }
