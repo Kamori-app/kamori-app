@@ -2717,6 +2717,32 @@ mod tests {
         tokio::spawn(async move { restore(&state).await })
     }
 
+    /// The server may take 20 s to revoke the session. Kamori quit meanwhile must not
+    /// find the session in the keychain at its next start.
+    #[tokio::test]
+    async fn signout_clears_the_keychain_before_the_server_answers() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (mut arrivals, release) = server.hold("/auth/logout");
+
+        let signed_out = signing_out(&state);
+        at_once(arrivals.recv()).await.unwrap();
+
+        assert!(
+            load_refresh_credential_secure(&server.base)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(load_session_username_secure(&server.base).unwrap(), None);
+        server.release(release);
+        let signed_out = at_once(signed_out).await.unwrap().unwrap();
+        assert!(signed_out.server_session_revoked);
+        assert_eq!(signed_out.warning, None);
+        server.assert_signed_out(&state).await;
+        server.revokes_exactly(&["T0"]).await;
+    }
+
     #[tokio::test]
     async fn window_reloaded_during_signout_finds_no_session() {
         let server = SessionServer::start();
