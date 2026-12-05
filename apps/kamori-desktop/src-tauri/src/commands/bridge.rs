@@ -233,7 +233,8 @@ fn collection_record(space: &SpaceRecord) -> CollectionRecord {
 
 /// One sync cycle: the spaces of the account (when `ask_for_spaces`) and then their
 /// changes, both ways. The changes are synced also when the spaces could not be updated:
-/// every space then stores why it stopped. A failure of the update is reported first.
+/// every space then stores why it stopped. A failure of the update is reported first,
+/// unless the changes found the session ended: that one decides.
 ///
 /// A cycle that finds the session ended hands the sign-out to a task of its own.
 async fn sync_cycle(
@@ -253,9 +254,11 @@ async fn sync_cycle(
     // A refresh response may have been committed before a later request failed.
     let token_result = sync_runtime_tokens(state, runner).await;
     let synced = record_sync_reports(state, &reports).await;
-    let result = updated
-        .and(synced)
-        .and_then(|applied| token_result.map(|()| applied));
+    let result = match (updated, synced) {
+        (_, Err(ended)) if ended.code == SESSION_ENDED => Err(ended),
+        (updated, synced) => updated.and(synced),
+    }
+    .and_then(|applied| token_result.map(|()| applied));
     record_cycle(state, &result);
     if result
         .as_ref()

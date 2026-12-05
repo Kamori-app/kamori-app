@@ -4157,7 +4157,8 @@ mod tests {
     // --- Starting without a network, and temporary faults. ---
 
     use super::super::common::{
-        device_secrets_stored, forget_account_master_key, forget_device_secrets,
+        device_secrets_stored, fail_next_account_master_key_call, forget_account_master_key,
+        forget_device_secrets,
     };
     use crypto_core_lib::local_bridge_runner::SyncStopReason;
 
@@ -4441,6 +4442,23 @@ mod tests {
         server.assert_signed_out(&state).await;
         let (spaces, _) = kept_for_alice(&state, &server.base).await;
         assert!(spaces.is_empty(), "alice's rows: {spaces:?}");
+    }
+
+    /// The spaces could not be updated for a local reason, and the server ended the
+    /// session meanwhile: the ended session is what counts, and it is signed out.
+    #[tokio::test]
+    async fn ended_session_is_signed_out_also_when_the_spaces_could_not_be_updated() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        create_space(&state, "Family".into()).await.unwrap();
+        server.expire("A0");
+        server.fail("/auth/refresh", "401 Unauthorized", ended_answer());
+        fail_next_account_master_key_call(&server.base, "alice");
+
+        assert_code(at_once(run_sync(&state)).await, "session_ended");
+
+        signed_out_by_itself(&server, &state).await;
     }
 
     /// Instead of the spaces, the server is down, or a portal of the network answers.
