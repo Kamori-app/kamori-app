@@ -69,6 +69,30 @@ thread_local! {
 #[error("the browser's storage is unavailable: {0}")]
 struct StorageUnavailable(String);
 
+/// The pool of the current generation cannot be taken although the browser has
+/// storage: a slot header is damaged, for one. Like a cache the key does not open,
+/// it is set aside, and its files stay as they are.
+#[derive(Debug, thiserror::Error)]
+#[error("the cache storage cannot be read: {0}")]
+struct PoolUnreadable(String);
+
+/// Why a generation's pool was not taken.
+enum PoolRefused {
+    /// The browser keeps no files for the engine, or another worker holds them.
+    Storage(StorageUnavailable),
+    /// The files are there, but not as a pool the engine can take.
+    Unreadable(PoolUnreadable),
+}
+
+impl From<PoolRefused> for anyhow::Error {
+    fn from(refused: PoolRefused) -> Self {
+        match refused {
+            PoolRefused::Storage(error) => error.into(),
+            PoolRefused::Unreadable(error) => error.into(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct EngineError {
     code: String,
@@ -93,27 +117,28 @@ fn find<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> 
 fn engine_error(error: anyhow::Error) -> JsValue {
     let message = format!("{error:#}");
     let mut details = None;
-    let code = if find::<CacheOpenError>(&error).is_some() {
-        "cache_unreadable".to_owned()
-    } else if find::<StorageUnavailable>(&error).is_some() {
-        "storage_unavailable".to_owned()
-    } else if find::<BranchChanged>(&error).is_some() {
-        "branch_changed".to_owned()
-    } else if find::<MissingSpaceKey>(&error).is_some() {
-        "missing_key".to_owned()
-    } else if find::<NotApproved>(&error).is_some() {
-        "not_approved".to_owned()
-    } else if let Some(changed) = find::<EditChanged>(&error) {
-        details = Some(EditChangedDetails {
-            shown: changed.shown,
-            found: changed.found,
-        });
-        "edit_changed".to_owned()
-    } else if let Some(cloud) = find::<CloudError>(&error) {
-        cloud.code().to_owned()
-    } else {
-        "internal".to_owned()
-    };
+    let code =
+        if find::<CacheOpenError>(&error).is_some() || find::<PoolUnreadable>(&error).is_some() {
+            "cache_unreadable".to_owned()
+        } else if find::<StorageUnavailable>(&error).is_some() {
+            "storage_unavailable".to_owned()
+        } else if find::<BranchChanged>(&error).is_some() {
+            "branch_changed".to_owned()
+        } else if find::<MissingSpaceKey>(&error).is_some() {
+            "missing_key".to_owned()
+        } else if find::<NotApproved>(&error).is_some() {
+            "not_approved".to_owned()
+        } else if let Some(changed) = find::<EditChanged>(&error) {
+            details = Some(EditChangedDetails {
+                shown: changed.shown,
+                found: changed.found,
+            });
+            "edit_changed".to_owned()
+        } else if let Some(cloud) = find::<CloudError>(&error) {
+            cloud.code().to_owned()
+        } else {
+            "internal".to_owned()
+        };
     let answer = EngineError {
         code,
         message: message.clone(),
@@ -557,12 +582,20 @@ async fn set_aside(options: SetAsideOptions) -> anyhow::Result<u64> {
     let _slot = EngineSlot::take()?;
     let scope_directory = scope_directory(scope).await?;
     let generation = current_generation(&scope_directory).await?;
-    let pool = install_pool(&pool_directory(scope, generation)).await?;
-    let unreadable = unreadable(&pool, &key);
-    // Nothing is open on the pool now.
-    release(&pool)?;
-    if !unreadable? {
-        return Ok(generation);
+    match install_pool(&pool_directory(scope, generation)).await {
+        Ok(pool) => {
+            let unreadable = unreadable(&pool, &key);
+            // Nothing is open on the pool now.
+            release(&pool)?;
+            if !unreadable? {
+                return Ok(generation);
+            }
+        }
+        // Not taken, and not touched: the next generation starts beside it.
+        Err(PoolRefused::Unreadable(error)) => {
+            tracing::warn!(%error, generation, "setting aside a pool that cannot be taken");
+        }
+        Err(refused @ PoolRefused::Storage(_)) => return Err(refused.into()),
     }
     // A generation that exists is never reused, even one the file does not name.
     let mut next = generation + 1;
@@ -591,7 +624,11 @@ fn pool_directory(scope: &str, generation: u64) -> String {
 
 /// Takes the pool of a generation as SQLite's default storage. Another worker that is
 /// ending may still hold it for a moment, so that is retried for a while.
-async fn install_pool(directory: &str) -> anyhow::Result<OpfsSAHPoolUtil> {
+///
+/// Only a browser that keeps no files, or files held by another worker, is
+/// `Storage`: any other refusal is about this generation's files, which a new
+/// generation leaves behind.
+async fn install_pool(directory: &str) -> Result<OpfsSAHPoolUtil, PoolRefused> {
     let started = rt::now_unix_ms();
     loop {
         let config = OpfsSAHPoolCfgBuilder::new()
@@ -603,9 +640,9 @@ async fn install_pool(directory: &str) -> anyhow::Result<OpfsSAHPoolUtil> {
             Ok(pool) => {
                 if let Err(error) = pool.ensure_capacity(POOL_CAPACITY).await {
                     let _ = release(&pool);
-                    return Err(
-                        StorageUnavailable(format!("grow the cache storage: {error}")).into(),
-                    );
+                    return Err(PoolRefused::Unreadable(PoolUnreadable(format!(
+                        "grow the cache storage: {error}"
+                    ))));
                 }
                 return Ok(pool);
             }
@@ -614,8 +651,18 @@ async fn install_pool(directory: &str) -> anyhow::Result<OpfsSAHPoolUtil> {
             {
                 rt::sleep(POOL_RETRY).await;
             }
+            Err(error @ OpfsSAHError::NotSupported) => {
+                return Err(PoolRefused::Storage(StorageUnavailable(error.to_string())));
+            }
+            Err(error) if held_by_another_worker(&error) => {
+                return Err(PoolRefused::Storage(StorageUnavailable(format!(
+                    "another worker holds the cache storage: {error}"
+                ))));
+            }
             Err(error) => {
-                return Err(StorageUnavailable(format!("open the cache storage: {error}")).into());
+                return Err(PoolRefused::Unreadable(PoolUnreadable(format!(
+                    "open the cache storage: {error}"
+                ))));
             }
         }
     }

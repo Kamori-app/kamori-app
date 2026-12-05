@@ -128,6 +128,21 @@ async function slotData(path: string, name: string): Promise<Uint8Array> {
   throw new Error(`no slot named ${name} in ${path}`);
 }
 
+// A slot header the pool cannot parse: a byte that is not zero after the name's
+// terminator. The file's own bytes stay as they were.
+async function damageSlotHeader(path: string, name: string) {
+  const dir = await directory(`${path}/${SLOTS}`);
+  if (dir) {
+    for await (const [, handle] of walk(dir)) {
+      if (sameName(header(await bytes(handle)).name, name)) {
+        await overwrite(handle, new Uint8Array([1]), NAME - 1, false);
+        return;
+      }
+    }
+  }
+  throw new Error(`no slot named ${name} in ${path}`);
+}
+
 // What a crash in the middle of a commit leaves: a rollback journal whose header
 // is valid and that holds the page it would restore. SQLite replays a journal
 // like this when it next opens the database, unless the open is immutable.
@@ -220,6 +235,7 @@ const operations = {
     await overwrite((await file(path, true))!, new TextEncoder().encode(text));
   },
   addHotJournal,
+  damageSlotHeader,
 };
 
 type Operation = keyof typeof operations;

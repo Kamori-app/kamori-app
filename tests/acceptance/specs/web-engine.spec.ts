@@ -360,6 +360,25 @@ test("unreadable_cache_with_a_hot_journal_is_set_aside", async ({ page }) => {
   expect(await snapshot(page, generation(owner, 0))).toEqual(before);
 });
 
+test("a_damaged_slot_header_is_set_aside", async ({ page }) => {
+  const { owner, home } = await accountWithAnItem(page);
+  await files(page, "damageSlotHeader", generation(owner, 0), "cache.sqlite3");
+  const before = await snapshot(page, generation(owner, 0));
+
+  // The pool cannot be read, whatever the key: the cache is unreadable, not the browser.
+  expect((await refusal(page, "open", openOptions(owner))).code).toBe("cache_unreadable");
+  expect(await snapshot(page, generation(owner, 0))).toEqual(before);
+
+  expect(await setAside(page, owner)).toEqual({ generation: "1" });
+  expect(await snapshot(page, generation(owner, 0))).toEqual(before);
+  await open(page, owner);
+  await register(page, home);
+  expect(await titles(page, home)).toEqual([]);
+  await save(page, home, "Start again");
+  await call(page, "close");
+  expect(await snapshot(page, generation(owner, 0))).toEqual(before);
+});
+
 test("set_aside_twice_keeps_both", async ({ page }) => {
   const { owner, home } = await accountWithAnItem(page);
   const first = await snapshot(page, generation(owner, 0));
