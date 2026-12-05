@@ -187,12 +187,16 @@ impl LocalBridgeRunner {
     }
 
     async fn own_device_id(&self) -> Option<Uuid> {
-        let identity = self.state.device_identity.read().await;
-        identity.as_ref().map(|identity| identity.device_id)
+        self.state.own_device_id().await
     }
 }
 
 impl LocalBridgeState {
+    async fn own_device_id(&self) -> Option<Uuid> {
+        let identity = self.device_identity.read().await;
+        identity.as_ref().map(|identity| identity.device_id)
+    }
+
     /// Nothing begins once the runner is being stopped.
     fn begin_pass(self: &Arc<Self>) -> Option<Pass> {
         let running = self.passes.clone().try_read_owned().ok()?;
@@ -319,7 +323,11 @@ impl LocalBridgeState {
     }
 
     async fn has_sendable_edit(&self, space_id: Uuid) -> Result<bool> {
-        let next = move |conn: &Connection| outbox::next_sendable(conn, space_id);
+        // Without a device identity nothing is ours to send.
+        let Some(author) = self.own_device_id().await else {
+            return Ok(false);
+        };
+        let next = move |conn: &Connection| outbox::next_sendable(conn, space_id, author);
         Ok(self.read_cache(next).await?.is_some())
     }
 
@@ -437,24 +445,30 @@ impl LocalBridgeState {
         sent: &mut u64,
     ) -> Result<()> {
         let _sending = self.outbox_flush_lock.lock().await;
-        self.send_pending_edits(space_id, sent).await?;
+        // Only the edits of this device go out: the cache is shared by every account of
+        // the phone, and nothing is ours without an identity.
+        let Some(author) = self.own_device_id().await else {
+            return Ok(());
+        };
+        self.send_pending_edits(space_id, author, sent).await?;
         if retry_held {
             for reason in outbox::RETRIED_REASONS {
                 let now_ms = self.clock.now_ms();
-                let due =
-                    move |conn: &Connection| outbox::due_retry(conn, space_id, reason, now_ms);
+                let due = move |conn: &Connection| {
+                    outbox::due_retry(conn, space_id, reason, now_ms, author)
+                };
                 if let Some(edit) = self.pick_edit(space_id, due).await? {
                     *sent += u64::from(self.send_edit(edit, Some(reason)).await?);
                 }
             }
-            self.send_pending_edits(space_id, sent).await?;
+            self.send_pending_edits(space_id, author, sent).await?;
         }
         Ok(())
     }
 
     /// The caller holds `outbox_flush_lock`.
-    async fn send_pending_edits(&self, space_id: Uuid, sent: &mut u64) -> Result<()> {
-        let next = move |conn: &Connection| outbox::next_sendable(conn, space_id);
+    async fn send_pending_edits(&self, space_id: Uuid, author: Uuid, sent: &mut u64) -> Result<()> {
+        let next = move |conn: &Connection| outbox::next_sendable(conn, space_id, author);
         while let Some(edit) = self.pick_edit(space_id, next).await? {
             *sent += u64::from(self.send_edit(edit, None).await?);
         }

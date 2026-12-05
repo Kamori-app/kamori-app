@@ -1513,6 +1513,77 @@ async fn native_invite_ignores_other_stopped_spaces() {
 }
 
 #[tokio::test]
+async fn invite_guard_ignores_the_edits_of_another_account() {
+    let lease = session().await;
+    let space = Uuid::new_v4();
+    let key = [8; 32];
+    let metadata = crate::secret_vault::encrypt(&key, b"metadata").unwrap();
+    let server = Server::with_responses(
+        false,
+        vec![
+            (
+                "GET /spaces ",
+                serde_json::json!({"spaces": [{
+                    "space_id": space, "workspace_id": Uuid::new_v4(), "role": "owner",
+                    "key_epoch": 1, "history_start_seq": 0, "current_state_start_seq": 0,
+                    "encrypted_metadata": metadata, "device_key_packages": [],
+                    "created_at_unix_ms": 0,
+                }]}),
+            ),
+            ("/members", serde_json::json!({"members": []})),
+            (
+                "/rotate-key",
+                serde_json::json!({"rotated": true, "key_epoch": 2}),
+            ),
+            ("POST /invite-codes", serde_json::json!({"id": Uuid::new_v4()})),
+        ],
+    );
+    let path = path();
+    mobile_import_refresh_token(lease.clone(), "T0".into(), Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    mobile_configure_sync(
+        lease.clone(),
+        server.endpoint.clone(),
+        path.clone(),
+        "A0".into(),
+        [7; 32],
+        Some(mobile_generate_device_secrets()),
+        "alice".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    mobile_register_collection_key(lease.clone(), space.to_string(), 1, 0, key)
+        .await
+        .unwrap();
+    // An edit that another account of this phone signed and has not sent yet. It is
+    // not Alice's to send, so it cannot keep her from rotating the key.
+    let conn = encrypted_cache(&path);
+    let other = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO operation_outbox (space_id, client_op_id, envelope, created_at_ms, queue_order)
+         VALUES (?1, ?2, X'c1', 0, 1)",
+        rusqlite::params![space.to_string(), other],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbox_authors (space_id, client_op_id, author_device_id)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![space.to_string(), other, Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let issued = mobile_create_invite_code(lease.clone(), space.to_string(), key, 60)
+        .await
+        .unwrap();
+    assert_eq!(issued.key_epoch, 2);
+    assert_eq!(rotations(&server), 1);
+    finish(lease, &path).await;
+}
+
+#[tokio::test]
 async fn native_direct_transport_repeats_the_rotation_the_runner_just_made() {
     let lease = session().await;
     let server = Server::new();

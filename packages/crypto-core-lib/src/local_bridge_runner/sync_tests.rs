@@ -253,7 +253,12 @@ fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
                 .to_vec(),
         };
         return ok(&Devices {
-            devices: vec![device(44, [7; 32]), device(45, REMOTE_SIGNER)],
+            devices: vec![
+                device(44, [7; 32]),
+                device(45, REMOTE_SIGNER),
+                // The second account of a shared phone, see `restart_as`.
+                device(BOB, [9; 32]),
+            ],
         });
     }
     let hook = state.lock().unwrap().during_next_read.take();
@@ -2272,10 +2277,9 @@ async fn another_account_sees_and_deletes_nothing_of_the_first_ones_edits() {
     // A space that Bob shares shows nothing of Alice's edits either.
     bob.register(FIRST, 1).await;
     bob.register(SECOND, 1).await;
-    // Alice's blocked edit is not counted for Bob. Her waiting edit is: the count is
-    // taken in SQL for registered spaces and names nothing.
+    // Neither of Alice's edits is counted for Bob, blocked or waiting.
     assert_eq!(bob.counts(FIRST).await, (0, 0, 0));
-    assert_eq!(bob.counts(SECOND).await, (1, 0, 0));
+    assert_eq!(bob.counts(SECOND).await, (0, 0, 0));
     assert!(bob.held().await.is_empty());
     assert!(
         bob.runner
@@ -2508,6 +2512,11 @@ async fn pending_edits_are_counted_without_decoding_them() {
                 let id = Uuid::from_u128(1_000 + number as u128).to_string();
                 // Not an envelope: whoever decodes it fails.
                 insert.execute(rusqlite::params![FIRST.to_string(), id, [0xc1_u8], number])?;
+                tx.execute(
+                    "INSERT INTO outbox_authors (space_id, client_op_id, author_device_id)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![FIRST.to_string(), id, Uuid::from_u128(44).to_string()],
+                )?;
             }
             Ok(())
         })
@@ -2547,4 +2556,75 @@ async fn an_edit_of_another_account_in_the_chain_keeps_the_discard_from_deleting
     assert_eq!(alice.queued(), queue);
     assert_eq!(alice.held().await.len(), 1);
     alice.remove();
+}
+
+#[tokio::test]
+async fn shared_phone_does_not_send_the_other_accounts_edits() {
+    let cloud = Cloud::start();
+    let alice = cloud.device();
+    alice.register(FIRST, 1).await;
+    alice.sync_fully(NOW).await;
+    let alices = alice.edit(FIRST, ITEM, "Alice's").await;
+    cloud.take_uploads();
+
+    let bob = alice.restart_as(&cloud.server.endpoint, BOB);
+    bob.register(FIRST, 1).await;
+    let bobs = bob.edit(FIRST, OTHER_ITEM, "Bob's").await;
+    bob.sync_fully(NOW).await;
+    // The server never gets Alice's edit, and it is not Bob's to count or to hold.
+    assert_eq!(cloud.take_uploads(), [bobs]);
+    assert_eq!(cloud.log(FIRST), [bobs]);
+    assert_eq!(bob.queued(), [alices]);
+    assert_eq!(bob.counts(FIRST).await, (0, 0, 0));
+
+    // It waits for its author.
+    let alice = bob.restart_as(&cloud.server.endpoint, 44);
+    alice.register(FIRST, 1).await;
+    assert_eq!(alice.counts(FIRST).await, (1, 0, 0));
+    alice.sync_fully(NOW).await;
+    assert_eq!(cloud.take_uploads(), [alices]);
+    assert!(alice.queued().is_empty());
+    alice.remove();
+}
+
+#[tokio::test]
+async fn nothing_is_sendable_without_a_device_identity() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let edit = device.edit(FIRST, ITEM, "Local").await;
+    cloud.take_uploads();
+    let Device { runner, path } = device;
+    drop(runner);
+    let mut bare = config(path.clone(), &cloud.server.endpoint, "T0");
+    bare.device_identity = None;
+    let device = Device {
+        runner: LocalBridgeRunner::new(bare).unwrap(),
+        path,
+    };
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    device.runner.send_pending().await;
+    assert!(cloud.take_uploads().is_empty());
+    assert_eq!(device.queued(), [edit]);
+    assert_eq!(device.counts(FIRST).await, (0, 0, 0));
+    device.remove();
+}
+
+#[tokio::test]
+async fn pending_counts_only_own_edits() {
+    let cloud = Cloud::start();
+    let alice = cloud.device();
+    alice.register(FIRST, 1).await;
+    alice.edit(FIRST, ITEM, "Alice's").await;
+    assert_eq!(alice.counts(FIRST).await, (1, 0, 0));
+
+    let bob = alice.restart_as(&cloud.server.endpoint, BOB);
+    bob.register(FIRST, 1).await;
+    assert_eq!(bob.counts(FIRST).await, (0, 0, 0));
+    bob.edit(FIRST, OTHER_ITEM, "Bob's").await;
+    bob.edit(FIRST, REMOTE_ITEM, "Bob's too").await;
+    assert_eq!(bob.counts(FIRST).await, (2, 0, 0));
+    bob.remove();
 }

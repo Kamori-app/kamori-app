@@ -1491,7 +1491,7 @@ fn next_sendable(runner: &LocalBridgeRunner) -> Option<Uuid> {
     let next = runner
         .state
         .cache
-        .read(|conn| outbox::next_sendable(conn, SPACE));
+        .read(|conn| outbox::next_sendable(conn, SPACE, Uuid::from_u128(44)));
     next.unwrap().map(|edit| edit.client_op_id)
 }
 

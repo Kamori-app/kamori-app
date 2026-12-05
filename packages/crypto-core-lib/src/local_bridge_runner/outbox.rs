@@ -79,8 +79,9 @@ impl FromSql for HoldState {
 pub(super) fn next_sendable(
     conn: &Connection,
     space_id: Uuid,
+    author: Uuid,
 ) -> Result<Option<OperationEnvelopeV1>> {
-    oldest_edit(conn, space_id, None)
+    oldest_edit(conn, space_id, None, author)
 }
 
 /// The oldest edit that is held for `reason`, if none of them was tried in the last
@@ -90,6 +91,7 @@ pub(super) fn due_retry(
     space_id: Uuid,
     reason: &str,
     now_ms: i64,
+    author: Uuid,
 ) -> Result<Option<OperationEnvelopeV1>> {
     let tried_at_ms: Option<i64> = conn.query_row(
         "SELECT MAX(tried_at_ms) FROM outbox_holds WHERE space_id = ?1 AND reason_code = ?2",
@@ -101,22 +103,29 @@ pub(super) fn due_retry(
     if !tried_at_ms.is_some_and(is_due) {
         return Ok(None);
     }
-    oldest_edit(conn, space_id, Some(reason))
+    oldest_edit(conn, space_id, Some(reason), author)
 }
 
-/// The oldest edit that is held for `reason`, or that is not held, and whose parent
-/// has left the queue. The parent is checked by itself, because holds of one chain can
+/// The oldest edit of `author` that is held for `reason`, or that is not held, and
+/// whose parent has left the queue. Other authors' edits stay where they are: the cache
+/// is shared by the accounts of a phone, and each account sends its own. The parent is checked by itself, because holds of one chain can
 /// be released separately and other devices cannot apply an edit without its parent.
 fn oldest_edit(
     conn: &Connection,
     space_id: Uuid,
     reason: Option<&str>,
+    author: Uuid,
 ) -> Result<Option<OperationEnvelopeV1>> {
     let encoded: Option<Vec<u8>> = conn
         .query_row(
             r#"
             SELECT queued.envelope FROM operation_outbox queued
-            WHERE queued.space_id = ?1 AND (
+            WHERE queued.space_id = ?1 AND EXISTS (
+                SELECT 1 FROM outbox_authors written
+                WHERE written.space_id = queued.space_id
+                  AND written.client_op_id = queued.client_op_id
+                  AND written.author_device_id = ?3
+            ) AND (
                 SELECT held.reason_code FROM outbox_holds held
                 WHERE held.space_id = queued.space_id
                   AND held.client_op_id = queued.client_op_id
@@ -130,7 +139,7 @@ fn oldest_edit(
             )
             ORDER BY queued.queue_order LIMIT 1
             "#,
-            params![space_id.to_string(), reason],
+            params![space_id.to_string(), reason, author.to_string()],
             |row| row.get(0),
         )
         .optional()?;
@@ -677,6 +686,7 @@ mod tests {
     };
 
     const SPACE: Uuid = Uuid::from_u128(1);
+    const AUTHOR: Uuid = Uuid::from_u128(4);
     const ITEM: Uuid = Uuid::from_u128(2);
     const OTHER_ITEM: Uuid = Uuid::from_u128(3);
     const CONFIRMED: Uuid = Uuid::from_u128(9);
@@ -757,7 +767,7 @@ mod tests {
 
         fn next(&self) -> Option<Uuid> {
             self.cache
-                .read(|conn| next_sendable(conn, SPACE))
+                .read(|conn| next_sendable(conn, SPACE, AUTHOR))
                 .unwrap()
                 .map(|envelope| envelope.client_op_id)
         }
@@ -909,7 +919,7 @@ mod tests {
             space_id: SPACE,
             stream_id,
             client_op_id: operation_id,
-            author_device_id: Uuid::from_u128(4),
+            author_device_id: AUTHOR,
             key_epoch: 1,
             envelope_kind: EnvelopeKind::Operation,
             cipher_suite: EnvelopeCipherSuite::Xchacha20Poly1305,
@@ -1510,15 +1520,80 @@ mod tests {
             cache: LocalCache::new(path.clone(), key).unwrap(),
             path,
         };
-        assert_eq!(
-            test.cache.read(|conn| next_sendable(conn, SPACE)).unwrap(),
-            Some(queued)
-        );
+        // Nothing is moved from an older cache: an edit without an author is not sent.
+        assert_eq!(test.next(), None);
+        assert_eq!(test.queued(), [A]);
+        test.write(|tx| queue_operation(tx, &queued, 1));
+        assert_eq!(test.next(), Some(A));
         test.block(A);
         assert_eq!(test.next(), None);
         assert_eq!(test.holds().len(), 1);
         test.write(|tx| confirm(tx, SPACE, A, 5));
         assert_eq!((test.queued(), test.holds()), (vec![], vec![]));
+        test.remove();
+    }
+
+    const ANOTHER_AUTHOR: Uuid = Uuid::from_u128(5);
+
+    /// A new item version that `author` signed.
+    fn edit_by(test: &TestCache, author: Uuid, stream_id: Uuid, operation_id: Uuid) {
+        let mut signed = envelope(stream_id, operation_id);
+        signed.author_device_id = author;
+        let state = version(stream_id, operation_id, None, Some("text"));
+        test.cache
+            .write(|tx| commit_local_operation(tx, &signed, &state, 1))
+            .unwrap();
+    }
+
+    fn next_of(test: &TestCache, author: Uuid) -> Option<Uuid> {
+        let next = test.cache.read(|conn| next_sendable(conn, SPACE, author));
+        next.unwrap().map(|edit| edit.client_op_id)
+    }
+
+    #[test]
+    fn next_sendable_skips_edits_of_another_author() {
+        let test = TestCache::new();
+        // The other account's edit is older, and still not ours to send.
+        edit_by(&test, ANOTHER_AUTHOR, ITEM, A);
+        edit_by(&test, AUTHOR, OTHER_ITEM, B);
+        assert_eq!(next_of(&test, AUTHOR), Some(B));
+        assert_eq!(next_of(&test, ANOTHER_AUTHOR), Some(A));
+        assert_eq!(next_of(&test, Uuid::from_u128(6)), None);
+        // It stays in the queue until its author signs in again.
+        test.write(|tx| confirm(tx, SPACE, B, 1));
+        assert_eq!(next_of(&test, AUTHOR), None);
+        assert_eq!(test.queued(), [A]);
+        test.remove();
+    }
+
+    #[test]
+    fn due_retry_skips_edits_of_another_author() {
+        let test = TestCache::new();
+        edit_by(&test, ANOTHER_AUTHOR, ITEM, A);
+        edit_by(&test, AUTHOR, OTHER_ITEM, B);
+        test.hold(A, HoldState::Blocked, "space_read_only");
+        test.hold(B, HoldState::Blocked, "space_read_only");
+        let due = |author| {
+            let now_ms = 100 + RETRY_PAUSE_MS;
+            let due = test
+                .cache
+                .read(|conn| due_retry(conn, SPACE, "space_read_only", now_ms, author));
+            due.unwrap().map(|edit| edit.client_op_id)
+        };
+        assert_eq!(due(AUTHOR), Some(B));
+        assert_eq!(due(ANOTHER_AUTHOR), Some(A));
+        test.remove();
+    }
+
+    #[test]
+    fn the_author_of_an_edit_follows_it_when_it_is_queued_again() {
+        let test = TestCache::new();
+        edit_by(&test, ANOTHER_AUTHOR, ITEM, A);
+        let mut again = envelope(ITEM, A);
+        again.author_device_id = AUTHOR;
+        test.write(|tx| queue_operation(tx, &again, 2));
+        assert_eq!(next_of(&test, AUTHOR), Some(A));
+        assert_eq!(next_of(&test, ANOTHER_AUTHOR), None);
         test.remove();
     }
 }
