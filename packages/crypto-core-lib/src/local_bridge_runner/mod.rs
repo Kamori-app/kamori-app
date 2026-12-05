@@ -32,9 +32,10 @@ pub use outbox::HoldState;
 pub use rt::MaybeSend;
 pub use types::{
     BranchChanged, CacheKey, CacheOpenError, DavResourceKind, DeletedPimItem, EditChanged,
-    ErrorCode, HeldEdit, ItemCount, LocalBridgeConfig, LocalDeviceIdentity, LocalResource,
-    MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem, SavedEdit,
-    SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome, error_code,
+    ErrorCode, HeldEdit, ItemCount, KeyNotRegistered, LocalBridgeConfig, LocalDeviceIdentity,
+    LocalResource, MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem,
+    SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome,
+    error_code,
 };
 
 use rt::now_unix_ms;
@@ -525,7 +526,7 @@ impl LocalBridgeRunner {
             .write()
             .await
             .remove(&id)
-            .ok_or_else(|| anyhow!("missing key for security space {id}"))?;
+            .ok_or(KeyNotRegistered(id))?;
         Ok(())
     }
 

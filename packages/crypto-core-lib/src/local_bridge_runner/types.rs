@@ -139,6 +139,12 @@ pub struct BranchChanged;
 #[error("missing current key for security space {0}")]
 pub struct MissingSpaceKey(pub Uuid);
 
+/// The space's key is not registered, so there is none to forget. The web forgets the
+/// keys of vanished spaces after a reload, when none is registered yet.
+#[derive(Debug, thiserror::Error)]
+#[error("missing key for security space {0}")]
+pub struct KeyNotRegistered(pub Uuid);
+
 /// This device has no approved identity to sign edits with.
 #[derive(Debug, thiserror::Error)]
 #[error("this device has not been approved for encrypted writes")]

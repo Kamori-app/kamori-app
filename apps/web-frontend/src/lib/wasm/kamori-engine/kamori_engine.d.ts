@@ -116,7 +116,8 @@ export class WebEngine {
     syncSpaces(): Promise<any>;
     /**
      * Forgets the key of a space, for one the account cannot reach any more. Its
-     * unsent edits stay.
+     * unsent edits stay. A key that is not registered, as after a reload, has nothing
+     * to forget: that is no error.
      */
     unregisterSpaceKey(space_id: string): Promise<void>;
     /**

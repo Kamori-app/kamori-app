@@ -211,7 +211,10 @@ export interface EngineMethods {
     args: [spaceId: string, epoch: number, key: Uint8Array, syncStartSeq: string];
     result: null;
   };
-  /** Forgets the key of a space the account cannot reach any more; its unsent edits stay. */
+  /**
+   * Forgets the key of a space the account cannot reach any more; its unsent edits stay.
+   * A key that is not registered (as after a reload) has nothing to forget: `null` too.
+   */
   unregisterSpaceKey: { args: [spaceId: string]; result: null };
   /** Replaces the spaces the account remembers and registers their keys. */
   rememberSpaces: { args: [records: RememberedSpace[]]; result: null };

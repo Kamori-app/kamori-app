@@ -32,8 +32,9 @@ use zeroize::Zeroizing;
 
 use crate::local_bridge_runner::SpaceSyncReport as RunnerSyncReport;
 use crate::local_bridge_runner::{
-    AccessTokenSource, CacheKey, CloudError, LocalBridgeConfig, LocalBridgeRunner,
-    LocalDeviceIdentity, SpaceRecord, confirm_unreadable, error_code, rt, web_cache_key,
+    AccessTokenSource, CacheKey, CloudError, KeyNotRegistered, LocalBridgeConfig,
+    LocalBridgeRunner, LocalDeviceIdentity, SpaceRecord, confirm_unreadable, error_code, rt,
+    web_cache_key,
 };
 use crate::pim::{PimResourceKind, PimValue};
 
@@ -679,15 +680,16 @@ impl WebEngine {
     }
 
     /// Forgets the key of a space, for one the account cannot reach any more. Its
-    /// unsent edits stay.
+    /// unsent edits stay. A key that is not registered, as after a reload, has nothing
+    /// to forget: that is no error.
     #[wasm_bindgen(js_name = unregisterSpaceKey)]
     pub async fn unregister_space_key(&self, space_id: String) -> Result<(), JsValue> {
         let runner = self.runner()?;
         let space_id = uuid(&space_id, "the space id")?;
-        runner
-            .unregister_collection_key(space_id.to_string())
-            .await
-            .map_err(engine_error)
+        match runner.unregister_collection_key(space_id.to_string()).await {
+            Err(error) if find::<KeyNotRegistered>(&error).is_some() => Ok(()),
+            forgotten => forgotten.map_err(engine_error),
+        }
     }
 
     /// Replaces the spaces the account remembers and registers their keys.

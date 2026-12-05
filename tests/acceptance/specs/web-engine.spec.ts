@@ -970,6 +970,11 @@ test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
   })]);
   expect(await call(page, "unregisterSpaceKey", home.spaceId)).toBeNull();
   expect((await statuses(page))[0]).toMatchObject({ spaceId: home.spaceId, available: false, blocked: 1 });
+  // A key that is not registered, as after a reload, has nothing to forget.
+  expect(await call(page, "unregisterSpaceKey", home.spaceId)).toBeNull();
+  expect(await call(page, "unregisterSpaceKey", randomUUID())).toBeNull();
+  // A malformed id is still refused.
+  expect((await refusal(page, "unregisterSpaceKey", "not-a-space")).code).toBe("internal");
 });
 
 test("rotation_snapshots_are_what_the_server_takes", async ({ page }) => {

@@ -341,7 +341,8 @@ export class WebEngine {
     }
     /**
      * Forgets the key of a space, for one the account cannot reach any more. Its
-     * unsent edits stay.
+     * unsent edits stay. A key that is not registered, as after a reload, has nothing
+     * to forget: that is no error.
      * @param {string} space_id
      * @returns {Promise<void>}
      */
@@ -1583,12 +1584,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1684, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1692, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 904, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 912, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_);
             return ret;
         },

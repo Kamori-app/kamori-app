@@ -596,3 +596,33 @@ async fn web_item_counts_count_items_and_the_trash() {
     );
     remove(runner, path);
 }
+
+#[tokio::test]
+async fn forgetting_a_key_that_is_not_registered_says_so() {
+    let (runner, path) = web_runner("unregistered-key").await;
+    runner
+        .unregister_collection_key(SPACE.to_string())
+        .await
+        .unwrap();
+
+    let again = runner
+        .unregister_collection_key(SPACE.to_string())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(again.downcast_ref::<KeyNotRegistered>(), Some(KeyNotRegistered(space)) if *space == SPACE),
+        "{again:#}"
+    );
+    assert_eq!(
+        again.to_string(),
+        format!("missing key for security space {SPACE}")
+    );
+    // A malformed id is another error.
+    let malformed = runner
+        .unregister_collection_key("not-a-space")
+        .await
+        .unwrap_err();
+    assert!(malformed.downcast_ref::<KeyNotRegistered>().is_none());
+    remove(runner, path);
+}
