@@ -38,6 +38,7 @@ export interface EditChangedDetails {
   found: number;
 }
 
+/** The engine also takes the stored identity's `device_id` and `signing_private_key`. */
 export interface DeviceIdentity {
   deviceId: string;
   /** 32 bytes. */

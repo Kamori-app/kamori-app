@@ -87,14 +87,14 @@
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
     "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
-    "packages/crypto-core-lib/src/web_api.rs": "cf6226f836740b6c06018cf46cd42efa0292bd0f8ddbc29be4380809bbcef145",
+    "packages/crypto-core-lib/src/web_api.rs": "202a8c50b8ec4bd0e0595bf34782a8d29e73753e667102d09bf48ee6d5391d2d",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
     "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "aa7e593bdf2c892fafd47037ad37cf65d9647421093c46175a8e170e9759dc86",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "73039bc0f3f66b1f2de8eea1b41f824ec728075bb0d340fdf19b427254fad499",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "3bdddbb66fdbd9ebe7e0140322c2698d782d846e69e3b8c1661cc0e1721e8b9d",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "dea686787d8e97bcb48f485ed2667dee2dcfb0e48263ed44fefa1618aa511865",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "72db2bdcc3c639404b2ac65e7063790512a6b5203faf680665cd967b5d353a62"
   }
 }

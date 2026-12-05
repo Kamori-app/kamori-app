@@ -150,10 +150,14 @@ struct OpenOptions {
     access_token: String,
 }
 
+/// Named as the protocol names it, or as the identity `generate_web_device_identity`
+/// and desktop's `bridge_identity()` store it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceIdentity {
+    #[serde(alias = "device_id")]
     device_id: Uuid,
+    #[serde(alias = "signing_private_key")]
     signing_private_key: ByteBuf,
 }
 

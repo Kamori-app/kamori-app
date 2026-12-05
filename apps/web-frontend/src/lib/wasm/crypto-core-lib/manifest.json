@@ -83,7 +83,7 @@
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
     "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
-    "packages/crypto-core-lib/src/web_api.rs": "cf6226f836740b6c06018cf46cd42efa0292bd0f8ddbc29be4380809bbcef145",
+    "packages/crypto-core-lib/src/web_api.rs": "202a8c50b8ec4bd0e0595bf34782a8d29e73753e667102d09bf48ee6d5391d2d",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
     "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
   },

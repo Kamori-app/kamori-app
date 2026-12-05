@@ -298,8 +298,16 @@ test("wrong_key_is_cache_unreadable", async ({ page }) => {
   expect(error.code).toBe("cache_unreadable");
   expect(await snapshot(page, generation(owner, 0))).toEqual(before);
 
-  // The cache stays as it was: the right key still opens it.
-  await open(page, owner);
+  // The cache stays as it was: the right key still opens it, here with the
+  // identity named as the web app stores it.
+  const options = openOptions(owner);
+  await call(page, "open", {
+    ...options,
+    deviceIdentity: {
+      device_id: owner.device.deviceId,
+      signing_private_key: options.deviceIdentity.signingPrivateKey,
+    },
+  });
   await register(page, home);
   expect(await titles(page, home)).toEqual(["Water the plants"]);
 });
