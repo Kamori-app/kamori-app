@@ -198,6 +198,7 @@ class TabEngineClient implements EngineClient {
       // cookie may already belong to the next account.
       accessTokens: (rejected) =>
         this.#ended ? Promise.resolve({ code: "unavailable" }) : options.accessTokens(rejected),
+      onOwning: () => this.#takeOwnCalls(),
       onLeading: (leading) => this.#onLeading(leading),
       onEvent: (event, data) => {
         this.#emit(event, data);
@@ -338,7 +339,8 @@ class TabEngineClient implements EngineClient {
 
   /** Waits until this tab owns the engine, asking the owner to let go; `handover_failed` after 10 s. */
   #lead(reason: HandoverReason): Promise<void> {
-    if (this.#owner.serving) return Promise.resolve();
+    // An engine that bootstraps here serves the call once it is ready.
+    if (this.#owner.owns) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
         resolve,
@@ -355,18 +357,13 @@ class TabEngineClient implements EngineClient {
 
   // --- Ownership ----------------------------------------------------------------------
 
-  #onLeading(leading: boolean): void {
+  /**
+   * The calls this tab sent to other tabs run here now, and the calls that wait
+   * for the engine go on; they wait for the bootstrap.
+   */
+  #takeOwnCalls(): void {
     if (this.#ended) return;
-    this.#emit("leader", { isLocal: leading });
-    if (!leading) {
-      this.#leaderId = null;
-      this.#timers.clearTimeout(this.#auto?.timer);
-      return;
-    }
-    this.#leaderId = this.#id;
     this.#responding();
-    this.#post({ kind: "leader" });
-    // The calls sent to the old owner run here now.
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const call of pending) {
@@ -377,6 +374,21 @@ class TabEngineClient implements EngineClient {
       this.#timers.clearTimeout(waiter.timer);
       waiter.resolve();
     }
+  }
+
+  #onLeading(leading: boolean): void {
+    if (this.#ended) return;
+    if (!leading) {
+      if (this.#leaderId === this.#id) this.#emit("leader", { isLocal: false });
+      this.#leaderId = null;
+      this.#timers.clearTimeout(this.#auto?.timer);
+      return;
+    }
+    // A bootstrap retried after a failure says so again: only the first time is news.
+    if (this.#leaderId !== this.#id) this.#emit("leader", { isLocal: true });
+    this.#leaderId = this.#id;
+    this.#post({ kind: "leader" });
+    this.#takeOwnCalls();
     this.#scheduleAutoSync(0);
   }
 

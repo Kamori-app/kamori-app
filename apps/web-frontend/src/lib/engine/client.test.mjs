@@ -218,6 +218,14 @@ const fastTimers = {
   now: () => Date.now(),
 };
 
+/** {@link fastTimers} with a clock that a test moves on. */
+function movableTimers() {
+  let skew = 0;
+  return { ...fastTimers, now: () => Date.now() + skew, advance: (ms) => (skew += ms) };
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const SCOPE = "a".repeat(64);
 const OTHER_SCOPE = "b".repeat(64);
 const SPACE = "11111111-1111-4111-8111-111111111111";
@@ -229,7 +237,7 @@ class World {
   db = new Database();
 
   /** A tab signed in to `scope`; its bootstrap opens the engine and registers the space's key. */
-  tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered } = {}) {
+  tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered, bootstrap } = {}) {
     const world = this;
     const tab = { workers: [], page: new Page(), bootstraps: 0, events: [], channels: [] };
     tab.client = engineClient({
@@ -252,6 +260,7 @@ class World {
       bootstrap: async (engine) => {
         tab.bootstraps += 1;
         await engine.call("open", [{ scope }]);
+        await bootstrap?.(tab.bootstraps);
         await keysRegistered;
         await engine.call("registerSpaceKey", [SPACE, 1, new Uint8Array(32), "0"]);
       },
@@ -491,5 +500,50 @@ describe("the engine client", () => {
     await until(() => second.events.some(([name]) => name === "stopped"), "the stop on sign-out");
     expect(second.events).toContainEqual(["stopped", { reason: "signed_out" }]);
     expect(second.worker.calls).toContain("signOut");
+  });
+
+  test("a_successful_retry_of_a_failed_bootstrap_serves_again", async () => {
+    const world = new World();
+    const timers = movableTimers();
+    let release;
+    const only = world.tab({
+      timers,
+      bootstrap: async (attempt) => {
+        if (attempt === 1) throw error("unavailable", "the engine could not start");
+        if (attempt === 2) await new Promise((resolve) => (release = resolve));
+      },
+    });
+    await until(() => only.client.isLeader, "the lead of the failed engine");
+    await expect(only.client.call("listItems", [SPACE])).rejects.toMatchObject({ code: "unavailable" });
+
+    // Later, a call tries the bootstrap again; meanwhile the cycle starts and a key call comes.
+    timers.advance(5_000);
+    const listing = only.client.call("listItems", [SPACE]);
+    await until(() => only.bootstraps === 2 && release, "the second bootstrap");
+    only.client.startAutoSync(10_000);
+    const keying = only.client.call("registerSpaceKey", [SPACE, 2, new Uint8Array(32), "5"]);
+    await pause(30);
+    release();
+
+    expect(await listing).toEqual([]);
+    expect(await keying).toBeNull();
+    await until(() => only.worker.calls.includes("syncSpaces"), "the automatic cycle");
+    expect(only.client.isLeader).toBe(true);
+    expect(only.events.filter(([name]) => name === "leader")).toEqual([["leader", { isLocal: true }]]);
+  });
+
+  test("a_lone_tab_does_not_wait_for_another_tab_while_it_bootstraps", async () => {
+    const world = new World();
+    let register;
+    const only = world.tab({ timers: fastTimers, keysRegistered: new Promise((resolve) => (register = resolve)) });
+
+    // Called before the tab has the lock, and served after a bootstrap longer than 10 s.
+    const listing = only.client.call("listItems", [SPACE]);
+    await until(() => only.worker.calls.includes("open"), "the bootstrap");
+    await pause(40);
+    register();
+
+    expect(await listing).toEqual([]);
+    expect(only.events.filter(([name]) => name === "unresponsive")).toEqual([]);
   });
 });

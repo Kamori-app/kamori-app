@@ -75,7 +75,12 @@ export interface OwnerOptions {
   createWorker(): EngineWorker;
   bootstrap(engine: LocalEngine): Promise<void>;
   accessTokens(rejected: string | null): Promise<AccessTokenAnswer>;
-  /** This tab has bootstrapped the engine and serves (true), or has let go of it (false). */
+  /** This tab's worker took the lock: its engine bootstraps, and calls made here wait for it. */
+  onOwning(): void;
+  /**
+   * This tab has bootstrapped the engine and serves (true), or has let go of it
+   * (false). True comes again after each later bootstrap, such as a retry.
+   */
   onLeading(leading: boolean): void;
   onEvent<E extends "changed" | "status">(event: E, data: EngineEvents[E]): void;
   timers: Timers;
@@ -152,6 +157,7 @@ export class EngineOwner {
       else reply.reject(message.error);
     } else if (message?.type === "leading" && this.#state === "waiting") {
       this.#bootstrap();
+      this.#options.onOwning();
     } else if (message?.type === "trapped") {
       this.#trapped();
     }
@@ -177,10 +183,9 @@ export class EngineOwner {
         await this.#send("close", [], generation).catch(() => {});
         if (generation !== this.#generation || this.#state !== "failed") return;
       }
-      if (!this.#announced) {
-        this.#announced = true;
-        this.#options.onLeading(true);
-      }
+      // Also after a retry: the calls and the cycle that came meanwhile go on.
+      this.#announced = true;
+      this.#options.onLeading(true);
       if (this.#state === "serving") this.#refreshStatuses();
     })();
   }
