@@ -27,6 +27,12 @@ import { browserTimers, EngineOwner, Interrupted, type EngineWorker, type LocalE
 
 /** A tab whose call the owner has not taken for this long says the owner is not responding and asks for the engine. */
 export const UNRESPONSIVE_AFTER_MS = 10_000;
+/**
+ * How long after the owner took a call this tab asks for it again: a reply lost
+ * meanwhile (as in the back-forward cache) comes again, and an owner that hangs
+ * no longer takes it, so the tab says so within {@link UNRESPONSIVE_AFTER_MS}.
+ */
+export const RESEND_AFTER_MS = 10_000;
 /** How long a call that needs the engine in this tab waits for the owner to let go. */
 export const HANDOVER_TIMEOUT_MS = 10_000;
 
@@ -146,6 +152,8 @@ type Pending = {
   timer: unknown;
 };
 
+type Served = { to: string; requestId: string; acked: boolean };
+
 type Waiter = { resolve(): void; reject(error: unknown): void; timer: unknown };
 
 type Handlers = { [E in keyof EngineEvents]: Set<(data: EngineEvents[E]) => void> };
@@ -170,8 +178,11 @@ class TabEngineClient implements EngineClient {
   readonly #unsubscribe: (() => void)[] = [];
   /** Calls sent to the owner tab, by request id. */
   readonly #pending = new Map<string, Pending>();
-  /** Calls of other tabs this tab serves now, so that a repeat is not run twice at once. */
-  readonly #serving = new Set<string>();
+  /**
+   * Calls of other tabs this tab serves now, so that a repeat is not run twice at
+   * once. They are acked once the engine is bootstrapped.
+   */
+  readonly #serving = new Map<string, Served>();
   #nextRequest = 1;
   #ended: StopReason | "closed" | null = null;
   #leaderId: string | null = null;
@@ -387,6 +398,11 @@ class TabEngineClient implements EngineClient {
     // A bootstrap retried after a failure says so again: only the first time is news.
     if (this.#leaderId !== this.#id) this.#emit("leader", { isLocal: true });
     this.#leaderId = this.#id;
+    // The calls held during the bootstrap are taken before the tabs hear of the
+    // new owner, so that they do not send them again.
+    for (const served of this.#serving.values()) {
+      if (!served.acked) this.#ack(served);
+    }
     this.#post({ kind: "leader" });
     this.#takeOwnCalls();
     this.#scheduleAutoSync(0);
@@ -480,9 +496,14 @@ class TabEngineClient implements EngineClient {
       return;
     }
     const key = `${request.from}\n${request.requestId}`;
-    this.#post({ kind: "ack", to: request.from, requestId: request.requestId });
-    if (this.#serving.has(key)) return;
-    this.#serving.add(key);
+    const held = this.#serving.get(key);
+    if (held) {
+      if (held.acked) this.#ack(held);
+      return;
+    }
+    const served: Served = { to: request.from, requestId: request.requestId, acked: false };
+    this.#serving.set(key, served);
+    if (this.#owner.serving) this.#ack(served);
     this.#owner
       .serve(request.method as EngineMethod, request.args as never)
       .then(
@@ -495,6 +516,15 @@ class TabEngineClient implements EngineClient {
       .finally(() => this.#serving.delete(key));
   }
 
+  /**
+   * Tells the calling tab that this one has its call. A tab whose engine still
+   * bootstraps (which may hang) does not: the calling tab's wait goes on.
+   */
+  #ack(served: Served): void {
+    served.acked = true;
+    this.#post({ kind: "ack", to: served.to, requestId: served.requestId });
+  }
+
   #answered(message: Extract<TabMessage, { kind: "ack" | "reply" }>): void {
     const pending = this.#pending.get(message.requestId);
     if (!pending) return;
@@ -502,6 +532,9 @@ class TabEngineClient implements EngineClient {
     this.#responding();
     if (message.kind === "ack") {
       pending.ackedBy = message.from;
+      pending.timer = this.#timers.setTimeout(() => {
+        if (this.#pending.get(pending.requestId) === pending) this.#send(pending);
+      }, RESEND_AFTER_MS);
       return;
     }
     this.#pending.delete(message.requestId);

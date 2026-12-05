@@ -28,6 +28,8 @@ class Bus {
       /** A muted channel keeps what comes to it, as the channel of a tab whose page hangs. */
       muted: false,
       held: [],
+      /** Messages for which this returns true are lost on their way here, once each. */
+      loses: null,
       postMessage(message) {
         if (channel.closed) throw new Error("the channel is closed");
         const copy = structuredClone(message);
@@ -35,6 +37,10 @@ class Bus {
           if (other === channel || other.name !== name) continue;
           setTimeout(() => {
             if (other.closed) return;
+            if (other.loses?.(copy)) {
+              other.loses = null;
+              return;
+            }
             if (other.muted) other.held.push(copy);
             else other.deliver(copy);
           }, 0);
@@ -225,6 +231,10 @@ function movableTimers() {
 }
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** `promise`, or a failure if it does not settle within `ms`. */
+const within = (promise, ms = 1_000) =>
+  Promise.race([promise, pause(ms).then(() => Promise.reject(new Error(`no answer within ${ms} ms`)))]);
 
 const SCOPE = "a".repeat(64);
 const OTHER_SCOPE = "b".repeat(64);
@@ -545,5 +555,63 @@ describe("the engine client", () => {
 
     expect(await listing).toEqual([]);
     expect(only.events.filter(([name]) => name === "unresponsive")).toEqual([]);
+  });
+
+  test("a_follower_notices_an_owner_that_hangs_after_it_took_the_call", async () => {
+    const world = new World();
+    const first = world.tab({ timers: fastTimers });
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab({ timers: fastTimers });
+    await second.client.call("version", []);
+    first.worker.hangSaves = true;
+    const saving = second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => first.worker.calls.includes("upsertItem"), "the owner's call");
+
+    // The owner's page hangs in the background after it took the call.
+    for (const channel of first.channels) channel.muted = true;
+    first.page.hidden = true;
+    await until(() => second.events.some(([name]) => name === "unresponsive"), "the unresponsive event");
+    expect(second.events).toContainEqual(["unresponsive", { waiting: true }]);
+
+    // It comes back, sees the request for the engine and lets go.
+    for (const channel of first.channels) channel.unmute();
+    expect(await within(saving)).toMatchObject({ itemId: "item-1" });
+    expect(world.db.writes).toBe(1);
+    expect(second.client.isLeader).toBe(true);
+  });
+
+  test("a_lost_reply_is_asked_for_again", async () => {
+    const world = new World();
+    const first = world.tab({ timers: fastTimers });
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab({ timers: fastTimers });
+    await second.client.call("version", []);
+    // The reply comes while the follower is in the back-forward cache.
+    for (const channel of second.channels) channel.loses = (message) => message.kind === "reply" && message.value?.itemId;
+
+    const saved = await within(second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]));
+
+    expect(saved).toEqual({ operationId: "op-1", itemId: "item-1", projectionId: "item-1" });
+    // The owner ran the call again, and the engine answered as the first time.
+    expect(first.worker.calls.filter((method) => method === "upsertItem")).toHaveLength(2);
+    expect(world.db.writes).toBe(1);
+    expect(second.client.isLeader).toBe(false);
+  });
+
+  test("an_owner_takes_calls_only_once_its_bootstrap_is_done", async () => {
+    const world = new World();
+    const first = world.tab({ timers: fastTimers });
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab({ timers: fastTimers, keysRegistered: new Promise(() => {}) });
+    const third = world.tab({ timers: fastTimers });
+    await third.client.call("version", []);
+    first.page.fire("pagehide");
+    await until(() => second.worker.calls.includes("open"), "the second tab's bootstrap");
+
+    // The new owner's bootstrap hangs: it does not take the call, so the tab says so.
+    void third.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]).catch(() => {});
+    await until(() => third.events.some(([name]) => name === "unresponsive"), "the unresponsive event");
+    expect(third.events).toContainEqual(["unresponsive", { waiting: true }]);
+    expect(world.db.writes).toBe(0);
   });
 });
