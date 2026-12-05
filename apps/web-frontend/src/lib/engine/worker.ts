@@ -9,21 +9,28 @@ import { engineTokenRequests } from "./tokens";
 // worker scope offers here.
 interface EngineScope {
   addEventListener(type: "message", listener: (event: MessageEvent<Partial<PageMessage>>) => void): void;
+  addEventListener(type: "error", listener: (event: ErrorEvent) => void): void;
+  addEventListener(type: "unhandledrejection", listener: (event: PromiseRejectionEvent) => void): void;
   postMessage(message: WorkerMessage): void;
+  navigator: { locks: LockManager };
 }
 
 const scope = self as unknown as EngineScope;
 // The engine's requests never carry cookies, so the page gives it access tokens.
 const accessTokens = engineTokenRequests((request) => scope.postMessage(request));
-// A module that fails to load is reported as the worker's error, so the page
-// sees the failure instead of waiting for an answer that never comes.
-const loaded = initEngine().then(
-  () => true,
-  (error: unknown) => {
-    reportError(error);
-    return false;
-  },
-);
+// The module is loaded by the first call, so that a worker waiting for the
+// account's lock fetches nothing. A module that fails to load is reported as
+// the worker's error, so the page sees the failure instead of waiting for an
+// answer that never comes.
+let loaded: Promise<boolean> | null = null;
+const load = () =>
+  (loaded ??= initEngine().then(
+    () => true,
+    (error: unknown) => {
+      reportError(error);
+      return false;
+    },
+  ));
 
 let engine: WebEngine | null = null;
 
@@ -111,16 +118,76 @@ function engineError(error: unknown): EngineError {
   return { code: "internal", message: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
 }
 
+// The calls under way, which a trap answers.
+const underWay = new Set<number>();
+let trapped = false;
+
+const restarted = (id: number): WorkerMessage => ({
+  type: "reply",
+  id,
+  ok: false,
+  error: { code: "engine_restarted", message: "the engine stopped on an internal fault; call again" },
+});
+
+/** A Rust panic aborts, and the abort is a WebAssembly trap. */
+const isTrap = (error: unknown) => error instanceof WebAssembly.RuntimeError;
+
+/**
+ * The instance has trapped: its memory may be torn and a lock in it may stay
+ * held, so it is never called again, not even to close. The calls under way
+ * are answered here, because their promises may never settle; the page ends
+ * the worker, and SQLite rolls back what the trap left unfinished.
+ */
+function trap() {
+  if (trapped) return;
+  trapped = true;
+  for (const id of underWay) scope.postMessage(restarted(id));
+  underWay.clear();
+  scope.postMessage({ type: "trapped" });
+}
+
+// A panic in the engine's future is thrown from the task that polls it, not
+// from the call's own promise.
+scope.addEventListener("error", (event) => {
+  if (!isTrap(event.error)) return;
+  event.preventDefault();
+  trap();
+});
+scope.addEventListener("unhandledrejection", (event) => {
+  if (!isTrap(event.reason)) return;
+  event.preventDefault();
+  trap();
+});
+
+let leading = false;
+/** Takes the account's lock and holds it until the worker ends. */
+function lead(lock: unknown) {
+  if (leading || typeof lock !== "string" || !lock) return;
+  leading = true;
+  void scope.navigator.locks.request(lock, () => {
+    scope.postMessage({ type: "leading" });
+    return new Promise<never>(() => {});
+  });
+}
+
 scope.addEventListener("message", (event) => {
   const call = event.data;
   if (call?.type === "accessToken") {
     accessTokens.receive(call);
     return;
   }
+  if (call?.type === "lead") {
+    lead(call.lock);
+    return;
+  }
   if (call?.type !== "call" || typeof call.id !== "number") return;
   const { id, method } = call;
   const args = (call.args ?? []) as unknown[];
-  void loaded.then(async (ok) => {
+  if (trapped) {
+    scope.postMessage(restarted(id));
+    return;
+  }
+  void load().then(async (ok) => {
     if (!ok) return;
     // Only the engine's own methods, never what an object inherits.
     if (typeof method !== "string" || !Object.hasOwn(handlers, method)) {
@@ -128,11 +195,18 @@ scope.addEventListener("message", (event) => {
       scope.postMessage({ type: "reply", id, ok: false, error });
       return;
     }
+    if (trapped) {
+      scope.postMessage(restarted(id));
+      return;
+    }
+    underWay.add(id);
     try {
       const handler = handlers[method] as (...args: unknown[]) => unknown;
-      scope.postMessage({ type: "reply", id, ok: true, value: await handler(...args) });
+      const value = await handler(...args);
+      if (underWay.delete(id)) scope.postMessage({ type: "reply", id, ok: true, value });
     } catch (error) {
-      scope.postMessage({ type: "reply", id, ok: false, error: engineError(error) });
+      if (isTrap(error)) trap();
+      else if (underWay.delete(id)) scope.postMessage({ type: "reply", id, ok: false, error: engineError(error) });
     }
   });
 });

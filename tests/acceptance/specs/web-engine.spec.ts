@@ -1066,3 +1066,47 @@ test("a_number_javascript_cannot_hold_leaves_the_item_listed", async ({ page }) 
   expect(bread.fields).not.toHaveProperty("priority");
   expect(bread.payload).toContain("PRIORITY:9007199254740993");
 });
+
+// --- The worker of the owner tab ------------------------------------------------------
+
+const post = (page: Page, message: unknown) =>
+  page.evaluate(message => (globalThis as any).stand.post(message), message);
+const notices = (page: Page) => page.evaluate(() => (globalThis as any).stand.notices() as { type: string }[]);
+/** The stand's hook: the engine's next encryption panics, and the panic is a WebAssembly trap. */
+const breakRandomness = (page: Page) => post(page, { type: "stand:breakRandomness" });
+
+test("a_trapped_worker_answers_engine_restarted_and_says_so", async ({ page }) => {
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  await open(page, owner);
+  await register(page, home);
+  await save(page, home, "Milk");
+
+  await breakRandomness(page);
+  // The panic happens while the engine's future runs, outside the call's own promise.
+  const trapped = await refusal(page, "upsertItem", home.spaceId, task("Bread"), randomUUID());
+  expect(trapped.code).toBe("engine_restarted");
+  expect(await notices(page)).toEqual([{ type: "trapped" }]);
+  // The trapped instance serves nothing more: the page ends the worker instead.
+  expect((await refusal(page, "listItems", home.spaceId)).code).toBe("engine_restarted");
+});
+
+test("the_worker_holds_the_account_lock_while_it_lives", async ({ page, context }) => {
+  const lock = `kamori-web-engine:${randomBytes(32).toString("hex")}`;
+  const second = await context.newPage();
+  await page.goto(origin);
+  await second.goto(origin);
+
+  await post(page, { type: "lead", lock });
+  await expect.poll(() => notices(page)).toEqual([{ type: "leading" }]);
+  await post(second, { type: "lead", lock });
+  await second.waitForTimeout(500);
+  expect(await notices(second)).toEqual([]);
+  // A worker that waits for the lock, or holds it without a call, loads no engine module.
+  expect(served).not.toContain("/kamori_engine_bg.wasm");
+
+  // The worker ends, as with a closed tab: the lock goes to the waiting one.
+  await page.evaluate(() => (globalThis as any).stand.restart());
+  await expect.poll(() => notices(second)).toEqual([{ type: "leading" }]);
+});

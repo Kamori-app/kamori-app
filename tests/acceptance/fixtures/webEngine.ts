@@ -20,6 +20,8 @@ function revive(value: unknown): unknown {
 let worker: Worker;
 let failed: Promise<never>;
 let nextId = 1;
+/** What the worker posted besides replies and token requests, such as `leading` or `trapped`. */
+let notices: unknown[] = [];
 
 // The page's session as the web app's token answers see it. Its refresh gives the
 // spec's answers in turn; a refresh without one fails as a lost request does.
@@ -49,6 +51,10 @@ function tokens(token: string | null, refreshes: typeof session.refreshes = []) 
 
 function start() {
   worker = new Worker("/engine-worker.js", { type: "module" });
+  notices = [];
+  worker.addEventListener("message", (event: MessageEvent<{ type?: string }>) => {
+    if (event.data?.type !== "reply" && event.data?.type !== "needAccessToken") notices.push(event.data);
+  });
   answerEngineTokenRequests(worker, rejected => {
     session.asked.push(rejected);
     return answers(rejected);
@@ -78,6 +84,11 @@ function call(method: string, args: unknown[] = [], then?: "terminate" | "reload
   });
   current.postMessage({ type: "call", id, method, args: revive(args) });
   return Promise.race([failed, reply]);
+}
+
+/** Posts a message other than a call to the engine worker, such as `lead` or the stand's hook. */
+function post(message: unknown) {
+  worker.postMessage(message);
 }
 
 /** Ends the engine worker at once, as a closed tab does, and starts a new one. */
@@ -127,7 +138,8 @@ async function seal(fields: {
 
 Object.assign(globalThis, {
   stand: {
-    call, restart, files, seal, tokens,
+    call, restart, files, seal, tokens, post,
+    notices: () => notices,
     session: () => ({ token: session.token, refreshed: session.refreshed, asked: session.asked }),
   },
 });

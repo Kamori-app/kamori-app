@@ -301,8 +301,30 @@ export interface NeedAccessToken {
 
 export type AccessTokenReply = { type: "accessToken"; requestId: number } & AccessTokenAnswer;
 
+/**
+ * The page asks its worker to take the account's lock (`kamori-web-engine:<scope>`).
+ * The worker holds it while it lives, so the lock goes free when the worker ends.
+ */
+export interface Lead {
+  type: "lead";
+  lock: string;
+}
+
+/** The worker holds the account's lock: this tab owns the engine. */
+export interface Leading {
+  type: "leading";
+}
+
+/**
+ * The engine trapped (a Rust panic): every call under way has been answered with
+ * `engine_restarted` and the instance serves nothing more. The page ends the worker.
+ */
+export interface Trapped {
+  type: "trapped";
+}
+
 /** What the engine worker posts to the page. */
-export type WorkerMessage = EngineReply | NeedAccessToken;
+export type WorkerMessage = EngineReply | NeedAccessToken | Leading | Trapped;
 
 /** What the page posts to the engine worker. */
-export type PageMessage = EngineCall | AccessTokenReply;
+export type PageMessage = EngineCall | AccessTokenReply | Lead;
