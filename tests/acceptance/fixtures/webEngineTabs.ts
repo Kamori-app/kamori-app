@@ -25,6 +25,8 @@ const events: [string, unknown][] = [];
 const sent: TabMessage[] = [];
 /** The engine methods this tab's workers were asked to run, in order. */
 const workerCalls: string[] = [];
+/** The same, for each worker of this tab in the order they started. */
+const workerLogs: string[][] = [];
 /** The answers to other tabs this tab did not send while `loseAnswers` was on. */
 const lost: TabMessage[] = [];
 let loseAnswers = false;
@@ -56,8 +58,13 @@ function openChannel(name: string): TabChannel {
 function createWorker() {
   const worker = new Worker("/engine-worker.js", { type: "module" });
   const post = worker.postMessage.bind(worker);
+  const log: string[] = [];
+  workerLogs.push(log);
   worker.postMessage = (message: { type?: string; method?: string }) => {
-    if (message?.type === "call") workerCalls.push(message.method!);
+    if (message?.type === "call") {
+      workerCalls.push(message.method!);
+      log.push(message.method!);
+    }
     post(message);
   };
   workers.push(worker);
@@ -154,6 +161,7 @@ Object.assign(globalThis, {
     pageTransition: (type: "pagehide" | "pageshow", persisted: boolean) =>
       window.dispatchEvent(new PageTransitionEvent(type, { persisted })),
     workerCount: () => workers.length,
+    workerLogs: () => workerLogs,
     startAutoSync: (intervalMs: number) => client!.startAutoSync(intervalMs),
     signOut: () => client!.signOut(),
     /** Signs in to another account in this tab: the old one stops everywhere, then this tab starts the new one. */

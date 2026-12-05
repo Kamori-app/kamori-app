@@ -1305,6 +1305,7 @@ test("a_trapped_engine_restarts_and_loses_nothing", async ({ page, context }) =>
   await tabCall(second, "version");
 
   // The owner's engine panics in the second tab's save.
+  const trappedWorker = (await tabs<number>(first, "workerCount")) - 1;
   await tabs(first, "breakRandomness");
   const clientOpId = randomUUID();
   const trapped = await tabRefusal(second, "upsertItem", home.spaceId, task("Bread"), clientOpId);
@@ -1315,6 +1316,11 @@ test("a_trapped_engine_restarts_and_loses_nothing", async ({ page, context }) =>
   const saved = await tabSave(second, home, "Bread", clientOpId);
   expect(await tabSave(second, home, "Bread", clientOpId)).toEqual(saved);
   expect(await tabTitles(second, home)).toEqual(["Bread", "Milk"]);
+  // A trapped engine is ended, never closed: its memory may be torn.
+  const logs = await tabs<string[][]>(first, "workerLogs");
+  expect(logs[trappedWorker]).toContain("upsertItem");
+  expect(logs[trappedWorker]).not.toContain("close");
+  expect(logs[trappedWorker]).not.toContain("signOut");
 });
 
 test("a_request_of_another_account_is_refused_and_writes_nothing", async ({ page, context }) => {

@@ -4,6 +4,7 @@
 import initEngine, { engine_version, WebEngine } from "#lib/wasm/kamori-engine/kamori_engine.js";
 import type { EngineError, EngineMethod, EngineMethods, PageMessage, WorkerMessage } from "./protocol";
 import { engineTokenRequests } from "./tokens";
+import { isTrap } from "./trap";
 
 // The web app type-checks with the DOM library, so name only what a dedicated
 // worker scope offers here.
@@ -127,8 +128,6 @@ const restarted = (id: number): WorkerMessage => ({
   error: { code: "engine_restarted", message: "the engine stopped on an internal fault; call again" },
 });
 
-/** A Rust panic aborts, and the abort is a WebAssembly trap. */
-const isTrap = (error: unknown) => error instanceof WebAssembly.RuntimeError;
 
 /**
  * The instance has trapped: its memory may be torn and a lock in it may stay
