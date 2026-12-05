@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { engineClient } from "./client.ts";
+import { announceSignIn, engineClient } from "./client.ts";
 import { ENGINE_ACCOUNTS_CHANNEL, ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
 
 // The tabs of one browser, in one process: a BroadcastChannel bus, a lock
@@ -106,6 +106,8 @@ class FakeWorker {
   hangSaves = false;
   /** The calls whose answers were lost, which a trap answers. */
   lost = [];
+  /** The page's answers to {@link askForToken}. */
+  tokens = [];
   #engine = { open: false, keys: new Set() };
 
   constructor(world, tab) {
@@ -133,6 +135,10 @@ class FakeWorker {
     if (message.type === "lead") {
       this.lock = message.lock;
       this.world.locks.request(message.lock, this);
+      return;
+    }
+    if (message.type === "accessToken") {
+      this.tokens.push(message);
       return;
     }
     if (message.type !== "call") return;
@@ -191,6 +197,11 @@ class FakeWorker {
     }
   }
 
+  /** The engine needs an access token, as before a request to the server. */
+  askForToken() {
+    this.post({ type: "needAccessToken", requestId: this.tokens.length + 1, rejected: null });
+  }
+
   /** The engine panics in a call under way: the worker answers the calls under way and says so. */
   trap() {
     for (const id of this.lost.splice(0)) this.post({ type: "reply", id, ok: false, error: error("engine_restarted") });
@@ -241,10 +252,27 @@ const OTHER_SCOPE = "b".repeat(64);
 const SPACE = "11111111-1111-4111-8111-111111111111";
 const task = (title) => ({ kind: "task", fields: { title: { type: "text", value: title } } });
 
+/** The origin's localStorage, which every tab shares. */
+class Storage {
+  items = new Map();
+  getItem(key) {
+    return this.items.get(key) ?? null;
+  }
+  setItem(key, value) {
+    this.items.set(key, String(value));
+  }
+}
+
 class World {
   bus = new Bus();
   locks = new Locks();
   db = new Database();
+  storage = new Storage();
+
+  /** Another tab signs in to `scope`. */
+  signIn(scope) {
+    announceSignIn(scope, (name) => this.bus.open(name), this.storage);
+  }
 
   /** A tab signed in to `scope`; its bootstrap opens the engine and registers the space's key. */
   tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered, bootstrap } = {}) {
@@ -266,6 +294,7 @@ class World {
         return channel;
       },
       page: { on: (type, listener) => tab.page.on(type, listener), hidden: () => tab.page.hidden },
+      storage: world.storage,
       accessTokens: async () => ({ token: "access" }),
       bootstrap: async (engine) => {
         tab.bootstraps += 1;
@@ -613,5 +642,51 @@ describe("the engine client", () => {
     await until(() => third.events.some(([name]) => name === "unresponsive"), "the unresponsive event");
     expect(third.events).toContainEqual(["unresponsive", { waiting: true }]);
     expect(world.db.writes).toBe(0);
+  });
+
+  test("a_restored_tab_of_another_account_stops_instead_of_rejoining", async () => {
+    const world = new World();
+    world.signIn(SCOPE);
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+
+    // The tab goes into the back-forward cache, and misses another account's sign-in.
+    first.page.fire("pagehide");
+    for (const channel of first.channels) channel.muted = true;
+    world.signIn(OTHER_SCOPE);
+    await pause(5);
+    for (const channel of first.channels) {
+      channel.held.length = 0;
+      channel.unmute();
+    }
+    first.page.fire("pageshow", true);
+
+    await until(() => first.events.some(([name]) => name === "stopped"), "the stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "account_changed" }]);
+    expect(first.workers).toHaveLength(1);
+    expect(first.worker.ended).toBe(true);
+    expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
+    await expect(first.client.call("listItems", [])).rejects.toMatchObject({ code: "account_changed" });
+  });
+
+  test("an_engine_gets_no_token_once_another_account_signed_in", async () => {
+    const world = new World();
+    world.signIn(SCOPE);
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    first.worker.askForToken();
+    await until(() => first.worker.tokens.length === 1, "the first token");
+    expect(first.worker.tokens[0]).toMatchObject({ token: "access" });
+
+    // Another account signs in; this tab has not heard of it yet.
+    for (const channel of first.channels) channel.muted = true;
+    world.signIn(OTHER_SCOPE);
+    first.worker.askForToken();
+
+    await until(() => first.worker.tokens.length === 2, "the second answer");
+    expect(first.worker.tokens[1]).toMatchObject({ code: "unavailable" });
+    expect(first.worker.tokens[1].token).toBeUndefined();
+    await until(() => first.events.some(([name]) => name === "stopped"), "the stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "account_changed" }]);
   });
 });

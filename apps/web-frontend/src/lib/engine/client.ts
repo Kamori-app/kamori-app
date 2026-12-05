@@ -79,9 +79,20 @@ export interface EngineClientOptions {
   openChannel?(name: string): TabChannel;
   page?: PageLifecycle;
   timers?: Timers;
+  /** Where {@link announceSignIn} keeps the account signed in last; the origin's `localStorage` by default. */
+  storage?: SignInStorage;
   /** Tests only: the protocol this tab speaks. */
   protocolVersion?: number;
 }
+
+/** The part of `localStorage` that keeps the account signed in last. */
+export interface SignInStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/** The `localStorage` key of the scope (a hash, never an address) signed in last on this origin. */
+export const SIGNED_IN_KEY = "kamori-web-engine:signed-in";
 
 export interface EngineClient {
   /** Whether this tab owns the engine and has bootstrapped it. */
@@ -107,12 +118,32 @@ export function engineClient(options: EngineClientOptions): EngineClient {
 
 const defaultChannel = (name: string): TabChannel => new BroadcastChannel(name) as unknown as TabChannel;
 
+const browserStorage = (): SignInStorage | null => {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    // Storage is blocked for this page.
+    return null;
+  }
+};
+
 /**
  * Tells every tab that this one signs in to `scope`: the engines of other
  * accounts stop before the session cookie changes, so that none of them gets
- * the new account's token. The sign-in sends it before its first request.
+ * the new account's token. The sign-in sends it before its first request. It
+ * also keeps `scope` for the tabs that miss the message, such as one in the
+ * back-forward cache: they read it when they come back.
  */
-export function announceSignIn(scope: string, openChannel: (name: string) => TabChannel = defaultChannel): void {
+export function announceSignIn(
+  scope: string,
+  openChannel: (name: string) => TabChannel = defaultChannel,
+  storage: SignInStorage | null = browserStorage(),
+): void {
+  try {
+    storage?.setItem(SIGNED_IN_KEY, scope);
+  } catch {
+    // Storage is full or blocked: the tabs that hear the message still stop.
+  }
   const channel = openChannel(ENGINE_ACCOUNTS_CHANNEL);
   channel.postMessage({ kind: "signIn", scope, lifetime: 0, protocolVersion: ENGINE_PROTOCOL_VERSION, from: "sign-in" });
   channel.close();
@@ -168,6 +199,7 @@ class TabEngineClient implements EngineClient {
   readonly #channel: TabChannel;
   readonly #accounts: TabChannel;
   readonly #owner: EngineOwner;
+  readonly #storage: SignInStorage | null;
   readonly #handlers: Handlers = {
     changed: new Set(),
     status: new Set(),
@@ -197,6 +229,7 @@ class TabEngineClient implements EngineClient {
     this.#version = options.protocolVersion ?? ENGINE_PROTOCOL_VERSION;
     this.#timers = options.timers ?? browserTimers;
     this.#page = options.page ?? browserPage();
+    this.#storage = options.storage ?? browserStorage();
     const open = options.openChannel ?? defaultChannel;
     this.#channel = open(engineChannelName(options.scope));
     this.#accounts = open(ENGINE_ACCOUNTS_CHANNEL);
@@ -205,10 +238,13 @@ class TabEngineClient implements EngineClient {
       lock: engineChannelName(options.scope),
       createWorker: options.createWorker ?? browserWorker,
       bootstrap: options.bootstrap,
-      // An engine of an account that has stopped gets no token: the session's
-      // cookie may already belong to the next account.
+      // An engine of an account that has stopped, or whose tab missed another
+      // account's sign-in, gets no token: the session's cookie may already
+      // belong to the next account.
       accessTokens: (rejected) =>
-        this.#ended ? Promise.resolve({ code: "unavailable" }) : options.accessTokens(rejected),
+        this.#ended || this.#accountChanged()
+          ? Promise.resolve({ code: "unavailable" })
+          : options.accessTokens(rejected),
       onOwning: () => this.#takeOwnCalls(),
       onLeading: (leading) => this.#onLeading(leading),
       onEvent: (event, data) => {
@@ -408,11 +444,27 @@ class TabEngineClient implements EngineClient {
     this.#scheduleAutoSync(0);
   }
 
-  /** After a freeze or the back-forward cache: a new worker waits for the lock. */
+  /**
+   * After a freeze or the back-forward cache: a new worker waits for the lock,
+   * unless another account signed in meanwhile.
+   */
   #rejoin(): void {
-    if (this.#ended) return;
+    if (this.#ended || this.#accountChanged()) return;
     this.#owner.start();
     this.#post({ kind: "hello" });
+  }
+
+  /** Whether another account signed in last on this origin; if so, this client stops. */
+  #accountChanged(): boolean {
+    let signedIn: string | null = null;
+    try {
+      signedIn = this.#storage?.getItem(SIGNED_IN_KEY) ?? null;
+    } catch {
+      // Storage is blocked: only the sign-in message stops this client.
+    }
+    if (signedIn === null || signedIn === this.#scope) return false;
+    void this.#stop("account_changed");
+    return true;
   }
 
   /** The owner tab lets go of the engine, then waits for it again behind the other tabs. */

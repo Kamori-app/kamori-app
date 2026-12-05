@@ -28,12 +28,19 @@ const workerCalls: string[] = [];
 /** The answers to other tabs this tab did not send while `loseAnswers` was on. */
 const lost: TabMessage[] = [];
 let loseAnswers = false;
+/** While on, this tab hears nothing on its channels, as a page in the back-forward cache. */
+let deaf = false;
 const timeline: string[] = [];
 let workers: Worker[] = [];
 const outcomes = new Map<string, unknown>();
 
 function openChannel(name: string): TabChannel {
   const channel = new BroadcastChannel(name);
+  const listen = channel.addEventListener.bind(channel);
+  channel.addEventListener = ((type: string, listener: (event: MessageEvent) => void) =>
+    listen(type, (event: Event) => {
+      if (!deaf) listener(event as MessageEvent);
+    })) as typeof channel.addEventListener;
   const post = channel.postMessage.bind(channel);
   channel.postMessage = (message: TabMessage) => {
     if (loseAnswers && message.kind === "reply") {
@@ -140,6 +147,13 @@ Object.assign(globalThis, {
       loseAnswers = on;
     },
     lost: () => lost,
+    deaf: (on: boolean) => {
+      deaf = on;
+    },
+    /** Fires `pagehide` or `pageshow` as the back-forward cache does. */
+    pageTransition: (type: "pagehide" | "pageshow", persisted: boolean) =>
+      window.dispatchEvent(new PageTransitionEvent(type, { persisted })),
+    workerCount: () => workers.length,
     startAutoSync: (intervalMs: number) => client!.startAutoSync(intervalMs),
     signOut: () => client!.signOut(),
     /** Signs in to another account in this tab: the old one stops everywhere, then this tab starts the new one. */

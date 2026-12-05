@@ -1368,6 +1368,34 @@ test("signing_in_as_another_account_takes_the_engine_over", async ({ page, conte
   expect(await files(stand, "exists", generation(owner, 0))).toBe(true);
 });
 
+test("a_restored_tab_of_another_account_stops_instead_of_rejoining", async ({ page, context }) => {
+  const owner = account();
+  const next = account();
+  const home = space();
+  const theirs = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  // The tab goes into the back-forward cache: its engine ends and it hears nothing.
+  await tabs(first, "deaf", true);
+  await tabs(first, "pageTransition", "pagehide", true);
+  await expect.poll(() => heldLocks(first)).not.toContain(lockOf(owner));
+  const workers = await tabs<number>(first, "workerCount");
+
+  // Meanwhile another tab signs in to another account.
+  const second = await openTab(context, owner, [home]);
+  await tabs(second, "signIn", tabAccount(next), tabSpaces([theirs]));
+  await leads(second);
+
+  await tabs(first, "deaf", false);
+  await tabs(first, "pageTransition", "pageshow", true);
+
+  await expect.poll(async () => named(await tabEvents(first), "stopped")).toEqual([{ reason: "account_changed" }]);
+  expect(await tabs<number>(first, "workerCount")).toBe(workers);
+  expect(await heldLocks(first)).not.toContain(lockOf(owner));
+  expect((await tabRefusal(first, "listItems", home.spaceId)).code).toBe("account_changed");
+  await tabSave(second, theirs, "Bread");
+});
+
 test("sign_out_in_a_follower_stops_the_leader", async ({ page, context }) => {
   const owner = account();
   const home = space();
