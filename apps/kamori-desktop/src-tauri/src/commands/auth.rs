@@ -18,14 +18,14 @@ use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::bridge::{forget_tokens, retire_bridge};
+use super::bridge::{begin_session_runner, forget_tokens, retire_bridge, space_records};
 use super::common::{
     BrowserLoginPollRequest, BrowserLoginStartRequest, DesktopDeviceSecrets, DesktopOpaqueSuite,
     MSGPACK_CONTENT_TYPE, OpaqueSigninFinishRequest, OpaqueSigninStartRequest, SigninTotpRequest,
     cache_error, cache_key, check_cache, clear_refresh_token_secure, clear_session_username_secure,
     decode_msgpack, decode_msgpack_bytes, encode_msgpack, endpoint, load_account_master_key_secure,
     load_or_create_dav_credentials, load_or_create_device_secrets, load_refresh_credential_secure,
-    load_session_username_secure, revoke_refresh_session, send, send_sign_in,
+    load_session_username_secure, revoke_refresh_session, send_sign_in,
     store_account_master_key_secure, store_refresh_credential_secure, store_refresh_token_secure,
     store_session_username_secure, to_ui_error, wrap_recovery_space_key,
 };
@@ -56,7 +56,7 @@ struct RefreshResponse {
     refresh_token: Option<String>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct DeviceKeyPackage {
     device_id: Uuid,
     key_epoch: u32,
@@ -64,9 +64,12 @@ struct DeviceKeyPackage {
     encrypted_key_package: Vec<u8>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct SpaceSummary {
     space_id: Uuid,
+    /// `owner`, `editor` or `reader`. Anything else, or nothing, can only read.
+    #[serde(default)]
+    role: String,
     key_epoch: u32,
     history_start_seq: u64,
     current_state_start_seq: u64,
@@ -348,7 +351,14 @@ async fn reconcile_space_records(
             let id = space.space_id.to_string();
             if let Some(record) = previous.get(&id) {
                 warn!(space_id = %id, key_epoch = space.key_epoch, "kept the previous key of a space without a usable key package");
-                records.insert(id, record.clone());
+                let read_only = reads_only(&space.role);
+                records.insert(
+                    id,
+                    CollectionRecord {
+                        read_only,
+                        ..record.clone()
+                    },
+                );
             } else {
                 warn!(space_id = %id, key_epoch = space.key_epoch, "skipped a space without a usable key package");
             }
@@ -408,10 +418,16 @@ async fn reconcile_space_records(
                 key_epoch: space.key_epoch,
                 sync_start_seq: space.history_start_seq.max(space.current_state_start_seq),
                 synced_items: 0,
+                read_only: reads_only(&space.role),
             },
         );
     }
     Ok(records)
+}
+
+/// Only an owner or an editor writes; a role this version does not know only reads.
+fn reads_only(role: &str) -> bool {
+    !matches!(role, "owner" | "editor")
 }
 
 /// The current key of a space and whether this device's own package gave it. A
@@ -497,16 +513,11 @@ pub(super) async fn reconcile_device_and_spaces(
     for removed in previous_ids.difference(&current_ids) {
         let _ = runner.unregister_collection_key(removed).await;
     }
-    for collection in current.values() {
-        runner
-            .register_collection_key_epoch_from(
-                collection.id.clone(),
-                collection.key_epoch,
-                collection.cmk,
-                collection.sync_start_seq,
-            )
-            .await?;
-    }
+    // The server's list with the current roles; it registers the keys as well.
+    runner
+        .remember_spaces(space_records(&current))
+        .await
+        .map_err(cache_error)?;
     Ok(())
 }
 
@@ -676,96 +687,18 @@ async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
         clear_session_username_secure(&base)?;
         return Err(error);
     }
-    state.set_access_token(Some(refreshed.access_token)).await;
-    Ok(true)
-}
-
-/// A session without a runner: replaces the access token that the server has refused
-/// with a new one. The refresh token rotates exactly as at the start of the app: the
-/// attempt is known to the cache and the keychain before it is sent, and the new pair is
-/// stored before anything else uses it.
-///
-/// The caller holds `state.bridge` and has found no runner in it: a runner would
-/// rotate the same token.
-pub(super) async fn rotate_session_tokens(
-    state: &DesktopState,
-    base: &str,
-    refused_access_token: &str,
-) -> Result<String, UiError> {
-    // Another request has rotated them already.
-    if let Ok(current) = state.require_access_token().await
-        && current != refused_access_token
-    {
-        return Ok(current);
-    }
-    let session_ended = || UiError::new("session_ended", "the session has ended");
-    // A sign-out has forgotten the tokens: it is final, nothing is sent.
-    if state.require_access_token().await.is_err() || state.refresh_token().await.is_none() {
-        return Err(session_ended());
-    }
-    let (token, attempt) = load_refresh_credential_secure(base)?.ok_or_else(session_ended)?;
-    let username = state.username().await.ok_or_else(session_ended)?;
-    let key = cache_key(state, true)?.ok_or_else(no_key)?;
-    let credentials = crypto_core_lib::local_bridge_runner::RefreshCredentialStore::open(
-        state.cache_path(),
-        key,
-        base,
-        &token,
-        &username,
-    )
-    .map_err(cache_error)?;
-    let refreshed = refresh_startup_credential(
-        &credentials,
-        (token, attempt),
-        &username,
-        |token, attempt| store_refresh_credential_secure(base, token, attempt),
-        |request| async move {
-            let answer = send(
-                state
-                    .http()
-                    .post(endpoint(base, "/auth/refresh"))
-                    .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-                    .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-                    .body(encode_msgpack(&request)?),
-            )
-            .await;
-            match answer {
-                Ok(response) => decode_msgpack(response).await.map(Some),
-                // Only the end of the session ends the session.
-                Err(error) if error.code == "session_ended" => Ok(None),
-                // A refusal of the refresh is no answer to the request that needed it,
-                // and the refresh can be repeated as it is.
-                Err(error)
-                    if !matches!(
-                        error.code.as_str(),
-                        "offline" | "unavailable" | "rate_limited"
-                    ) =>
-                {
-                    warn!(code = %error.code, "the server refused the token refresh");
-                    Err(UiError::new("unavailable", error.message))
-                }
-                Err(error) => Err(error),
-            }
-        },
-    )
-    .await?;
-    let Some(refreshed) = refreshed else {
-        return Err(session_ended());
-    };
-    let rotated_refresh = refreshed
-        .refresh_token
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| UiError::not_an_answer("no refresh token"))?;
-    // Before anything is sent with the new access token: a failed request must not lose
-    // the token that the server has issued.
-    // In memory first, as at the start of the app: the server and the cache have moved on,
-    // so a sign-out must find this pair even if the keychain cannot be written.
-    state.set_refresh_token(Some(rotated_refresh.clone())).await;
     state
         .set_access_token(Some(refreshed.access_token.clone()))
         .await;
-    store_refresh_token_secure(base, &rotated_refresh)?;
-    Ok(refreshed.access_token)
+    if let Err(error) = begin_session_runner(state, &refreshed.access_token, &rotated_refresh).await
+    {
+        // The session stays in the keychain for the next start; this window has none.
+        let bridge = state.bridge.lock().await;
+        forget_tokens(state).await;
+        drop(bridge);
+        return Err(error);
+    }
+    Ok(true)
 }
 
 fn no_key() -> UiError {
@@ -850,6 +783,12 @@ async fn sign_in(state: &DesktopState, session: NewSession<'_>) -> Result<(), Ui
 async fn adopt(state: &DesktopState, session: &NewSession<'_>) -> Result<(), UiError> {
     let (access, refresh) = (session.access_token, session.refresh_token);
     persist_fresh_session(state, session.base, session.username, access, refresh).await?;
+    if let Err(error) = begin_session_runner(state, access, refresh).await {
+        // The caller revokes the session at the server, so nothing of it stays here.
+        let _ = clear_refresh_token_secure(session.base);
+        let _ = clear_session_username_secure(session.base);
+        return Err(error);
+    }
     state.set_access_token(Some(access.to_string())).await;
     state.set_refresh_token(Some(refresh.to_string())).await;
     Ok(())
@@ -1181,6 +1120,7 @@ mod tests {
         let bytes = encode_msgpack(&ListSpacesResponse {
             spaces: vec![SpaceSummary {
                 space_id,
+                role: "owner".into(),
                 key_epoch: 3,
                 history_start_seq: 11,
                 current_state_start_seq: 12,
@@ -1357,6 +1297,7 @@ mod tests {
             let spaces = encode_msgpack(&ListSpacesResponse {
                 spaces: vec![SpaceSummary {
                     space_id,
+                    role: "owner".into(),
                     key_epoch: 2,
                     history_start_seq: 17,
                     current_state_start_seq: 23,
@@ -1538,6 +1479,7 @@ mod tests {
         ) -> SpaceSummary {
             SpaceSummary {
                 space_id: id,
+                role: "owner".into(),
                 key_epoch: epoch,
                 history_start_seq: start,
                 current_state_start_seq: 0,
@@ -1578,6 +1520,7 @@ mod tests {
             key_epoch: epoch,
             sync_start_seq: start,
             synced_items: 4,
+            read_only: false,
         }
     }
 
@@ -2173,12 +2116,81 @@ mod tests {
 
     type Arrivals = tokio::sync::mpsc::UnboundedReceiver<()>;
 
-    /// Issues the tokens `T1`, `T2` and so on, and knows no spaces.
+    /// Issues the tokens `T1`, `T2` and so on. Lists the spaces created on it and those a
+    /// test puts in `spaces`, and accepts every edit unless `operations_down`.
     struct SessionServer {
         base: String,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         revoked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         held: std::sync::Arc<std::sync::Mutex<Option<Held>>>,
+        spaces: std::sync::Arc<std::sync::Mutex<Vec<SpaceSummary>>>,
+        operations_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// What creating a space sends, as far as the listing needs it.
+    #[derive(serde::Deserialize)]
+    struct CreatedSpace {
+        space_id: Uuid,
+        #[serde(with = "serde_bytes")]
+        encrypted_metadata: Vec<u8>,
+        device_key_packages: Vec<DeviceKeyPackage>,
+    }
+
+    /// The answers about spaces and edits; `None` for every other request.
+    fn answer_spaces_and_edits(
+        method: &str,
+        path: &str,
+        body: &[u8],
+        spaces: &std::sync::Mutex<Vec<SpaceSummary>>,
+        operations_down: bool,
+        appended: &std::sync::atomic::AtomicU64,
+    ) -> Option<(&'static str, Vec<u8>)> {
+        let ok =
+            |value: serde_json::Value| Some(("200 OK", rmp_serde::to_vec_named(&value).unwrap()));
+        match (method, path) {
+            ("POST", "/spaces") => {
+                // Ids go as text, as `encode_msgpack` writes them.
+                let mut body = rmp_serde::Deserializer::new(body).with_human_readable();
+                let created = <CreatedSpace as serde::Deserialize>::deserialize(&mut body).unwrap();
+                spaces.lock().unwrap().push(SpaceSummary {
+                    space_id: created.space_id,
+                    role: "owner".into(),
+                    key_epoch: 1,
+                    history_start_seq: 0,
+                    current_state_start_seq: 0,
+                    encrypted_metadata: created.encrypted_metadata,
+                    device_key_packages: created.device_key_packages,
+                });
+                ok(serde_json::json!({}))
+            }
+            ("GET", "/spaces") => {
+                let spaces = spaces.lock().unwrap().clone();
+                Some((
+                    "200 OK",
+                    encode_msgpack(&ListSpacesResponse { spaces }).unwrap(),
+                ))
+            }
+            ("POST", "/operations") if operations_down => {
+                Some(("503 Service Unavailable", b"down".to_vec()))
+            }
+            ("POST", "/operations") => {
+                let seq = 1 + appended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ok(serde_json::json!({"accepted": true, "duplicate": false, "space_seq": seq}))
+            }
+            ("GET", _) if path.starts_with("/operations?") => {
+                let url = url::Url::parse(&format!("http://cloud{path}")).unwrap();
+                let since = url
+                    .query_pairs()
+                    .find(|(name, _)| name == "since")
+                    .map(|(_, value)| value.parse::<u64>().unwrap())
+                    .unwrap();
+                ok(serde_json::json!({"operations": [], "next_cursor": since}))
+            }
+            ("GET", _) if path.starts_with("/spaces/") && path.ends_with("/devices") => {
+                ok(serde_json::json!({"devices": []}))
+            }
+            _ => None,
+        }
     }
 
     /// Requests to `path` announce themselves and wait until the sender is dropped.
@@ -2194,12 +2206,22 @@ mod tests {
             let held = std::sync::Arc::new(std::sync::Mutex::new(None::<Held>));
             let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let refreshes = std::sync::atomic::AtomicU32::new(0);
+            let spaces = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let operations_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let appended = std::sync::atomic::AtomicU64::new(0);
             let (holding, revoking) = (held.clone(), revoked.clone());
-            let (base, seen) = body_server(move |_, path, body| {
+            let (listing, down) = (spaces.clone(), operations_down.clone());
+            let (base, seen) = body_server(move |method, path, body| {
                 let waiting = holding.lock().unwrap().clone();
                 if let Some(waiting) = waiting.filter(|waiting| waiting.path == path) {
                     let _ = waiting.arrived.send(());
                     let _ = waiting.open.lock().unwrap().recv();
+                }
+                let down = down.load(std::sync::atomic::Ordering::SeqCst);
+                if let Some(answer) =
+                    answer_spaces_and_edits(method, path, body, &listing, down, &appended)
+                {
+                    return answer;
                 }
                 let answer = match path {
                     "/auth/logout" => {
@@ -2215,7 +2237,6 @@ mod tests {
                             "refresh_token": format!("T{next}"),
                         })
                     }
-                    "/spaces" => serde_json::json!({"spaces": []}),
                     "/spaces/recovery-key-packages" => serde_json::json!({"packages": []}),
                     _ => serde_json::json!({}),
                 };
@@ -2226,6 +2247,8 @@ mod tests {
                 seen,
                 revoked,
                 held,
+                spaces,
+                operations_down,
             }
         }
 
@@ -2250,6 +2273,12 @@ mod tests {
             seen.iter().filter(|line| line.ends_with(path)).count()
         }
 
+        /// Requests that are exactly "METHOD path".
+        fn count_exactly(&self, line: &str) -> usize {
+            let seen = self.seen.lock().unwrap();
+            seen.iter().filter(|seen| *seen == line).count()
+        }
+
         fn state(&self) -> DesktopState {
             DesktopState::for_tests(&self.base)
         }
@@ -2270,8 +2299,20 @@ mod tests {
         async fn signed_in_before(&self) -> DesktopState {
             let state = self.state();
             self.sign_in(&state, "alice", "T0").await;
-            forget_tokens(&state).await;
+            end_the_process(&state).await;
             state
+        }
+
+        /// The next start of the app, with the cache and the keychain of `state`.
+        async fn restart(&self, state: DesktopState) -> DesktopState {
+            let path = state.cache_path().to_path_buf();
+            let account = state.cache_key_account().to_string();
+            end_the_process(&state).await;
+            // The instance lock goes with the last handle of the state.
+            drop(state);
+            DesktopState::new(&self.base, path, account)
+                .unwrap()
+                .with_any_dav_port()
         }
 
         async fn assert_signed_out(&self, state: &DesktopState) {
@@ -2285,6 +2326,16 @@ mod tests {
             );
             assert_eq!(load_session_username_secure(&self.base).unwrap(), None);
         }
+    }
+
+    /// What the end of the process leaves: the session in the keychain and the cache,
+    /// nothing in memory.
+    async fn end_the_process(state: &DesktopState) {
+        let retired = retire_bridge(state, &mut *state.bridge.lock().await).await;
+        if let Some(runner) = retired {
+            runner.stop().await.unwrap();
+        }
+        forget_tokens(state).await;
     }
 
     async fn at_once<T>(future: impl Future<Output = T>) -> T {
@@ -2456,7 +2507,7 @@ mod tests {
         let runner = LocalBridgeRunner::new(config).unwrap();
         *state.bridge.lock().await = Some(runner.clone());
         let (mut arrivals, release) = server.hold("/spaces");
-        start_sync_task(&state, runner).await;
+        start_sync_task(&state, runner, true).await;
         at_once(arrivals.recv()).await.unwrap();
         at_once(sign_out(&state)).await.unwrap();
         server.release(release);
@@ -2725,7 +2776,7 @@ mod tests {
             server.sign_in(&state, "alice", "T0").await;
             assert!(state.cache_path().exists());
             assert!(stored_key(&state, "").is_some());
-            forget_tokens(&state).await;
+            end_the_process(&state).await;
             assert!(at_once(restore(&state)).await.unwrap(), "{case}");
         }
     }
@@ -2931,15 +2982,15 @@ mod tests {
             "unavailable",
         );
 
-        // Creating a space: a signed-in window, and the server that never answers.
-        let signed_in_state = DesktopState::for_tests_with_http(&base, short_client());
+        // Creating a space needs the session's runner, whose requests have the timeouts
+        // of `cloud_http_client()` in core. Without one nothing is sent.
+        let signed_out_state = DesktopState::for_tests_with_http(&base, short_client());
         store_account_master_key_secure(&base, "alice", &[21; 32]).unwrap();
-        signed_in_state.set_username(Some("alice".into())).await;
-        signed_in_state.set_access_token(Some("A0".into())).await;
-        let created = super::super::collections::create_space(&signed_in_state, "Family".into());
+        signed_out_state.set_username(Some("alice".into())).await;
+        let created = super::super::collections::create_space(&signed_out_state, "Family".into());
         assert_code(
             within_five_seconds("create space", created).await,
-            "unavailable",
+            "session_ended",
         );
 
         // Signing out waits for this request before it erases anything.
@@ -2991,5 +3042,254 @@ mod tests {
         });
         let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into()).await;
         assert_code(polled, "unauthenticated");
+    }
+
+    // --- One runner for the whole session. ---
+
+    use super::super::{
+        bridge::{connection_info, rotate_dav, run_sync, start_listener, stop_listener},
+        collections::create_space,
+        common::{load_or_create_device_secrets, stored_cache_key},
+    };
+    use crypto_core_lib::{
+        local_bridge_runner::{RefreshCredentialStore, SpaceRecord},
+        pim::{PimResourceKind, PimValue},
+    };
+
+    async fn the_runner(state: &DesktopState) -> LocalBridgeRunner {
+        let runner = state.bridge.lock().await.clone();
+        runner.expect("signed in, the session has its runner")
+    }
+
+    async fn queue_an_edit(runner: &LocalBridgeRunner, space_id: Uuid) {
+        let fields = std::collections::BTreeMap::from([(
+            "title".to_string(),
+            PimValue::Text("Milk".into()),
+        )]);
+        runner
+            .upsert_pim_item(space_id, Uuid::new_v4(), PimResourceKind::Task, fields)
+            .await
+            .unwrap();
+    }
+
+    /// The cache opened as alice's: her remembered spaces, and how many of her edits
+    /// wait to be sent.
+    async fn kept_for_alice(state: &DesktopState, base: &str) -> (Vec<SpaceRecord>, u32) {
+        let key = stored_cache_key(state).unwrap().unwrap();
+        // The sign-out erased the scope of her session; this one only reads.
+        RefreshCredentialStore::start_session(state.cache_path(), key, base, "alice", "A9", "T9")
+            .unwrap();
+        let identity = load_or_create_device_secrets(base, "alice")
+            .unwrap()
+            .bridge_identity();
+        let config = LocalBridgeConfig::new(state.cache_path(), base, "A9")
+            .with_sqlite_key(key)
+            .with_device_identity(identity);
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        let spaces = runner.remembered_spaces().await.unwrap();
+        let statuses = runner.space_statuses().await.unwrap();
+        (spaces, statuses.iter().map(|status| status.pending).sum())
+    }
+
+    #[tokio::test]
+    async fn sync_runs_without_the_dav_server() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let space = create_space(&state, "Family".into()).await.unwrap();
+        let runner = the_runner(&state).await;
+        assert!(!runner.is_running().await);
+
+        queue_an_edit(&runner, Uuid::parse_str(&space.id).unwrap()).await;
+        at_once(run_sync(&state)).await.unwrap();
+
+        assert_eq!(server.count_exactly("POST /operations"), 1);
+        assert!(!runner.is_running().await, "the listener was never needed");
+        assert!(!state.snapshot().await.server.running);
+    }
+
+    #[tokio::test]
+    async fn restore_starts_the_listener_that_was_on() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        start_listener(&state).await.unwrap();
+
+        let state = server.restart(state).await;
+        assert!(at_once(restore(&state)).await.unwrap());
+
+        assert!(
+            state.snapshot().await.server.running,
+            "the listener that was on runs again"
+        );
+        let address = the_runner(&state).await.local_addr().await.unwrap();
+        std::net::TcpStream::connect(address).expect("DAV apps reach it");
+    }
+
+    #[tokio::test]
+    async fn stopped_listener_stays_stopped_after_restore() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        start_listener(&state).await.unwrap();
+        stop_listener(&state).await.unwrap();
+        // Only the listener stops: the session and its sync go on.
+        assert!(!the_runner(&state).await.is_running().await);
+
+        let state = server.restart(state).await;
+        assert!(at_once(restore(&state)).await.unwrap());
+
+        assert!(!the_runner(&state).await.is_running().await);
+        assert!(!state.snapshot().await.server.running);
+    }
+
+    #[tokio::test]
+    async fn rotated_dav_password_reaches_the_running_listener() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        start_listener(&state).await.unwrap();
+        let before = connection_info(&state).await.unwrap();
+
+        let after = rotate_dav(&state).await.unwrap();
+
+        assert_ne!(before.password, after.password);
+        let runner = the_runner(&state).await;
+        assert!(runner.is_running().await);
+        let address = runner.local_addr().await.unwrap();
+        let http = cloud_http_client().unwrap();
+        let status = |username: String, password: String| {
+            let http = http.clone();
+            async move {
+                http.request(
+                    reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+                    format!("http://{address}/"),
+                )
+                .basic_auth(username, Some(password))
+                .header("Depth", "0")
+                .send()
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(
+            status(before.username, before.password).await,
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_ne!(
+            status(after.username, after.password).await,
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// A space whose role the server does not name as one that writes is read-only.
+    #[tokio::test]
+    async fn space_roles_from_the_server_are_remembered() {
+        let server = SessionServer::start();
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let roles = [
+            ("owner", false),
+            ("editor", false),
+            ("reader", true),
+            ("auditor", true),
+            ("", true),
+        ];
+        let mut expected = std::collections::BTreeMap::new();
+        for (number, (role, read_only)) in roles.into_iter().enumerate() {
+            let key = [40 + number as u8; 32];
+            let space_id = Uuid::new_v4();
+            let package = DeviceKeyPackage {
+                device_id: secrets.device_id,
+                key_epoch: 1,
+                encrypted_key_package: rmp_serde::to_vec_named(
+                    &CryptoEngine::encrypt_group_key_for_peer(&key, &secrets.hpke_public_key)
+                        .unwrap(),
+                )
+                .unwrap(),
+            };
+            server.spaces.lock().unwrap().push(SpaceSummary {
+                space_id,
+                role: role.into(),
+                key_epoch: 1,
+                history_start_seq: 0,
+                current_state_start_seq: 0,
+                encrypted_metadata: secret_vault::encrypt(
+                    &key,
+                    &rmp_serde::to_vec_named(&serde_json::json!({"name": role})).unwrap(),
+                )
+                .unwrap(),
+                device_key_packages: vec![package],
+            });
+            expected.insert(space_id, read_only);
+        }
+        let state = server.state();
+
+        server.sign_in(&state, "alice", "T0").await;
+
+        let remembered = the_runner(&state).await.remembered_spaces().await.unwrap();
+        let remembered = remembered
+            .iter()
+            .map(|space| (space.space_id, space.read_only))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(remembered, expected);
+    }
+
+    #[tokio::test]
+    async fn sign_out_forgets_spaces_and_keeps_the_queue() {
+        // Without a runner: the app has started again, and nothing has restored the
+        // session (or a restore gave up). The session is only in the keychain and the cache.
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let state = server.restart(state).await;
+        let key = stored_cache_key(&state).unwrap().unwrap();
+        let identity = load_or_create_device_secrets(&server.base, "alice")
+            .unwrap()
+            .bridge_identity();
+        let config = LocalBridgeConfig::new(state.cache_path(), &server.base, "A0")
+            .with_sqlite_key(key)
+            .with_device_identity(identity);
+        let earlier = LocalBridgeRunner::new(config).unwrap();
+        let space_id = Uuid::new_v4();
+        let space = SpaceRecord {
+            space_id,
+            name: "Family".into(),
+            key_epoch: 1,
+            cmk: [5; 32],
+            sync_start_seq: 0,
+            read_only: false,
+        };
+        earlier.remember_space(space).await.unwrap();
+        queue_an_edit(&earlier, space_id).await;
+        drop(earlier);
+        assert!(state.bridge.lock().await.is_none());
+
+        let signed_out = sign_out(&state).await.unwrap();
+
+        assert_eq!(signed_out.warning, None);
+        let (spaces, pending) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "without a runner: {spaces:?}");
+        assert_eq!(pending, 1, "without a runner");
+
+        // With the runner of the session.
+        let server = SessionServer::start();
+        server
+            .operations_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let created = create_space(&state, "Family".into()).await.unwrap();
+        let runner = the_runner(&state).await;
+        assert_eq!(runner.remembered_spaces().await.unwrap().len(), 1);
+        queue_an_edit(&runner, Uuid::parse_str(&created.id).unwrap()).await;
+        drop(runner);
+
+        let signed_out = sign_out(&state).await.unwrap();
+
+        assert_eq!(signed_out.warning, None);
+        let (spaces, pending) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "with a runner: {spaces:?}");
+        assert_eq!(pending, 1, "with a runner");
     }
 }

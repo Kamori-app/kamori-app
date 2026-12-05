@@ -1,8 +1,13 @@
 //! Server-backed security-space commands surfaced as collections in the desktop UI.
 
-use crypto_core_lib::{CryptoEngine, local_bridge_runner::LocalBridgeRunner, secret_vault};
+use crypto_core_lib::{
+    CryptoEngine,
+    local_bridge_runner::{LocalBridgeRunner, SpaceRecord},
+    secret_vault,
+};
 use serde::Serialize;
 use tauri::State;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -10,11 +15,10 @@ use crate::{
     state::{CollectionRecord, DesktopState},
 };
 
-use super::auth::rotate_session_tokens;
 use super::bridge::sync_runtime_tokens;
 use super::common::{
-    MSGPACK_CONTENT_TYPE, encode_msgpack, endpoint, load_account_master_key_secure,
-    load_or_create_device_secrets, send, to_ui_error, wrap_recovery_space_key,
+    encode_msgpack, load_account_master_key_secure, load_or_create_device_secrets, to_ui_error,
+    wrap_recovery_space_key,
 };
 
 #[derive(Serialize)]
@@ -65,19 +69,16 @@ pub(super) async fn create_space(
             .into());
     }
 
-    let access_token = state.require_access_token().await.map_err(|_| {
+    let session_ended = || {
         UiError::new(
             "session_ended",
             "sign in again before creating a collection",
         )
-    })?;
+    };
+    // Signed in means a runner: it sends, and replaces a refused token itself.
+    let runner = state.require_runner().await.map_err(|_| session_ended())?;
     let base = state.cloud_base_url().await;
-    let username = state.username().await.ok_or_else(|| {
-        UiError::new(
-            "session_ended",
-            "sign in again before creating a collection",
-        )
-    })?;
+    let username = state.username().await.ok_or_else(session_ended)?;
     let device = load_or_create_device_secrets(&base, &username)?;
     let space_id = Uuid::new_v4();
     let space_key = CryptoEngine::random_symmetric_key().0;
@@ -104,7 +105,7 @@ pub(super) async fn create_space(
         }],
         encrypted_recovery_key_package,
     })?;
-    post_space(state, &base, &access_token, body).await?;
+    post_through(state, &runner, body).await?;
 
     let id = space_id.to_string();
     let record = CollectionRecord {
@@ -114,12 +115,24 @@ pub(super) async fn create_space(
         key_epoch: 1,
         sync_start_seq: 0,
         synced_items: 0,
+        // Who creates a space owns it.
+        read_only: false,
     };
     state.upsert_collection(record.clone()).await;
-
-    if let Some(runner) = state.bridge.lock().await.as_ref().cloned() {
+    let space = SpaceRecord {
+        space_id,
+        name: name.clone(),
+        key_epoch: 1,
+        cmk: space_key,
+        sync_start_seq: 0,
+        read_only: false,
+    };
+    if let Err(error) = runner.remember_space(space).await {
+        // The space exists at the server: its key is used now, and the next update of
+        // the spaces remembers it.
+        warn!(%space_id, error = %format!("{error:#}"), "a new space could not be remembered yet");
         runner
-            .register_collection_key_epoch(record.id.clone(), record.key_epoch, record.cmk)
+            .register_collection_key_epoch(id.clone(), 1, space_key)
             .await;
     }
 
@@ -128,46 +141,6 @@ pub(super) async fn create_space(
         name,
         synced_items: 0,
     })
-}
-
-/// Sends the new space. A refused access token is replaced once, as the runner does, and
-/// the request is repeated with the same bytes.
-async fn post_space(
-    state: &DesktopState,
-    base: &str,
-    access_token: &str,
-    body: Vec<u8>,
-) -> Result<(), UiError> {
-    let live = state.bridge.lock().await.clone();
-    if let Some(runner) = live {
-        return post_through(state, &runner, body).await;
-    }
-    let send_with = |access_token: String, body: Vec<u8>| async move {
-        send(
-            state
-                .http()
-                .post(endpoint(base, "/spaces"))
-                .bearer_auth(access_token)
-                .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-                .body(body),
-        )
-        .await
-        .map(drop)
-    };
-    match send_with(access_token.to_string(), body.clone()).await {
-        Err(error) if error.code == "session_ended" => {}
-        other => return other,
-    }
-    // No runner starts, and none is retired, while the token rotates.
-    let bridge = state.bridge.lock().await;
-    if let Some(runner) = bridge.as_ref().cloned() {
-        drop(bridge);
-        return post_through(state, &runner, body).await;
-    }
-    let renewed = rotate_session_tokens(state, base, access_token).await?;
-    drop(bridge);
-    send_with(renewed, body).await
 }
 
 /// The runner sends, and rotates the tokens itself; the keychain gets what it ends with.
@@ -303,8 +276,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A window with the session of an earlier sign-in: tokens `A0` and `T0` in memory,
-    /// the keychain and the cache, and no runner.
+    /// A signed-in window: tokens `A0` and `T0` in memory, the keychain and the cache,
+    /// and the runner of the session.
     async fn signed_in(base: &str) -> DesktopState {
         let state = DesktopState::for_tests(base);
         signed_in_with(&state, base).await;
@@ -329,6 +302,37 @@ mod tests {
         state.set_username(Some("alice".into())).await;
         state.set_access_token(Some("A0".into())).await;
         state.set_refresh_token(Some("T0".into())).await;
+        let config = crypto_core_lib::local_bridge_runner::LocalBridgeConfig::new(
+            state.cache_path(),
+            base,
+            "A0",
+        )
+        .with_refresh_token("T0")
+        .with_sqlite_key(key);
+        *state.bridge.lock().await = Some(LocalBridgeRunner::new(config).unwrap());
+    }
+
+    #[tokio::test]
+    async fn created_space_is_remembered() {
+        let (base, _) = serve(|path, _| match path {
+            "/spaces" => (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({})).unwrap(),
+            ),
+            _ => ("404 Not Found", Vec::new()),
+        });
+        let state = signed_in(&base).await;
+
+        let space = create_space(&state, "Family".into()).await.unwrap();
+
+        let runner = state.bridge.lock().await.clone().unwrap();
+        let remembered = runner.remembered_spaces().await.unwrap();
+        assert_eq!(remembered.len(), 1, "{remembered:?}");
+        assert_eq!(remembered[0].space_id.to_string(), space.id);
+        assert_eq!(remembered[0].name, "Family");
+        assert_eq!(remembered[0].key_epoch, 1);
+        // Who creates a space owns it.
+        assert!(!remembered[0].read_only);
     }
 
     #[tokio::test]
@@ -410,15 +414,6 @@ mod tests {
             _ => ("404 Not Found", Vec::new()),
         });
         let state = signed_in(&base).await;
-        let key = cache_key(&state, true).unwrap().unwrap();
-        let config = crypto_core_lib::local_bridge_runner::LocalBridgeConfig::new(
-            state.cache_path(),
-            &base,
-            "A0",
-        )
-        .with_refresh_token("T0")
-        .with_sqlite_key(key);
-        *state.bridge.lock().await = Some(LocalBridgeRunner::new(config).unwrap());
 
         create_space(&state, "Family".into()).await.unwrap();
 
@@ -434,30 +429,6 @@ mod tests {
         assert_eq!(
             load_refresh_token_secure(&base).unwrap().as_deref(),
             Some("T1")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_sign_out_between_the_refusal_and_the_rotation_is_final() {
-        let (base, seen) = serve(|_, _| ("500 Internal Server Error", Vec::new()));
-        let state = signed_in(&base).await;
-        super::super::bridge::forget_tokens(&state).await;
-
-        let error = rotate_session_tokens(&state, &base, "A0")
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.code, "session_ended", "{error}");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "{:?}",
-            seen.lock().unwrap()
-        );
-        assert!(state.require_access_token().await.is_err());
-        assert_eq!(state.refresh_token().await, None);
-        assert_eq!(
-            load_refresh_token_secure(&base).unwrap().as_deref(),
-            Some("T0")
         );
     }
 

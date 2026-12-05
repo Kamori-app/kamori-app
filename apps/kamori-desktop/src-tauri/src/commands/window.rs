@@ -165,7 +165,9 @@ pub(super) async fn configure(state: &DesktopState, cloud_base_url: &str) -> Res
     if normalized == previous_base_url {
         return Ok(());
     }
-    if state.require_access_token().await.is_ok()
+    // Signed in means a runner; tokens or a name without one are a session as well.
+    if state.bridge.lock().await.is_some()
+        || state.access_token.read().await.is_some()
         || state.refresh_token().await.is_some()
         || state.username().await.is_some()
     {

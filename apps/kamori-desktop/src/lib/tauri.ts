@@ -79,7 +79,8 @@ export interface LogoutResult {
 }
 
 export interface DashboardSnapshot {
-  has_access_token: boolean;
+  /** The session has its runner: sync runs, whether or not the DAV listener does. */
+  signed_in: boolean;
   server: LocalServerStatus;
   collections_total: number;
   synced_items_total: number;

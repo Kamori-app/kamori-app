@@ -83,7 +83,8 @@ pub struct CollectionSummary {
 /// Combined snapshot for dashboard cards.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
-    pub has_access_token: bool,
+    /// The session has its runner: from the sign-in or restore to the sign-out.
+    pub signed_in: bool,
     pub server: LocalServerStatus,
     pub collections_total: usize,
     pub synced_items_total: u64,

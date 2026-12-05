@@ -9,10 +9,13 @@ use crate::{
 
 use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
-    clear_refresh_token_secure, clear_session_username_secure, keep_cache_key_aside,
-    load_refresh_token_secure, revoke_refresh_session, stored_cache_key, to_ui_error,
+    cache_files_exist, clear_refresh_token_secure, clear_session_username_secure,
+    keep_cache_key_aside, load_refresh_token_secure, revoke_refresh_session, stored_cache_key,
+    to_ui_error,
 };
-use crypto_core_lib::local_bridge_runner::reset_unreadable_cache;
+use crypto_core_lib::local_bridge_runner::{
+    LocalBridgeConfig, LocalBridgeRunner, reset_unreadable_cache,
+};
 
 /// Returns a dashboard snapshot used by SPA cards.
 #[tauri::command]
@@ -124,19 +127,22 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     };
 
     let mut local_warnings = Vec::new();
-    if let Some(runner) = retired {
-        if let Err(error) = runner.clear_persisted_credentials().await {
-            local_warnings.push(format!(
-                "Encrypted cached credentials could not be removed: {}",
-                to_ui_error(error)
-            ));
+    match retired {
+        Some(runner) => {
+            local_warnings.extend(forget_session_in_cache(&runner).await);
+            if let Err(error) = runner.stop().await {
+                local_warnings.push(format!(
+                    "The local DAV bridge could not be stopped cleanly: {}",
+                    to_ui_error(error)
+                ));
+            }
         }
-        if let Err(error) = runner.stop().await {
-            local_warnings.push(format!(
-                "The local DAV bridge could not be stopped cleanly: {}",
-                to_ui_error(error)
-            ));
-        }
+        // A restore that was given up, or none at all: the cache still has the session.
+        None => match open_cache_of_ended_session(state, &cloud_base_url) {
+            Ok(Some(cache)) => local_warnings.extend(forget_session_in_cache(&cache).await),
+            Ok(None) => {}
+            Err(warning) => local_warnings.push(warning),
+        },
     }
     let keychain_warning = clear_refresh_token_secure(&cloud_base_url).err();
     let username_keychain_warning = clear_session_username_secure(&cloud_base_url).err();
@@ -188,4 +194,47 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
         server_session_revoked,
         warning,
     })
+}
+
+/// Forgets the remembered spaces, with their keys, and the tokens of the session that
+/// ends. The queue stays: the edits are sent after the next sign-in.
+async fn forget_session_in_cache(runner: &LocalBridgeRunner) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // First: the account is known only until the credentials are cleared.
+    if let Err(error) = runner.forget_spaces().await {
+        warnings.push(format!(
+            "The keys of the spaces could not be removed from this computer: {}",
+            to_ui_error(error)
+        ));
+    }
+    if let Err(error) = runner.clear_persisted_credentials().await {
+        warnings.push(format!(
+            "Encrypted cached credentials could not be removed: {}",
+            to_ui_error(error)
+        ));
+    }
+    warnings
+}
+
+/// The cache of a session that has no runner, opened only to forget the session. Only
+/// with the key the keychain has, and only a cache that is there: nothing is created.
+fn open_cache_of_ended_session(
+    state: &DesktopState,
+    base: &str,
+) -> Result<Option<LocalBridgeRunner>, String> {
+    let cannot = |error: String| {
+        format!("The keys of the spaces could not be removed from this computer: {error}")
+    };
+    let Some(key) = stored_cache_key(state).map_err(|error| cannot(error.message))? else {
+        return Ok(None);
+    };
+    if !cache_files_exist(state.cache_path()).map_err(|error| cannot(error.message))? {
+        return Ok(None);
+    }
+    // Never started and given no refresh token: it neither sends nor rotates anything.
+    let config =
+        LocalBridgeConfig::new(state.cache_path(), base, "signed-out").with_sqlite_key(key);
+    LocalBridgeRunner::new(config)
+        .map(Some)
+        .map_err(|error| cannot(format!("{error:#}")))
 }

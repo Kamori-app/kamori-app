@@ -25,7 +25,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "restore_session": return restored;
       case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
-      case "dashboard_snapshot": return { has_access_token: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4 };
+      case "dashboard_snapshot": return { signed_in: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4 };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
       case "stop_local_server": running = false; return { running, bind_addr: "127.0.0.1:8181" };
       case "sync_now": return 3;
@@ -87,9 +87,14 @@ test("restored desktop preserves cached controls through offline sync failure an
   await expect(page.getByText("Sync complete: applied 3 encrypted operations.")).toBeVisible();
   await page.getByRole("button", { name: "Stop DAV bridge", exact: true }).click();
   await expect(page.getByRole("button", { name: "Start DAV bridge", exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "Sync now", exact: true })).toBeDisabled();
+  // Only the DAV listener stops: the session syncs as long as it lasts.
+  await expect(page.getByRole("button", { name: "Sync now", exact: true })).toBeEnabled();
+  await expect(page.getByText("Local DAV bridge stopped. Encrypted sync goes on in the background.")).toBeVisible();
+  await page.getByRole("button", { name: "Sync now", exact: true }).click();
+  await expect(page.getByText("Sync complete: applied 3 encrypted operations.")).toBeVisible();
   expect(ipc.calls.filter(c => ["sync_now", "stop_local_server"].includes(c.command))).toEqual([
     { command: "sync_now", payload: {} }, { command: "sync_now", payload: {} }, { command: "stop_local_server", payload: {} },
+    { command: "sync_now", payload: {} },
   ]);
   expect(ipc.calls.slice(0, 3)).toEqual([
     { command: "configure_backend", payload: { cloudBaseUrl: "https://api.kamori.app" } },

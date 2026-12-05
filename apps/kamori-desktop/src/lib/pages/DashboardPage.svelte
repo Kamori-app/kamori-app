@@ -12,9 +12,9 @@
       title: 'Desktop control center', intro: 'Encrypted sync is primary. The local DAV bridge is an optional compatibility layer.', running: 'Running', stopped: 'Stopped',
       server: 'Local DAV bridge', port: 'Address', spaces: 'Spaces', vaults: 'Encrypted spaces', items: 'Synced items', cache: 'Applied to local cache',
       start: 'Start DAV bridge', stop: 'Stop DAV bridge', syncing: 'Syncing…', sync: 'Sync now', hide: 'Hide DAV details', show: 'Set up a DAV app',
-      started: 'Local DAV bridge started. Background encrypted sync is active.', stoppedNotice: 'Local DAV bridge and background sync stopped.',
-      syncDone: (count: number) => `Sync complete: applied ${count} encrypted operations.`, stopRotate: 'Stop the local bridge before rotating credentials.',
-      rotateConfirm: 'Rotate the DAV password? Existing DAV apps will need the new password.', rotated: 'DAV password rotated. Update every connected DAV app.',
+      started: 'Local DAV bridge started.', stoppedNotice: 'Local DAV bridge stopped. Encrypted sync goes on in the background.',
+      syncDone: (count: number) => `Sync complete: applied ${count} encrypted operations.`,
+      rotateConfirm: 'Rotate the DAV password? Connected DAV apps will need the new password at once.', rotated: 'DAV password rotated. Update every connected DAV app.',
       copied: (label: string) => `${label} copied.`, copyFailed: (label: string) => `Could not copy ${label.toLowerCase()}. Select it manually.`,
       setup: 'Optional DAV app setup', setupBody: 'Details remain visible for 60 seconds. The bridge accepts connections only from this computer.', rotate: 'Rotate password',
       username: 'Username', password: 'Dedicated DAV password', copy: 'Copy', noSpaces: 'Create a space before connecting a DAV app.', calendar: 'Calendar URL', addressBook: 'Address book URL',
@@ -29,9 +29,9 @@
       title: 'Центр управления', intro: 'Основа продукта — зашифрованная синхронизация. Локальный DAV-мост остаётся необязательным слоем совместимости.', running: 'Работает', stopped: 'Остановлен',
       server: 'Локальный DAV-мост', port: 'Адрес', spaces: 'Пространства', vaults: 'Зашифрованные пространства', items: 'Синхронизировано', cache: 'Применено к локальному кешу',
       start: 'Запустить DAV-мост', stop: 'Остановить DAV-мост', syncing: 'Синхронизация…', sync: 'Синхронизировать', hide: 'Скрыть данные DAV', show: 'Настроить DAV-приложение',
-      started: 'Локальный DAV-мост запущен. Фоновая зашифрованная синхронизация активна.', stoppedNotice: 'Локальный DAV-мост и фоновая синхронизация остановлены.',
-      syncDone: (count: number) => `Синхронизация завершена: применено операций — ${count}.`, stopRotate: 'Перед сменой реквизитов остановите локальный мост.',
-      rotateConfirm: 'Сменить пароль DAV? Его потребуется обновить во всех подключённых приложениях.', rotated: 'Пароль DAV изменён. Обновите его во всех подключённых приложениях.',
+      started: 'Локальный DAV-мост запущен.', stoppedNotice: 'Локальный DAV-мост остановлен. Зашифрованная синхронизация продолжается в фоне.',
+      syncDone: (count: number) => `Синхронизация завершена: применено операций — ${count}.`,
+      rotateConfirm: 'Сменить пароль DAV? Подключённым приложениям сразу понадобится новый пароль.', rotated: 'Пароль DAV изменён. Обновите его во всех подключённых приложениях.',
       copied: (label: string) => `${label}: скопировано.`, copyFailed: (label: string) => `Не удалось скопировать «${label}». Выделите значение вручную.`,
       setup: 'Настройка необязательного DAV-приложения', setupBody: 'Данные показываются 60 секунд. Мост принимает подключения только с этого компьютера.', rotate: 'Сменить пароль',
       username: 'Имя пользователя', password: 'Отдельный пароль DAV', copy: 'Копировать', noSpaces: 'Создайте пространство перед подключением DAV-приложения.', calendar: 'URL календаря', addressBook: 'URL адресной книги',
@@ -56,7 +56,7 @@
   const refresh = async () => {
     const snap = await api.dashboardSnapshot();
     session.set({
-      hasSession: snap.has_access_token,
+      hasSession: snap.signed_in,
       serverRunning: snap.server.running,
       bindAddr: snap.server.bind_addr,
       collectionsTotal: snap.collections_total,
@@ -124,10 +124,6 @@
 
   const rotateCredentials = async () => {
     operationError = '';
-    if ($session.serverRunning) {
-      operationError = copy.stopRotate;
-      return;
-    }
     if (!window.confirm(copy.rotateConfirm)) {
       return;
     }
@@ -185,7 +181,7 @@
   <div class="mt-6 flex flex-wrap gap-3">
     <Button disabled={$session.serverRunning} on:click={startServer}>{copy.start}</Button>
     <Button variant="ghost" disabled={!$session.serverRunning} on:click={stopServer}>{copy.stop}</Button>
-    <Button variant="secondary" disabled={syncing || !$session.serverRunning} on:click={syncNow}>{syncing ? copy.syncing : copy.sync}</Button>
+    <Button variant="secondary" disabled={syncing} on:click={syncNow}>{syncing ? copy.syncing : copy.sync}</Button>
     <Button variant="secondary" on:click={davInfo ? hideDavSetup : showDavSetup}>
       {davInfo ? copy.hide : copy.show}
     </Button>
@@ -205,7 +201,7 @@
             {copy.setupBody}
           </p>
         </div>
-        <Button variant="ghost" disabled={$session.serverRunning} on:click={rotateCredentials}>
+        <Button variant="ghost" on:click={rotateCredentials}>
           {copy.rotate}
         </Button>
       </div>

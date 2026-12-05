@@ -166,14 +166,14 @@
 
       const snap = await api.dashboardSnapshot();
       session.set({
-        hasSession: snap.has_access_token,
+        hasSession: snap.signed_in,
         serverRunning: snap.server.running,
         bindAddr: snap.server.bind_addr,
         collectionsTotal: snap.collections_total,
         syncedItemsTotal: snap.synced_items_total,
       });
 
-      if (snap.has_access_token && $route === '/login') {
+      if (snap.signed_in && $route === '/login') {
         navigate('/dashboard');
       }
     } catch (error) {

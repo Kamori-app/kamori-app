@@ -2,6 +2,7 @@ import { writable } from 'svelte/store';
 import type { CloseBehavior, UiError } from '../tauri';
 
 export interface SessionState {
+  /** Signed in: the session has its runner. */
   hasSession: boolean;
   serverRunning: boolean;
   bindAddr: string;

@@ -1,5 +1,5 @@
 use crate::models::{CollectionSummary, DashboardSnapshot, LocalServerStatus, UiError};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use crypto_core_lib::local_bridge_runner::{
     LocalBridgeRunner, LocalDeviceIdentity, cloud_http_client,
 };
@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, TryLockError},
     future::Future,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, RwLock as StdRwLock},
 };
@@ -20,6 +21,9 @@ pub const FIXED_SQLITE_CACHE_PATH: &str = ".kamori/local-cache.sqlite3";
 pub const CACHE_KEY_ACCOUNT: &str = "local-cache-key";
 /// Next to the cache. Whoever holds the lock on it is the only window of Kamori.
 const INSTANCE_LOCK_FILE: &str = "desktop.lock";
+/// Where DAV apps find the bridge.
+pub const DAV_BIND_ADDR: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8181);
 
 /// The cache inside the local app data folder. That folder is absolute; a relative
 /// one would follow the working directory of the process.
@@ -170,6 +174,7 @@ pub struct DesktopState {
     cache_path: Arc<PathBuf>,
     cache_key_account: Arc<str>,
     instance: Arc<InstanceLock>,
+    dav_bind_addr: SocketAddr,
     pub access_token: Arc<RwLock<Option<String>>>,
     pub refresh_token: Arc<RwLock<Option<String>>>,
     pub username: Arc<RwLock<Option<String>>>,
@@ -203,6 +208,13 @@ pub struct CollectionRecord {
     pub key_epoch: u32,
     pub sync_start_seq: u64,
     pub synced_items: u64,
+    /// The role of the account in the space does not let it write.
+    pub read_only: bool,
+}
+
+/// No runner: nobody is signed in in this window.
+pub fn not_signed_in() -> UiError {
+    UiError::new("session_ended", "sign in again")
 }
 
 impl DesktopState {
@@ -237,6 +249,7 @@ impl DesktopState {
             cache_path: Arc::new(cache_path),
             cache_key_account: Arc::from(cache_key_account.into()),
             instance: Arc::new(instance),
+            dav_bind_addr: DAV_BIND_ADDR,
             access_token: Arc::new(RwLock::new(None)),
             refresh_token: Arc::new(RwLock::new(None)),
             username: Arc::new(RwLock::new(None)),
@@ -260,6 +273,18 @@ impl DesktopState {
         self.cloud_base_url.read().await.clone()
     }
 
+    /// Where the DAV listener of this window binds.
+    pub fn dav_bind_addr(&self) -> SocketAddr {
+        self.dav_bind_addr
+    }
+
+    /// A port the system chooses: tests run side by side, and next to a real Kamori.
+    #[cfg(test)]
+    pub fn with_any_dav_port(mut self) -> Self {
+        self.dav_bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        self
+    }
+
     /// A state of its own: its own folder, cache and keychain account.
     #[cfg(test)]
     pub fn for_tests(default_cloud_base_url: impl Into<String>) -> Self {
@@ -271,6 +296,7 @@ impl DesktopState {
             format!("{CACHE_KEY_ACCOUNT}-test-{id}"),
         )
         .unwrap()
+        .with_any_dav_port()
     }
 
     /// As [`Self::for_tests`], with a client of the test.
@@ -287,6 +313,7 @@ impl DesktopState {
             format!("{CACHE_KEY_ACCOUNT}-test-{id}"),
             http,
         )
+        .with_any_dav_port()
     }
 
     pub fn cache_path(&self) -> &Path {
@@ -310,12 +337,30 @@ impl DesktopState {
         }
     }
 
+    /// The runner of the session. Signed in means that there is one.
+    pub async fn require_runner(&self) -> Result<LocalBridgeRunner, UiError> {
+        self.bridge.lock().await.clone().ok_or_else(not_signed_in)
+    }
+
+    /// What the listener of `runner`, if there is one, is doing.
+    pub async fn listener_status(&self, runner: Option<&LocalBridgeRunner>) -> LocalServerStatus {
+        let address = match runner {
+            Some(runner) => runner.local_addr().await,
+            None => None,
+        };
+        LocalServerStatus {
+            running: address.is_some(),
+            bind_addr: address.unwrap_or(self.dav_bind_addr).to_string(),
+        }
+    }
+
+    #[cfg(test)]
     pub async fn require_access_token(&self) -> Result<String> {
         self.access_token
             .read()
             .await
             .clone()
-            .ok_or_else(|| anyhow!("not authenticated"))
+            .ok_or_else(|| anyhow::anyhow!("not authenticated"))
     }
 
     pub async fn set_access_token(&self, token: Option<String>) {
@@ -400,19 +445,13 @@ impl DesktopState {
 
     pub async fn snapshot(&self) -> DashboardSnapshot {
         let runner = self.bridge.lock().await.clone();
-        let running = match runner {
-            Some(runner) => runner.is_running().await,
-            None => false,
-        };
+        let server = self.listener_status(runner.as_ref()).await;
         let collections = self.collections.read().await;
         let synced_items_total = collections.values().map(|c| c.synced_items).sum();
 
         DashboardSnapshot {
-            has_access_token: self.access_token.read().await.is_some(),
-            server: LocalServerStatus {
-                running,
-                bind_addr: "127.0.0.1:8181".to_string(),
-            },
+            signed_in: runner.is_some(),
+            server,
             collections_total: collections.len(),
             synced_items_total,
         }
@@ -458,6 +497,7 @@ mod tests {
                     key_epoch: 1,
                     sync_start_seq: 0,
                     synced_items: 0,
+                    read_only: false,
                 })
                 .await;
         }
