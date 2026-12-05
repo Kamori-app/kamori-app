@@ -213,7 +213,8 @@ async fn handle_propfind(
             } else {
                 Vec::new()
             };
-            home_multistatus(kind, &collections)
+            let read_only = state.read_only_collection_ids(&collections).await?;
+            home_multistatus(kind, &collections, &read_only)
         }
         DavTarget::Collection(parsed) => {
             if !collection_exists(&state, &parsed.collection_id).await {
@@ -229,7 +230,8 @@ async fn handle_propfind(
             let revision = state
                 .latest_dav_revision(parsed.kind, parsed.collection_id.clone())
                 .await?;
-            collection_multistatus(&parsed, &resources, revision, depth == 1, false)
+            let read_only = state.is_read_only_collection(&parsed.collection_id).await?;
+            collection_multistatus(&parsed, &resources, revision, depth == 1, false, read_only)
         }
         DavTarget::Resource(parsed) => {
             if !collection_exists(&state, &parsed.collection_id).await {
@@ -274,7 +276,14 @@ async fn handle_report(
             let resources = state
                 .list_resources(parsed.kind, parsed.collection_id.clone())
                 .await?;
-            collection_multistatus(&parsed, &resources, current_revision, false, true)
+            collection_multistatus(
+                &parsed,
+                &resources,
+                current_revision,
+                false,
+                true,
+                state.is_read_only_collection(&parsed.collection_id).await?,
+            )
         }
         DavReport::MultiGet(hrefs) => {
             let mut resources = Vec::new();
@@ -438,6 +447,9 @@ async fn handle_put(
         {
             return Ok((StatusCode::PRECONDITION_FAILED, "DAV precondition failed").into_response());
         }
+        Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::ReadOnlySpace)) => {
+            return Ok(read_only_response());
+        }
         Err(error) => return Err(error),
     };
     state.send_in_background();
@@ -503,9 +515,20 @@ async fn handle_delete(
         {
             return Ok((StatusCode::PRECONDITION_FAILED, "ETag changed").into_response());
         }
+        Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::ReadOnlySpace)) => {
+            return Ok(read_only_response());
+        }
         Err(error) => return Err(error),
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn read_only_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "this account may only read this space",
+    )
+        .into_response()
 }
 
 fn handle_options() -> Response {
@@ -754,7 +777,11 @@ fn principal_multistatus() -> String {
     xml
 }
 
-fn home_multistatus(kind: DavResourceKind, collections: &[String]) -> String {
+fn home_multistatus(
+    kind: DavResourceKind,
+    collections: &[String],
+    read_only: &std::collections::HashSet<String>,
+) -> String {
     let mut xml = xml_open();
     let home = kind.home_path();
     xml.push_str(&format!(
@@ -767,7 +794,7 @@ fn home_multistatus(kind: DavResourceKind, collections: &[String]) -> String {
             collection_id: collection.clone(),
             resource_id: None,
         };
-        push_collection_response(&mut xml, &parsed, 0);
+        push_collection_response(&mut xml, &parsed, 0, read_only.contains(collection));
     }
     xml.push_str(xml_close());
     xml
@@ -779,9 +806,10 @@ fn collection_multistatus(
     revision: u64,
     include_collection_members: bool,
     include_payload: bool,
+    read_only: bool,
 ) -> String {
     let mut xml = xml_open();
-    push_collection_response(&mut xml, path, revision);
+    push_collection_response(&mut xml, path, revision, read_only);
     if include_collection_members || include_payload {
         for resource in resources {
             push_resource_response(&mut xml, resource, include_payload);
@@ -837,7 +865,12 @@ fn sync_multistatus(
     xml
 }
 
-fn push_collection_response(xml: &mut String, path: &ParsedDavPath, revision: u64) {
+fn push_collection_response(
+    xml: &mut String,
+    path: &ParsedDavPath,
+    revision: u64,
+    read_only: bool,
+) {
     let href = format!(
         "/{}/{}/",
         path.kind.route_prefix(),
@@ -857,6 +890,11 @@ fn push_collection_response(xml: &mut String, path: &ParsedDavPath, revision: u6
             xml.push_str("<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>");
         }
         DavResourceKind::Note => return,
+    }
+    if read_only {
+        xml.push_str("<d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>");
+    } else {
+        xml.push_str("<d:current-user-privilege-set><d:privilege><d:read/></d:privilege><d:privilege><d:write/></d:privilege><d:privilege><d:write-content/></d:privilege><d:privilege><d:bind/></d:privilege><d:privilege><d:unbind/></d:privilege></d:current-user-privilege-set>");
     }
     xml.push_str("<d:supported-report-set><d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>");
     if path.kind == DavResourceKind::Calendar {

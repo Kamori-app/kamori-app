@@ -296,6 +296,10 @@ impl CloudSyncClient {
         }
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn endpoint(&self, path: &str) -> String {
         #[cfg(test)]
         if let Some(base_url) = &*self.moved_to.lock().unwrap() {

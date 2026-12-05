@@ -3,7 +3,7 @@ use super::UpsertOutcome;
 use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
-use super::types::{CacheKey, CacheOpenError};
+use super::types::{CacheKey, CacheOpenError, SpaceRecord};
 use super::{DavResourceKind, HoldState, LocalResource, SpaceStatus, SyncStopReason, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
@@ -272,6 +272,28 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             endpoint TEXT NOT NULL,
             account TEXT
+        );
+
+        -- The spaces an account remembers, with their keys. The cache is shared by
+        -- every account that signed in on the device, so each row names the server
+        -- and the account it belongs to. The key is protected by the cache encryption.
+        CREATE TABLE IF NOT EXISTS remembered_spaces (
+            server TEXT NOT NULL,
+            account TEXT NOT NULL,
+            space_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            key_epoch INTEGER NOT NULL,
+            cmk BLOB NOT NULL,
+            sync_start_seq INTEGER NOT NULL,
+            read_only INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+            PRIMARY KEY (server, account, space_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS account_settings (
+            server TEXT NOT NULL,
+            account TEXT NOT NULL,
+            dav_enabled INTEGER NOT NULL CHECK (dav_enabled IN (0, 1)),
+            PRIMARY KEY (server, account)
         );
 
         CREATE TABLE IF NOT EXISTS refresh_rotation_attempt (
@@ -762,6 +784,13 @@ impl LocalCache {
 
     pub(crate) fn clear_runtime_credentials(&self) -> Result<()> {
         self.write(|transaction| {
+            // The keys of the account that is leaving go first: the scope that names
+            // the account is deleted below.
+            let account = scope_account(transaction)?;
+            transaction.execute(
+                "DELETE FROM remembered_spaces WHERE account = ?1",
+                params![account],
+            )?;
             transaction.execute("DELETE FROM runtime_credentials WHERE id = 1", [])?;
             transaction.execute("DELETE FROM refresh_credential_scope WHERE id = 1", [])?;
             transaction.execute("DELETE FROM refresh_rotation_attempt WHERE id = 1", [])?;
@@ -1940,6 +1969,135 @@ fn record_dav_change(conn: &Connection, resource: &LocalResource, deleted: bool)
         ],
     )?;
     Ok(())
+}
+
+/// The account the cache is signed in with; empty where the cache has no attribution.
+fn scope_account(conn: &Connection) -> Result<String> {
+    Ok(conn
+        .query_row(
+            "SELECT account FROM refresh_credential_scope WHERE id = 1",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .unwrap_or_default())
+}
+
+pub(super) fn put_space(conn: &Connection, server: &str, space: &SpaceRecord) -> Result<()> {
+    let account = scope_account(conn)?;
+    conn.execute(
+        "INSERT INTO remembered_spaces
+            (server, account, space_id, name, key_epoch, cmk, sync_start_seq, read_only)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(server, account, space_id) DO UPDATE SET
+            name = excluded.name, key_epoch = excluded.key_epoch, cmk = excluded.cmk,
+            sync_start_seq = excluded.sync_start_seq, read_only = excluded.read_only",
+        params![
+            server,
+            account,
+            space.space_id.to_string(),
+            space.name,
+            space.key_epoch,
+            space.cmk.as_slice(),
+            i64::try_from(space.sync_start_seq)?,
+            space.read_only,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn delete_spaces(conn: &Connection, server: &str) -> Result<()> {
+    let account = scope_account(conn)?;
+    conn.execute(
+        "DELETE FROM remembered_spaces WHERE server = ?1 AND account = ?2",
+        params![server, account],
+    )?;
+    Ok(())
+}
+
+pub(super) fn replace_spaces(
+    conn: &Connection,
+    server: &str,
+    spaces: &[SpaceRecord],
+) -> Result<()> {
+    delete_spaces(conn, server)?;
+    for space in spaces {
+        put_space(conn, server, space)?;
+    }
+    Ok(())
+}
+
+pub(super) fn list_spaces(conn: &Connection, server: &str) -> Result<Vec<SpaceRecord>> {
+    let account = scope_account(conn)?;
+    let mut statement = conn.prepare(
+        "SELECT space_id, name, key_epoch, cmk, sync_start_seq, read_only
+         FROM remembered_spaces WHERE server = ?1 AND account = ?2 ORDER BY name, space_id",
+    )?;
+    let rows = statement.query_map(params![server, account], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, bool>(5)?,
+        ))
+    })?;
+    let mut spaces = Vec::new();
+    for row in rows {
+        let (space_id, name, key_epoch, cmk, sync_start_seq, read_only) = row?;
+        let mut key = [0_u8; 32];
+        anyhow::ensure!(
+            cmk.len() == key.len(),
+            "remembered space key has a wrong size"
+        );
+        key.copy_from_slice(&cmk);
+        spaces.push(SpaceRecord {
+            space_id: Uuid::parse_str(&space_id)?,
+            name,
+            key_epoch,
+            cmk: key,
+            sync_start_seq: u64::try_from(sync_start_seq)?,
+            read_only,
+        });
+    }
+    Ok(spaces)
+}
+
+pub(super) fn space_is_read_only(conn: &Connection, server: &str, space_id: Uuid) -> Result<bool> {
+    let account = scope_account(conn)?;
+    Ok(conn
+        .query_row(
+            "SELECT read_only FROM remembered_spaces
+             WHERE server = ?1 AND account = ?2 AND space_id = ?3",
+            params![server, account, space_id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub(super) fn set_dav_enabled(conn: &Connection, server: &str, on: bool) -> Result<()> {
+    let account = scope_account(conn)?;
+    conn.execute(
+        "INSERT INTO account_settings (server, account, dav_enabled) VALUES (?1, ?2, ?3)
+         ON CONFLICT(server, account) DO UPDATE SET dav_enabled = excluded.dav_enabled",
+        params![server, account, on],
+    )?;
+    Ok(())
+}
+
+pub(super) fn dav_enabled(conn: &Connection, server: &str) -> Result<bool> {
+    let account = scope_account(conn)?;
+    Ok(conn
+        .query_row(
+            "SELECT dav_enabled FROM account_settings WHERE server = ?1 AND account = ?2",
+            params![server, account],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 #[cfg(test)]

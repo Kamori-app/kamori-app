@@ -19,8 +19,8 @@ pub use cloud::{CloudError, send_checked};
 pub use outbox::HoldState;
 pub use types::{
     CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
-    LocalResource, MaterializedPimBranch, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
-    UpsertOutcome,
+    LocalResource, MaterializedPimBranch, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop,
+    SyncStopReason, UpsertOutcome,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,6 +71,8 @@ pub(crate) enum DavWriteError {
     PreconditionFailed,
     #[error("DAV resource was not found")]
     NotFound,
+    #[error("the signed-in account may only read this space")]
+    ReadOnlySpace,
 }
 
 #[cfg(feature = "local-bridge")]
@@ -371,6 +373,76 @@ impl LocalBridgeRunner {
         })
         .await??;
         Ok(())
+    }
+
+    /// Replaces the spaces remembered for the signed-in account and registers their
+    /// keys the way [`Self::register_collection_key_epoch_from`] does.
+    pub async fn remember_spaces(&self, spaces: Vec<SpaceRecord>) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        let rows: Vec<SpaceRecord> = spaces.to_vec();
+        tokio::task::spawn_blocking(move || {
+            cache.write(|tx| cache::replace_spaces(tx, &base_url, &rows))
+        })
+        .await??;
+        self.register_space_keys(&spaces).await
+    }
+
+    /// Remembers one more space, for example one just created.
+    pub async fn remember_space(&self, space: SpaceRecord) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        let row = space.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.write(|tx| cache::put_space(tx, &base_url, &row))
+        })
+        .await??;
+        self.register_space_keys(std::slice::from_ref(&space)).await
+    }
+
+    async fn register_space_keys(&self, spaces: &[SpaceRecord]) -> Result<()> {
+        for space in spaces {
+            self.register_collection_key_epoch_from(
+                space.space_id.to_string(),
+                space.key_epoch,
+                space.cmk,
+                space.sync_start_seq,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The spaces remembered for the signed-in account of this cache, and nobody else's.
+    pub async fn remembered_spaces(&self) -> Result<Vec<SpaceRecord>> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || cache.read(|conn| cache::list_spaces(conn, &base_url)))
+            .await?
+    }
+
+    /// Deletes the remembered spaces of the signed-in account. The queue stays.
+    pub async fn forget_spaces(&self) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || cache.write(|tx| cache::delete_spaces(tx, &base_url)))
+            .await?
+    }
+
+    pub async fn set_dav_enabled(&self, on: bool) -> Result<()> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || {
+            cache.write(|tx| cache::set_dav_enabled(tx, &base_url, on))
+        })
+        .await?
+    }
+
+    pub async fn dav_enabled(&self) -> Result<bool> {
+        let cache = self.state.cache.clone();
+        let base_url = self.state.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || cache.read(|conn| cache::dav_enabled(conn, &base_url)))
+            .await?
     }
 
     pub async fn unregister_collection_key(&self, collection_id: impl AsRef<str>) -> Result<()> {
@@ -1020,6 +1092,48 @@ impl LocalBridgeState {
         .await
     }
 
+    /// The DAV write paths refuse a space the account may only read, before anything
+    /// is queued. The first-party paths leave the role to their interfaces.
+    #[cfg(feature = "local-bridge")]
+    async fn ensure_may_write(&self, space_id: Uuid) -> Result<()> {
+        if self.is_read_only_space(space_id).await? {
+            return Err(DavWriteError::ReadOnlySpace.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub(crate) async fn is_read_only_collection(&self, collection_id: &str) -> Result<bool> {
+        match Uuid::parse_str(collection_id) {
+            Ok(id) => self.is_read_only_space(id).await,
+            Err(_) => Ok(false),
+        }
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub(crate) async fn read_only_collection_ids(
+        &self,
+        collection_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut read_only = std::collections::HashSet::new();
+        for id in collection_ids {
+            if self.is_read_only_collection(id).await? {
+                read_only.insert(id.clone());
+            }
+        }
+        Ok(read_only)
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub(crate) async fn is_read_only_space(&self, space_id: Uuid) -> Result<bool> {
+        let cache = self.cache.clone();
+        let base_url = self.cloud.base_url().to_string();
+        tokio::task::spawn_blocking(move || {
+            cache.read(|conn| cache::space_is_read_only(conn, &base_url, space_id))
+        })
+        .await?
+    }
+
     #[cfg(feature = "local-bridge")]
     pub(crate) async fn put_resource(&self, request: DavPutRequest) -> Result<PutResult> {
         let DavPutRequest {
@@ -1032,6 +1146,7 @@ impl LocalBridgeState {
             require_absence,
         } = request;
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
+        self.ensure_may_write(space_id).await?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self
             .operation_signer()
@@ -1155,6 +1270,7 @@ impl LocalBridgeState {
         if_match: DavIfMatch,
     ) -> Result<()> {
         let space_id = Uuid::parse_str(&collection_id).context("invalid security-space id")?;
+        self.ensure_may_write(space_id).await?;
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self
             .operation_signer()

@@ -4,6 +4,7 @@ use std::{
     path::PathBuf,
 };
 use uuid::Uuid;
+use zeroize::ZeroizeOnDrop;
 
 use super::outbox::HoldState;
 
@@ -321,4 +322,34 @@ pub struct HeldEdit {
     pub reason_code: String,
     /// How many other edits are discarded together with this one.
     pub dependents: u32,
+}
+
+/// A security space the signed-in account remembers in the encrypted cache, so that
+/// the DAV bridge can serve it without the network. The key is wiped on drop.
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
+pub struct SpaceRecord {
+    #[zeroize(skip)]
+    pub space_id: Uuid,
+    #[zeroize(skip)]
+    pub name: String,
+    #[zeroize(skip)]
+    pub key_epoch: u32,
+    pub cmk: [u8; 32],
+    #[zeroize(skip)]
+    pub sync_start_seq: u64,
+    #[zeroize(skip)]
+    pub read_only: bool,
+}
+
+impl std::fmt::Debug for SpaceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceRecord")
+            .field("space_id", &self.space_id)
+            .field("name", &self.name)
+            .field("key_epoch", &self.key_epoch)
+            .field("cmk", &"<redacted>")
+            .field("sync_start_seq", &self.sync_start_seq)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
