@@ -654,8 +654,15 @@ impl LocalBridgeRunner {
 
     /// The branches of a space that are not deleted, with the fields the core reads from
     /// their text: what a first-party client shows.
+    ///
+    /// An item is a conflict while more than one of its branches is not deleted: a
+    /// branch the user deleted is in the trash, not beside the other one.
     pub async fn list_pim_items(&self, space_id: Uuid) -> Result<Vec<PimItem>> {
         let branches = self.list_materialized_pim_branches(space_id).await?;
+        let mut live = HashMap::<Uuid, usize>::new();
+        for branch in branches.iter().filter(|branch| !branch.deleted) {
+            *live.entry(branch.logical_resource_id).or_default() += 1;
+        }
         Ok(branches
             .into_iter()
             .filter(|branch| !branch.deleted)
@@ -672,8 +679,8 @@ impl LocalBridgeRunner {
                     head_operation_id: branch.head_operation_id,
                     kind,
                     fields,
+                    conflict: live[&branch.logical_resource_id] > 1,
                     payload: branch.payload,
-                    conflict: branch.conflict,
                 }
             })
             .collect())
@@ -1900,8 +1907,7 @@ enum Restore {
 }
 
 /// The restore saved earlier under `client_op_id`: a version made from the deletion. An
-/// id that belongs to any other edit is refused. A snapshot may since have taken the
-/// deletion out of the history, and with it the version's parent.
+/// id that belongs to any other edit is refused.
 fn earlier_restore(
     conn: &rusqlite::Connection,
     collection_id: &str,
@@ -1911,11 +1917,19 @@ fn earlier_restore(
     let Some(state) = cache::load_operation_state(conn, collection_id, client_op_id)? else {
         return Ok(None);
     };
+    let made_from_the_deletion =
+        match cache::load_operation_state(conn, collection_id, tombstone_operation_id)? {
+            Some(tombstone) => {
+                tombstone.deleted
+                    && state.stream_id == tombstone.stream_id
+                    && state.parent_operation_id == Some(tombstone_operation_id)
+            }
+            // A snapshot has taken the deletion out of the history, and the restore's
+            // parent with it.
+            None => state.parent_operation_id.is_none(),
+        };
     anyhow::ensure!(
-        !state.deleted
-            && state
-                .parent_operation_id
-                .is_none_or(|parent| parent == tombstone_operation_id),
+        !state.deleted && made_from_the_deletion,
         "the operation id {client_op_id} belongs to another edit"
     );
     Ok(Some(SavedEdit {

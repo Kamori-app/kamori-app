@@ -157,6 +157,20 @@ fn uuid(value: &str, what: &str) -> Result<Uuid, JsValue> {
     Uuid::parse_str(value).map_err(|error| engine_error(anyhow!("{what}: {error}")))
 }
 
+/// The fields as a JavaScript value can carry them. A number holds integers up to 2^53
+/// exactly, and a larger one, which another client may have written, would refuse the
+/// whole answer. It is left out, as the core leaves out a date it cannot read: the
+/// item is still listed, and an edit of other fields keeps its line.
+fn js_fields(fields: Option<BTreeMap<String, PimValue>>) -> Option<BTreeMap<String, PimValue>> {
+    const SAFE: i64 = (1 << 53) - 1;
+    fields.map(|mut fields| {
+        fields.retain(|_, value| {
+            !matches!(value, PimValue::Integer(integer) if !(-SAFE..=SAFE).contains(integer))
+        });
+        fields
+    })
+}
+
 /// A 64-bit number, which travels as a decimal string.
 fn number(value: &str, what: &str) -> Result<u64, JsValue> {
     value
@@ -546,7 +560,7 @@ impl WebEngine {
                 projection_id: item.projection_id,
                 head_operation_id: item.head_operation_id,
                 kind: item.kind,
-                fields: item.fields,
+                fields: js_fields(item.fields),
                 payload: item.payload,
                 conflict: item.conflict,
             }));
@@ -572,7 +586,7 @@ impl WebEngine {
                 kind: item.kind,
                 tombstone_operation_id: item.tombstone_operation_id,
                 restorable: item.restorable,
-                fields: item.fields,
+                fields: js_fields(item.fields),
                 deleted_at_ms: item.deleted_at_ms.map(|ms| ms.to_string()),
             }));
         }

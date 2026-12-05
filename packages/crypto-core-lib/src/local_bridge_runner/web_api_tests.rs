@@ -467,13 +467,17 @@ async fn a_repeated_restore_changes_nothing() {
         .unwrap();
     assert_eq!(after_restart, first);
     assert_eq!(queued(&runner), expected);
-    // The id of another edit is not a restore of this tombstone.
-    assert!(
-        runner
-            .restore_pim_item_as(SPACE, deletion, later.operation_id)
-            .await
-            .is_err()
-    );
+    // The id of another edit is not a restore of this tombstone: not one made from
+    // the restore, and not the item's first version, which has no parent either.
+    for other in [later.operation_id, created.operation_id] {
+        assert!(
+            runner
+                .restore_pim_item_as(SPACE, deletion, other)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(queued(&runner), expected);
     remove(runner, path);
 }
 

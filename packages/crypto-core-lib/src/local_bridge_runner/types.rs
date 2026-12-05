@@ -202,7 +202,7 @@ pub struct PimItem {
     /// `None` if the core cannot read the text. The item is listed all the same.
     pub fields: Option<BTreeMap<String, PimValue>>,
     pub payload: Option<String>,
-    /// The item has more than one branch.
+    /// More than one branch of the item is not deleted.
     pub conflict: bool,
 }
 

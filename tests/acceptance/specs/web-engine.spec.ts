@@ -1029,8 +1029,35 @@ test("a_branch_can_be_deleted_alone", async ({ page }) => {
 
   const left = await call<Branch[]>(page, "listItems", home.spaceId);
   expect(left.map(branch => [branch.projectionId, title(branch)])).toEqual([[kept.projectionId, title(kept)]]);
+  // The deleted branch is in the trash, not beside the other one.
+  expect(left[0].conflict).toBe(false);
   const trash = await call<Deleted[]>(page, "listDeletedItems", home.spaceId);
   expect(trash.map(item => [item.projectionId, item.restorable, (item.fields?.title as { value: string }).value]))
     .toEqual([[gone.projectionId, true, title(gone)]]);
   expect(await call(page, "itemCounts")).toEqual([{ spaceId: home.spaceId, items: 1, deleted: 1 }]);
+});
+
+test("a_number_javascript_cannot_hold_leaves_the_item_listed", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  const other = device();
+  devicesOfTheSpace(owner, other);
+  await save(page, home, "Milk");
+  // Another client wrote a priority beyond 2^53, which no JavaScript number holds.
+  const item = randomUUID();
+  const projection = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Other//EN", "BEGIN:VTODO", `UID:${item}`,
+    "DTSTAMP:20270101T000000Z", "SUMMARY:Bread", "PRIORITY:9007199254740993", "END:VTODO", "END:VCALENDAR", "",
+  ].join("\r\n");
+  await remoteOperation(page, home, other, {
+    operation: "upsert", schema_version: 2, resource_kind: "task", resource_id: item, dependencies: [],
+    fields: {}, raw_projection: new TextEncoder().encode(projection),
+  });
+  expect((await sync(page, home)).stopped).toBeNull();
+
+  const items = await call<Branch[]>(page, "listItems", home.spaceId);
+
+  expect(items.map(listed => (listed.fields?.title as { value: string }).value).sort()).toEqual(["Bread", "Milk"]);
+  const bread = items.find(listed => listed.itemId === item)!;
+  expect(bread.fields).not.toHaveProperty("priority");
+  expect(bread.payload).toContain("PRIORITY:9007199254740993");
 });
