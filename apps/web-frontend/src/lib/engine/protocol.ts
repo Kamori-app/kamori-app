@@ -54,7 +54,8 @@ export interface OpenOptions {
   deviceIdentity: DeviceIdentity;
   /** The signed-in account the spaces are remembered for. */
   account: string;
-  accessToken: string;
+  /** The page's access token, if it has one; without it the first request asks the page. */
+  accessToken?: string;
 }
 
 export interface SetAsideOptions {
@@ -151,3 +152,30 @@ export type EngineReply =
 
 /** Nothing is announced yet; the owner tab's events come with it. */
 export type EngineEvent = never;
+
+/** Why the page has no access token for the engine. */
+export type AccessTokenRefusal = "session_ended" | "unavailable" | "offline";
+
+/**
+ * The page's answer to {@link NeedAccessToken}. `session_ended` only when the
+ * refresh got Kamori's own 401; a page that does not answer in 20 s is `unavailable`.
+ */
+export type AccessTokenAnswer = { token: string } | { code: AccessTokenRefusal };
+
+/**
+ * The engine asks the page, which keeps the session, for an access token.
+ * `rejected` is the token the server has just refused, or null for the first request.
+ */
+export interface NeedAccessToken {
+  type: "needAccessToken";
+  requestId: number;
+  rejected: string | null;
+}
+
+export type AccessTokenReply = { type: "accessToken"; requestId: number } & AccessTokenAnswer;
+
+/** What the engine worker posts to the page. */
+export type WorkerMessage = EngineReply | NeedAccessToken;
+
+/** What the page posts to the engine worker. */
+export type PageMessage = EngineCall | AccessTokenReply;

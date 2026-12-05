@@ -6,7 +6,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::ZeroizeOnDrop;
 
-use super::outbox::HoldState;
+use super::{cloud::AccessTokenSource, outbox::HoldState};
 
 /// Resource kind supported by the local DAV cache.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -163,7 +163,7 @@ pub enum CacheOpenError {
 }
 
 /// Configuration for [`super::LocalBridgeRunner`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalBridgeConfig {
     /// Path to the local SQLite cache file.
     pub sqlite_path: PathBuf,
@@ -177,12 +177,37 @@ pub struct LocalBridgeConfig {
     pub access_token: String,
     /// Opaque refresh token used to rotate expired access tokens.
     pub refresh_token: Option<String>,
+    /// Where new access tokens come from instead of a refresh: the web page. With it the
+    /// access token may be empty, and the first request asks for one.
+    pub access_token_source: Option<AccessTokenSource>,
     /// Approved device identity used to sign locally-created operations.
     pub device_identity: Option<LocalDeviceIdentity>,
     /// Dedicated random Basic Auth username for localhost DAV clients.
     pub dav_username: Option<String>,
     /// Dedicated random Basic Auth password for localhost DAV clients.
     pub dav_password: Option<String>,
+}
+
+/// As derived, except for the token source, which is only named.
+impl std::fmt::Debug for LocalBridgeConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalBridgeConfig")
+            .field("sqlite_path", &self.sqlite_path)
+            .field("sqlite_key", &self.sqlite_key)
+            .field("bind_addr", &self.bind_addr)
+            .field("cloud_base_url", &self.cloud_base_url)
+            .field("access_token", &self.access_token)
+            .field("refresh_token", &self.refresh_token)
+            .field(
+                "access_token_source",
+                &self.access_token_source.as_ref().map(|_| "page"),
+            )
+            .field("device_identity", &self.device_identity)
+            .field("dav_username", &self.dav_username)
+            .field("dav_password", &self.dav_password)
+            .finish()
+    }
 }
 
 impl LocalBridgeConfig {
@@ -199,6 +224,7 @@ impl LocalBridgeConfig {
             cloud_base_url: cloud_base_url.into(),
             access_token: access_token.into(),
             refresh_token: None,
+            access_token_source: None,
             device_identity: None,
             dav_username: None,
             dav_password: None,
@@ -220,6 +246,12 @@ impl LocalBridgeConfig {
     /// Sets refresh token used for access token rotation.
     pub fn with_refresh_token(mut self, refresh_token: impl Into<String>) -> Self {
         self.refresh_token = Some(refresh_token.into());
+        self
+    }
+
+    /// Gets access tokens from `source` instead of rotating a refresh token.
+    pub fn with_access_token_source(mut self, source: AccessTokenSource) -> Self {
+        self.access_token_source = Some(source);
         self
     }
 

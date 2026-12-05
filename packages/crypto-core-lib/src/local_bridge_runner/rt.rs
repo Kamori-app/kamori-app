@@ -44,9 +44,14 @@ pub(crate) async fn sleep(duration: Duration) {
     let ms = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
     let timer = js_sys::Promise::new(&mut |resolve, _reject| {
         let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
-        // A refused timer leaves the promise unsettled, so the sleep never ends: its
-        // callers race it against an answer.
-        let _ = scope.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        // A refused timer ends the sleep at once: a sleep that never ended would hang
+        // a loop that waits for something, such as `close` for its calls.
+        if scope
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .is_err()
+        {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(timer).await;
 }

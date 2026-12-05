@@ -28,7 +28,7 @@ export const unwrap_account_master_key: (a: number, b: number, c: number, d: num
 export const verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
 export const webengine_close: (a: number) => any;
 export const webengine_listItems: (a: number, b: number, c: number) => any;
-export const webengine_open: (a: any) => any;
+export const webengine_open: (a: any, b: any) => any;
 export const webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
 export const webengine_setAsideUnreadable: (a: any) => any;
 export const webengine_spaceStatuses: (a: number) => any;

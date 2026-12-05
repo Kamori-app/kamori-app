@@ -1,10 +1,124 @@
-import { test } from "bun:test";
+import { afterEach, test } from "bun:test";
 import assert from "node:assert/strict";
+import { encode } from "@msgpack/msgpack";
 
+import { postMsgpack } from "../api/msgpack.ts";
 import {
   bestEffortLogoutWithRefresh,
+  refreshFailure,
   runWithAccessRefreshRetry,
 } from "./session-flow.js";
+
+const originalFetch = globalThis.fetch;
+const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
+  else Reflect.deleteProperty(globalThis, "navigator");
+});
+
+/** A Kamori refusal, with the three fields of its error body. */
+const kamori401 = { status: 401, code: "unauthenticated", message: "Session expired.", request_id: "req-1" };
+
+/** The error the real refresh request gives for `response`. */
+async function refreshAnswering(response) {
+  globalThis.fetch = async () => response;
+  return postMsgpack("https://cloud.example", "/auth/refresh", {}).then(
+    () => assert.fail("the refresh succeeded"),
+    (error) => error,
+  );
+}
+
+/** Runs an operation whose token has expired, with a refresh that fails with `error`. */
+async function expiredWithRefreshFailing(error) {
+  let ended = 0;
+  const outcome = await runWithAccessRefreshRetry({
+    getAccessToken: () => "expired-token",
+    operation: async () => {
+      throw kamori401;
+    },
+    refresh: async () => {
+      throw error;
+    },
+    onRefreshUnauthorized: () => {
+      ended += 1;
+    },
+  }).then(
+    () => assert.fail("the operation succeeded"),
+    (failure) => failure,
+  );
+  return { ended, outcome };
+}
+
+test("a_proxy_401_on_refresh_keeps_the_session", async () => {
+  const error = await refreshAnswering(
+    new Response("<html>Proxy authentication required</html>", {
+      status: 401,
+      headers: { "content-type": "text/html" },
+    }),
+  );
+  const { ended, outcome } = await expiredWithRefreshFailing(error);
+  assert.equal(ended, 0);
+  assert.equal(outcome, error);
+  assert.equal(refreshFailure(error), "unavailable");
+});
+
+test("a_503_on_refresh_keeps_the_session", async () => {
+  const error = await refreshAnswering(
+    new Response(encode({ code: "unavailable", message: "Try later.", request_id: "req-2" }), {
+      status: 503,
+      headers: { "content-type": "application/msgpack" },
+    }),
+  );
+  const { ended, outcome } = await expiredWithRefreshFailing(error);
+  assert.equal(ended, 0);
+  assert.equal(outcome, error);
+  assert.equal(refreshFailure(error), "unavailable");
+});
+
+test("a_kamori_401_on_refresh_ends_it", async () => {
+  const error = await refreshAnswering(
+    new Response(encode({ code: "unauthenticated", message: "Session expired.", request_id: "req-3" }), {
+      status: 401,
+      headers: { "content-type": "application/msgpack" },
+    }),
+  );
+  const { ended, outcome } = await expiredWithRefreshFailing(error);
+  assert.equal(ended, 1);
+  assert.equal(outcome.message, "Session expired. Sign in again.");
+  assert.equal(refreshFailure(error), "session_ended");
+});
+
+test("a_failed_refresh_is_offline_only_when_the_browser_is", async () => {
+  const lost = new TypeError("Failed to fetch");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+  assert.equal(refreshFailure(lost), "unavailable");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
+  assert.equal(refreshFailure(lost), "offline");
+  // A refusal is an answer of the server, whatever the browser says.
+  assert.equal(refreshFailure(kamori401), "session_ended");
+});
+
+test("a_kamori_401_to_the_retried_request_keeps_the_session", async () => {
+  let ended = 0;
+  let calls = 0;
+  await assert.rejects(
+    runWithAccessRefreshRetry({
+      getAccessToken: () => "expired-token",
+      operation: async () => {
+        calls += 1;
+        throw kamori401;
+      },
+      refresh: async () => ({ access_token: "new-token" }),
+      onRefreshUnauthorized: () => {
+        ended += 1;
+      },
+    }),
+    (error) => error === kamori401,
+  );
+  assert.equal(calls, 2);
+  assert.equal(ended, 0);
+});
 
 test("runWithAccessRefreshRetry executes operation without refresh on success", async () => {
   let refreshCalls = 0;
@@ -61,7 +175,7 @@ test("runWithAccessRefreshRetry clears auth path on refresh 401", async () => {
           throw { status: 401 };
         },
         refresh: async () => {
-          throw { status: 401 };
+          throw kamori401;
         },
         onRefreshUnauthorized: () => {
           unauthorizedCalls += 1;

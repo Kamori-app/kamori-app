@@ -10,7 +10,29 @@ export const isUnauthorizedError = (error) =>
   );
 
 /**
- * Runs an authenticated operation with one refresh retry on 401.
+ * True when Kamori itself refused with 401: the error carries the three fields
+ * of its body. A proxy's 401 has no such body and ends nothing.
+ */
+export const isSessionEndedError = (error) =>
+  isUnauthorizedError(error) &&
+  typeof error.code === "string" &&
+  typeof error.message === "string" &&
+  typeof error.request_id === "string";
+
+/**
+ * Why a token refresh failed, in the engine's words: only a Kamori 401 ends the
+ * session; a browser that says it has no network is offline; anything else
+ * (a proxy, a timeout, 5xx, 429) is a temporary failure.
+ */
+export const refreshFailure = (error) => {
+  if (isSessionEndedError(error)) return "session_ended";
+  if (globalThis.navigator?.onLine === false) return "offline";
+  return "unavailable";
+};
+
+/**
+ * Runs an authenticated operation with one refresh retry on 401. The session
+ * ends only when the refresh gets Kamori's 401.
  */
 export const runWithAccessRefreshRetry = async ({
   getAccessToken,
@@ -34,25 +56,27 @@ export const runWithAccessRefreshRetry = async ({
     }
   }
 
+  let rotated;
   try {
-    const rotated = await refresh();
-    const rotatedAccessToken =
-      typeof rotated?.access_token === "string"
-        ? rotated.access_token.trim()
-        : "";
-    if (!rotatedAccessToken) {
-      throw new Error("refresh did not return access token");
-    }
-
-    onAccessTokenRotated?.(rotatedAccessToken);
-    return await operation(rotatedAccessToken);
+    rotated = await refresh();
   } catch (refreshError) {
-    if (isUnauthorizedError(refreshError)) {
+    // Only the refresh itself can end the session, and only Kamori's own 401.
+    if (isSessionEndedError(refreshError)) {
       onRefreshUnauthorized?.();
       throw new Error(refreshUnauthorizedMessage);
     }
     throw refreshError;
   }
+  const rotatedAccessToken =
+    typeof rotated?.access_token === "string"
+      ? rotated.access_token.trim()
+      : "";
+  if (!rotatedAccessToken) {
+    throw new Error("refresh did not return access token");
+  }
+
+  onAccessTokenRotated?.(rotatedAccessToken);
+  return await operation(rotatedAccessToken);
 };
 
 /**

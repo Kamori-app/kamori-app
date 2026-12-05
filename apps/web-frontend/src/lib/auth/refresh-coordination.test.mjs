@@ -66,7 +66,7 @@ function browser() {
     const body = decode(options?.body);
     requests.push({ csrf, id: body.rotation_request_id });
     if (csrf !== cookie || failure === "revoked")
-      return reply({ message: "revoked or csrf mismatch" }, 401);
+      return reply({ code: "unauthenticated", message: "revoked or csrf mismatch", request_id: "req" }, 401);
     const outcome = failure;
     failure = "none";
     if (outcome === "lost")

@@ -21,8 +21,12 @@ export class WebEngine {
      * The only way to open an engine: takes the account's pool in its current
      * generation, opens the encrypted cache and starts the runner. A cache the key
      * does not open is `cache_unreadable` and stays as it is.
+     *
+     * `access_tokens(rejected)` gets an access token from the page. `rejected` is the
+     * token the server has just refused, or `null` for the first request. Its promise
+     * answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
      */
-    static open(options: any): Promise<WebEngine>;
+    static open(options: any, access_tokens: Function): Promise<WebEngine>;
     registerSpaceKey(space_id: string, epoch: number, key: Uint8Array | number[], sync_start_seq: string): Promise<void>;
     /**
      * Moves the account to a new generation when its cache cannot be read, so that
@@ -133,7 +137,7 @@ export interface InitOutput {
     readonly verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
     readonly webengine_close: (a: number) => any;
     readonly webengine_listItems: (a: number, b: number, c: number) => any;
-    readonly webengine_open: (a: any) => any;
+    readonly webengine_open: (a: any, b: any) => any;
     readonly webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly webengine_setAsideUnreadable: (a: any) => any;
     readonly webengine_spaceStatuses: (a: number) => any;

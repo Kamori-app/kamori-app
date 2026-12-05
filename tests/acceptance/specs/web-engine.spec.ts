@@ -45,9 +45,18 @@ type StandFile = { type: string; body: string | Buffer };
 let replaced: Record<string, StandFile>;
 let engineWorker: string;
 
-// The part of the Kamori server the engine uses, for one test at a time.
+// The part of the Kamori server the engine uses, for one test at a time. It takes
+// only the bearer `accepted`; `answer` may take a request over before it.
 type StoredOperation = { space_seq: number; received_at_unix_ms: number; envelope: Record<string, unknown> };
-let cloud: { devices: { device_id: string; signing_public_key: Uint8Array }[]; operations: StoredOperation[] };
+let cloud: {
+  devices: { device_id: string; signing_public_key: Uint8Array }[];
+  operations: StoredOperation[];
+  accepted: string;
+  answer?: (request: IncomingMessage, response: ServerResponse, url: URL) => boolean;
+};
+// Every request the stand got, with what it carried.
+type Seen = { method: string; path: string; bearer: string | null; cookie: string | null };
+let requests: Seen[];
 
 function bundle(kind: "page" | "worker" | "helper") {
   const compiled = spawnSync("bun", [new URL("../fixtures/webEngine.bundle.mjs", import.meta.url).pathname, kind], {
@@ -74,7 +83,15 @@ async function body(request: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+const cloudPath = (path: string) => path === "/operations" || /^\/spaces\/[^/]+\/devices$/.test(path);
+
 async function serveCloud(request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
+  if (!cloudPath(url.pathname)) return false;
+  if (cloud.answer?.(request, response, url)) return true;
+  if (request.headers.authorization !== `Bearer ${cloud.accepted}`) {
+    fail(response, 401, "unauthenticated", "The access token is not valid");
+    return true;
+  }
   if (request.method === "GET" && /^\/spaces\/[^/]+\/devices$/.test(url.pathname)) {
     answer(response, { devices: cloud.devices });
     return true;
@@ -116,6 +133,8 @@ test.beforeAll(async () => {
     try {
       const url = new URL(request.url!, origin);
       served.push(url.pathname);
+      const bearer = request.headers.authorization?.replace(/^Bearer /, "") ?? null;
+      requests.push({ method: request.method!, path: url.pathname, bearer, cookie: request.headers.cookie ?? null });
       if (await serveCloud(request, response, url)) return;
       const file = replaced[url.pathname] ?? files[url.pathname];
       if (!file || request.method !== "GET") { fail(response, 404, "not_found", `The stand has no ${request.method} ${url.pathname}`); return; }
@@ -129,7 +148,12 @@ test.beforeAll(async () => {
   origin = `http://localhost:${(server.address() as AddressInfo).port}`;
 });
 
-test.beforeEach(() => { served = []; replaced = {}; cloud = { devices: [], operations: [] }; });
+test.beforeEach(() => {
+  served = [];
+  requests = [];
+  replaced = {};
+  cloud = { devices: [], operations: [], accepted: "stand-access" };
+});
 
 test.afterAll(async () => {
   if (!server) return;
@@ -201,7 +225,6 @@ function openOptions(account: Account, masterKey = account.masterKey) {
     cloudBaseUrl: origin,
     deviceIdentity: { deviceId: account.device.deviceId, signingPrivateKey: bytes(account.device.signingPrivateKey) },
     account: "alice@example.test",
-    accessToken: "stand-access",
   };
 }
 
@@ -569,4 +592,153 @@ test("a_quarantined_operation_does_not_stop_the_engine", async ({ page }) => {
   expect(cloud.operations).toHaveLength(2);
   expect((await statuses(page))[0]).toMatchObject({ stopped: null, pending: 0 });
   expect(await titles(page, home)).toEqual(["After the quarantine"]);
+});
+
+// --- Requests, tokens and the session ------------------------------------------------
+
+type Report = { applied: string; stopped: { reason: string; message: string } | null; sendAgain: boolean };
+const sync = (page: Page, space: Space) => call<Report>(page, "syncSpace", space.spaceId);
+
+type Session = { token: string | null; refreshed: number; asked: (string | null)[] };
+const session = (page: Page) => page.evaluate(() => (globalThis as any).stand.session()) as Promise<Session>;
+const pageTokens = (page: Page, token: string | null, refreshes: unknown[] = []) =>
+  page.evaluate(([token, refreshes]) => (globalThis as any).stand.tokens(token, refreshes), [token, refreshes] as const);
+
+/** The engine's requests to the cloud, in order. */
+const engineRequests = () => requests.filter(seen => cloudPath(seen.path));
+
+/** An open engine of a new account with one registered space. */
+async function engineWithASpace(page: Page) {
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  await open(page, owner);
+  await register(page, home);
+  return { owner, home };
+}
+
+/** A port on which nothing listens. */
+async function closedPort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>(resolve => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  return port;
+}
+
+test("a_hanging_engine_request_times_out_after_20_seconds", async ({ page }) => {
+  test.setTimeout(60_000);
+  const { home } = await engineWithASpace(page);
+  // The server takes the request and never answers it.
+  cloud.answer = () => true;
+  const started = Date.now();
+  const report = await sync(page, home);
+  const waited = Date.now() - started;
+  expect(report.stopped?.reason).toBe("unavailable");
+  expect(waited).toBeGreaterThanOrEqual(19_500);
+  expect(waited).toBeLessThan(30_000);
+  expect(engineRequests()).toHaveLength(1);
+});
+
+test("html_404_is_unavailable", async ({ page }) => {
+  const { home } = await engineWithASpace(page);
+  cloud.answer = (_request, response) => {
+    response.writeHead(404, { "content-type": "text/html" });
+    response.end("<html><body>Not Found</body></html>");
+    return true;
+  };
+  expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
+});
+
+test("offline_is_reported_only_when_the_browser_is_offline", async ({ page, context, browserName }) => {
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  // Nothing answers, but the browser has a network: the server is unavailable.
+  await call(page, "open", { ...openOptions(owner), cloudBaseUrl: `http://localhost:${await closedPort()}` });
+  await register(page, home);
+  expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
+  await call(page, "close");
+
+  if (browserName === "firefox") {
+    // Playwright's Firefox takes the page offline but leaves `navigator.onLine` of its
+    // workers true (Chromium and WebKit change both), so the worker gets the page's flag.
+    replaced["/engine-worker.js"] = {
+      type: "text/javascript",
+      body: `Object.defineProperty(WorkerNavigator.prototype, "onLine", { get: () => false });\n${engineWorker}`,
+    };
+    await page.evaluate(() => (globalThis as any).stand.restart());
+  }
+  await open(page, owner);
+  await register(page, home);
+  await context.setOffline(true);
+  try {
+    expect((await sync(page, home)).stopped?.reason).toBe("offline");
+  } finally {
+    await context.setOffline(false);
+  }
+  expect((await sync(page, home)).stopped).toBeNull();
+});
+
+test("401_asks_the_page_for_a_token_once", async ({ page }) => {
+  const owner = account();
+  const [first, second] = [space(), space()];
+  await page.goto(origin);
+  // The page's token has expired; its refresh gives the one the server takes.
+  cloud.accepted = "fresh";
+  await pageTokens(page, "stale", [{ access_token: "fresh" }]);
+  await open(page, owner);
+  await register(page, first);
+  await register(page, second);
+
+  const reports = await Promise.all([sync(page, first), sync(page, second)]);
+  expect(reports.map(report => report.stopped)).toEqual([null, null]);
+  // The first request takes the page's token; the 401 to it asks once more.
+  expect(await session(page)).toEqual({ token: "fresh", refreshed: 1, asked: [null, "stale"] });
+  const [refused, ...rest] = engineRequests();
+  expect(refused.bearer).toBe("stale");
+  expect(rest.length).toBeGreaterThan(1);
+  expect(rest.map(seen => seen.bearer)).toEqual(rest.map(() => "fresh"));
+});
+
+test("only_the_page_ends_the_engine_session", async ({ page }) => {
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  cloud.accepted = "fresh";
+  // The refresh is lost: the session stays, and the next refresh gives a token.
+  await pageTokens(page, "stale");
+  await open(page, owner);
+  await register(page, home);
+  expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
+  await pageTokens(page, "stale", [{ access_token: "fresh" }]);
+  expect((await sync(page, home)).stopped).toBeNull();
+
+  // Kamori refuses the refresh with its own 401: the session has ended.
+  cloud.accepted = "newer";
+  const ended = { status: 401, code: "unauthenticated", message: "Session expired.", request_id: "stand" };
+  await pageTokens(page, "fresh", [{ error: ended }]);
+  expect((await sync(page, home)).stopped?.reason).toBe("session_ended");
+});
+
+test("engine_requests_carry_no_cookies", async ({ page, context }) => {
+  await context.addCookies([{ name: "kamori_refresh", value: "page-session", url: origin }]);
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  // The page's own request to the same origin carries the cookie.
+  await page.evaluate(url => fetch(url).then(() => undefined), `${origin}/spaces/${home.spaceId}/devices`);
+  expect(requests.map(seen => seen.cookie)).toContain("kamori_refresh=page-session");
+
+  requests = [];
+  // The engine checks its own edit when the log gives it back.
+  cloud.devices = [{ device_id: owner.device.deviceId, signing_public_key: owner.device.signingPublicKey }];
+  await open(page, owner);
+  await register(page, home);
+  await save(page, home, "Sent without cookies");
+  expect((await sync(page, home)).stopped).toBeNull();
+  expect(cloud.operations).toHaveLength(1);
+  const sent = engineRequests();
+  expect(sent.map(seen => seen.method)).toEqual(expect.arrayContaining(["GET", "POST"]));
+  expect(sent.filter(seen => seen.cookie !== null)).toEqual([]);
 });

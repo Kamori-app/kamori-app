@@ -2,16 +2,19 @@
 // WASM module (`kamori_engine`) and answers the page's calls. The engine's
 // cache lives in OPFS, which only a dedicated worker can open synchronously.
 import initEngine, { engine_version, WebEngine } from "#lib/wasm/kamori-engine/kamori_engine.js";
-import type { EngineCall, EngineError, EngineMethod, EngineMethods, EngineReply } from "./protocol";
+import type { EngineError, EngineMethod, EngineMethods, PageMessage, WorkerMessage } from "./protocol";
+import { engineTokenRequests } from "./tokens";
 
 // The web app type-checks with the DOM library, so name only what a dedicated
 // worker scope offers here.
 interface EngineScope {
-  addEventListener(type: "message", listener: (event: MessageEvent<Partial<EngineCall>>) => void): void;
-  postMessage(message: EngineReply): void;
+  addEventListener(type: "message", listener: (event: MessageEvent<Partial<PageMessage>>) => void): void;
+  postMessage(message: WorkerMessage): void;
 }
 
 const scope = self as unknown as EngineScope;
+// The engine's requests never carry cookies, so the page gives it access tokens.
+const accessTokens = engineTokenRequests((request) => scope.postMessage(request));
 // A module that fails to load is reported as the worker's error, so the page
 // sees the failure instead of waiting for an answer that never comes.
 const loaded = initEngine().then(
@@ -39,7 +42,7 @@ const handlers: Handlers = {
   version: () => engine_version(),
   open: async (options) => {
     if (engine) throw { code: "internal", message: "the engine is already open" } satisfies EngineError;
-    engine = await WebEngine.open(options);
+    engine = await WebEngine.open(options, (rejected: string | null) => accessTokens.ask(rejected));
     return null;
   },
   setAsideUnreadable: (options) => WebEngine.setAsideUnreadable(options),
@@ -76,6 +79,10 @@ function engineError(error: unknown): EngineError {
 
 scope.addEventListener("message", (event) => {
   const call = event.data;
+  if (call?.type === "accessToken") {
+    accessTokens.receive(call);
+    return;
+  }
   if (call?.type !== "call" || typeof call.id !== "number") return;
   const { id, method } = call;
   const args = (call.args ?? []) as unknown[];

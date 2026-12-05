@@ -31,9 +31,9 @@ use web_sys::{
 use zeroize::Zeroizing;
 
 use crate::local_bridge_runner::{
-    BranchChanged, CacheKey, CacheOpenError, CloudError, DavResourceKind, EditChanged,
-    LocalBridgeConfig, LocalBridgeRunner, LocalDeviceIdentity, MissingSpaceKey, NotApproved,
-    confirm_unreadable, rt, web_cache_key,
+    AccessTokenSource, BranchChanged, CacheKey, CacheOpenError, CloudError, DavResourceKind,
+    EditChanged, LocalBridgeConfig, LocalBridgeRunner, LocalDeviceIdentity, MissingSpaceKey,
+    NotApproved, confirm_unreadable, rt, web_cache_key,
 };
 use crate::pim::{PimResourceKind, PimValue};
 
@@ -61,6 +61,9 @@ const NEW_ITEM: &[u8] = b"kamori-web-new-item";
 thread_local! {
     /// One engine per worker: the pool is SQLite's default storage while it is open.
     static ENGINE_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// How the open engine asks the page for an access token. A function of the
+    /// worker is neither `Send` nor `Sync`, so the runner's token source looks it up here.
+    static PAGE_TOKENS: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
 /// The browser gives the engine no storage it can keep: it has no OPFS, the window
@@ -172,7 +175,9 @@ struct OpenOptions {
     cloud_base_url: String,
     device_identity: DeviceIdentity,
     account: String,
-    access_token: String,
+    /// The page's token, if it has one. Without it the first request asks the page.
+    #[serde(default)]
+    access_token: Option<String>,
 }
 
 /// Named as the protocol names it, or as the identity `generate_web_device_identity`
@@ -339,9 +344,16 @@ impl WebEngine {
     /// The only way to open an engine: takes the account's pool in its current
     /// generation, opens the encrypted cache and starts the runner. A cache the key
     /// does not open is `cache_unreadable` and stays as it is.
-    pub async fn open(options: JsValue) -> Result<WebEngine, JsValue> {
+    ///
+    /// `access_tokens(rejected)` gets an access token from the page. `rejected` is the
+    /// token the server has just refused, or `null` for the first request. Its promise
+    /// answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
+    pub async fn open(
+        options: JsValue,
+        access_tokens: js_sys::Function,
+    ) -> Result<WebEngine, JsValue> {
         let options: OpenOptions = from_js(options, "open options")?;
-        open(options).await.map_err(engine_error)
+        open(options, access_tokens).await.map_err(engine_error)
     }
 
     /// Moves the account to a new generation when its cache cannot be read, so that
@@ -498,6 +510,7 @@ impl WebEngine {
             rt::sleep(POOL_RETRY).await;
         }
         let released = release(&pool);
+        PAGE_TOKENS.set(None);
         ENGINE_OPEN.set(false);
         released.map_err(engine_error)
     }
@@ -529,12 +542,54 @@ impl Drop for WebEngine {
         // A call under way holds the cache; then the pool stays taken until the
         // worker ends, which is safe.
         if self.calls.get() == 0 && release(&pool).is_ok() {
+            PAGE_TOKENS.set(None);
             ENGINE_OPEN.set(false);
         }
     }
 }
 
-async fn open(options: OpenOptions) -> anyhow::Result<WebEngine> {
+/// Asks the page through [`PAGE_TOKENS`]. A page that cannot answer leaves the session
+/// as it is: only its `session_ended` ends it.
+fn page_token_source() -> AccessTokenSource {
+    std::sync::Arc::new(|rejected: String| {
+        Box::pin(async move {
+            let Some(ask) = PAGE_TOKENS.with_borrow(Clone::clone) else {
+                return Err(CloudError::Unavailable);
+            };
+            let rejected = if rejected.is_empty() {
+                JsValue::NULL
+            } else {
+                JsValue::from_str(&rejected)
+            };
+            let promise = ask
+                .call1(&JsValue::NULL, &rejected)
+                .map_err(|_| CloudError::Unavailable)?;
+            let answer = JsFuture::from(js_sys::Promise::resolve(&promise))
+                .await
+                .map_err(|_| CloudError::Unavailable)?;
+            page_token(&answer)
+        })
+    })
+}
+
+/// `{token}` is a token; `{code}` says why there is none.
+fn page_token(answer: &JsValue) -> Result<String, CloudError> {
+    let field = |name: &str| {
+        js_sys::Reflect::get(answer, &JsValue::from_str(name))
+            .ok()
+            .and_then(|value| value.as_string())
+    };
+    if let Some(token) = field("token").filter(|token| !token.trim().is_empty()) {
+        return Ok(token);
+    }
+    Err(match field("code").as_deref() {
+        Some("session_ended") => CloudError::SessionEnded,
+        Some("offline") => CloudError::Offline,
+        _ => CloudError::Unavailable,
+    })
+}
+
+async fn open(options: OpenOptions, access_tokens: js_sys::Function) -> anyhow::Result<WebEngine> {
     let scope = checked_scope(&options.scope)?;
     let master_key = exact_key(options.master_key, "the master key")?;
     let signing_private_key = exact_key(
@@ -545,12 +600,15 @@ async fn open(options: OpenOptions) -> anyhow::Result<WebEngine> {
     let scope_directory = scope_directory(scope).await?;
     let generation = current_generation(&scope_directory).await?;
     let pool = install_pool(&pool_directory(scope, generation)).await?;
-    let config = LocalBridgeConfig::new(DATABASE, options.cloud_base_url, options.access_token)
+    let access_token = options.access_token.unwrap_or_default();
+    let config = LocalBridgeConfig::new(DATABASE, options.cloud_base_url, access_token)
         .with_sqlite_key(web_cache_key(&master_key))
         .with_device_identity(LocalDeviceIdentity {
             device_id: options.device_identity.device_id,
             signing_private_key: *signing_private_key,
-        });
+        })
+        .with_access_token_source(page_token_source());
+    PAGE_TOKENS.set(Some(access_tokens));
     let started = match LocalBridgeRunner::new(config) {
         Ok(runner) => match runner.start_web_session(&options.account).await {
             Ok(()) => Ok(runner),
@@ -567,6 +625,7 @@ async fn open(options: OpenOptions) -> anyhow::Result<WebEngine> {
             })
         }
         Err(error) => {
+            PAGE_TOKENS.set(None);
             // The runner is gone, and with it the database: the pool can go too.
             if let Err(release_error) = release(&pool) {
                 tracing::warn!(%release_error, "the pool stays taken after a failed open");

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{cell::Cell, future::Future, sync::Arc, time::Duration};
+use std::{cell::Cell, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing::warn;
 use uuid::Uuid;
@@ -54,6 +54,24 @@ impl StopSignal {
 fn sending_stopped() -> anyhow::Error {
     anyhow::Error::from(CloudError::Unavailable).context("the session is being replaced")
 }
+
+/// A new access token, or why there is none: [`CloudError::SessionEnded`] when the
+/// session is over, any other error when it cannot be had now.
+#[cfg(not(target_arch = "wasm32"))]
+pub type AccessTokenFuture = Pin<Box<dyn Future<Output = Result<String, CloudError>> + Send>>;
+/// In the browser the answer waits on the page, through a `JsFuture`, which is not `Send`.
+#[cfg(target_arch = "wasm32")]
+pub type AccessTokenFuture = Pin<Box<dyn Future<Output = Result<String, CloudError>>>>;
+
+/// Where a runner without a refresh token gets access tokens: the web page, which keeps
+/// the session. It is called with the token the server has just refused, or with an
+/// empty one for the first request.
+///
+/// The answer is `+ MaybeSend` spelled out per target, since a trait object takes only
+/// auto traits beside its main one. The function itself is `Send` in the browser too:
+/// the runner's state is shared through an `Arc`, and the page's function stays in
+/// the worker, outside of it.
+pub type AccessTokenSource = Arc<dyn Fn(String) -> AccessTokenFuture + Send + Sync>;
 
 type CredentialRotationSink = dyn Fn(&str, &str, &str) -> Result<()> + Send + Sync;
 type CredentialRotationAttemptSource = dyn Fn(&str) -> Result<Uuid> + Send + Sync;
@@ -115,6 +133,10 @@ fn refused_connection(error: &reqwest::Error) -> bool {
 
 /// A failed `fetch` tells nothing about the cause, so only a browser that says it
 /// has no network counts as refused. Any other failure is a temporary one.
+///
+/// That includes a 429 of the rate limiter: until stage 3 it comes without CORS
+/// headers, so the browser hides it as a failed `fetch`, and the engine reports it as
+/// `Unavailable` rather than `RateLimited`.
 #[cfg(target_arch = "wasm32")]
 fn refused_connection(_error: &reqwest::Error) -> bool {
     super::rt::browser_offline()
@@ -205,7 +227,7 @@ pub(crate) fn request_failure(error: reqwest::Error, what: &str) -> anyhow::Erro
 /// Sends one request and types its failure like the runner does, for callers that
 /// have no runner yet. Only the status and the cause stay in the text, not the URL.
 pub async fn send_checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
-    let response = with_request_timeout(request)
+    let response = with_request_policy(request)
         .send()
         .await
         .map_err(|error| request_failure(error, "request"))?;
@@ -252,6 +274,8 @@ pub(crate) struct CloudSyncClient {
     http: Client,
     rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
     rotation_sink: Arc<CredentialRotationSink>,
+    /// Replaces the token refresh when set.
+    access_token_source: Option<AccessTokenSource>,
 }
 
 impl CloudSyncClient {
@@ -298,7 +322,14 @@ impl CloudSyncClient {
             http,
             rotation_attempt_source,
             rotation_sink,
+            access_token_source: None,
         })
+    }
+
+    /// From now on new access tokens come from `source`, and no refresh token is used.
+    pub(crate) fn with_access_token_source(mut self, source: Option<AccessTokenSource>) -> Self {
+        self.access_token_source = source;
+        self
     }
 
     #[cfg(test)]
@@ -513,13 +544,20 @@ impl CloudSyncClient {
         let send = async |access_token: &str| -> Result<_> {
             let request = build_request(access_token);
             let answer = async {
-                let response = with_request_timeout(request).send().await;
+                let response = with_request_policy(request).send().await;
                 let response = response.map_err(|error| request_failure(error, operation))?;
                 Ok(check_response(response).await)
             };
             self.unless_stopped(answer).await?
         };
-        let access_token = self.tokens.read().await.access_token.clone();
+        let mut access_token = self.tokens.read().await.access_token.clone();
+        // The page's first token may have expired already, so a 401 to it asks again.
+        if access_token.is_empty() && self.access_token_source.is_some() {
+            self.try_refresh_tokens(&access_token)
+                .await
+                .map_err(|error| ended_or(error, operation))?;
+            access_token = self.tokens.read().await.access_token.clone();
+        }
         // Without an access token the refresh comes first: an empty one is never sent.
         if !access_token.is_empty() {
             match send(&access_token).await? {
@@ -545,6 +583,9 @@ impl CloudSyncClient {
         let _guard = self.refresh_lock.lock().await;
         if self.tokens.read().await.access_token != failed_access_token {
             return Ok(());
+        }
+        if let Some(source) = &self.access_token_source {
+            return self.ask_for_access_token(source, failed_access_token).await;
         }
         let _ = ROTATIONS_NEEDED.try_with(|needed| needed.set(needed.get() + 1));
         if met_rotation_limit() {
@@ -576,7 +617,7 @@ impl CloudSyncClient {
                 .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
                 .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
                 .body(body);
-            let response = with_request_timeout(request)
+            let response = with_request_policy(request)
                 .send()
                 .await
                 .map_err(|error| request_failure(error, "auth refresh"))?;
@@ -600,6 +641,21 @@ impl CloudSyncClient {
         self.replace_tokens(refresh_token, payload.access_token, new_refresh_token)
             .await
             .context("persist rotated credentials before request retry")?;
+        Ok(())
+    }
+
+    /// Gets a new access token from the source; the caller holds `refresh_lock`. Nothing
+    /// is stored, so a stop gives up at once: `stop` waits for that lock, and the page
+    /// may take its time. The rotation limit of a pass is for the secure storage of a
+    /// phone, which this token never reaches, so it does not count here.
+    async fn ask_for_access_token(&self, source: &AccessTokenSource, rejected: &str) -> Result<()> {
+        let answer = self.unless_stopped(source(rejected.to_owned())).await?;
+        let token = answer.map_err(|error| with_operation(error, "access token"))?;
+        if token.trim().is_empty() {
+            return Err(anyhow::Error::from(CloudError::Unavailable)
+                .context("access token: the page gave an empty token"));
+        }
+        self.tokens.write().await.access_token = token;
         Ok(())
     }
 
@@ -782,24 +838,27 @@ fn cloud_http_client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
 }
 
-/// `fetch` has no client-wide or connection timeout: [`with_request_timeout`] gives
+/// `fetch` has no client-wide or connection timeout: [`with_request_policy`] gives
 /// each request its own.
 #[cfg(target_arch = "wasm32")]
 fn cloud_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
-/// Natively the client's own timeouts apply.
+/// Every request to the server passes here. Natively the client's own timeouts apply.
 #[cfg(not(target_arch = "wasm32"))]
-fn with_request_timeout(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+fn with_request_policy(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     request
 }
 
 /// In the browser reqwest aborts the `fetch` through an `AbortController` when the
-/// request timeout ends, connecting included.
+/// request timeout ends, connecting included. The engine sends its token in a header
+/// and never a cookie: the page's cookies hold the refresh session.
 #[cfg(target_arch = "wasm32")]
-fn with_request_timeout(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    request.timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
+fn with_request_policy(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    request
+        .timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
+        .fetch_credentials_omit()
 }
 
 #[cfg(test)]
@@ -1628,5 +1687,207 @@ mod error_tests {
         second.unwrap();
         assert_eq!(server.count("/auth/refresh"), 1);
         assert_eq!(client.current_refresh_token().await.as_deref(), Some("T1"));
+    }
+}
+
+/// The web engine has no refresh token: the page that keeps the session gives it
+/// access tokens through an [`AccessTokenSource`].
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod access_token_source {
+    use super::super::{
+        LocalBridgeConfig, LocalBridgeRunner, LocalDeviceIdentity, SpaceSyncReport, SyncStopReason,
+        durability_tests::KEY, durability_tests::remove_cache,
+    };
+    use super::test_server::{Reply, Server};
+    use super::*;
+    use std::{collections::VecDeque, path::PathBuf, sync::Mutex as StdMutex};
+
+    const SPACE: Uuid = Uuid::from_u128(0x51);
+    const OTHER_SPACE: Uuid = Uuid::from_u128(0x52);
+
+    type Seen = Arc<StdMutex<Vec<(String, Option<String>)>>>;
+
+    /// A server that takes only `token`, and the path and bearer of every request.
+    fn server_taking(token: &'static str) -> (Server, Seen) {
+        let seen = Seen::default();
+        let recorded = seen.clone();
+        let server = Server::start(move |request| {
+            let route = request.path.split('?').next().unwrap().to_owned();
+            recorded
+                .lock()
+                .unwrap()
+                .push((route, request.bearer.clone()));
+            if request.bearer.as_deref() != Some(token) {
+                Reply::kamori_error(401, "unauthenticated")
+            } else if request.path.ends_with("/devices") {
+                Reply::msgpack(200, &serde_json::json!({"devices": []}))
+            } else {
+                Reply::msgpack(
+                    200,
+                    &serde_json::json!({"operations": [], "next_cursor": 0}),
+                )
+            }
+        });
+        (server, seen)
+    }
+
+    type Asked = Arc<StdMutex<Vec<String>>>;
+
+    /// Gives its answers in turn and records the token each call rejected.
+    fn source(answers: Vec<Result<&'static str, CloudError>>) -> (AccessTokenSource, Asked) {
+        let asked = Asked::default();
+        let answers = StdMutex::new(VecDeque::from(answers));
+        let recorded = asked.clone();
+        let source: AccessTokenSource = Arc::new(move |rejected: String| {
+            recorded.lock().unwrap().push(rejected);
+            let answer = answers.lock().unwrap().pop_front();
+            let answer = answer.expect("the source was asked once too often");
+            Box::pin(async move { answer.map(str::to_owned) })
+        });
+        (source, asked)
+    }
+
+    async fn runner(
+        endpoint: &str,
+        access_token: &str,
+        source: AccessTokenSource,
+    ) -> (LocalBridgeRunner, PathBuf) {
+        let path = std::env::temp_dir().join(format!("kamori-source-{}.sqlite3", Uuid::new_v4()));
+        let config = LocalBridgeConfig::new(path.clone(), endpoint, access_token)
+            .with_sqlite_key(KEY)
+            .with_device_identity(LocalDeviceIdentity {
+                device_id: Uuid::from_u128(44),
+                signing_private_key: [7; 32],
+            })
+            .with_access_token_source(source);
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        for space_id in [SPACE, OTHER_SPACE] {
+            runner
+                .register_collection_key_epoch_from(space_id.to_string(), 1, [9; 32], 0)
+                .await
+                .unwrap();
+        }
+        (runner, path)
+    }
+
+    fn stopped(report: &SpaceSyncReport) -> Option<SyncStopReason> {
+        report.stopped.as_ref().map(|stop| stop.reason)
+    }
+
+    #[tokio::test]
+    async fn runner_uses_the_access_token_source_on_401() {
+        let (server, seen) = server_taking("fresh");
+        let (source, asked) = source(vec![Ok("fresh")]);
+        let (runner, path) = runner(&server.endpoint, "stale", source).await;
+
+        assert_eq!(stopped(&runner.sync_space(SPACE).await), None);
+        assert_eq!(stopped(&runner.sync_space(OTHER_SPACE).await), None);
+
+        assert_eq!(*asked.lock().unwrap(), ["stale"]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].1.as_deref(), Some("stale"));
+        assert!(seen.len() > 2);
+        for (path, bearer) in &seen[1..] {
+            assert_eq!(bearer.as_deref(), Some("fresh"), "{path}");
+        }
+        assert_eq!(server.count("/auth/refresh"), 0);
+        remove_cache(runner, path);
+    }
+
+    #[tokio::test]
+    async fn parallel_unauthorized_requests_ask_the_access_token_source_once() {
+        let (server, _) = server_taking("fresh");
+        let (source, asked) = source(vec![Ok("fresh")]);
+        let (runner, path) = runner(&server.endpoint, "stale", source).await;
+        let client = &runner.state.cloud;
+        let (first, second) = tokio::join!(
+            client.get_msgpack("/spaces/a/devices"),
+            client.get_msgpack("/spaces/b/devices")
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["stale"]);
+        remove_cache(runner, path);
+    }
+
+    #[tokio::test]
+    async fn source_session_ended_ends_the_session() {
+        let (server, _) = server_taking("fresh");
+        let (source, asked) = source(vec![Err(CloudError::SessionEnded)]);
+        let (runner, path) = runner(&server.endpoint, "stale", source).await;
+
+        let report = runner.sync_space(SPACE).await;
+        assert_eq!(stopped(&report), Some(SyncStopReason::SessionEnded));
+        let message = &report.stopped.unwrap().message;
+        assert!(
+            message.contains("unauthorized and refresh failed"),
+            "{message}"
+        );
+        assert_eq!(*asked.lock().unwrap(), ["stale"]);
+        remove_cache(runner, path);
+    }
+
+    #[tokio::test]
+    async fn source_unavailable_keeps_the_session() {
+        let (server, _) = server_taking("fresh");
+        let answers = vec![
+            Err(CloudError::Unavailable),
+            Err(CloudError::Offline),
+            Ok("fresh"),
+        ];
+        let (source, asked) = source(answers);
+        let (runner, path) = runner(&server.endpoint, "stale", source).await;
+
+        let report = runner.sync_space(SPACE).await;
+        assert_eq!(stopped(&report), Some(SyncStopReason::Unavailable));
+        let report = runner.sync_space(SPACE).await;
+        assert_eq!(stopped(&report), Some(SyncStopReason::Offline));
+        // The session goes on: the next token the page gives is used.
+        assert_eq!(stopped(&runner.sync_space(SPACE).await), None);
+        assert_eq!(*asked.lock().unwrap(), ["stale", "stale", "stale"]);
+        remove_cache(runner, path);
+    }
+
+    #[tokio::test]
+    async fn runner_with_a_source_starts_without_an_access_token() {
+        let (server, seen) = server_taking("fresh");
+        // The page's own token may have expired already: then it is asked again.
+        let (source, asked) = source(vec![Ok("expired"), Ok("fresh")]);
+        let (runner, path) = runner(&server.endpoint, "", source).await;
+
+        assert_eq!(stopped(&runner.sync_space(SPACE).await), None);
+
+        // The first request asks for a token and rejects none; no empty token is sent.
+        assert_eq!(*asked.lock().unwrap(), ["", "expired"]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].1.as_deref(), Some("expired"));
+        assert!(seen.iter().all(|(_, bearer)| bearer.is_some()));
+        assert_eq!(runner.current_access_token().await, "fresh");
+        remove_cache(runner, path);
+    }
+
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_the_access_token_source() {
+        let (server, _) = server_taking("fresh");
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let notify = asked.clone();
+        let source: AccessTokenSource = Arc::new(move |_| {
+            notify.notify_one();
+            Box::pin(std::future::pending())
+        });
+        let (runner, path) = runner(&server.endpoint, "stale", source).await;
+        let sync = tokio::spawn({
+            let runner = runner.clone();
+            async move { runner.sync_space(SPACE).await }
+        });
+        asked.notified().await;
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, runner.stop_sending())
+            .await
+            .expect("the stop waited for the page");
+        let report = tokio::time::timeout(limit, sync).await.unwrap().unwrap();
+        assert_ne!(stopped(&report), Some(SyncStopReason::SessionEnded));
+        remove_cache(runner, path);
     }
 }

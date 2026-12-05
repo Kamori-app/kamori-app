@@ -2,6 +2,7 @@
 // lets the spec call it, end it, and look at the files it keeps in OPFS.
 import initCrypto, { seal_operation_envelope } from "../../../apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js";
 import type { EngineReply } from "../../../apps/web-frontend/src/lib/engine/protocol";
+import { accessTokenAnswers, answerEngineTokenRequests } from "../../../apps/web-frontend/src/lib/engine/tokens";
 
 type Outcome = { ok: true; value: unknown } | { ok: false; error: unknown };
 type Bytes = { $bytes: number[] };
@@ -20,8 +21,38 @@ let worker: Worker;
 let failed: Promise<never>;
 let nextId = 1;
 
+// The page's session as the web app's token answers see it. Its refresh gives the
+// spec's answers in turn; a refresh without one fails as a lost request does.
+const session = {
+  token: "stand-access" as string | null,
+  refreshes: [] as ({ access_token: string } | { error: Record<string, unknown> })[],
+  refreshed: 0,
+  /** The `rejected` of every request for a token, in order. */
+  asked: [] as (string | null)[],
+};
+const answers = accessTokenAnswers({
+  getAccessToken: () => session.token,
+  refresh: async () => {
+    session.refreshed += 1;
+    const next = session.refreshes.shift();
+    if (!next) throw new TypeError("Failed to fetch");
+    if ("error" in next) throw next.error;
+    return next;
+  },
+  onAccessTokenRotated: token => { session.token = token; },
+});
+
+/** Sets the page's token and the answers of its refreshes, and forgets what was asked. */
+function tokens(token: string | null, refreshes: typeof session.refreshes = []) {
+  Object.assign(session, { token, refreshes, refreshed: 0, asked: [] });
+}
+
 function start() {
   worker = new Worker("/engine-worker.js", { type: "module" });
+  answerEngineTokenRequests(worker, rejected => {
+    session.asked.push(rejected);
+    return answers(rejected);
+  });
   failed = new Promise<never>((_, reject) => {
     worker.addEventListener("error", event => reject(new Error(`The engine worker failed: ${event.message || "no message"}`)));
     worker.addEventListener("messageerror", () => reject(new Error("The engine worker sent an unreadable message")));
@@ -94,4 +125,9 @@ async function seal(fields: {
     [key, value instanceof Uint8Array ? { $bytes: Array.from(value) } : value]));
 }
 
-Object.assign(globalThis, { stand: { call, restart, files, seal } });
+Object.assign(globalThis, {
+  stand: {
+    call, restart, files, seal, tokens,
+    session: () => ({ token: session.token, refreshed: session.refreshed, asked: session.asked }),
+  },
+});

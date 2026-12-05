@@ -22,7 +22,9 @@ mod types;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use cache::confirm_unreadable;
 pub use cache::{SetAside, reset_unreadable_cache, web_cache_key, web_cache_salt};
-pub use cloud::{CloudError, cloud_http_client, send_checked};
+pub use cloud::{
+    AccessTokenFuture, AccessTokenSource, CloudError, cloud_http_client, send_checked,
+};
 pub use outbox::HoldState;
 pub use rt::MaybeSend;
 pub use types::{
@@ -215,6 +217,7 @@ impl LocalBridgeRunner {
             cloud_base_url,
             access_token,
             refresh_token,
+            access_token_source,
             device_identity,
             dav_username,
             dav_password,
@@ -230,7 +233,10 @@ impl LocalBridgeRunner {
             .recover_rotated_credentials(refresh_token.as_deref())?
             .unwrap_or((access_token, refresh_token.unwrap_or_default()));
         let refresh_token = (!refresh_token.is_empty()).then_some(refresh_token);
-        if access_token.trim().is_empty() && refresh_token.is_none() {
+        if access_token.trim().is_empty()
+            && refresh_token.is_none()
+            && access_token_source.is_none()
+        {
             return Err(anyhow!("an access token or a refresh token is required"));
         }
         let attempt_cache = cache.clone();
@@ -250,7 +256,8 @@ impl LocalBridgeRunner {
                     refresh_token,
                     rotation_attempt_source,
                     rotation_sink,
-                )?,
+                )?
+                .with_access_token_source(access_token_source),
                 device_identity: RwLock::new(device_identity),
                 outbox_flush_lock: Mutex::new(()),
                 sync_cycle_lock: Mutex::new(()),

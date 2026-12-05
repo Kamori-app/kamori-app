@@ -44,11 +44,16 @@ export class WebEngine {
      * The only way to open an engine: takes the account's pool in its current
      * generation, opens the encrypted cache and starts the runner. A cache the key
      * does not open is `cache_unreadable` and stays as it is.
+     *
+     * `access_tokens(rejected)` gets an access token from the page. `rejected` is the
+     * token the server has just refused, or `null` for the first request. Its promise
+     * answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
      * @param {any} options
+     * @param {Function} access_tokens
      * @returns {Promise<WebEngine>}
      */
-    static open(options) {
-        const ret = wasm.webengine_open(options);
+    static open(options, access_tokens) {
+        const ret = wasm.webengine_open(options, access_tokens);
         return ret;
     }
     /**
@@ -1331,12 +1336,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1561, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1566, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 780, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 785, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_);
             return ret;
         },
