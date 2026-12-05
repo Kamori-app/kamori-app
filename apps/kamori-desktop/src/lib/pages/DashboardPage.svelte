@@ -3,7 +3,7 @@
   import Card from '../components/ui/Card.svelte';
   import Button from '../components/ui/Button.svelte';
   import Badge from '../components/ui/Badge.svelte';
-  import { api, type DavConnectionInfo } from '../tauri';
+  import { api, describeError, type DavConnectionInfo } from '../tauri';
   import { session, loginNotice } from '../stores/app';
   import { locale } from '../i18n';
 
@@ -19,6 +19,11 @@
       setup: 'Optional DAV app setup', setupBody: 'Details remain visible for 60 seconds. The bridge accepts connections only from this computer.', rotate: 'Rotate password',
       username: 'Username', password: 'Dedicated DAV password', copy: 'Copy', noSpaces: 'Create a space before connecting a DAV app.', calendar: 'Calendar URL', addressBook: 'Address book URL',
       davFootnote: 'Use a direct collection URL in an app that supports custom CalDAV/CardDAV servers. Your Kamori account password is never exposed to DAV.',
+      general: (code: string) => `Something went wrong (code ${code}).`,
+      errors: {
+        cache_unreadable: 'The local data on this computer cannot be opened. Sign out and sign in again to see what can be done.',
+        keychain_unavailable: 'Kamori cannot read its key from the system keychain. Unlock the keychain or allow access, then try again.',
+      } as Partial<Record<string, string>>,
     },
     ru: {
       title: 'Центр управления', intro: 'Основа продукта — зашифрованная синхронизация. Локальный DAV-мост остаётся необязательным слоем совместимости.', running: 'Работает', stopped: 'Остановлен',
@@ -31,6 +36,11 @@
       setup: 'Настройка необязательного DAV-приложения', setupBody: 'Данные показываются 60 секунд. Мост принимает подключения только с этого компьютера.', rotate: 'Сменить пароль',
       username: 'Имя пользователя', password: 'Отдельный пароль DAV', copy: 'Копировать', noSpaces: 'Создайте пространство перед подключением DAV-приложения.', calendar: 'URL календаря', addressBook: 'URL адресной книги',
       davFootnote: 'Используйте прямой URL коллекции в приложении с поддержкой собственных CalDAV/CardDAV-серверов. Пароль аккаунта Kamori никогда не передаётся в DAV.',
+      general: (code: string) => `Что-то пошло не так (код ${code}).`,
+      errors: {
+        cache_unreadable: 'Локальные данные на этом компьютере не открываются. Выйдите и войдите снова, чтобы увидеть, что можно сделать.',
+        keychain_unavailable: 'Kamori не может прочитать свой ключ из связки ключей. Разблокируйте связку ключей или разрешите доступ и повторите.',
+      } as Partial<Record<string, string>>,
     },
   } as const;
   $: copy = copies[$locale];
@@ -41,7 +51,7 @@
   let hideCredentialsTimer: ReturnType<typeof setTimeout> | null = null;
 
   const errorMessage = (error: unknown) =>
-    error instanceof Error ? error.message : String(error);
+    describeError(error, copy.errors, copy.general);
 
   const refresh = async () => {
     const snap = await api.dashboardSnapshot();

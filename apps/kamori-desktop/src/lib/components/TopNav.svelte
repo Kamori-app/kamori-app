@@ -1,15 +1,15 @@
 <script lang="ts">
   import { navigate, route, type Route } from '../router';
   import Button from './ui/Button.svelte';
-  import { api } from '../tauri';
+  import { api, describeError } from '../tauri';
   import { loginNotice } from '../stores/app';
   import { locale } from '../i18n';
   import BrandMark from './BrandMark.svelte';
   import LocaleSwitch from './LocaleSwitch.svelte';
 
   const copies = {
-    en: { dashboard: 'Dashboard', collections: 'Spaces', source: 'License', logout: 'Log out', loggedOut: 'Logged out and revoked this server session.' },
-    ru: { dashboard: 'Обзор', collections: 'Пространства', source: 'Лицензия', logout: 'Выйти', loggedOut: 'Вы вышли, серверная сессия отозвана.' },
+    en: { dashboard: 'Dashboard', collections: 'Spaces', source: 'License', logout: 'Log out', loggedOut: 'Logged out and revoked this server session.', general: (code: string) => `Something went wrong (code ${code}).` },
+    ru: { dashboard: 'Обзор', collections: 'Пространства', source: 'Лицензия', logout: 'Выйти', loggedOut: 'Вы вышли, серверная сессия отозвана.', general: (code: string) => `Что-то пошло не так (код ${code}).` },
   } as const;
   $: copy = copies[$locale];
 
@@ -21,14 +21,19 @@
     try {
       await api.openLicense();
     } catch (error) {
-      licenseError = error instanceof Error ? error.message : String(error);
+      licenseError = describeError(error, {}, copy.general);
     }
   };
 
   const logout = async () => {
-    const result = await api.logout();
-    loginNotice.set(result.warning ?? copy.loggedOut);
-    navigate('/login');
+    licenseError = '';
+    try {
+      const result = await api.logout();
+      loginNotice.set(result.warning ?? copy.loggedOut);
+      navigate('/login');
+    } catch (error) {
+      licenseError = describeError(error, {}, copy.general);
+    }
   };
 </script>
 

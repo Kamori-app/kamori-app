@@ -1,6 +1,6 @@
 //! Local bridge lifecycle and sync commands.
 use crate::{
-    models::{DavCollectionEndpoint, DavConnectionInfo, LocalServerStatus},
+    models::{DavCollectionEndpoint, DavConnectionInfo, LocalServerStatus, UiError},
     state::DesktopState,
 };
 use crypto_core_lib::local_bridge_runner::{LocalBridgeConfig, LocalBridgeRunner, SpaceSyncReport};
@@ -11,7 +11,7 @@ use tracing::warn;
 
 use super::auth::reconcile_device_and_spaces;
 use super::common::{
-    ensure_parent_dir, load_or_create_sqlite_key, load_refresh_token_secure,
+    cache_error, cache_key, load_refresh_token_secure,
     rotate_dav_credentials as rotate_dav_credentials_secure, store_refresh_token_secure,
     to_ui_error, with_sqlite_key,
 };
@@ -152,7 +152,7 @@ pub(super) async fn start_sync_task(state: &DesktopState, runner: LocalBridgeRun
 #[tauri::command]
 pub async fn start_local_server(
     state: State<'_, DesktopState>,
-) -> Result<LocalServerStatus, String> {
+) -> Result<LocalServerStatus, UiError> {
     let mut bridge = state.bridge.lock().await;
     if let Some(runner) = bridge.as_ref()
         && runner.is_running().await
@@ -168,9 +168,8 @@ pub async fn start_local_server(
     }
 
     let cloud_base_url = state.cloud_base_url().await;
-    let sqlite_path = state.sqlite_cache_path().await;
-    ensure_parent_dir(&sqlite_path)?;
-    let sqlite_key = load_or_create_sqlite_key(&sqlite_path)?;
+    let sqlite_key = cache_key(state.inner(), true)?
+        .ok_or_else(|| UiError::new("keychain_unavailable", "the cache key was not created"))?;
     let access_token = state.require_access_token().await.map_err(to_ui_error)?;
     let refresh_token = match state.refresh_token().await {
         some @ Some(_) => some,
@@ -183,7 +182,7 @@ pub async fn start_local_server(
         }
     };
 
-    let mut config = LocalBridgeConfig::new(sqlite_path, cloud_base_url, access_token);
+    let mut config = LocalBridgeConfig::new(state.cache_path(), cloud_base_url, access_token);
     if let Some(refresh_token) = refresh_token {
         config = config.with_refresh_token(refresh_token);
     }
@@ -203,7 +202,7 @@ pub async fn start_local_server(
         .with_device_identity(identity)
         .with_dav_credentials(dav_username, dav_password);
     let runner =
-        LocalBridgeRunner::new(with_sqlite_key(config, sqlite_key)).map_err(to_ui_error)?;
+        LocalBridgeRunner::new(with_sqlite_key(config, sqlite_key)).map_err(cache_error)?;
 
     for collection in state.collections.read().await.values() {
         runner
@@ -221,7 +220,7 @@ pub async fn start_local_server(
     if let Err(error) = store_runner_tokens(state.inner(), &runner).await {
         runner.stop_sending().await;
         let _ = runner.stop().await;
-        return Err(error);
+        return Err(error.into());
     }
     *bridge = Some(runner.clone());
     start_sync_task(state.inner(), runner.clone()).await;
@@ -334,7 +333,7 @@ pub async fn sync_now(state: State<'_, DesktopState>) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{CollectionRecord, FIXED_SQLITE_CACHE_PATH};
+    use crate::state::CollectionRecord;
     use crypto_core_lib::local_bridge_runner::{SyncStop, SyncStopReason};
 
     /// `sync_now` and the status command keep a handle of the runner, and may come back
@@ -346,7 +345,7 @@ mod tests {
             .with_sqlite_key([7; 32])
             .with_refresh_token("T0");
         let runner = LocalBridgeRunner::new(config).unwrap();
-        let state = DesktopState::new("http://127.0.0.1:9", FIXED_SQLITE_CACHE_PATH);
+        let state = DesktopState::for_tests("http://127.0.0.1:9");
         *state.bridge.lock().await = Some(runner.clone());
         *state.sync_task.lock().await = Some(tokio::spawn(std::future::pending()));
 
@@ -365,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_space_is_reported_and_the_others_are_counted() {
-        let state = DesktopState::new("https://api.kamori.app", FIXED_SQLITE_CACHE_PATH);
+        let state = DesktopState::for_tests("https://api.kamori.app");
         let [healthy, stopped, also_stopped] = [3, 1, 2].map(uuid::Uuid::from_u128);
         for id in [healthy, stopped, also_stopped] {
             state

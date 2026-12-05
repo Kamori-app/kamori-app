@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import type { CloseBehavior } from '../tauri';
+import type { CloseBehavior, UiError } from '../tauri';
 
 export interface SessionState {
   hasSession: boolean;
@@ -18,6 +18,17 @@ export const session = writable<SessionState>({
 });
 
 export const loginNotice = writable<string>('');
+
+/** What keeps Kamori from opening its local data: shown on the sign-in page until it is resolved. */
+export const blockingError = writable<UiError | null>(null);
+
+/** Codes about the local data or this window rather than about one request. */
+export const blockingCodes: readonly string[] = [
+  'cache_unreadable',
+  'keychain_unavailable',
+  'cache_unavailable',
+  'already_running',
+];
 
 export interface BackendSettingsState {
   cloudBaseUrl: string;

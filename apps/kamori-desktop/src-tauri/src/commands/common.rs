@@ -1,5 +1,6 @@
 //! Shared command helpers and request payload models.
-use crypto_core_lib::local_bridge_runner::{CacheKey, LocalBridgeConfig};
+use crate::{models::UiError, state::DesktopState};
+use crypto_core_lib::local_bridge_runner::{CacheKey, CacheOpenError, LocalBridgeConfig};
 use keyring_core::{Entry, Error as KeyringError};
 use opaque_ke::{
     Ristretto255, argon2::Argon2, ciphersuite::CipherSuite, key_exchange::tripledh::TripleDh,
@@ -10,6 +11,7 @@ use sha2::{Digest, Sha256};
 use sha2_opaque::Sha512;
 use std::{path::Path, sync::LazyLock};
 use tauri::{AppHandle, Manager};
+use tracing::warn;
 use uuid::Uuid;
 
 /// Main window label used by runtime and tray interactions.
@@ -169,17 +171,6 @@ pub(super) fn endpoint(base: &str, path: &str) -> String {
         base.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
-}
-
-/// Ensures that parent directory for a target file path exists.
-pub(super) fn ensure_parent_dir(path: &str) -> Result<(), String> {
-    let parent = Path::new(path).parent();
-    if let Some(dir) = parent
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir).map_err(to_ui_error)?;
-    }
-    Ok(())
 }
 
 fn hex_encode(input: &[u8]) -> String {
@@ -367,31 +358,155 @@ fn decode_sqlite_key(value: &str) -> Result<CacheKey, String> {
     key
 }
 
-/// Loads or creates a persistent SQLCipher key in the system keychain.
-pub(super) fn load_or_create_sqlite_key(sqlite_path: &str) -> Result<CacheKey, String> {
-    const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.local-sqlite";
+/// The keychain service of the cache key.
+const CACHE_KEY_SERVICE: &str = "app.kamori.desktop.local-sqlite";
 
-    let account_digest = Sha256::digest(sqlite_path.as_bytes());
-    let account = format!("sqlite-cache-key:{}", hex_encode(&account_digest));
+pub(super) fn cache_key_entry(account: &str) -> Result<Entry, UiError> {
+    secure_entry(CACHE_KEY_SERVICE, account).map_err(|error| {
+        UiError::new(
+            "keychain_unavailable",
+            format!("failed to initialize system keychain entry: {error}"),
+        )
+    })
+}
 
-    let entry = secure_entry(KEYCHAIN_SERVICE, &account)
-        .map_err(|error| format!("failed to initialize system keychain entry: {error}"))?;
+fn keychain_unavailable(what: &str, error: impl std::fmt::Display) -> UiError {
+    UiError::new("keychain_unavailable", format!("{what}: {error}"))
+}
 
+/// The key in the keychain, `None` only when the keychain answered that it has none.
+/// Every other answer, a value that is no key among them, is `keychain_unavailable`:
+/// the key may still be there, so nothing may be reset or created.
+pub(super) fn stored_cache_key(state: &DesktopState) -> Result<Option<CacheKey>, UiError> {
+    state.require_single_instance()?;
+    let entry = cache_key_entry(state.cache_key_account())?;
     match entry.get_password() {
-        Ok(value) => decode_sqlite_key(&zeroize::Zeroizing::new(value)),
-        Err(KeyringError::NoEntry) => {
-            let mut key = [0_u8; 32];
-            OsRng.fill_bytes(&mut key);
-            let encoded = zeroize::Zeroizing::new(hex_encode(&key));
-            entry.set_password(&encoded).map_err(|error| {
-                format!("failed to store sqlite key in system keychain: {error}")
-            })?;
-            Ok(key)
-        }
-        Err(error) => Err(format!(
-            "failed to read sqlite key from system keychain: {error}"
+        Ok(value) => decode_sqlite_key(&zeroize::Zeroizing::new(value))
+            .map(Some)
+            .map_err(|error| keychain_unavailable("the cache key cannot be used", error)),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(keychain_unavailable(
+            "failed to read the cache key from the system keychain",
+            error,
         )),
     }
+}
+
+/// Whether the cache has any file: the main file, `-wal` or `-shm`. A file that cannot
+/// be looked at is an error, never "no file".
+pub(super) fn cache_files_exist(path: &Path) -> Result<bool, UiError> {
+    for ending in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(ending);
+        let file = std::path::PathBuf::from(file);
+        let exists = file.try_exists().map_err(|error| {
+            UiError::new(
+                "cache_unavailable",
+                format!("look for {}: {error}", file.display()),
+            )
+        })?;
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The key of the cache. Without a key in the keychain, an existing cache can never be
+/// opened again: that is `cache_unreadable`, and no key is created next to it. A new key
+/// is created only when `create` and the cache has no file at all.
+pub(super) fn cache_key(state: &DesktopState, create: bool) -> Result<Option<CacheKey>, UiError> {
+    if let Some(key) = stored_cache_key(state)? {
+        return Ok(Some(key));
+    }
+    if cache_files_exist(state.cache_path())? {
+        return Err(UiError::new(
+            "cache_unreadable",
+            "the local cache exists, but the keychain has no key for it",
+        ));
+    }
+    if !create {
+        return Ok(None);
+    }
+    let mut key = [0_u8; 32];
+    OsRng.fill_bytes(&mut key);
+    let encoded = zeroize::Zeroizing::new(hex_encode(&key));
+    cache_key_entry(state.cache_key_account())?
+        .set_password(&encoded)
+        .map_err(|error| {
+            keychain_unavailable(
+                "failed to store the cache key in the system keychain",
+                error,
+            )
+        })?;
+    Ok(Some(key))
+}
+
+/// Opens the cache once with its key, before anything is asked of the server: a cache
+/// that cannot be used must not cost a session. Without `create`, a cache that has no
+/// file is left so (nothing to check), and so is the key.
+pub(super) fn check_cache(state: &DesktopState, base: &str, create: bool) -> Result<(), UiError> {
+    let Some(key) = cache_key(state, create)? else {
+        return Ok(());
+    };
+    if !create && !cache_files_exist(state.cache_path())? {
+        return Ok(());
+    }
+    if let Some(folder) = state.cache_path().parent() {
+        std::fs::create_dir_all(folder).map_err(|error| {
+            UiError::new(
+                "cache_unavailable",
+                format!("create {}: {error}", folder.display()),
+            )
+        })?;
+    }
+    // A runner that is never started opens the cache and writes no credentials.
+    let config =
+        LocalBridgeConfig::new(state.cache_path(), base, "cache-check").with_sqlite_key(key);
+    crypto_core_lib::local_bridge_runner::LocalBridgeRunner::new(config)
+        .map(drop)
+        .map_err(cache_error)
+}
+
+/// `cache_unreadable` when the key does not open the cache, or the cache is damaged.
+pub(super) fn cache_error(error: anyhow::Error) -> UiError {
+    let unreadable = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<CacheOpenError>(),
+            Some(CacheOpenError::Unreadable)
+        )
+    });
+    if unreadable {
+        UiError::new("cache_unreadable", format!("{error:#}"))
+    } else {
+        UiError::from(format!("{error:#}"))
+    }
+}
+
+/// Keeps the key of a cache that was set aside under the suffix of its files, and only
+/// then removes it as the current key. If it cannot be kept, it stays the current key.
+pub(super) fn keep_cache_key_aside(
+    account: &str,
+    suffix: &str,
+    key: &CacheKey,
+) -> Result<(), UiError> {
+    let encoded = zeroize::Zeroizing::new(hex_encode(key));
+    cache_key_entry(&format!("{account}{suffix}"))?
+        .set_password(&encoded)
+        .map_err(|error| {
+            keychain_unavailable(
+                &format!(
+                    "the cache was set aside under {suffix}, but its key stays the current key"
+                ),
+                error,
+            )
+        })?;
+    match cache_key_entry(account)?.delete_credential() {
+        Ok(()) | Err(KeyringError::NoEntry) => {}
+        // Harmless: the next cache is created with the same key.
+        Err(error) => warn!(%error, "the old cache key stays the current key as well"),
+    }
+    Ok(())
 }
 
 fn refresh_token_account(cloud_base_url: &str) -> String {

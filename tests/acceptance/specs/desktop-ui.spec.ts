@@ -5,19 +5,25 @@ test.beforeAll(async () => { host = await uiHost("desktop"); });
 test.afterAll(async () => { await host?.close(); });
 
 type Call = { command: string; payload?: any };
-async function desktop(page: Page, restored = false, running = false) {
+// Real Tauri IPC rejects with the serialized error of the command: `{code, message}`.
+type IpcFailure = { code: string; message: string };
+const failure = (value: string | IpcFailure): IpcFailure =>
+  typeof value === "string" ? { code: "unknown", message: value } : value;
+async function desktop(page: Page, restored = false, running = false, startFailure?: IpcFailure) {
   const calls: Call[] = [];
-  const failures = new Map<string, string>();
-  const pending = new Map<string, { resolve: (value?: any) => void; reject: (error: Error) => void }>();
+  const failures = new Map<string, string | IpcFailure>();
+  const pending = new Map<string, { resolve: (value?: any) => void; reject: (error: IpcFailure) => void }>();
   const holds = new Set<string>();
+  if (startFailure) failures.set("restore_session", startFailure);
   let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4 }];
   await page.exposeFunction("uiIpc", async (call: Call) => {
     calls.push(call);
-    if (failures.has(call.command)) throw new Error(failures.get(call.command));
+    if (failures.has(call.command)) throw failure(failures.get(call.command)!);
     if (holds.has(call.command)) return new Promise((resolve, reject) => pending.set(call.command, { resolve, reject }));
     switch (call.command) {
       case "configure_backend": case "apply_window_preferences": case "open_license": return;
       case "restore_session": return restored;
+      case "reset_local_cache": return { suffix: ".unreadable-1764930000000" };
       case "password_login": restored = true; return { totp_verified: true };
       case "dashboard_snapshot": return { has_access_token: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4 };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
@@ -32,7 +38,8 @@ async function desktop(page: Page, restored = false, running = false) {
     }
   });
   await page.goto(host.origin);
-  await expect.poll(() => calls.filter(c => c.command === "dashboard_snapshot").length).toBeGreaterThan(0);
+  const started = startFailure ? "restore_session" : "dashboard_snapshot";
+  await expect.poll(() => calls.filter(c => c.command === started).length).toBeGreaterThan(0);
   return { calls, failures, holds, pending };
 }
 
@@ -53,7 +60,7 @@ test("desktop is sign-in-only, blocks blank credentials, and recovers after a re
   await expect(page.getByRole("button", { name: "Signing in…" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Continue in browser" })).toBeDisabled();
   expect(ipc.calls.at(-1)).toEqual({ command: "password_login", payload: { username: "alice", password: "synthetic-password", totpCode: "123456" } });
-  ipc.pending.get("password_login")!.reject(new Error("Invalid second factor"));
+  ipc.pending.get("password_login")!.reject({ code: "unknown", message: "Invalid second factor" });
   await expect(page.getByText("Sign-in failed: Invalid second factor")).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
   ipc.holds.clear();
@@ -122,4 +129,75 @@ test("desktop license uses fixed native IPC and reports launch failure", async (
   expect(ipc.calls.filter(c => c.command === "open_license")).toEqual([
     { command: "open_license", payload: {} }, { command: "open_license", payload: {} },
   ]);
+});
+
+test("an unreadable cache at start is explained and set aside only after a confirmation that defaults to cancel", async ({ page }) => {
+  const ipc = await desktop(page, false, false, { code: "cache_unreadable", message: "cache_unreadable: synthetic" });
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByText("The local data on this computer cannot be opened.", { exact: false })).toBeVisible();
+  const reset = page.getByRole("button", { name: "Set local data aside…", exact: true });
+  await reset.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Nothing is deleted: the old data is kept in the app folder");
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(ipc.calls.filter(c => c.command === "reset_local_cache")).toEqual([]);
+  await reset.click();
+  await page.getByRole("dialog").getByRole("button", { name: "Set aside and start over", exact: true }).click();
+  await expect(page.getByText("The old local data was set aside in the app folder. Sign in to start over.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toHaveCount(0);
+  expect(ipc.calls.filter(c => c.command === "reset_local_cache")).toEqual([{ command: "reset_local_cache", payload: {} }]);
+});
+
+test("the reset confirmation is in Russian as well and defaults to Отмена", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  const ipc = await desktop(page, false, false, { code: "cache_unreadable", message: "synthetic" });
+  await expect(page.getByText("Локальные данные на этом компьютере не открываются.", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Отложить локальные данные…", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Ничего не удаляется: старые данные остаются в папке приложения");
+  await expect(dialog.getByRole("button", { name: "Отмена", exact: true })).toBeFocused();
+  await dialog.getByRole("button", { name: "Отмена", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(ipc.calls.filter(c => c.command === "reset_local_cache")).toEqual([]);
+});
+
+test("a locked keychain is explained without offering a reset", async ({ page }) => {
+  await desktop(page, false, false, { code: "keychain_unavailable", message: "synthetic locked keychain" });
+  await expect(page.getByText("Kamori cannot read its key from the system keychain.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toHaveCount(0);
+});
+
+test("a failed start is shown instead of a silent sign-in page", async ({ page }) => {
+  await desktop(page, false, false, { code: "synthetic_new_code", message: "synthetic detail" });
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByText("Something went wrong (code synthetic_new_code).", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toHaveCount(0);
+});
+
+test("a second window says that Kamori is already open", async ({ page }) => {
+  const ipc = await desktop(page, false, false, { code: "already_running", message: "synthetic" });
+  ipc.failures.set("configure_backend", { code: "already_running", message: "synthetic" });
+  await page.reload();
+  await expect(page.getByText("Kamori is already open.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toHaveCount(0);
+});
+
+test("a second window says so in Russian as well", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await desktop(page, false, false, { code: "already_running", message: "synthetic" });
+  await expect(page.getByText("Kamori уже открыт.", { exact: false })).toBeVisible();
+});
+
+test("an unreadable cache found at sign-in offers the reset, and a second factor is asked for by name", async ({ page }) => {
+  const ipc = await desktop(page);
+  await page.locator("form input").nth(0).fill("alice");
+  await page.locator("form input").nth(1).fill("synthetic-password");
+  ipc.failures.set("password_login", { code: "totp_required", message: "TOTP is required. Enter TOTP code and press Login again." });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("Enter the code from your authenticator app and sign in again.")).toBeVisible();
+  ipc.failures.set("password_login", { code: "cache_unreadable", message: "synthetic" });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toBeVisible();
 });

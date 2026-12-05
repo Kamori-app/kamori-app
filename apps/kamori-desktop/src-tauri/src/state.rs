@@ -1,9 +1,11 @@
-use crate::models::{CollectionSummary, DashboardSnapshot, LocalServerStatus};
+use crate::models::{CollectionSummary, DashboardSnapshot, LocalServerStatus, UiError};
 use anyhow::{Result, anyhow};
 use crypto_core_lib::local_bridge_runner::{LocalBridgeRunner, LocalDeviceIdentity};
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::{File, TryLockError},
     future::Future,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock as StdRwLock},
 };
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -11,6 +13,61 @@ use tokio::task::JoinHandle;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const FIXED_SQLITE_CACHE_PATH: &str = ".kamori/local-cache.sqlite3";
+/// The keychain account of the cache key. A reset keeps the old key under this name
+/// followed by the suffix of the files it set aside.
+pub const CACHE_KEY_ACCOUNT: &str = "local-cache-key";
+/// Next to the cache. Whoever holds the lock on it is the only window of Kamori.
+const INSTANCE_LOCK_FILE: &str = "desktop.lock";
+
+/// The cache inside the local app data folder. That folder is absolute; a relative
+/// one would follow the working directory of the process.
+pub fn cache_path_in(app_local_data_dir: &Path) -> Result<PathBuf, String> {
+    if !app_local_data_dir.is_absolute() {
+        return Err(format!(
+            "the local app data folder {} is not absolute",
+            app_local_data_dir.display()
+        ));
+    }
+    Ok(app_local_data_dir.join(FIXED_SQLITE_CACHE_PATH))
+}
+
+/// The exclusive lock of this process on `.kamori/desktop.lock`, held until it ends.
+enum InstanceLock {
+    Held(#[allow(dead_code)] File),
+    /// Another Kamori holds it.
+    Elsewhere,
+    Failed(String),
+}
+
+impl InstanceLock {
+    fn acquire(cache_path: &Path) -> Self {
+        let Some(folder) = cache_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            return Self::Failed(format!("{} has no folder", cache_path.display()));
+        };
+        let opened = std::fs::create_dir_all(folder).and_then(|()| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(folder.join(INSTANCE_LOCK_FILE))
+        });
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => return Self::Failed(format!("open the instance lock: {error}")),
+        };
+        match file.try_lock() {
+            Ok(()) => Self::Held(file),
+            Err(TryLockError::WouldBlock) => Self::Elsewhere,
+            Err(TryLockError::Error(error)) => {
+                Self::Failed(format!("lock the instance lock: {error}"))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseBehavior {
@@ -45,10 +102,10 @@ pub struct SessionChanges {
 }
 
 impl SessionChanges {
-    pub async fn restore<T>(
+    pub async fn restore<T, E: From<String>>(
         &self,
-        restore: impl Future<Output = Result<T, String>>,
-    ) -> Result<T, String> {
+        restore: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         self.end_restore.notify_waiters();
         // From here on, also while this one waits for its turn.
         let newer = self.end_restore.notified();
@@ -58,7 +115,7 @@ impl SessionChanges {
         };
         tokio::select! {
             biased;
-            () = newer => Err(REPLACED.to_string()),
+            () = newer => Err(REPLACED.to_string().into()),
             restored = restore => restored,
         }
     }
@@ -84,6 +141,14 @@ impl SessionChanges {
         adopt.await
     }
 
+    /// A reset of the cache waits for the turn, so that no sign-in or restore opens the
+    /// cache meanwhile. A restore gives up: the user asked for the reset after it failed.
+    pub async fn reset_cache<T>(&self, reset: impl Future<Output = T>) -> T {
+        self.end_restore.notify_waiters();
+        let _turn = self.turn.lock().await;
+        reset.await
+    }
+
     pub async fn sign_out<T>(&self, sign_out: impl Future<Output = T>) -> T {
         self.end_restore.notify_waiters();
         self.end_sign_in.notify_waiters();
@@ -98,7 +163,9 @@ const REPLACED: &str = "a newer sign-in or sign-out took the place of this one";
 pub struct DesktopState {
     pub session_changes: Arc<SessionChanges>,
     pub cloud_base_url: Arc<RwLock<String>>,
-    pub sqlite_cache_path: Arc<RwLock<String>>,
+    cache_path: Arc<PathBuf>,
+    cache_key_account: Arc<str>,
+    instance: Arc<InstanceLock>,
     pub access_token: Arc<RwLock<Option<String>>>,
     pub refresh_token: Arc<RwLock<Option<String>>>,
     pub username: Arc<RwLock<Option<String>>>,
@@ -135,14 +202,21 @@ pub struct CollectionRecord {
 }
 
 impl DesktopState {
+    /// Takes the instance lock next to `cache_path`. Without it the cache is never
+    /// opened: see [`Self::require_single_instance`].
     pub fn new(
         default_cloud_base_url: impl Into<String>,
-        default_sqlite_path: impl Into<String>,
+        cache_path: impl Into<PathBuf>,
+        cache_key_account: impl Into<String>,
     ) -> Self {
+        let cache_path = cache_path.into();
+        let instance = InstanceLock::acquire(&cache_path);
         Self {
             session_changes: Arc::default(),
             cloud_base_url: Arc::new(RwLock::new(default_cloud_base_url.into())),
-            sqlite_cache_path: Arc::new(RwLock::new(default_sqlite_path.into())),
+            cache_path: Arc::new(cache_path),
+            cache_key_account: Arc::from(cache_key_account.into()),
+            instance: Arc::new(instance),
             access_token: Arc::new(RwLock::new(None)),
             refresh_token: Arc::new(RwLock::new(None)),
             username: Arc::new(RwLock::new(None)),
@@ -161,8 +235,37 @@ impl DesktopState {
         self.cloud_base_url.read().await.clone()
     }
 
-    pub async fn sqlite_cache_path(&self) -> String {
-        self.sqlite_cache_path.read().await.clone()
+    /// A state of its own: its own folder, cache and keychain account.
+    #[cfg(test)]
+    pub fn for_tests(default_cloud_base_url: impl Into<String>) -> Self {
+        let id = uuid::Uuid::new_v4();
+        let folder = std::env::temp_dir().join(format!("kamori-desktop-{id}"));
+        Self::new(
+            default_cloud_base_url,
+            folder.join(FIXED_SQLITE_CACHE_PATH),
+            format!("{CACHE_KEY_ACCOUNT}-test-{id}"),
+        )
+    }
+
+    pub fn cache_path(&self) -> &Path {
+        &self.cache_path
+    }
+
+    pub fn cache_key_account(&self) -> &str {
+        &self.cache_key_account
+    }
+
+    /// Only the window that holds the instance lock touches the cache or the session.
+    pub fn require_single_instance(&self) -> Result<(), UiError> {
+        match &*self.instance {
+            InstanceLock::Held(_) => Ok(()),
+            InstanceLock::Elsewhere => Err(UiError::new(
+                "already_running",
+                "Kamori is already open in another window",
+            )),
+            // The folder of the cache cannot be used, so neither can the cache.
+            InstanceLock::Failed(reason) => Err(UiError::new("cache_unavailable", reason.clone())),
+        }
     }
 
     pub async fn require_access_token(&self) -> Result<String> {
@@ -203,7 +306,6 @@ impl DesktopState {
 
     pub async fn set_backend(&self, cloud_base_url: String) {
         *self.cloud_base_url.write().await = cloud_base_url;
-        *self.sqlite_cache_path.write().await = FIXED_SQLITE_CACHE_PATH.to_string();
     }
 
     /// Updates close behavior used by the synchronous window event callback.
@@ -280,8 +382,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn cache_path_is_inside_the_local_app_data_folder() {
+        let folder = std::env::temp_dir().join(format!("kamori-app-data-{}", uuid::Uuid::new_v4()));
+        let path = cache_path_in(&folder).unwrap();
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(path.starts_with(&folder), "{}", path.display());
+        assert!(
+            path.ends_with(".kamori/local-cache.sqlite3"),
+            "{}",
+            path.display()
+        );
+        assert!(cache_path_in(Path::new("relative/folder")).is_err());
+
+        let state = DesktopState::new("https://api.kamori.app", &path, CACHE_KEY_ACCOUNT);
+        state.set_backend("http://127.0.0.1:3000".to_string()).await;
+        assert_eq!(state.cache_path(), path);
+        assert_eq!(state.cache_key_account(), "local-cache-key");
+        drop(state);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[tokio::test]
     async fn sync_counts_are_recorded_for_the_matching_collection() {
-        let state = DesktopState::new("https://api.kamori.app", FIXED_SQLITE_CACHE_PATH);
+        let state = DesktopState::for_tests("https://api.kamori.app");
         let first_id = uuid::Uuid::new_v4();
         let second_id = uuid::Uuid::new_v4();
         for (id, name) in [(first_id, "First"), (second_id, "Second")] {

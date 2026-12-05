@@ -1,10 +1,17 @@
 <script lang="ts">
     import { navigate } from "../router";
-    import { api } from "../tauri";
-    import { backendSettings, loginNotice, session } from "../stores/app";
+    import { api, describeError, toUiError } from "../tauri";
+    import {
+        backendSettings,
+        blockingCodes,
+        blockingError,
+        loginNotice,
+        session,
+    } from "../stores/app";
     import Card from "../components/ui/Card.svelte";
     import Button from "../components/ui/Button.svelte";
     import Input from "../components/ui/Input.svelte";
+    import Modal from "../components/ui/Modal.svelte";
     import BrandMark from "../components/BrandMark.svelte";
     import LocaleSwitch from "../components/LocaleSwitch.svelte";
     import { locale } from "../i18n";
@@ -19,6 +26,20 @@
             usernameRequired: "Enter your username to continue.", passwordRequired: "Enter your password to continue.",
             signedPassword: "Signed in with password.", approve: (code: string) => `Approve code ${code} in the browser. Keep this window open.`,
             signedBrowser: "Signed in through your browser.", expired: "Browser authorization expired. Start again.", failed: "Sign-in failed",
+            general: (code: string) => `Something went wrong (code ${code}).`,
+            errors: {
+                totp_required: "Enter the code from your authenticator app and sign in again.",
+                cache_unreadable: "The local data on this computer cannot be opened. The system keychain has no key for it, or the file is damaged. You can set it aside and start over: your data on the server stays, but edits that were never sent stay only in the set-aside data.",
+                keychain_unavailable: "Kamori cannot read its key from the system keychain. Unlock the keychain or allow Kamori to use it, then restart Kamori. Nothing was changed.",
+                cache_unavailable: "Kamori cannot reach the folder of its local data. Check the disk, then restart Kamori. Nothing was changed.",
+                already_running: "Kamori is already open. Use the window that is already running.",
+                signed_in: "Sign out before setting the local data aside.",
+                reset_refused: "The local data was not set aside: it can be opened, or it is in use. Restart Kamori and try again.",
+            } as Partial<Record<string, string>>,
+            resetAction: "Set local data aside…", resetTitle: "Set local data aside?",
+            resetBody: "Nothing is deleted: the old data is kept in the app folder under a new name, together with its key. Kamori then starts with empty local data and downloads your spaces again when you sign in. Edits that were never sent stay only in the old data.",
+            cancel: "Cancel", resetConfirm: "Set aside and start over", resetting: "Setting aside…",
+            resetDone: "The old local data was set aside in the app folder. Sign in to start over.",
         },
         ru: {
             title: "Kamori для компьютера",
@@ -29,6 +50,20 @@
             usernameRequired: "Введите имя пользователя.", passwordRequired: "Введите пароль.",
             signedPassword: "Вход по паролю выполнен.", approve: (code: string) => `Подтвердите код ${code} в браузере и не закрывайте это окно.`,
             signedBrowser: "Вход через браузер выполнен.", expired: "Время подтверждения истекло. Начните заново.", failed: "Не удалось войти",
+            general: (code: string) => `Что-то пошло не так (код ${code}).`,
+            errors: {
+                totp_required: "Введите код из приложения-аутентификатора и войдите снова.",
+                cache_unreadable: "Локальные данные на этом компьютере не открываются. Для них нет ключа в связке ключей, или файл повреждён. Их можно отложить и начать заново: данные на сервере сохранятся, а правки, которые не были отправлены, останутся только в отложенных данных.",
+                keychain_unavailable: "Kamori не может прочитать свой ключ из связки ключей. Разблокируйте связку ключей или разрешите Kamori доступ к ней и перезапустите Kamori. Ничего не изменено.",
+                cache_unavailable: "Kamori не может обратиться к папке своих локальных данных. Проверьте диск и перезапустите Kamori. Ничего не изменено.",
+                already_running: "Kamori уже открыт. Перейдите в уже открытое окно.",
+                signed_in: "Перед тем как отложить локальные данные, выйдите из аккаунта.",
+                reset_refused: "Локальные данные не отложены: они открываются или заняты. Перезапустите Kamori и попробуйте снова.",
+            } as Partial<Record<string, string>>,
+            resetAction: "Отложить локальные данные…", resetTitle: "Отложить локальные данные?",
+            resetBody: "Ничего не удаляется: старые данные остаются в папке приложения под новым именем вместе со своим ключом. Затем Kamori начнёт с пустыми локальными данными и снова загрузит пространства после входа. Правки, которые не были отправлены, останутся только в старых данных.",
+            cancel: "Отмена", resetConfirm: "Отложить и начать заново", resetting: "Откладываем…",
+            resetDone: "Старые локальные данные отложены в папке приложения. Войдите, чтобы начать заново.",
         },
     } as const;
     $: copy = copies[$locale];
@@ -38,6 +73,56 @@
     let totpCode = "";
     let loading = false;
     let loadingMode: "password" | "passkey" | null = null;
+    let confirmReset = false;
+    let resetting = false;
+    let resetError = "";
+
+    /** A problem with the local data stays on the page; any other one is a notice. */
+    const showFailure = (error: unknown) => {
+        const failure = toUiError(error);
+        if (blockingCodes.includes(failure.code)) {
+            blockingError.set(failure);
+            loginNotice.set("");
+            return;
+        }
+        loginNotice.set(
+            `${copy.failed}: ${describeError(failure, copy.errors, copy.general)}`,
+        );
+    };
+
+    const focusOnOpen = (node: HTMLElement) => {
+        node.focus();
+    };
+
+    const openResetConfirmation = () => {
+        resetError = "";
+        confirmReset = true;
+    };
+
+    const cancelReset = () => {
+        confirmReset = false;
+    };
+
+    const resetLocalCache = async () => {
+        resetting = true;
+        resetError = "";
+        try {
+            await api.resetLocalCache();
+            confirmReset = false;
+            blockingError.set(null);
+            loginNotice.set(copy.resetDone);
+        } catch (error) {
+            const failure = toUiError(error);
+            if (failure.code !== "cache_unreadable" && blockingCodes.includes(failure.code)) {
+                confirmReset = false;
+                blockingError.set(failure);
+            } else {
+                resetError = describeError(failure, copy.errors, copy.general);
+            }
+        } finally {
+            resetting = false;
+        }
+    };
 
     const configureBackend = async () =>
         api.configureBackend($backendSettings.cloudBaseUrl);
@@ -52,6 +137,7 @@
             syncedItemsTotal: snap.synced_items_total,
         });
 
+        blockingError.set(null);
         loginNotice.set(notice);
         navigate("/dashboard");
     };
@@ -80,9 +166,7 @@
             );
             await completeLogin(copy.signedPassword);
         } catch (error) {
-            const message =
-                error instanceof Error ? error.message : String(error);
-            loginNotice.set(`${copy.failed}: ${message}`);
+            showFailure(error);
         } finally {
             loading = false;
             loadingMode = null;
@@ -119,9 +203,7 @@
             }
             throw new Error(copy.expired);
         } catch (error) {
-            const message =
-                error instanceof Error ? error.message : String(error);
-            loginNotice.set(`${copy.failed}: ${message}`);
+            showFailure(error);
         } finally {
             loading = false;
             loadingMode = null;
@@ -142,6 +224,24 @@
             {copy.intro}
         </p>
     </div>
+
+    {#if $blockingError}
+        <div
+            role="alert"
+            class="mb-4 border border-rose-700/30 bg-rose-50 p-4 text-sm text-slate"
+        >
+            <p>
+                {describeError($blockingError, copy.errors, copy.general)}
+            </p>
+            {#if $blockingError.code === "cache_unreadable"}
+                <div class="mt-3">
+                    <Button variant="secondary" on:click={openResetConfirmation}>
+                        {copy.resetAction}
+                    </Button>
+                </div>
+            {/if}
+        </div>
+    {/if}
 
     <Card>
         <h2 class="mb-4 font-heading text-xl font-semibold">{copy.signIn}</h2>
@@ -208,3 +308,26 @@
         {/if}
     </Card>
 </section>
+
+<Modal open={confirmReset} title={copy.resetTitle} onClose={cancelReset}>
+    <div class="space-y-4">
+        <p class="text-sm text-slate">{copy.resetBody}</p>
+        {#if resetError}
+            <p class="text-sm text-rose-700">{resetError}</p>
+        {/if}
+        <div class="flex flex-wrap gap-2">
+            <!-- The default action: Enter or Escape keeps the data where it is. -->
+            <button
+                type="button"
+                use:focusOnOpen
+                class="border border-slate/20 bg-white/70 px-4 py-2 text-sm font-semibold text-slate transition hover:bg-white"
+                on:click={cancelReset}
+            >
+                {copy.cancel}
+            </button>
+            <Button variant="secondary" disabled={resetting} on:click={resetLocalCache}>
+                {resetting ? copy.resetting : copy.resetConfirm}
+            </Button>
+        </div>
+    </div>
+</Modal>

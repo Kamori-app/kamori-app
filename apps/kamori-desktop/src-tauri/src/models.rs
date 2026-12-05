@@ -93,3 +93,45 @@ pub struct LogoutResult {
     pub server_session_revoked: bool,
     pub warning: Option<String>,
 }
+
+/// An error as the window receives it: `code` is stable and chooses the text the window
+/// shows; `message` explains it in English and is shown only for an unknown code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiError {
+    pub code: String,
+    pub message: String,
+}
+
+impl UiError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Errors that have no code yet.
+impl From<String> for UiError {
+    fn from(message: String) -> Self {
+        Self::new("unknown", message)
+    }
+}
+
+impl From<UiError> for String {
+    fn from(error: UiError) -> Self {
+        format!("{}: {}", error.code, error.message)
+    }
+}
+
+impl std::fmt::Display for UiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Where a reset put the old cache: every file name now ends with `suffix`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetAsideView {
+    pub suffix: String,
+}

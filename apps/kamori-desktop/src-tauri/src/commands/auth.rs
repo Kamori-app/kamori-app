@@ -2,7 +2,7 @@
 use crate::{
     models::{
         BrowserLoginPollResponse, BrowserLoginStartResponse, OpaqueSigninFinishResponse,
-        OpaqueSigninStartResponse,
+        OpaqueSigninStartResponse, UiError,
     },
     state::{CollectionRecord, DesktopState, PendingBrowserLogin, PendingTotpLogin},
 };
@@ -22,13 +22,12 @@ use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
     BrowserLoginPollRequest, BrowserLoginStartRequest, DesktopDeviceSecrets, DesktopOpaqueSuite,
     MSGPACK_CONTENT_TYPE, OpaqueSigninFinishRequest, OpaqueSigninStartRequest, SigninTotpRequest,
-    clear_refresh_token_secure, clear_session_username_secure, decode_msgpack,
-    decode_msgpack_bytes, encode_msgpack, endpoint, ensure_parent_dir,
-    load_account_master_key_secure, load_or_create_dav_credentials, load_or_create_device_secrets,
-    load_or_create_sqlite_key, load_refresh_credential_secure, load_session_username_secure,
-    revoke_refresh_session, store_account_master_key_secure, store_refresh_credential_secure,
-    store_refresh_token_secure, store_session_username_secure, to_ui_error,
-    wrap_recovery_space_key,
+    cache_error, cache_key, check_cache, clear_refresh_token_secure, clear_session_username_secure,
+    decode_msgpack, decode_msgpack_bytes, encode_msgpack, endpoint, load_account_master_key_secure,
+    load_or_create_dav_credentials, load_or_create_device_secrets, load_refresh_credential_secure,
+    load_session_username_secure, revoke_refresh_session, store_account_master_key_secure,
+    store_refresh_credential_secure, store_refresh_token_secure, store_session_username_secure,
+    to_ui_error, wrap_recovery_space_key,
 };
 
 #[derive(serde::Serialize)]
@@ -548,24 +547,29 @@ where
 
 /// Restores a keychain-backed desktop session after process restart.
 #[tauri::command]
-pub async fn restore_session(state: State<'_, DesktopState>) -> Result<bool, String> {
+pub async fn restore_session(state: State<'_, DesktopState>) -> Result<bool, UiError> {
     restore(state.inner()).await
 }
 
-async fn restore(state: &DesktopState) -> Result<bool, String> {
+async fn restore(state: &DesktopState) -> Result<bool, UiError> {
     let changes = &state.session_changes;
     changes.restore(continue_session(state)).await
 }
 
 /// The caller has the turn in `state.session_changes` and may drop this at any request:
 /// the keychain and the cache know the attempt before it is sent.
-async fn continue_session(state: &DesktopState) -> Result<bool, String> {
+async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
+    // Another window of Kamori has the session and the cache.
+    state.require_single_instance()?;
     // A reloaded window asks again. A running bridge has the session already, and both
     // would rotate one token.
     if state.bridge.lock().await.is_some() {
         return Ok(true);
     }
     let base = state.cloud_base_url().await;
+    // Before the server is asked, and with or without a session: the window explains a
+    // cache that cannot be opened at start, not at the next sign-in.
+    check_cache(state, &base, false)?;
     let refresh_credential = load_refresh_credential_secure(&base)?;
     let stored_username = load_session_username_secure(&base)?;
     let (Some((refresh_token, rotation_request_id)), Some(stored_username)) =
@@ -578,17 +582,15 @@ async fn continue_session(state: &DesktopState) -> Result<bool, String> {
     };
     // Validate account-vault provenance before adopting legacy cache state or sending refresh.
     let master_key = load_account_master_key_secure(&base, &stored_username)?;
-    let sqlite_path = state.sqlite_cache_path().await;
-    ensure_parent_dir(&sqlite_path)?;
-    let sqlite_key = load_or_create_sqlite_key(&sqlite_path)?;
+    let sqlite_key = cache_key(state, true)?.ok_or_else(no_key)?;
     let credentials = crypto_core_lib::local_bridge_runner::RefreshCredentialStore::open(
-        sqlite_path,
+        state.cache_path(),
         sqlite_key,
         &base,
         &refresh_token,
         &stored_username,
     )
-    .map_err(to_ui_error)?;
+    .map_err(cache_error)?;
     let refresh_base = &base;
     let refreshed = refresh_startup_credential(
         &credentials,
@@ -649,10 +651,14 @@ async fn continue_session(state: &DesktopState) -> Result<bool, String> {
         drop(bridge);
         clear_refresh_token_secure(&base)?;
         clear_session_username_secure(&base)?;
-        return Err(error);
+        return Err(error.into());
     }
     state.set_access_token(Some(refreshed.access_token)).await;
     Ok(true)
+}
+
+fn no_key() -> UiError {
+    UiError::new("keychain_unavailable", "the cache key was not created")
 }
 
 async fn persist_fresh_session(
@@ -672,13 +678,16 @@ async fn persist_fresh_session(
     if let Some(runner) = retired {
         runner.stop().await.map_err(to_ui_error)?;
     }
-    let path = state.sqlite_cache_path().await;
-    ensure_parent_dir(&path)?;
-    let key = load_or_create_sqlite_key(&path)?;
+    let key = cache_key(state, true)?.ok_or_else(no_key)?;
     let credentials = crypto_core_lib::local_bridge_runner::RefreshCredentialStore::start_session(
-        path, key, base, username, access, refresh,
+        state.cache_path(),
+        key,
+        base,
+        username,
+        access,
+        refresh,
     )
-    .map_err(to_ui_error)?;
+    .map_err(cache_error)?;
     store_refresh_credential_secure(
         base,
         refresh,
@@ -739,20 +748,33 @@ pub async fn password_login(
     username: String,
     password: String,
     totp_code: Option<String>,
-) -> Result<OpaqueSigninFinishResponse, String> {
+) -> Result<OpaqueSigninFinishResponse, UiError> {
+    password_sign_in(state.inner(), username, password, totp_code).await
+}
+
+async fn password_sign_in(
+    state: &DesktopState,
+    username: String,
+    password: String,
+    totp_code: Option<String>,
+) -> Result<OpaqueSigninFinishResponse, UiError> {
     let username = username.trim().to_string();
     if username.is_empty() {
-        return Err("username is required".to_string());
+        return Err("username is required".to_string().into());
     }
     if password.is_empty() {
-        return Err("password is required".to_string());
+        return Err("password is required".to_string().into());
     }
 
     let base = state.cloud_base_url().await;
+    // Before the first request: a cache that cannot be used must not cost a session.
+    check_cache(state, &base, true)?;
     let pending = state.pending_totp_login.lock().await.clone();
     let login = if let (Some(pending), Some(code)) = (pending, totp_code.clone()) {
         if pending.username != username {
-            return Err("The pending TOTP continuation belongs to another account.".to_string());
+            return Err("The pending TOTP continuation belongs to another account."
+                .to_string()
+                .into());
         }
         let response = execute_totp_continuation(&base, pending.continuation_token, code).await?;
         DesktopOpaqueLogin {
@@ -762,6 +784,15 @@ pub async fn password_login(
     } else {
         execute_opaque_login_round(&base, &username, &password, totp_code).await?
     };
+    finish_password_login(state, username, &base, login).await
+}
+
+async fn finish_password_login(
+    state: &DesktopState,
+    username: String,
+    base: &str,
+    login: DesktopOpaqueLogin,
+) -> Result<OpaqueSigninFinishResponse, UiError> {
     let response = login.response;
 
     if let Some(token) = response.access_token.clone() {
@@ -776,9 +807,9 @@ pub async fn password_login(
             .as_deref()
             .ok_or_else(|| "missing device enrollment capability".to_string())?;
         sign_in(
-            state.inner(),
+            state,
             NewSession {
-                base: &base,
+                base,
                 username: &username,
                 access_token: &token,
                 refresh_token: &refresh_token,
@@ -797,18 +828,29 @@ pub async fn password_login(
             continuation_token,
             export_key: login.export_key,
         });
-        return Err("TOTP is required. Enter TOTP code and press Login again.".to_string());
+        return Err(UiError::new(
+            "totp_required",
+            "TOTP is required. Enter TOTP code and press Login again.",
+        ));
     }
 
-    Err("Password login failed.".to_string())
+    Err("Password login failed.".to_string().into())
 }
 
 /// Starts device authorization and opens the trusted web origin in the system browser.
 #[tauri::command]
 pub async fn browser_login_start(
     state: State<'_, DesktopState>,
-) -> Result<BrowserLoginStartResponse, String> {
+) -> Result<BrowserLoginStartResponse, UiError> {
+    start_browser_login(state.inner(), |url| open::that_detached(url)).await
+}
+
+async fn start_browser_login(
+    state: &DesktopState,
+    launch: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<BrowserLoginStartResponse, UiError> {
     let base = state.cloud_base_url().await;
+    check_cache(state, &base, true)?;
     let url = endpoint(&base, "/auth/device-authorization/start");
 
     let bootstrap_identity = CryptoEngine::generate_x25519_keypair();
@@ -831,10 +873,7 @@ pub async fn browser_login_start(
         flow_id: response.flow_id,
         hpke_private_key: Zeroizing::new(bootstrap_identity.private_key),
     });
-    launch_browser_login(state.inner(), &response.verification_uri, |url| {
-        open::that_detached(url)
-    })
-    .await?;
+    launch_browser_login(state, &response.verification_uri, launch).await?;
     Ok(response)
 }
 
@@ -856,8 +895,17 @@ pub async fn browser_login_poll(
     state: State<'_, DesktopState>,
     flow_id: String,
     device_secret: String,
-) -> Result<BrowserLoginPollResponse, String> {
+) -> Result<BrowserLoginPollResponse, UiError> {
+    poll_browser_login(state.inner(), flow_id, device_secret).await
+}
+
+async fn poll_browser_login(
+    state: &DesktopState,
+    flow_id: String,
+    device_secret: String,
+) -> Result<BrowserLoginPollResponse, UiError> {
     let base = state.cloud_base_url().await;
+    check_cache(state, &base, true)?;
     let url = endpoint(&base, "/auth/device-authorization/token");
 
     let flow_id =
@@ -865,7 +913,9 @@ pub async fn browser_login_poll(
     {
         let pending = state.pending_browser_login.lock().await;
         if pending.as_ref().map(|value| value.flow_id) != Some(flow_id) {
-            return Err("browser authorization does not belong to this app session".to_string());
+            return Err("browser authorization does not belong to this app session"
+                .to_string()
+                .into());
         }
     }
 
@@ -916,10 +966,10 @@ pub async fn browser_login_poll(
         Err(_) => {
             let cleanup = revoke_refresh_session(&base, &refresh_token).await;
             return Err(match cleanup {
-                Ok(_) => "browser authorization returned an invalid encrypted key".to_string(),
+                Ok(_) => "browser authorization returned an invalid encrypted key".to_string().into(),
                 Err(cleanup_error) => format!(
                     "browser authorization returned an invalid encrypted key; the incomplete server session could not be revoked: {cleanup_error}"
-                ),
+                ).into(),
             });
         }
     };
@@ -932,15 +982,15 @@ pub async fn browser_login_poll(
         Err(error) => {
             let cleanup = revoke_refresh_session(&base, &refresh_token).await;
             return Err(match cleanup {
-                Ok(_) => format!("browser authorization key could not be decrypted: {error}"),
+                Ok(_) => format!("browser authorization key could not be decrypted: {error}").into(),
                 Err(cleanup_error) => format!(
                     "browser authorization key could not be decrypted: {error}; the incomplete server session could not be revoked: {cleanup_error}"
-                ),
+                ).into(),
             });
         }
     };
     sign_in(
-        state.inner(),
+        state,
         NewSession {
             base: &base,
             username,
@@ -963,7 +1013,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_browser_launch_propagates_error_and_drops_pending_private_key() {
-        let state = DesktopState::new("https://api.kamori.app", ":memory:");
+        let state = DesktopState::for_tests("https://api.kamori.app");
         *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
             flow_id: Uuid::new_v4(),
             hpke_private_key: Zeroizing::new([42; 32]),
@@ -984,7 +1034,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_browser_launch_keeps_pending_flow_for_polling() {
-        let state = DesktopState::new("https://api.kamori.app", ":memory:");
+        let state = DesktopState::for_tests("https://api.kamori.app");
         let flow_id = Uuid::new_v4();
         *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
             flow_id,
@@ -2072,9 +2122,7 @@ mod tests {
         }
 
         fn state(&self) -> DesktopState {
-            let name = format!("kamori-session-{}.sqlite3", Uuid::new_v4());
-            let path = std::env::temp_dir().join(name);
-            DesktopState::new(&self.base, path.display().to_string())
+            DesktopState::for_tests(&self.base)
         }
 
         async fn sign_in(&self, state: &DesktopState, name: &str, token: &str) {
@@ -2126,12 +2174,12 @@ mod tests {
 
     fn signing_out(
         state: &DesktopState,
-    ) -> tokio::task::JoinHandle<Result<crate::models::LogoutResult, String>> {
+    ) -> tokio::task::JoinHandle<Result<crate::models::LogoutResult, UiError>> {
         let state = state.clone();
         tokio::spawn(async move { sign_out(&state).await })
     }
 
-    fn restoring(state: &DesktopState) -> tokio::task::JoinHandle<Result<bool, String>> {
+    fn restoring(state: &DesktopState) -> tokio::task::JoinHandle<Result<bool, UiError>> {
         let state = state.clone();
         tokio::spawn(async move { restore(&state).await })
     }
@@ -2273,9 +2321,8 @@ mod tests {
         let server = SessionServer::start();
         let state = server.state();
         server.sign_in(&state, "alice", "T0").await;
-        let path = state.sqlite_cache_path().await;
-        let config = LocalBridgeConfig::new(&path, &server.base, "A0")
-            .with_sqlite_key(load_or_create_sqlite_key(&path).unwrap())
+        let config = LocalBridgeConfig::new(state.cache_path(), &server.base, "A0")
+            .with_sqlite_key(cache_key(&state, true).unwrap().unwrap())
             .with_refresh_token("T0");
         let runner = LocalBridgeRunner::new(config).unwrap();
         *state.bridge.lock().await = Some(runner.clone());
@@ -2288,5 +2335,366 @@ mod tests {
         assert!(state.sync_task.lock().await.is_none());
         assert_eq!(*server.revoked.lock().unwrap(), ["T0"]);
         server.assert_signed_out(&state).await;
+    }
+
+    // --- The local cache: its key, a cache that cannot be opened, and its reset. ---
+
+    use super::super::{
+        common::{cache_key_entry, check_cache},
+        session::reset_cache,
+    };
+    use keyring_core::{Error as KeyringError, mock};
+
+    fn hex(key: &[u8; 32]) -> String {
+        key.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// A real cache with `key`, closed again. The keychain is not touched.
+    fn write_cache(state: &DesktopState, key: [u8; 32]) {
+        std::fs::create_dir_all(state.cache_path().parent().unwrap()).unwrap();
+        let config = LocalBridgeConfig::new(state.cache_path(), "http://127.0.0.1:9", "A0")
+            .with_sqlite_key(key);
+        drop(LocalBridgeRunner::new(config).unwrap());
+    }
+
+    fn store_key(state: &DesktopState, value: &str) {
+        let entry = cache_key_entry(state.cache_key_account()).unwrap();
+        entry.set_password(value).unwrap();
+    }
+
+    fn stored_key(state: &DesktopState, account_suffix: &str) -> Option<String> {
+        let account = format!("{}{account_suffix}", state.cache_key_account());
+        match cache_key_entry(&account).unwrap().get_password() {
+            Ok(value) => Some(value),
+            Err(KeyringError::NoEntry) => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// The next call to the keychain entry of the cache key fails as a locked keychain does.
+    fn fail_next_keychain_call(state: &DesktopState) {
+        let entry = cache_key_entry(state.cache_key_account()).unwrap();
+        let cred: &mock::Cred = entry.as_any().downcast_ref().unwrap();
+        cred.set_error(KeyringError::NoStorageAccess(Box::new(
+            std::io::Error::other("synthetic locked keychain"),
+        )));
+    }
+
+    fn files_of(state: &DesktopState) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let folder = state.cache_path().parent().unwrap();
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != "desktop.lock")
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    fn assert_code<T: std::fmt::Debug>(result: Result<T, UiError>, code: &str) {
+        let error = result.expect_err("an error");
+        assert_eq!(error.code, code, "{error}");
+    }
+
+    #[tokio::test]
+    async fn existing_cache_without_a_key_is_unreadable_and_no_key_is_created() {
+        let (base, seen) = route_server(|_, _| ("500 Internal Server Error", Vec::new()));
+        // The main file, or only what is left of it in `-wal`.
+        for only_wal in [false, true] {
+            let state = DesktopState::for_tests(&base);
+            write_cache(&state, [7; 32]);
+            if only_wal {
+                let path = state.cache_path();
+                std::fs::remove_file(path).unwrap();
+                let mut wal = path.as_os_str().to_owned();
+                wal.push("-wal");
+                std::fs::write(wal, b"synthetic wal").unwrap();
+            }
+            let before = files_of(&state);
+
+            assert_code(restore(&state).await, "cache_unreadable");
+            assert_code(check_cache(&state, &base, true), "cache_unreadable");
+            let signed_in = password_sign_in(&state, "alice".into(), "pw".into(), None).await;
+            assert_code(signed_in, "cache_unreadable");
+
+            assert_eq!(
+                stored_key(&state, ""),
+                None,
+                "no key next to an existing cache"
+            );
+            assert_eq!(files_of(&state), before);
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn keychain_failure_with_a_cache_offers_no_reset_and_creates_no_key() {
+        // Without a key in the keychain, and with the right one.
+        for key_stored in [false, true] {
+            let state = DesktopState::for_tests("http://127.0.0.1:9");
+            write_cache(&state, [7; 32]);
+            if key_stored {
+                store_key(&state, &hex(&[7; 32]));
+            }
+            let before = files_of(&state);
+
+            fail_next_keychain_call(&state);
+            assert_code(restore(&state).await, "keychain_unavailable");
+            fail_next_keychain_call(&state);
+            assert_code(
+                check_cache(&state, "http://127.0.0.1:9", true),
+                "keychain_unavailable",
+            );
+            fail_next_keychain_call(&state);
+            assert_code(reset_cache(&state).await, "keychain_unavailable");
+
+            let expected = key_stored.then(|| hex(&[7; 32]));
+            assert_eq!(stored_key(&state, ""), expected);
+            assert_eq!(files_of(&state), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_key_offers_no_reset() {
+        let state = DesktopState::for_tests("http://127.0.0.1:9");
+        write_cache(&state, [7; 32]);
+        store_key(&state, "synthetic-not-a-key");
+        let before = files_of(&state);
+
+        assert_code(restore(&state).await, "keychain_unavailable");
+        assert_code(
+            check_cache(&state, "http://127.0.0.1:9", true),
+            "keychain_unavailable",
+        );
+        assert_code(reset_cache(&state).await, "keychain_unavailable");
+
+        assert_eq!(
+            stored_key(&state, "").as_deref(),
+            Some("synthetic-not-a-key")
+        );
+        assert_eq!(files_of(&state), before);
+    }
+
+    #[tokio::test]
+    async fn reset_with_a_key_present_refuses_a_readable_cache() {
+        let state = DesktopState::for_tests("http://127.0.0.1:9");
+        write_cache(&state, [7; 32]);
+        store_key(&state, &hex(&[7; 32]));
+        let before = files_of(&state);
+
+        assert_code(reset_cache(&state).await, "reset_refused");
+
+        assert_eq!(stored_key(&state, ""), Some(hex(&[7; 32])));
+        assert_eq!(files_of(&state), before);
+        check_cache(&state, "http://127.0.0.1:9", true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_is_refused_while_signed_in() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let config = LocalBridgeConfig::new(state.cache_path(), &server.base, "A0")
+            .with_sqlite_key(cache_key(&state, true).unwrap().unwrap())
+            .with_refresh_token("T0");
+        *state.bridge.lock().await = Some(LocalBridgeRunner::new(config).unwrap());
+        // Even a key that does not open the cache changes nothing while signed in.
+        let key = stored_key(&state, "").unwrap();
+        store_key(&state, &hex(&[8; 32]));
+
+        assert_code(reset_cache(&state).await, "signed_in");
+        // Signed in without a runner as well.
+        state.bridge.lock().await.take();
+        assert_code(reset_cache(&state).await, "signed_in");
+
+        assert!(state.cache_path().exists());
+        let folder = std::fs::read_dir(state.cache_path().parent().unwrap()).unwrap();
+        for entry in folder {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.contains(".unreadable-"), "{name}");
+        }
+        assert_eq!(stored_key(&state, ""), Some(hex(&[8; 32])));
+        assert_ne!(key, hex(&[8; 32]));
+    }
+
+    #[tokio::test]
+    async fn second_instance_cannot_reset_the_cache() {
+        let first = DesktopState::for_tests("http://127.0.0.1:9");
+        write_cache(&first, [7; 32]);
+        let before = files_of(&first);
+        let second = DesktopState::new(
+            "http://127.0.0.1:9",
+            first.cache_path(),
+            first.cache_key_account(),
+        );
+
+        assert_code(reset_cache(&second).await, "already_running");
+        assert_code(restore(&second).await, "already_running");
+        assert_code(
+            check_cache(&second, "http://127.0.0.1:9", true),
+            "already_running",
+        );
+        let signed_in = password_sign_in(&second, "alice".into(), "pw".into(), None).await;
+        assert_code(signed_in, "already_running");
+        // Nor may it end the session or forget the service of the first one.
+        assert_code(sign_out(&second).await, "already_running");
+        let configured = super::super::window::configure(&second, "http://127.0.0.1:10").await;
+        assert_code(configured, "already_running");
+
+        assert_eq!(files_of(&first), before);
+        assert_eq!(stored_key(&first, ""), None);
+        // The first one still may.
+        assert_code(restore(&first).await, "cache_unreadable");
+    }
+
+    #[tokio::test]
+    async fn reset_sets_the_cache_aside_and_a_new_sign_in_works() {
+        // A key that does not open the cache; no key at all (it was lost); and no key
+        // with only what is left of the cache in `-wal` and `-shm`.
+        for case in ["wrong key", "no key", "only wal"] {
+            let server = SessionServer::start();
+            let state = server.state();
+            write_cache(&state, [7; 32]);
+            if case == "wrong key" {
+                store_key(&state, &hex(&[8; 32]));
+            }
+            if case == "only wal" {
+                let path = state.cache_path();
+                std::fs::remove_file(path).unwrap();
+                for (ending, bytes) in [("-wal", b"synthetic wal"), ("-shm", b"synthetic shm")] {
+                    let mut file = path.as_os_str().to_owned();
+                    file.push(ending);
+                    std::fs::write(file, bytes).unwrap();
+                }
+            }
+            let before = files_of(&state);
+            assert_code(restore(&state).await, "cache_unreadable");
+
+            let aside = reset_cache(&state).await.unwrap();
+            assert!(
+                aside.suffix.starts_with(".unreadable-"),
+                "{case}: {}",
+                aside.suffix
+            );
+            // Nothing was deleted: every file is there under the suffix, unchanged.
+            let renamed = before
+                .into_iter()
+                .map(|(name, bytes)| (format!("{name}{}", aside.suffix), bytes))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert!(!renamed.is_empty());
+            assert_eq!(files_of(&state), renamed, "{case}");
+            // The old key, if there was one, is kept under the same suffix.
+            let kept = (case == "wrong key").then(|| hex(&[8; 32]));
+            assert_eq!(stored_key(&state, &aside.suffix), kept, "{case}");
+            assert_eq!(stored_key(&state, ""), None, "{case}");
+
+            check_cache(&state, &server.base, true).unwrap();
+            server.sign_in(&state, "alice", "T0").await;
+            assert!(state.cache_path().exists());
+            assert!(stored_key(&state, "").is_some());
+            forget_tokens(&state).await;
+            assert!(at_once(restore(&state)).await.unwrap(), "{case}");
+        }
+    }
+
+    /// A folder that cannot be looked into is not an empty one.
+    #[tokio::test]
+    async fn unreadable_folder_is_no_reason_for_a_new_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = DesktopState::for_tests("http://127.0.0.1:9");
+        write_cache(&state, [7; 32]);
+        let folder = state.cache_path().parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let checked = check_cache(&state, "http://127.0.0.1:9", true);
+        let restored = restore(&state).await;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_code(checked, "cache_unavailable");
+        assert_code(restored, "cache_unavailable");
+        assert_eq!(stored_key(&state, ""), None);
+        assert!(state.cache_path().exists());
+    }
+
+    /// Only another Kamori is "already open". A folder that cannot hold the lock makes
+    /// the cache unusable, and says so.
+    #[tokio::test]
+    async fn instance_lock_failure_is_reported_as_an_unusable_folder() {
+        let blocker = std::env::temp_dir().join(format!("kamori-not-a-folder-{}", Uuid::new_v4()));
+        std::fs::write(&blocker, b"a file where the folder should be").unwrap();
+        let path = blocker.join(".kamori/local-cache.sqlite3");
+        let state = DesktopState::new("http://127.0.0.1:9", &path, "local-cache-key-test-blocked");
+
+        assert_code(restore(&state).await, "cache_unavailable");
+        assert_code(reset_cache(&state).await, "cache_unavailable");
+        assert_eq!(stored_key(&state, ""), None);
+        std::fs::remove_file(blocker).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_error_at_sign_in_leaves_no_server_session() {
+        let (base, seen) = route_server(|_, _| ("500 Internal Server Error", Vec::new()));
+        let state = DesktopState::for_tests(&base);
+        write_cache(&state, [7; 32]);
+
+        let signed_in = password_sign_in(&state, "alice".into(), "pw".into(), None).await;
+        assert_code(signed_in, "cache_unreadable");
+        // The second step after TOTP asks the server as well.
+        *state.pending_totp_login.lock().await = Some(PendingTotpLogin {
+            username: "alice".into(),
+            continuation_token: "synthetic".into(),
+            export_key: vec![1; 64],
+        });
+        let continued =
+            password_sign_in(&state, "alice".into(), "pw".into(), Some("123456".into())).await;
+        assert_code(continued, "cache_unreadable");
+        let started = start_browser_login(&state, |_| panic!("no browser")).await;
+        assert_code(started, "cache_unreadable");
+        *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
+            flow_id: Uuid::new_v4(),
+            hpke_private_key: Zeroizing::new([42; 32]),
+        });
+        let flow = state
+            .pending_browser_login
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .flow_id;
+        let polled = poll_browser_login(&state, flow.to_string(), "secret".into()).await;
+        assert_code(polled, "cache_unreadable");
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        assert_eq!(stored_key(&state, ""), None);
+    }
+
+    #[tokio::test]
+    async fn totp_required_has_its_own_code() {
+        let (base, _) = route_server(|_, _| ("500 Internal Server Error", Vec::new()));
+        let state = DesktopState::for_tests(&base);
+        let response = OpaqueSigninFinishResponse {
+            access_token: None,
+            refresh_token: None,
+            refresh_token_id: None,
+            totp_verified: false,
+            encrypted_master_key: Vec::new(),
+            public_key_bundle: Vec::new(),
+            totp_continuation_token: Some("continue".into()),
+            device_enrollment_token: None,
+        };
+        let login = DesktopOpaqueLogin {
+            response,
+            export_key: vec![1; 64],
+        };
+        assert_code(
+            finish_password_login(&state, "alice".into(), &base, login).await,
+            "totp_required",
+        );
+        assert!(state.pending_totp_login.lock().await.is_some());
     }
 }

@@ -1,5 +1,57 @@
 import { invoke } from "@tauri-apps/api/core";
 
+/**
+ * Every failed command arrives as this error. A command that returns `UiError` in Rust
+ * rejects with `{code, message}`; one that still returns a string gets the code
+ * `unknown`. Pages choose their text by `code` and never render `message` as HTML.
+ */
+export class UiError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "UiError";
+    this.code = code;
+  }
+}
+
+export const toUiError = (error: unknown): UiError => {
+  if (error instanceof UiError) return error;
+  if (typeof error === "string") return new UiError("unknown", error);
+  if (error instanceof Error) return new UiError("unknown", error.message);
+  if (typeof error === "object" && error !== null) {
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    if (typeof code === "string" && code) {
+      return new UiError(code, typeof message === "string" ? message : "");
+    }
+  }
+  return new UiError("unknown", String(error));
+};
+
+/**
+ * The text of an error for a page: the page's own words for a code it knows, the
+ * message of an error that has no code yet, and otherwise a general phrase with the code.
+ */
+export const describeError = (
+  error: unknown,
+  known: Partial<Record<string, string>>,
+  general: (code: string) => string,
+): string => {
+  const failure = toUiError(error);
+  const text = known[failure.code];
+  if (text) return text;
+  if (failure.code === "unknown" && failure.message) return failure.message;
+  return failure.message ? `${general(failure.code)} ${failure.message}` : general(failure.code);
+};
+
+const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    throw toUiError(error);
+  }
+};
+
 export type CloseBehavior = "quit" | "hide" | "minimize";
 
 export interface LocalServerStatus {
@@ -69,9 +121,13 @@ export interface BrowserLoginPollResponse {
   device_enrollment_token?: string | null;
 }
 
+export interface SetAsideView {
+  suffix: string;
+}
+
 export const api = {
   configureBackend: (cloudBaseUrl: string) =>
-    invoke<void>("configure_backend", {
+    call<void>("configure_backend", {
       cloudBaseUrl,
     }),
 
@@ -79,43 +135,44 @@ export const api = {
     closeBehavior: CloseBehavior,
     showTrayIcon: boolean,
   ) =>
-    invoke<void>("apply_window_preferences", {
+    call<void>("apply_window_preferences", {
       closeBehavior,
       showTrayIcon,
     }),
 
   passwordLogin: (username: string, password: string, totpCode?: string) =>
-    invoke<OpaqueSigninFinishResponse>("password_login", {
+    call<OpaqueSigninFinishResponse>("password_login", {
       username,
       password,
       totpCode,
     }),
 
-  openLicense: () => invoke<void>("open_license"),
+  openLicense: () => call<void>("open_license"),
 
-  restoreSession: () => invoke<boolean>("restore_session"),
+  restoreSession: () => call<boolean>("restore_session"),
 
   browserLoginStart: () =>
-    invoke<BrowserLoginStartResponse>("browser_login_start"),
+    call<BrowserLoginStartResponse>("browser_login_start"),
 
   browserLoginPoll: (flowId: string, deviceSecret: string) =>
-    invoke<BrowserLoginPollResponse>("browser_login_poll", {
+    call<BrowserLoginPollResponse>("browser_login_poll", {
       flowId,
       deviceSecret,
     }),
 
-  startLocalServer: () => invoke<LocalServerStatus>("start_local_server"),
-  stopLocalServer: () => invoke<LocalServerStatus>("stop_local_server"),
-  localServerStatus: () => invoke<LocalServerStatus>("local_server_status"),
-  davConnectionInfo: () => invoke<DavConnectionInfo>("dav_connection_info"),
+  startLocalServer: () => call<LocalServerStatus>("start_local_server"),
+  stopLocalServer: () => call<LocalServerStatus>("stop_local_server"),
+  localServerStatus: () => call<LocalServerStatus>("local_server_status"),
+  davConnectionInfo: () => call<DavConnectionInfo>("dav_connection_info"),
   rotateDavCredentials: () =>
-    invoke<DavConnectionInfo>("rotate_dav_credentials"),
-  syncNow: () => invoke<number>("sync_now"),
+    call<DavConnectionInfo>("rotate_dav_credentials"),
+  syncNow: () => call<number>("sync_now"),
 
   createCollection: (name: string) =>
-    invoke<CollectionSummary>("create_collection", { name }),
-  listCollections: () => invoke<CollectionSummary[]>("list_collections"),
+    call<CollectionSummary>("create_collection", { name }),
+  listCollections: () => call<CollectionSummary[]>("list_collections"),
 
-  dashboardSnapshot: () => invoke<DashboardSnapshot>("dashboard_snapshot"),
-  logout: () => invoke<LogoutResult>("logout"),
+  dashboardSnapshot: () => call<DashboardSnapshot>("dashboard_snapshot"),
+  logout: () => call<LogoutResult>("logout"),
+  resetLocalCache: () => call<SetAsideView>("reset_local_cache"),
 };

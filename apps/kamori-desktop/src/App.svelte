@@ -3,13 +3,14 @@
   import { route, navigate } from './lib/router';
   import {
     backendSettings,
+    blockingError,
     loginNotice,
     saveBackendSettings,
     saveWindowPreferences,
     session,
     windowPreferences,
   } from './lib/stores/app';
-  import { api } from './lib/tauri';
+  import { api, describeError, toUiError } from './lib/tauri';
   import LoginPage from './lib/pages/LoginPage.svelte';
   import DashboardPage from './lib/pages/DashboardPage.svelte';
   import CollectionsPage from './lib/pages/CollectionsPage.svelte';
@@ -21,13 +22,15 @@
 
   const copies = {
     en: {
-      openSettings: 'Open desktop settings', settings: 'Desktop settings', cloudUrl: 'Kamori service URL', cache: 'SQLite cache path', fixed: 'fixed',
+      openSettings: 'Open desktop settings', settings: 'Desktop settings', cloudUrl: 'Kamori service URL', cache: 'SQLite cache path', fixed: 'in the app data folder, fixed',
+      general: (code: string) => `Something went wrong (code ${code}).`, alreadyRunning: 'Kamori is already open. Use the window that is already running.',
       closeBehavior: 'When the window closes', hide: 'Keep running in background', minimize: 'Minimize the window', quit: 'Quit Kamori', tray: 'Show tray icon',
       save: 'Save settings', saved: 'Settings saved.', savedTray: 'Settings saved. The tray icon was enabled because background mode needs it.', failed: 'Failed to save settings.',
       unsaved: 'Unsaved changes', unsavedBody: 'You have unsaved settings changes. Closing now will discard them.', keep: 'Keep editing', discard: 'Discard changes',
     },
     ru: {
-      openSettings: 'Открыть настройки приложения', settings: 'Настройки приложения', cloudUrl: 'Адрес сервиса Kamori', cache: 'Путь к кешу SQLite', fixed: 'неизменяемый',
+      openSettings: 'Открыть настройки приложения', settings: 'Настройки приложения', cloudUrl: 'Адрес сервиса Kamori', cache: 'Путь к кешу SQLite', fixed: 'в папке данных приложения, неизменяемый',
+      general: (code: string) => `Что-то пошло не так (код ${code}).`, alreadyRunning: 'Kamori уже открыт. Перейдите в уже открытое окно.',
       closeBehavior: 'При закрытии окна', hide: 'Продолжать работу в фоне', minimize: 'Свернуть окно', quit: 'Завершить Kamori', tray: 'Показывать значок в трее',
       save: 'Сохранить настройки', saved: 'Настройки сохранены.', savedTray: 'Настройки сохранены. Значок в трее включён для фонового режима.', failed: 'Не удалось сохранить настройки.',
       unsaved: 'Несохранённые изменения', unsavedBody: 'Настройки изменены. Если закрыть окно сейчас, изменения будут потеряны.', keep: 'Продолжить редактирование', discard: 'Отменить изменения',
@@ -147,8 +150,8 @@
       }, 5000);
       closeSettingsImmediately();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      settingsSaveError = message || copy.failed;
+      const known = { already_running: copy.alreadyRunning } as Partial<Record<string, string>>;
+      settingsSaveError = describeError(error, known, copy.general) || copy.failed;
     }
   };
 
@@ -173,7 +176,9 @@
       if (snap.has_access_token && $route === '/login') {
         navigate('/dashboard');
       }
-    } catch {
+    } catch (error) {
+      // The sign-in page explains it, and offers what can be done.
+      blockingError.set(toUiError(error));
       navigate('/login');
     }
   });
