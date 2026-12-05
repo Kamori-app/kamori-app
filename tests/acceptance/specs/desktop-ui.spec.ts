@@ -23,7 +23,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
     switch (call.command) {
       case "configure_backend": case "apply_window_preferences": case "open_license": return;
       case "restore_session": return restored;
-      case "reset_local_cache": return { suffix: ".unreadable-1764930000000" };
+      case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
       case "dashboard_snapshot": return { has_access_token: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4 };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
@@ -148,6 +148,19 @@ test("an unreadable cache at start is explained and set aside only after a confi
   await expect(page.getByText("The old local data was set aside in the app folder. Sign in to start over.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toHaveCount(0);
   expect(ipc.calls.filter(c => c.command === "reset_local_cache")).toEqual([{ command: "reset_local_cache", payload: {} }]);
+});
+
+test("a reset whose key could not be kept says the data was set aside anyway", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  const ipc = await desktop(page, false, false, { code: "cache_unreadable", message: "synthetic" });
+  ipc.holds.add("reset_local_cache");
+  await page.getByRole("button", { name: "Отложить локальные данные…", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Отложить и начать заново", exact: true }).click();
+  await expect.poll(() => ipc.pending.has("reset_local_cache")).toBe(true);
+  ipc.pending.get("reset_local_cache")!.resolve({ suffix: ".unreadable-1764930000000", key_not_kept: true });
+  await expect(page.getByText("Старые локальные данные отложены в папке приложения, но их ключ не удалось сохранить под новым именем.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Ничего не изменено", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Отложить локальные данные…", exact: true })).toHaveCount(0);
 });
 
 test("the reset confirmation is in Russian as well and defaults to Отмена", async ({ page }) => {

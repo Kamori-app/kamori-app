@@ -40,6 +40,7 @@
             resetBody: "Nothing is deleted: the old data is kept in the app folder under a new name, together with its key. Kamori then starts with empty local data and downloads your spaces again when you sign in. Edits that were never sent stay only in the old data.",
             cancel: "Cancel", resetConfirm: "Set aside and start over", resetting: "Setting aside…",
             resetDone: "The old local data was set aside in the app folder. Sign in to start over.",
+            resetDoneKeyNotKept: "The old local data was set aside in the app folder, but its key could not be stored under the new name. The key stays in the system keychain under its old name and still opens that data. Sign in to start over.",
         },
         ru: {
             title: "Kamori для компьютера",
@@ -64,6 +65,7 @@
             resetBody: "Ничего не удаляется: старые данные остаются в папке приложения под новым именем вместе со своим ключом. Затем Kamori начнёт с пустыми локальными данными и снова загрузит пространства после входа. Правки, которые не были отправлены, останутся только в старых данных.",
             cancel: "Отмена", resetConfirm: "Отложить и начать заново", resetting: "Откладываем…",
             resetDone: "Старые локальные данные отложены в папке приложения. Войдите, чтобы начать заново.",
+            resetDoneKeyNotKept: "Старые локальные данные отложены в папке приложения, но их ключ не удалось сохранить под новым именем. Ключ остаётся в связке ключей под прежним именем и по-прежнему открывает эти данные. Войдите, чтобы начать заново.",
         },
     } as const;
     $: copy = copies[$locale];
@@ -107,10 +109,10 @@
         resetting = true;
         resetError = "";
         try {
-            await api.resetLocalCache();
+            const aside = await api.resetLocalCache();
             confirmReset = false;
             blockingError.set(null);
-            loginNotice.set(copy.resetDone);
+            loginNotice.set(aside.key_not_kept ? copy.resetDoneKeyNotKept : copy.resetDone);
         } catch (error) {
             const failure = toUiError(error);
             if (failure.code !== "cache_unreadable" && blockingCodes.includes(failure.code)) {

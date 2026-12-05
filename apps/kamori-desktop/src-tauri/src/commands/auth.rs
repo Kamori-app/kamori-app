@@ -2573,6 +2573,7 @@ mod tests {
             assert_code(restore(&state).await, "cache_unreadable");
 
             let aside = reset_cache(&state).await.unwrap();
+            assert!(!aside.key_not_kept, "{case}");
             assert!(
                 aside.suffix.starts_with(".unreadable-"),
                 "{case}: {}",
@@ -2599,7 +2600,40 @@ mod tests {
         }
     }
 
+    /// Once the files are renamed the reset has happened, also when the keychain then
+    /// refuses to store the key under the new name.
+    #[tokio::test]
+    async fn reset_whose_key_was_not_kept_reports_the_files_set_aside() {
+        let state = DesktopState::for_tests("http://127.0.0.1:9");
+        write_cache(&state, [7; 32]);
+        store_key(&state, &hex(&[8; 32]));
+        // The suffix is the time of the reset: every name it can have in the next seconds.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        for millis in now..now + 3000 {
+            let account = format!("{}.unreadable-{millis}", state.cache_key_account());
+            let entry = cache_key_entry(&account).unwrap();
+            let cred: &mock::Cred = entry.as_any().downcast_ref().unwrap();
+            cred.set_error(KeyringError::NoStorageAccess(Box::new(
+                std::io::Error::other("synthetic refused write"),
+            )));
+        }
+
+        let aside = reset_cache(&state).await.expect("the files were set aside");
+        assert!(aside.key_not_kept);
+        assert!(!state.cache_path().exists());
+        let mut moved = state.cache_path().as_os_str().to_owned();
+        moved.push(&aside.suffix);
+        assert!(std::path::Path::new(&moved).exists());
+        // The key stays the current one, and still opens the old data.
+        assert_eq!(stored_key(&state, ""), Some(hex(&[8; 32])));
+        assert_eq!(stored_key(&state, &aside.suffix), None);
+    }
+
     /// A folder that cannot be looked into is not an empty one.
+    #[cfg(unix)]
     #[tokio::test]
     async fn unreadable_folder_is_no_reason_for_a_new_key() {
         use std::os::unix::fs::PermissionsExt;
@@ -2607,6 +2641,12 @@ mod tests {
         write_cache(&state, [7; 32]);
         let folder = state.cache_path().parent().unwrap().to_path_buf();
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&folder).is_ok() {
+            // Root reads every folder: nothing to test here.
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: the folder stays readable without permissions (root)");
+            return;
+        }
         let checked = check_cache(&state, "http://127.0.0.1:9", true);
         let restored = restore(&state).await;
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();

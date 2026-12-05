@@ -850,6 +850,28 @@ async fn native_refused_reset_keeps_the_cache_and_the_session_usable() {
 }
 
 #[tokio::test]
+async fn native_reset_sets_leftover_sidecars_aside() {
+    let path = path();
+    let lease = session().await;
+    for end in ["-wal", "-shm"] {
+        std::fs::write(format!("{path}{end}"), b"synthetic leftover").unwrap();
+    }
+    assert!(mobile_cache_file_exists(path.clone()).await.unwrap());
+
+    let suffix = mobile_reset_unreadable_cache(lease.clone(), path.clone(), None)
+        .await
+        .unwrap();
+    // Otherwise the phone would offer the reset again at the next start.
+    assert!(!mobile_cache_file_exists(path.clone()).await.unwrap());
+    for end in ["-wal", "-shm"] {
+        let moved = std::fs::read(format!("{path}{end}{suffix}")).unwrap();
+        assert_eq!(moved, b"synthetic leftover");
+        std::fs::remove_file(format!("{path}{end}{suffix}")).unwrap();
+    }
+    drop(lease);
+}
+
+#[tokio::test]
 async fn native_cache_file_exists_counts_sidecars_and_reports_errors() {
     let path = path();
     assert!(!mobile_cache_file_exists(path.clone()).await.unwrap());

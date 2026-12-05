@@ -332,7 +332,13 @@ pub struct SetAside {
 /// never sent: call this only after the user confirmed it, and pass `None` only
 /// after the key store answered that there is no key. Every answer other than
 /// [`CacheOpenError::Unreadable`], and any failure to read the files from disk, is
-/// an error and moves nothing. A missing file is a success that moves nothing.
+/// an error and moves nothing. A cache without any file is a success that moves
+/// nothing.
+///
+/// A `-wal` or `-shm` left without its main file is still a cache (both apps count
+/// it as one) and is set aside as well, with or without a key: there is no database
+/// file the key could open, and a `-wal` is never read on its own; an open would
+/// only create a new, empty main file next to it.
 pub fn reset_unreadable_cache(path: &Path, key: Option<CacheKey>) -> Result<SetAside> {
     // Held to the end: nobody in this process can open the file between the checks
     // and the renames.
@@ -343,11 +349,16 @@ pub fn reset_unreadable_cache(path: &Path, key: Option<CacheKey>) -> Result<SetA
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis())
     );
+    let exists = |extra: &str| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(extra);
+        let file = PathBuf::from(file);
+        file.try_exists()
+            .with_context(|| format!("look for the local cache at {}", file.display()))
+    };
+    let has_main = exists("")?;
     // Opening a missing file would create it.
-    if !path
-        .try_exists()
-        .with_context(|| format!("look for the local cache at {}", path.display()))?
-    {
+    if !has_main && !exists("-wal")? && !exists("-shm")? {
         return Ok(SetAside { suffix });
     }
     let path = registry_path(path)?;
@@ -368,7 +379,9 @@ pub fn reset_unreadable_cache(path: &Path, key: Option<CacheKey>) -> Result<SetA
     let read_everything = || -> Result<()> {
         for extra in ["", "-wal"] {
             match std::fs::read(named(extra, "")) {
-                Err(error) if extra == "-wal" && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error)
+                    if (extra == "-wal" || !has_main)
+                        && error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("read {}", named(extra, "").display()));
@@ -379,7 +392,7 @@ pub fn reset_unreadable_cache(path: &Path, key: Option<CacheKey>) -> Result<SetA
         Ok(())
     };
     read_everything()?;
-    if let Some(key) = key {
+    if let Some(key) = key.filter(|_| has_main) {
         // The same steps as a normal open: some damage is met only by the schema
         // setup. Twice, because one failed read must not decide.
         for _ in 0..2 {
@@ -3067,6 +3080,44 @@ mod tests {
                 let _ = std::fs::remove_file(file.path());
             }
         }
+    }
+
+    /// What is left of a cache whose main file is gone is still a cache: the phone and
+    /// the desktop count it, and would offer the reset again and again.
+    #[test]
+    fn reset_sets_leftover_sidecars_aside_and_the_cache_is_gone() {
+        // With the key that made it, without a key, and with only the `-wal`.
+        for (key, with_shm) in [(Some([1; 32]), true), (None, true), (None, false)] {
+            let path = cache_with_leftover_wal("reset_leftovers", [1; 32], with_shm);
+            std::fs::remove_file(&path).unwrap();
+            let wal = std::fs::read(aside_name(&path, "-wal", "")).unwrap();
+            let shm = with_shm.then(|| std::fs::read(aside_name(&path, "-shm", "")).unwrap());
+
+            let aside = reset_unreadable_cache(&path, key).expect("reset");
+            for extra in ["", "-wal", "-shm"] {
+                let file = aside_name(&path, extra, "");
+                assert!(!file.try_exists().unwrap(), "{}", file.display());
+            }
+            assert!(!aside_name(&path, "", &aside.suffix).exists());
+            let moved = std::fs::read(aside_name(&path, "-wal", &aside.suffix)).unwrap();
+            assert_eq!(moved, wal);
+            let moved = std::fs::read(aside_name(&path, "-shm", &aside.suffix)).ok();
+            assert_eq!(moved, shm);
+            for extra in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(aside_name(&path, extra, &aside.suffix));
+            }
+        }
+    }
+
+    #[test]
+    fn reset_of_leftover_sidecars_refuses_a_wal_that_cannot_be_read() {
+        let path = temp_db_path("reset_leftover_unreadable");
+        let wal = aside_name(&path, "-wal", "");
+        std::fs::create_dir(&wal).unwrap();
+        let error = reset_unreadable_cache(&path, None).expect_err("a folder is no log");
+        assert!(format!("{error:#}").contains("read"), "{error:#}");
+        assert!(wal.is_dir());
+        std::fs::remove_dir(&wal).unwrap();
     }
 
     #[test]

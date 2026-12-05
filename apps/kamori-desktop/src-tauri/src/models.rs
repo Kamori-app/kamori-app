@@ -134,4 +134,7 @@ impl std::fmt::Display for UiError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetAsideView {
     pub suffix: String,
+    /// The files were set aside, but their key could not be stored under the suffix.
+    /// It stays the current key, so it still opens them.
+    pub key_not_kept: bool,
 }

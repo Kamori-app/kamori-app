@@ -123,6 +123,8 @@ export interface BrowserLoginPollResponse {
 
 export interface SetAsideView {
   suffix: string;
+  /** The data was set aside, but its key stays the current key under the old name. */
+  key_not_kept: boolean;
 }
 
 export const api = {

@@ -58,47 +58,19 @@ async fn set_cache_aside(state: &DesktopState) -> Result<SetAsideView, UiError> 
         .await
         .map_err(|error| refused(error.to_string()))?
         .map_err(|error| refused(format!("{error:#}")))?;
-    // Without a main file the core moves nothing, and `-wal` or `-shm` alone would make
-    // the cache unreadable again at the next start.
-    set_leftovers_aside(state.cache_path(), &aside.suffix).map_err(refused)?;
-    if let Some(key) = key
-        && set_aside_files_exist(state.cache_path(), &aside.suffix)
-    {
-        keep_cache_key_aside(state.cache_key_account(), &aside.suffix, &key)?;
-    }
+    // From here on the reset has happened: a key that cannot be kept under the suffix is
+    // reported with it, never as a reset that failed.
+    let key_not_kept = match key {
+        Some(key) if set_aside_files_exist(state.cache_path(), &aside.suffix) => {
+            !keep_cache_key_aside(state.cache_key_account(), &aside.suffix, &key)
+        }
+        _ => false,
+    };
     drop(bridge);
     Ok(SetAsideView {
         suffix: aside.suffix,
+        key_not_kept,
     })
-}
-
-/// Renames `-wal` and `-shm` with `suffix` when the main file is gone. Nothing is
-/// deleted, and an existing target stops it.
-fn set_leftovers_aside(path: &std::path::Path, suffix: &str) -> Result<(), String> {
-    let look = |file: &std::path::Path| {
-        file.try_exists()
-            .map_err(|error| format!("look for {}: {error}", file.display()))
-    };
-    if look(path)? {
-        return Ok(());
-    }
-    for ending in ["-wal", "-shm"] {
-        let mut from = path.as_os_str().to_owned();
-        from.push(ending);
-        let from = std::path::PathBuf::from(from);
-        if !look(&from)? {
-            continue;
-        }
-        let mut to = from.clone().into_os_string();
-        to.push(suffix);
-        let to = std::path::PathBuf::from(to);
-        if look(&to)? {
-            return Err(format!("{} already exists", to.display()));
-        }
-        std::fs::rename(&from, &to)
-            .map_err(|error| format!("set {} aside: {error}", from.display()))?;
-    }
-    Ok(())
 }
 
 /// A cache without files moves nothing, and its key stays. When in doubt, the key is

@@ -484,29 +484,28 @@ pub(super) fn cache_error(error: anyhow::Error) -> UiError {
 }
 
 /// Keeps the key of a cache that was set aside under the suffix of its files, and only
-/// then removes it as the current key. If it cannot be kept, it stays the current key.
-pub(super) fn keep_cache_key_aside(
-    account: &str,
-    suffix: &str,
-    key: &CacheKey,
-) -> Result<(), UiError> {
+/// then removes it as the current key. Returns `false` when it could not be kept: then
+/// it stays the current key and still opens the files that were set aside.
+pub(super) fn keep_cache_key_aside(account: &str, suffix: &str, key: &CacheKey) -> bool {
     let encoded = zeroize::Zeroizing::new(hex_encode(key));
-    cache_key_entry(&format!("{account}{suffix}"))?
-        .set_password(&encoded)
-        .map_err(|error| {
-            keychain_unavailable(
-                &format!(
-                    "the cache was set aside under {suffix}, but its key stays the current key"
-                ),
-                error,
-            )
-        })?;
-    match cache_key_entry(account)?.delete_credential() {
-        Ok(()) | Err(KeyringError::NoEntry) => {}
+    let kept = cache_key_entry(&format!("{account}{suffix}"))
+        .map_err(|error| error.message)
+        .and_then(|entry| {
+            entry
+                .set_password(&encoded)
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = kept {
+        warn!(%error, suffix, "the cache key stays the current key of the set-aside cache");
+        return false;
+    }
+    match cache_key_entry(account).map(|entry| entry.delete_credential()) {
+        Ok(Ok(()) | Err(KeyringError::NoEntry)) => {}
         // Harmless: the next cache is created with the same key.
+        Ok(Err(error)) => warn!(%error, "the old cache key stays the current key as well"),
         Err(error) => warn!(%error, "the old cache key stays the current key as well"),
     }
-    Ok(())
+    true
 }
 
 fn refresh_token_account(cloud_base_url: &str) -> String {
