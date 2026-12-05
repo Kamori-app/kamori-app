@@ -85,7 +85,8 @@ fault of the service never signs you out; only an ended session does.
 
 If you are a reader of a space, the bridge shows it to your DAV client as
 read-only and refuses changes with `403`. Nothing is queued. If your role
-changes to editor, writing works again without reconnecting the client.
+changes to editor, writing works again after the next sync with the server
+(within about a minute), without reconnecting the client.
 
 If the key of the cache is lost, Kamori does not create a new key next to the old
 file and does not delete anything. After you confirm a reset, the old files

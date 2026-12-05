@@ -407,8 +407,10 @@ SQLite change journal produces opaque sync tokens and tombstones.
 `MKCOL`, `MKCALENDAR`, and `PROPPATCH` return an honest unsupported response.
 Query filtering is currently broad and outbound scheduling/iMIP is absent.
 A space where the user is a reader is read-only in DAV: its collections report
-a `current-user-privilege-set` without write privileges, and `PUT`, `DELETE`
-and other changes answer `403` without touching the queue or the cache. A role
+a `current-user-privilege-set` without write privileges, and writes (`PUT`,
+`DELETE`) answer `403` without touching the queue or the cache. `MKCOL`,
+`MKCALENDAR` and `PROPPATCH` are unsupported for every role, and `MOVE` and
+`COPY` answer `405` for every role. A role
 the bridge does not recognise is treated as read-only. The bridge remembers its
 on/off state, so after a restart it listens again without a manual start, also
 when the network is down.
