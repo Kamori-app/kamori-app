@@ -253,13 +253,13 @@ async fn sync_cycle(
     // Rotation persistence is independent from application-request success.
     // A refresh response may have been committed before a later request failed.
     let token_result = sync_runtime_tokens(state, runner).await;
-    let synced = record_sync_reports(state, &reports).await;
+    let synced = sync_reports_result(&reports);
     let result = match (updated, synced) {
         (_, Err(ended)) if ended.code == SESSION_ENDED => Err(ended),
         (updated, synced) => updated.and(synced),
     }
     .and_then(|applied| token_result.map(|()| applied));
-    record_cycle(state, &result);
+    record_cycle(state, runner, &reports, &result).await;
     if result
         .as_ref()
         .is_err_and(|error| error.code == SESSION_ENDED)
@@ -299,34 +299,29 @@ fn hand_off_sign_out(state: &DesktopState, runner: &LocalBridgeRunner) {
     });
 }
 
-/// Logs the outcome of a cycle only when it differs from the one before, and keeps it
-/// for the window.
-fn record_cycle(state: &DesktopState, result: &Result<u64, UiError>) {
-    let problem = result.as_ref().err();
-    let mut status = state.sync_status();
-    if status.problem.as_deref() != problem.map(|error| error.code.as_str()) {
-        match problem {
-            Some(error) => {
-                warn!(code = %error.code, detail = %error.message, "desktop sync failed")
-            }
-            None => info!("desktop sync recovered"),
-        }
-    }
-    status.problem = problem.map(|error| error.code.clone());
-}
-
-/// Counts what was applied in every space. Fails with the reason of the first space
-/// that stopped, if there is one. A space is logged only when its reason changes.
-async fn record_sync_reports(
+/// Keeps what a cycle of `runner` found for the window: what was applied in every
+/// space, why each space stopped, and the outcome. A space and the outcome are logged
+/// only when they change. A runner that a sign-out or a newer session has replaced
+/// keeps nothing: its findings are not those of the session that is live now.
+async fn record_cycle(
     state: &DesktopState,
+    runner: &LocalBridgeRunner,
     reports: &BTreeMap<uuid::Uuid, SpaceSyncReport>,
-) -> Result<u64, UiError> {
+    result: &Result<u64, UiError>,
+) {
+    // Held to the end: a new session resets the status under it.
+    let bridge = state.bridge.lock().await;
+    if !bridge
+        .as_ref()
+        .is_some_and(|live| live.same_instance(runner))
+    {
+        return;
+    }
     let applied_by_space = reports
         .iter()
         .map(|(space_id, report)| (*space_id, report.applied))
         .collect::<BTreeMap<_, _>>();
     state.record_sync_results(&applied_by_space).await;
-    let mut first_stop = None;
     let mut status = state.sync_status();
     status
         .stops
@@ -343,18 +338,31 @@ async fn record_sync_reports(
             None if before.is_some() => info!(%space_id, "space sync resumed"),
             _ => {}
         }
-        if let Some(stop) = &report.stopped {
-            first_stop.get_or_insert_with(|| UiError::new(stop.reason.code(), &stop.message));
+    }
+    let problem = result.as_ref().err();
+    if status.problem.as_deref() != problem.map(|error| error.code.as_str()) {
+        match problem {
+            Some(error) => {
+                warn!(code = %error.code, detail = %error.message, "desktop sync failed")
+            }
+            None => info!("desktop sync recovered"),
         }
     }
+    status.problem = problem.map(|error| error.code.clone());
     drop(status);
-    match first_stop {
-        Some(stop) => Err(stop),
-        None => Ok(applied_by_space
-            .values()
-            .copied()
-            .fold(0_u64, u64::saturating_add)),
+    drop(bridge);
+}
+
+/// What was applied in every space, together. Fails with the reason of the first space
+/// that stopped, if there is one.
+fn sync_reports_result(reports: &BTreeMap<uuid::Uuid, SpaceSyncReport>) -> Result<u64, UiError> {
+    if let Some(stop) = reports.values().find_map(|report| report.stopped.as_ref()) {
+        return Err(UiError::new(stop.reason.code(), &stop.message));
     }
+    Ok(reports
+        .values()
+        .map(|report| report.applied)
+        .fold(0_u64, u64::saturating_add))
 }
 
 /// Syncs every minute, from now on, until the runner is retired or the server ends the
@@ -992,6 +1000,12 @@ mod tests {
     #[tokio::test]
     async fn stopped_space_is_reported_and_the_others_are_counted() {
         let state = DesktopState::for_tests("https://api.kamori.app");
+        let path = std::env::temp_dir().join(format!("desktop-{}.sqlite3", uuid::Uuid::new_v4()));
+        let config = LocalBridgeConfig::new(path.clone(), "http://127.0.0.1:9", "A0")
+            .with_sqlite_key([7; 32])
+            .with_refresh_token("T0");
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        *state.bridge.lock().await = Some(runner.clone());
         let [healthy, stopped, also_stopped] = [3, 1, 2].map(uuid::Uuid::from_u128);
         for id in [healthy, stopped, also_stopped] {
             state
@@ -1019,8 +1033,11 @@ mod tests {
             (stopped, report(2, Some("first"))),
             (also_stopped, report(0, Some("second"))),
         ]);
-        let error = record_sync_reports(&state, &reports).await.unwrap_err();
-        assert_eq!(error, UiError::new("unavailable", "first"));
+        let result = sync_reports_result(&reports);
+        assert_eq!(result, Err(UiError::new("unavailable", "first")));
+        record_cycle(&state, &runner, &reports, &result).await;
+        assert_eq!(state.sync_status().problem.as_deref(), Some("unavailable"));
+        assert_eq!(state.sync_status().stops.len(), 2);
         // What was received before the stop is stored and will not be counted again.
         for (id, expected) in [(healthy, 4), (stopped, 2), (also_stopped, 0)] {
             let collections = state.list_collections().await;
@@ -1029,6 +1046,13 @@ mod tests {
         }
 
         reports.retain(|id, _| *id == healthy);
-        assert_eq!(record_sync_reports(&state, &reports).await, Ok(4));
+        let result = sync_reports_result(&reports);
+        assert_eq!(result, Ok(4));
+        record_cycle(&state, &runner, &reports, &result).await;
+        assert_eq!(state.sync_status().problem, None);
+        assert!(state.sync_status().stops.is_empty());
+        drop(runner);
+        *state.bridge.lock().await = None;
+        std::fs::remove_file(path).unwrap();
     }
 }

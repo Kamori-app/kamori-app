@@ -4481,6 +4481,46 @@ mod tests {
         assert!(spaces.is_empty(), "alice's rows: {spaces:?}");
     }
 
+    /// "Sync now" was in flight when the user signed out and in again. The old cycle ends
+    /// last, with the session it had ended: what it found is not the new session's.
+    #[tokio::test]
+    async fn a_cycle_of_an_earlier_session_does_not_report_on_the_new_one() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (arrived, at_commit) = tokio::sync::oneshot::channel();
+        let (go_on, waiting) = tokio::sync::oneshot::channel();
+        *state.before_space_commit.lock().unwrap() = Some((arrived, waiting));
+        let earlier = {
+            let state = state.clone();
+            tokio::spawn(async move { run_sync(&state).await })
+        };
+        at_once(at_commit).await.unwrap();
+        at_once(sign_out(&state)).await.unwrap();
+        server.sign_in(&state, "alice", "T1").await;
+        // Nothing of the new session reports meanwhile: its cycles would overwrite what
+        // the old one leaves.
+        let new_cycles = state.sync_task.lock().await.take().unwrap();
+        new_cycles.abort();
+        let _ = new_cycles.await;
+        assert_eq!(state.sync_status().problem, None);
+        let stopped_space = Uuid::new_v4();
+        state
+            .sync_status()
+            .stops
+            .insert(stopped_space, SyncStopReason::MissingKey);
+
+        go_on.send(()).unwrap();
+        assert_code(at_once(earlier).await.unwrap(), "session_ended");
+
+        assert_eq!(state.sync_status().problem, None);
+        assert_eq!(
+            state.sync_status().stops.get(&stopped_space),
+            Some(&SyncStopReason::MissingKey)
+        );
+        assert!(state.bridge.lock().await.is_some());
+    }
+
     /// The spaces could not be updated for a local reason, and the server ended the
     /// session meanwhile: the ended session is what counts, and it is signed out.
     #[tokio::test]
