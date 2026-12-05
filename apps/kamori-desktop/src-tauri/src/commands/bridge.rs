@@ -286,7 +286,12 @@ fn hand_off_sign_out(state: &DesktopState, runner: &LocalBridgeRunner) {
                     return;
                 }
                 info!("the server ended the session: signing out");
-                match end_session(&state).await {
+                let ended = end_session(&state).await;
+                // Why the window is signed out, whatever a cycle that finished in the
+                // meantime recorded: a cycle that did not ask for the spaces may have
+                // succeeded and cleared the problem before the session was retired.
+                state.sync_status().problem = Some(SESSION_ENDED.to_owned());
+                match ended {
                     Ok(LogoutResult {
                         warning: Some(warning),
                         ..
