@@ -559,8 +559,9 @@ impl LocalBridgeState {
 
 /// The next space would meet the same obstacle.
 fn ends_the_cycle(reason: SyncStopReason) -> bool {
-    use SyncStopReason::{Offline, RateLimited, SessionEnded};
-    matches!(reason, Offline | RateLimited | SessionEnded)
+    use SyncStopReason::{AccessRefused, Offline, RateLimited, SessionEnded};
+    // A refused token would be refused for the next space too, after another refresh.
+    matches!(reason, Offline | RateLimited | SessionEnded | AccessRefused)
 }
 
 /// Why a request or an access to the cache stopped a space.
@@ -569,6 +570,7 @@ fn stop(error: anyhow::Error) -> SyncStop {
         Some(CloudError::Offline) => SyncStopReason::Offline,
         Some(CloudError::RateLimited) => SyncStopReason::RateLimited,
         Some(CloudError::SessionEnded) => SyncStopReason::SessionEnded,
+        Some(CloudError::AccessRefused) => SyncStopReason::AccessRefused,
         Some(CloudError::Refused { status: 403, code }) if code == "space_trashed" => {
             SyncStopReason::SpaceTrashed
         }

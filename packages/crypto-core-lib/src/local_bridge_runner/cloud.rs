@@ -88,6 +88,10 @@ pub enum CloudError {
     Unavailable,
     #[error("the session has ended")]
     SessionEnded,
+    /// The server refused the access token the page has just given. Only the page can
+    /// tell whether the session has ended, so this does not say it has.
+    #[error("the server refused the new access token")]
+    AccessRefused,
     #[error("the server refused the request: {code}")]
     Refused { status: u16, code: String },
 }
@@ -100,6 +104,7 @@ impl CloudError {
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::SessionEnded => "session_ended",
+            Self::AccessRefused => "access_refused",
             Self::Refused { code, .. } => code,
         }
     }
@@ -571,6 +576,11 @@ impl CloudSyncClient {
             .map_err(|error| ended_or(error, operation))?;
         let access_token = self.tokens.read().await.access_token.clone();
         send(&access_token).await?.map_err(|error| match error {
+            // The page's refresh worked, so the page, not this 401, says whether the
+            // session is over.
+            CloudError::SessionEnded if self.access_token_source.is_some() => {
+                with_operation(CloudError::AccessRefused, operation)
+            }
             CloudError::SessionEnded => session_ended(operation),
             other => with_operation(other, operation),
         })
@@ -1701,7 +1711,11 @@ mod access_token_source {
     };
     use super::test_server::{Reply, Server};
     use super::*;
-    use std::{collections::VecDeque, path::PathBuf, sync::Mutex as StdMutex};
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        path::PathBuf,
+        sync::Mutex as StdMutex,
+    };
 
     const SPACE: Uuid = Uuid::from_u128(0x51);
     const OTHER_SPACE: Uuid = Uuid::from_u128(0x52);
@@ -1864,6 +1878,41 @@ mod access_token_source {
         assert_eq!(seen[0].1.as_deref(), Some("expired"));
         assert!(seen.iter().all(|(_, bearer)| bearer.is_some()));
         assert_eq!(runner.current_access_token().await, "fresh");
+        remove_cache(runner, path);
+    }
+
+    #[tokio::test]
+    async fn a_kamori_401_to_the_sources_fresh_token_keeps_the_session_and_stops_the_cycle() {
+        // The server takes neither the page's old token nor the one it has just given.
+        let (server, _) = server_taking("newer");
+        let (source, asked) = source(vec![Ok("fresh"), Ok("newer")]);
+        let (runner, path) = runner(&server.endpoint, "stale", source).await;
+        let codes = |reports: &BTreeMap<Uuid, SpaceSyncReport>| {
+            reports
+                .values()
+                .map(|report| stopped(report).map(|reason| reason.code().to_owned()))
+                .collect::<Vec<_>>()
+        };
+
+        let reports = runner.sync_spaces().await;
+        // Only the page knows whether the session has ended; the engine knows only that
+        // the token was refused. The other space is not tried: it would ask once more.
+        let refused = Some("access_refused".to_owned());
+        assert_eq!(codes(&reports), [refused.clone(), refused.clone()]);
+        assert_eq!(*asked.lock().unwrap(), ["stale"]);
+        let statuses = runner.space_statuses().await.unwrap();
+        let stored: Vec<_> = statuses
+            .iter()
+            .map(|status| status.stopped.map(|reason| reason.code().to_owned()))
+            .collect();
+        assert_eq!(stored, [refused.clone(), refused]);
+
+        // The next token the page gives is taken, and the stop is gone.
+        let reports = runner.sync_spaces().await;
+        assert_eq!(codes(&reports), [None, None]);
+        assert_eq!(*asked.lock().unwrap(), ["stale", "fresh"]);
+        let statuses = runner.space_statuses().await.unwrap();
+        assert!(statuses.iter().all(|status| status.stopped.is_none()));
         remove_cache(runner, path);
     }
 

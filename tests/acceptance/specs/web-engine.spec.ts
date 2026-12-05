@@ -721,6 +721,25 @@ test("only_the_page_ends_the_engine_session", async ({ page }) => {
   expect((await sync(page, home)).stopped?.reason).toBe("session_ended");
 });
 
+test("a_refused_new_token_is_access_refused_not_session_ended", async ({ page }) => {
+  const owner = account();
+  const first = space();
+  await page.goto(origin);
+  // The page's refresh works, but the server refuses the token it gives as well.
+  cloud.accepted = "newer";
+  await pageTokens(page, "stale", [{ access_token: "fresh" }]);
+  await open(page, owner);
+  await register(page, first);
+  expect((await sync(page, first)).stopped?.reason).toBe("access_refused");
+  expect(await session(page)).toEqual({ token: "fresh", refreshed: 1, asked: [null, "stale"] });
+  expect((await statuses(page)).find(status => status.spaceId === first.spaceId)?.stopped).toBe("access_refused");
+
+  // The session goes on: the next token is taken, and the stop is gone.
+  await pageTokens(page, "fresh", [{ access_token: "newer" }]);
+  expect((await sync(page, first)).stopped).toBeNull();
+  expect((await statuses(page)).find(status => status.spaceId === first.spaceId)?.stopped).toBeNull();
+});
+
 test("engine_requests_carry_no_cookies", async ({ page, context }) => {
   await context.addCookies([{ name: "kamori_refresh", value: "page-session", url: origin }]);
   const owner = account();

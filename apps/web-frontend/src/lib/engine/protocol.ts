@@ -8,6 +8,9 @@ export type EngineErrorCode =
   | "rate_limited"
   | "unavailable"
   | "session_ended"
+  // The server refused the token the page has just given. Not `session_ended`: only
+  // the page's own refresh says whether the session is over.
+  | "access_refused"
   // `SyncStopReason::code()`.
   | "access_lost"
   | "space_trashed"

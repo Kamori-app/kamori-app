@@ -342,6 +342,9 @@ pub enum SyncStopReason {
     /// The server answered late, with a failure of its own or not at all.
     Unavailable,
     SessionEnded,
+    /// The server refused the access token the web page has just given. The session
+    /// may still be alive; only the page knows.
+    AccessRefused,
     AccessLost,
     SpaceTrashed,
     /// The log continues with a key this device does not have.
@@ -353,11 +356,12 @@ pub enum SyncStopReason {
 }
 
 impl SyncStopReason {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Offline,
         Self::RateLimited,
         Self::Unavailable,
         Self::SessionEnded,
+        Self::AccessRefused,
         Self::AccessLost,
         Self::SpaceTrashed,
         Self::MissingKey,
@@ -377,6 +381,7 @@ impl SyncStopReason {
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::SessionEnded => "session_ended",
+            Self::AccessRefused => "access_refused",
             Self::AccessLost => "access_lost",
             Self::SpaceTrashed => "space_trashed",
             Self::MissingKey => "missing_key",

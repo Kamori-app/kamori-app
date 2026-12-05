@@ -151,9 +151,19 @@ test("a_page_that_does_not_answer_in_20_seconds_is_unavailable", async () => {
   expect([...timers.pending.values()].map((timer) => timer.ms)).toEqual([20_000]);
   timers.fire();
   expect(await asked).toEqual({ code: "unavailable" });
-  // A late answer, or one to no request, changes nothing.
+
+  // A late answer to the first request, or one to no request, does not answer the next.
+  let answered = null;
+  const next = requests.ask("stale").then((answer) => (answered = answer));
   requests.receive({ type: "accessToken", requestId: 1, token: "late" });
   requests.receive({ type: "accessToken", requestId: 9, token: "unknown" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(answered).toBeNull();
+  expect(timers.pending.size).toBe(1);
+  requests.receive({ type: "accessToken", requestId: 2, token: "own" });
+  await next;
+  expect(answered).toEqual({ token: "own" });
+  expect(timers.pending.size).toBe(0);
 });
 
 test("an_answer_the_engine_does_not_know_is_unavailable", async () => {
