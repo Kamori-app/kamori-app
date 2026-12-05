@@ -406,9 +406,21 @@ class TabEngineClient implements EngineClient {
 
   // --- Messages of other tabs ---------------------------------------------------------
 
-  /** False for a message this tab must not act on; a newer protocol stops this client. */
+  /**
+   * False for a message this tab must not act on; a newer protocol stops this client.
+   * A sign-in to another account and a sign-out of this one stop it whatever their
+   * protocol: they keep the account boundary between tabs of different versions.
+   */
   #readable(message: TabMessage | undefined): message is TabMessage {
     if (this.#ended || !message || typeof message !== "object" || message.from === this.#id) return false;
+    if (message.kind === "signIn" && typeof message.scope === "string" && message.scope !== this.#scope) {
+      void this.#stop("account_changed");
+      return false;
+    }
+    if (message.kind === "signOut" && message.scope === this.#scope) {
+      void this.#stop("signed_out");
+      return false;
+    }
     if (typeof message.protocolVersion !== "number") return false;
     if (message.protocolVersion > this.#version) {
       void this.#stop("protocol_mismatch");
@@ -422,9 +434,9 @@ class TabEngineClient implements EngineClient {
     return true;
   }
 
+  /** The origin-wide channel carries only sign-ins, which {@link #readable} acts on. */
   #receiveAccount(message: TabMessage | undefined): void {
-    if (!this.#readable(message)) return;
-    if (message.kind === "signIn" && message.scope !== this.#scope) void this.#stop("account_changed");
+    this.#readable(message);
   }
 
   #receive(message: TabMessage | undefined): void {
@@ -449,9 +461,6 @@ class TabEngineClient implements EngineClient {
         return;
       case "event":
         if (message.scope === this.#scope && !this.#owner.serving) this.#emit(message.event, message.data as never);
-        return;
-      case "signOut":
-        if (message.scope === this.#scope) void this.#stop("signed_out");
         return;
     }
   }

@@ -337,7 +337,12 @@ export type PageMessage = EngineCall | AccessTokenReply | Lead;
 // material: every tab registers the keys of its own catalog when it becomes
 // the owner.
 
-/** The version of the messages between tabs: a newer tab takes the engine, an older one is told to reload. */
+/**
+ * The version of the messages between tabs: a newer tab takes the engine, an older
+ * one is told to reload. Frozen across versions, because they keep the account
+ * boundary between tabs of different versions: the envelope's `kind` and `scope`,
+ * `signIn` (on {@link ENGINE_ACCOUNTS_CHANNEL}) and `signOut`, which every version acts on.
+ */
 export const ENGINE_PROTOCOL_VERSION = 1;
 
 /** The lock and the channel of an account's engine. */

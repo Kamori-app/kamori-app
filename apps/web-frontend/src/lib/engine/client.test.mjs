@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { engineClient } from "./client.ts";
-import { ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
+import { ENGINE_ACCOUNTS_CHANNEL, ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
 
 // The tabs of one browser, in one process: a BroadcastChannel bus, a lock
 // manager that grants each lock in the order it was asked, and fake engine
@@ -468,5 +468,28 @@ describe("the engine client", () => {
 
     expect(await saving).toMatchObject({ itemId: "item-1" });
     expect(second.worker.calls.filter((method) => method !== "spaceStatuses")).toEqual(["open", "registerSpaceKey", "upsertItem"]);
+  });
+
+  test("an_older_tab_still_stops_a_newer_one_on_sign_in_and_sign_out", async () => {
+    const newer = ENGINE_PROTOCOL_VERSION + 1;
+    const older = (body) => ({ ...body, lifetime: 1, protocolVersion: ENGINE_PROTOCOL_VERSION, from: "older-tab" });
+
+    // An older tab signs in to another account: the newer owner of this one stops.
+    const world = new World();
+    const owner = world.tab({ protocolVersion: newer });
+    await until(() => owner.client.isLeader, "the owner's lead");
+    world.bus.open(ENGINE_ACCOUNTS_CHANNEL).postMessage(older({ kind: "signIn", scope: OTHER_SCOPE }));
+    await until(() => owner.events.some(([name]) => name === "stopped"), "the stop on sign-in");
+    expect(owner.events).toContainEqual(["stopped", { reason: "account_changed" }]);
+    await until(() => world.locks.holder(engineChannelName(SCOPE)) === null, "the free lock");
+
+    // An older tab of this account signs out: the newer owner signs its engine out.
+    const other = new World();
+    const second = other.tab({ protocolVersion: newer });
+    await until(() => second.client.isLeader, "the owner's lead");
+    other.bus.open(engineChannelName(SCOPE)).postMessage(older({ kind: "signOut", scope: SCOPE }));
+    await until(() => second.events.some(([name]) => name === "stopped"), "the stop on sign-out");
+    expect(second.events).toContainEqual(["stopped", { reason: "signed_out" }]);
+    expect(second.worker.calls).toContain("signOut");
   });
 });
