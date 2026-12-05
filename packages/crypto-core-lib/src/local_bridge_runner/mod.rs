@@ -763,7 +763,7 @@ pub(crate) struct DavPutRequest {
 /// A sign-out stops the runner first and then forgets its spaces and the account of the
 /// cache. Space rows written by a request of that runner afterwards would never be
 /// deleted, so they are refused, in the transaction that would write them.
-fn may_remember_spaces(tx: &Connection, state: &LocalBridgeState) -> Result<()> {
+fn may_remember_spaces(tx: &rusqlite::Connection, state: &LocalBridgeState) -> Result<()> {
     anyhow::ensure!(
         !state.cloud.is_stopped(),
         "the runner is stopped: its spaces are not remembered"
