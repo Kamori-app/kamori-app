@@ -28,6 +28,8 @@ export type EngineErrorCode =
   // The deleted item's contents are not on this device: nothing can be restored.
   | "not_restorable"
   | "engine_restarted"
+  // A call that needs this tab to own the engine, and the owner tab did not let go in 10 s.
+  | "handover_failed"
   | "internal";
 
 export interface EngineError {
@@ -277,8 +279,6 @@ export type EngineReply =
   | { type: "reply"; id: number; ok: true; value: unknown }
   | { type: "reply"; id: number; ok: false; error: EngineError };
 
-/** Nothing is announced yet; the owner tab's events come with it. */
-export type EngineEvent = never;
 
 /** Why the page has no access token for the engine. */
 export type AccessTokenRefusal = "session_ended" | "unavailable" | "offline";
@@ -328,3 +328,101 @@ export type WorkerMessage = EngineReply | NeedAccessToken | Leading | Trapped;
 
 /** What the page posts to the engine worker. */
 export type PageMessage = EngineCall | AccessTokenReply | Lead;
+
+// --- Between the tabs of an account -------------------------------------------------
+//
+// One tab per account owns the engine: its worker holds the lock
+// `kamori-web-engine:<scope>`. The other tabs send it calls on the
+// BroadcastChannel of the same name. No message between tabs carries key
+// material: every tab registers the keys of its own catalog when it becomes
+// the owner.
+
+/** The version of the messages between tabs: a newer tab takes the engine, an older one is told to reload. */
+export const ENGINE_PROTOCOL_VERSION = 1;
+
+/** The lock and the channel of an account's engine. */
+export const engineChannelName = (scope: string): string => `kamori-web-engine:${scope}`;
+
+/** The origin-wide channel on which a tab says which account it signs in to. */
+export const ENGINE_ACCOUNTS_CHANNEL = "kamori-web-engine";
+
+/**
+ * The calls another tab may send to the owner tab. None carries key material
+ * (`open`, `setAsideUnreadable`, `registerSpaceKey`, `rememberSpaces` and
+ * `buildRotationSnapshots` do), and none ends the engine. Each one is safe to
+ * send again to a new owner: it reads, syncs, is idempotent, or carries a
+ * `clientOpId` whose repeat answers the first time.
+ */
+export const FORWARDED_METHODS = [
+  "version",
+  "unregisterSpaceKey",
+  "holdEditsOfMissingSpaces",
+  "upsertItem",
+  "deleteItem",
+  "listItems",
+  "listDeletedItems",
+  "restoreItem",
+  "itemCounts",
+  "spaceStatuses",
+  "syncSpace",
+  "syncSpaces",
+  "sendPending",
+  "heldEdits",
+  "releaseBlockedEdits",
+  "discardBlockedEdit",
+  "spaceCursor",
+  "quarantinedStreamIds",
+] as const satisfies readonly EngineMethod[];
+
+export type ForwardedMethod = (typeof FORWARDED_METHODS)[number];
+
+/** Why a tab's engine client has stopped for good; the page makes a new one. */
+export type StopReason = "signed_out" | "account_changed" | "protocol_mismatch";
+
+/**
+ * Why a tab asks the owner to let go: `keys` for a call with key material,
+ * which runs only in the owner tab; `unresponsive` when the owner has not
+ * taken a call in 10 s (it lets go only if it is hidden and the asking tab is not).
+ */
+export type HandoverReason = "keys" | "unresponsive";
+
+/** What the engine client tells its page. */
+export interface EngineEvents {
+  /** Items of these spaces changed: the page reads them again with `listItems(spaceId)`. */
+  changed: { spaceIds: string[] };
+  /** The spaces' statuses changed. */
+  status: { statuses: SpaceStatus[] };
+  /** This tab started or stopped owning the engine. */
+  leader: { isLocal: boolean };
+  /** The client serves nothing more: the account signed out or changed, or a newer page took over. */
+  stopped: { reason: StopReason };
+  /** Another tab owns the engine and has not taken this tab's calls for 10 s. */
+  unresponsive: { waiting: boolean };
+}
+
+/** Every message between tabs carries the sender's account, its unlock lifetime and protocol. */
+interface TabEnvelope {
+  scope: string;
+  lifetime: number;
+  protocolVersion: number;
+  /** The sending engine client. */
+  from: string;
+}
+
+export type TabMessage = TabEnvelope &
+  (
+    | { kind: "request"; requestId: string; method: string; args: unknown[] }
+    | { kind: "ack"; to: string; requestId: string }
+    | { kind: "reply"; to: string; requestId: string; ok: true; value: unknown }
+    | { kind: "reply"; to: string; requestId: string; ok: false; error: EngineError }
+    /** The owner tab has registered its keys and serves calls. */
+    | { kind: "leader" }
+    /** A new tab asks who owns the engine; it also shows its protocol to older tabs. */
+    | { kind: "hello" }
+    | { kind: "handover"; reason: HandoverReason; visible: boolean }
+    | { kind: "event"; event: "changed"; data: EngineEvents["changed"] }
+    | { kind: "event"; event: "status"; data: EngineEvents["status"] }
+    | { kind: "signOut" }
+    /** On {@link ENGINE_ACCOUNTS_CHANNEL}: the sender signs in to `scope`; every other account stops. */
+    | { kind: "signIn" }
+  );

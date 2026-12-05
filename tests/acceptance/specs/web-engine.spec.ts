@@ -1,4 +1,4 @@
-import { expect, test as base, type Page } from "@playwright/test";
+import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -58,7 +58,7 @@ let cloud: {
 type Seen = { method: string; path: string; bearer: string | null; cookie: string | null };
 let requests: Seen[];
 
-function bundle(kind: "page" | "worker" | "helper") {
+function bundle(kind: "page" | "tabs" | "worker" | "helper") {
   const compiled = spawnSync("bun", [new URL("../fixtures/webEngine.bundle.mjs", import.meta.url).pathname, kind], {
     encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
   });
@@ -120,6 +120,8 @@ test.beforeAll(async () => {
   const files: Record<string, StandFile> = {
     "/": { type: "text/html", body: readFileSync(new URL("../fixtures/webEngine.html", import.meta.url)) },
     "/stand.js": { type: "text/javascript", body: bundle("page") },
+    "/tabs": { type: "text/html", body: readFileSync(new URL("../fixtures/webEngineTabs.html", import.meta.url)) },
+    "/tabs.js": { type: "text/javascript", body: bundle("tabs") },
     "/engine-worker.js": { type: "text/javascript", body: engineWorker },
     "/opfs-helper.js": { type: "text/javascript", body: bundle("helper") },
     "/kamori_engine_bg.wasm": {
@@ -1110,3 +1112,327 @@ test("the_worker_holds_the_account_lock_while_it_lives", async ({ page, context 
   await page.evaluate(() => (globalThis as any).stand.restart());
   await expect.poll(() => notices(second)).toEqual([{ type: "leading" }]);
 });
+
+// --- The tabs of an account ----------------------------------------------------------
+//
+// Each tab is a page of the same browser profile with the web app's engine
+// client (`webEngineTabs.ts`). Its bootstrap opens the engine with the account
+// and registers the keys it is given, as the app does from its own catalog.
+
+type TabOptions = { protocolVersion?: number; bootstrapDelayMs?: number };
+type TabEvent = [string, Record<string, unknown>];
+
+const tabAccount = (owner: Account) => ({
+  scope: owner.scope, masterKey: bytes(owner.masterKey), deviceId: owner.device.deviceId,
+  signingPrivateKey: bytes(owner.device.signingPrivateKey), cloudBaseUrl: origin,
+});
+const tabSpaces = (spaces: Space[]) => spaces.map(listed => ({ spaceId: listed.spaceId, key: bytes(listed.key) }));
+
+function tabs<T = unknown>(page: Page, name: string, ...args: unknown[]): Promise<T> {
+  return page.evaluate(([name, args]) => (globalThis as any).tabs[name](...args), [name, args] as const) as Promise<T>;
+}
+
+/** Opens a tab of `owner` (in `page`, or a new page) whose bootstrap registers `spaces`. */
+async function openTab(context: BrowserContext, owner: Account, spaces: Space[], options: TabOptions = {}, page?: Page) {
+  const tab = page ?? await context.newPage();
+  await tab.goto(`${origin}/tabs`);
+  await tab.waitForFunction(() => (globalThis as any).tabs);
+  await tabs(tab, "start", tabAccount(owner), tabSpaces(spaces), options);
+  return tab;
+}
+
+async function tabCall<T = unknown>(page: Page, method: string, ...args: unknown[]): Promise<T> {
+  const result = await tabs<Outcome>(page, "call", method, args);
+  if (!result.ok) throw new Error(`${method} failed: ${JSON.stringify(result.error)}`);
+  return result.value as T;
+}
+
+async function tabRefusal(page: Page, method: string, ...args: unknown[]): Promise<EngineError> {
+  const result = await tabs<Outcome>(page, "call", method, args);
+  if (result.ok) throw new Error(`${method} answered ${JSON.stringify(result.value)}, not an error`);
+  return result.error;
+}
+
+const isLeader = (page: Page) => tabs<boolean>(page, "isLeader");
+const leads = (page: Page) => expect.poll(() => isLeader(page), { timeout: 20_000 }).toBe(true);
+const tabEvents = (page: Page) => tabs<TabEvent[]>(page, "events");
+const named = (events: TabEvent[], name: string) => events.filter(([event]) => event === name).map(([, data]) => data);
+const tabSave = (page: Page, home: Space, title: string, clientOpId = randomUUID()) =>
+  tabCall<Saved>(page, "upsertItem", home.spaceId, task(title), clientOpId);
+
+async function tabTitles(page: Page, home: Space): Promise<string[]> {
+  const items = await tabCall<Item[]>(page, "listItems", home.spaceId);
+  return items.map(item => /^SUMMARY:(.*)$/m.exec(item.payload ?? "")?.[1]?.trim() ?? "").sort();
+}
+
+const lockOf = (owner: Account) => `kamori-web-engine:${owner.scope}`;
+const heldLocks = (page: Page) => tabs<string[]>(page, "heldLocks");
+
+test("the_second_tab_saves_through_the_leader", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await openTab(context, owner, [home]);
+
+  const saved = await tabSave(second, home, "Milk");
+
+  expect(await isLeader(second)).toBe(false);
+  expect(await tabs(second, "sent")).toContainEqual({ kind: "request", method: "upsertItem" });
+  // The second tab's worker waits for the lock: it ran nothing.
+  expect(await tabs(second, "workerCalls")).toEqual([]);
+  expect(await tabs(first, "workerCalls")).toContain("upsertItem");
+  expect(await tabTitles(first, home)).toEqual(["Milk"]);
+  await expect.poll(async () => named(await tabEvents(second), "changed")).toContainEqual({ spaceIds: [home.spaceId] });
+  const [item] = await tabCall<Item[]>(second, "listItems", home.spaceId);
+  expect(item.itemId).toBe(saved.itemId);
+});
+
+test("closing_the_leader_hands_the_engine_over", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  await tabSave(first, home, "Milk");
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  await first.close();
+
+  await leads(second);
+  await tabSave(second, home, "Bread");
+  expect(await tabTitles(second, home)).toEqual(["Bread", "Milk"]);
+  expect(named(await tabEvents(second), "leader")).toContainEqual({ isLocal: true });
+});
+
+test("closing_the_leader_during_a_save_loses_and_duplicates_nothing", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  // The first tab writes the save, and its answer never reaches the second.
+  await tabs(first, "loseAnswers", true);
+  const clientOpId = randomUUID();
+  await tabs(second, "callLater", "save", "upsertItem", [home.spaceId, task("Milk"), clientOpId]);
+  await expect.poll(async () => (await tabs<unknown[]>(first, "lost")).length).toBe(1);
+  const [lostAnswer] = await tabs<{ ok: boolean; value: Saved }[]>(first, "lost");
+  expect(lostAnswer.ok).toBe(true);
+  await first.close();
+
+  // The second tab takes the engine and sends the save again, with its clientOpId.
+  await expect.poll(() => tabs(second, "outcome", "save"), { timeout: 20_000 }).not.toBeNull();
+  expect(await tabs(second, "outcome", "save")).toEqual({ ok: true, value: lostAnswer.value });
+  expect(await isLeader(second)).toBe(true);
+  expect(await tabTitles(second, home)).toEqual(["Milk"]);
+});
+
+test("the_new_leader_serves_saves_only_after_its_keys_are_registered", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  // The next owner takes a while to register its keys; the third tab knows none.
+  const second = await openTab(context, owner, [home], { bootstrapDelayMs: 1_500 });
+  const third = await openTab(context, owner, []);
+  await tabCall(third, "version");
+
+  await first.close();
+  await expect.poll(async () => tabs<string[]>(second, "timeline")).toContain("bootstrap");
+  const saved = await tabSave(third, home, "Milk");
+
+  // Saved, not `missing_key`: the save waited for the keys.
+  expect(saved.itemId).toBeTruthy();
+  expect(await tabs(second, "timeline")).toEqual(["bootstrap", "registered"]);
+  expect(await isLeader(second)).toBe(true);
+  expect(await tabTitles(third, home)).toEqual(["Milk"]);
+});
+
+// Chromium 159 ignores CDP `Page.setWebLifecycleState` in both headless modes:
+// the page's timers keep running and no `freeze` or `resume` is fired. So the
+// stand fires the page's own lifecycle events, which are what the client takes.
+const lifecycle = (page: Page, type: "freeze" | "resume") =>
+  page.evaluate(type => document.dispatchEvent(new Event(type)), type);
+
+test("a_frozen_leader_hands_the_engine_over", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  await lifecycle(first, "freeze");
+  await leads(second);
+  expect(await isLeader(first)).toBe(false);
+  await tabSave(second, home, "Milk");
+
+  // Back from the freeze, the tab waits for the engine again and calls the owner.
+  await lifecycle(first, "resume");
+  expect(await tabTitles(first, home)).toEqual(["Milk"]);
+  expect(await isLeader(first)).toBe(false);
+  expect(named(await tabEvents(first), "leader")).toEqual([{ isLocal: true }, { isLocal: false }, { isLocal: false }]);
+});
+
+test("a_newer_tab_takes_the_engine_from_an_older_one", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const older = await openTab(context, owner, [home], {}, page);
+  await leads(older);
+  await tabSave(older, home, "Milk");
+
+  const newer = await openTab(context, owner, [home], { protocolVersion: 2 });
+
+  await leads(newer);
+  expect(named(await tabEvents(older), "stopped")).toEqual([{ reason: "protocol_mismatch" }]);
+  expect((await tabRefusal(older, "listItems", home.spaceId)).code).toBe("protocol_mismatch");
+  expect(await tabTitles(newer, home)).toEqual(["Milk"]);
+});
+
+test("a_trapped_engine_restarts_and_loses_nothing", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  await tabSave(first, home, "Milk");
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  // The owner's engine panics in the second tab's save.
+  await tabs(first, "breakRandomness");
+  const clientOpId = randomUUID();
+  const trapped = await tabRefusal(second, "upsertItem", home.spaceId, task("Bread"), clientOpId);
+  expect(trapped.code).toBe("engine_restarted");
+
+  // A new engine (in either tab) serves the repeat, with the same clientOpId.
+  await expect.poll(async () => (await isLeader(first)) || (await isLeader(second)), { timeout: 20_000 }).toBe(true);
+  const saved = await tabSave(second, home, "Bread", clientOpId);
+  expect(await tabSave(second, home, "Bread", clientOpId)).toEqual(saved);
+  expect(await tabTitles(second, home)).toEqual(["Bread", "Milk"]);
+});
+
+test("a_request_of_another_account_is_refused_and_writes_nothing", async ({ page, context }) => {
+  const owner = account();
+  const stranger = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await context.newPage();
+  await second.goto(`${origin}/tabs`);
+  await second.waitForFunction(() => (globalThis as any).tabs);
+
+  // A tab of another account sends a save on this account's channel.
+  await tabs(second, "stranger", owner.scope, {
+    kind: "request", scope: stranger.scope, lifetime: 1, protocolVersion: 1, from: "stranger", requestId: "r-1",
+    method: "upsertItem", args: [home.spaceId, task("Theirs"), randomUUID()],
+  });
+
+  await expect.poll(async () => (await tabs<{ kind: string }[]>(second, "strangerHeard")).filter(heard => heard.kind === "reply"))
+    .toEqual([expect.objectContaining({ to: "stranger", ok: false, error: expect.objectContaining({ code: "account_changed" }) })]);
+  expect(await tabs(first, "workerCalls")).not.toContain("upsertItem");
+  expect(await tabTitles(first, home)).toEqual([]);
+  const stand = await context.newPage();
+  await stand.goto(origin);
+  expect(await files(stand, "exists", `kamori-web/${stranger.scope}`)).toBe(false);
+});
+
+test("signing_in_as_another_account_takes_the_engine_over", async ({ page, context }) => {
+  const owner = account();
+  const next = account();
+  const home = space();
+  const theirs = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  await tabSave(first, home, "Milk");
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  await tabs(second, "signIn", tabAccount(next), tabSpaces([theirs]));
+
+  await expect.poll(async () => named(await tabEvents(first), "stopped")).toEqual([{ reason: "account_changed" }]);
+  await expect.poll(() => heldLocks(first)).not.toContain(lockOf(owner));
+  expect((await tabRefusal(first, "listItems", home.spaceId)).code).toBe("account_changed");
+  await leads(second);
+  expect(await heldLocks(second)).toContain(lockOf(next));
+  await tabSave(second, theirs, "Bread");
+  expect(await tabTitles(second, theirs)).toEqual(["Bread"]);
+  // The first account's cache stays.
+  const stand = await context.newPage();
+  await stand.goto(origin);
+  expect(await files(stand, "exists", generation(owner, 0))).toBe(true);
+});
+
+test("sign_out_in_a_follower_stops_the_leader", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  await tabSave(first, home, "Milk");
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  await tabs(second, "signOut");
+
+  await expect.poll(async () => named(await tabEvents(first), "stopped")).toEqual([{ reason: "signed_out" }]);
+  expect(await tabs(first, "workerCalls")).toContain("signOut");
+  await expect.poll(() => heldLocks(first)).not.toContain(lockOf(owner));
+  expect((await tabRefusal(first, "listItems", home.spaceId)).code).toBe("session_ended");
+  // No file is deleted: the next sign-in finds the item.
+  const third = await openTab(context, owner, [home]);
+  await leads(third);
+  expect(await tabTitles(third, home)).toEqual(["Milk"]);
+});
+
+test("only_the_leader_runs_the_automatic_cycle", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+
+  await tabs(first, "startAutoSync", 200);
+  await tabs(second, "startAutoSync", 200);
+  await expect.poll(async () => (await tabs<string[]>(first, "workerCalls")).filter(method => method === "syncSpaces").length)
+    .toBeGreaterThan(2);
+  const sentBySecond = await tabs<{ method?: string }[]>(second, "sent");
+  expect(sentBySecond.filter(message => message.method === "syncSpaces")).toEqual([]);
+  expect(await tabs(second, "workerCalls")).toEqual([]);
+
+  // The next owner runs it.
+  await first.close();
+  await leads(second);
+  await expect.poll(async () => (await tabs<string[]>(second, "workerCalls")).filter(method => method === "syncSpaces").length)
+    .toBeGreaterThan(1);
+});
+
+test("a_hanging_request_of_the_owner_does_not_make_it_unresponsive", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+  let release!: () => void;
+  const held = new Promise<void>(resolve => (release = resolve));
+  cloud.answer = (request, response, url) => {
+    if (request.method !== "GET" || url.pathname !== "/operations") return false;
+    void held.then(() => fail(response, 503, "unavailable", "The stand let the request go"));
+    return true;
+  };
+
+  await tabs(second, "callLater", "sync", "syncSpace", [home.spaceId]);
+  // Another tab's save does not wait for the owner's network.
+  const started = Date.now();
+  await tabSave(second, home, "Milk");
+  expect(Date.now() - started).toBeLessThan(2_000);
+  // The owner took the sync at once; that it takes long is not a silent owner.
+  await second.waitForTimeout(11_000);
+  expect(named(await tabEvents(second), "unresponsive")).toEqual([]);
+  expect(await tabs(second, "outcome", "sync")).toBeNull();
+  release();
+  await expect.poll(() => tabs(second, "outcome", "sync")).not.toBeNull();
+});
+

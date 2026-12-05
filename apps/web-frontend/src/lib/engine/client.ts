@@ -1,0 +1,581 @@
+// The engine as every tab of an account sees it. One tab owns the engine (its
+// worker holds the account's lock, see `leader.ts`); the others send it their
+// calls on the account's BroadcastChannel and hear its events there.
+//
+// - No key goes over the channel. A call with key material runs only in the
+//   owner tab: another tab asks for the engine first (`handover`).
+// - A call without an answer is sent again to the next owner. Every call that
+//   goes over the channel is safe to repeat: see `FORWARDED_METHODS`.
+// - Every message carries the account (`scope`), the sender's unlock lifetime
+//   and the protocol version. A call for another account is `account_changed`;
+//   a newer protocol takes the engine from an older one.
+import {
+  ENGINE_ACCOUNTS_CHANNEL,
+  ENGINE_PROTOCOL_VERSION,
+  FORWARDED_METHODS,
+  engineChannelName,
+  type AccessTokenAnswer,
+  type EngineError,
+  type EngineEvents,
+  type EngineMethod,
+  type EngineMethods,
+  type HandoverReason,
+  type StopReason,
+  type TabMessage,
+} from "./protocol";
+import { browserTimers, EngineOwner, Interrupted, type EngineWorker, type LocalEngine, type Timers } from "./leader";
+
+/** A tab whose call the owner has not taken for this long says the owner is not responding and asks for the engine. */
+export const UNRESPONSIVE_AFTER_MS = 10_000;
+/** How long a call that needs the engine in this tab waits for the owner to let go. */
+export const HANDOVER_TIMEOUT_MS = 10_000;
+
+/** What a page shows while another tab owns the engine and does not take its calls. */
+export const UNRESPONSIVE_TEXT = {
+  en: "Another Kamori tab is not responding.",
+  ru: "Другая вкладка Kamori не отвечает.",
+} as const;
+
+/** What a page shows when a newer Kamori in another tab has taken the engine (`protocol_mismatch`). */
+export const RELOAD_TEXT = {
+  en: "Kamori was updated in another tab. Reload this page.",
+  ru: "Kamori обновился в другой вкладке. Обновите страницу.",
+} as const;
+
+/** The part of a BroadcastChannel the client uses. */
+export interface TabChannel {
+  postMessage(message: TabMessage): void;
+  addEventListener(type: "message", listener: (event: MessageEvent<TabMessage>) => void): void;
+  close(): void;
+}
+
+type PageEvent = "freeze" | "resume" | "pagehide" | "pageshow";
+
+/** The page's lifecycle: `persisted` is a `pagehide`/`pageshow` of the back-forward cache. */
+export interface PageLifecycle {
+  on(type: PageEvent, listener: (persisted: boolean) => void): () => void;
+  hidden(): boolean;
+}
+
+export interface EngineClientOptions {
+  /** The account's hash (`accountScope`): it names the lock and the channel. */
+  scope: string;
+  /** This tab's unlock lifetime; a new lifetime gets a new client. */
+  lifetime: number;
+  /**
+   * Runs when this tab becomes the owner, before it serves any call: opens the
+   * engine with this tab's vault and registers the keys of its catalog.
+   */
+  bootstrap(engine: LocalEngine): Promise<void>;
+  /** The page's answers to the engine's requests for an access token (`accessTokenAnswers`). */
+  accessTokens(rejected: string | null): Promise<AccessTokenAnswer>;
+  createWorker?(): EngineWorker;
+  openChannel?(name: string): TabChannel;
+  page?: PageLifecycle;
+  timers?: Timers;
+  /** Tests only: the protocol this tab speaks. */
+  protocolVersion?: number;
+}
+
+export interface EngineClient {
+  /** Whether this tab owns the engine and has bootstrapped it. */
+  readonly isLeader: boolean;
+  /**
+   * Calls the engine, in this tab or in the owner tab. `open`, `close` and
+   * `signOut` are the client's own: see `bootstrap`, {@link close} and {@link signOut}.
+   */
+  call<M extends EngineMethod>(method: M, args: EngineMethods[M]["args"]): Promise<EngineMethods[M]["result"]>;
+  on<E extends keyof EngineEvents>(event: E, handler: (data: EngineEvents[E]) => void): () => void;
+  /**
+   * Takes the engine into this tab and runs `section` alone on it: no other
+   * call and no automatic sync runs meanwhile. It must not wait for the network.
+   */
+  exclusive<T>(section: (engine: LocalEngine) => Promise<T>): Promise<T>;
+  /** Runs `cycle` every `intervalMs` while this tab owns the engine; by default `syncSpaces`. */
+  startAutoSync(intervalMs: number, cycle?: (client: EngineClient) => Promise<unknown>): void;
+  stopAutoSync(): void;
+  /** Signs the account out in every tab: the owner's engine stops sending and closes; no file is deleted. */
+  signOut(): Promise<void>;
+  /** This tab leaves; another tab of the account takes the engine. */
+  close(): Promise<void>;
+}
+
+export function engineClient(options: EngineClientOptions): EngineClient {
+  return new TabEngineClient(options);
+}
+
+const defaultChannel = (name: string): TabChannel => new BroadcastChannel(name) as unknown as TabChannel;
+
+/**
+ * Tells every tab that this one signs in to `scope`: the engines of other
+ * accounts stop before the session cookie changes, so that none of them gets
+ * the new account's token. The sign-in sends it before its first request.
+ */
+export function announceSignIn(scope: string, openChannel: (name: string) => TabChannel = defaultChannel): void {
+  const channel = openChannel(ENGINE_ACCOUNTS_CHANNEL);
+  channel.postMessage({ kind: "signIn", scope, lifetime: 0, protocolVersion: ENGINE_PROTOCOL_VERSION, from: "sign-in" });
+  channel.close();
+}
+
+const browserPage = (): PageLifecycle => ({
+  on(type, listener) {
+    const target: EventTarget = type === "pagehide" || type === "pageshow" ? window : document;
+    const handler = (event: Event) => listener((event as PageTransitionEvent).persisted === true);
+    target.addEventListener(type, handler);
+    return () => target.removeEventListener(type, handler);
+  },
+  hidden: () => document.visibilityState === "hidden",
+});
+
+const browserWorker = (): EngineWorker => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+
+const FORWARDED: ReadonlySet<string> = new Set(FORWARDED_METHODS);
+const OWN_METHODS: ReadonlySet<EngineMethod> = new Set(["open", "close", "signOut"]);
+
+const STOP_ERRORS: Record<StopReason, EngineError> = {
+  signed_out: { code: "session_ended", message: "the account signed out" },
+  account_changed: { code: "account_changed", message: "another account signed in" },
+  protocol_mismatch: { code: "protocol_mismatch", message: "a newer Kamori runs in another tab: reload this page" },
+};
+const CLOSED: EngineError = { code: "internal", message: "the engine client is closed" };
+const RESTARTED: EngineError = { code: "engine_restarted", message: "this tab let go of the engine; call again" };
+
+type Pending = {
+  requestId: string;
+  method: EngineMethod;
+  args: readonly unknown[];
+  resolve(value: unknown): void;
+  reject(error: unknown): void;
+  /** The owner tab that took the call, if one did. */
+  ackedBy: string | null;
+  timer: unknown;
+};
+
+type Waiter = { resolve(): void; reject(error: unknown): void; timer: unknown };
+
+type Handlers = { [E in keyof EngineEvents]: Set<(data: EngineEvents[E]) => void> };
+
+class TabEngineClient implements EngineClient {
+  readonly #id = crypto.randomUUID();
+  readonly #scope: string;
+  readonly #lifetime: number;
+  readonly #version: number;
+  readonly #timers: Timers;
+  readonly #page: PageLifecycle;
+  readonly #channel: TabChannel;
+  readonly #accounts: TabChannel;
+  readonly #owner: EngineOwner;
+  readonly #handlers: Handlers = {
+    changed: new Set(),
+    status: new Set(),
+    leader: new Set(),
+    stopped: new Set(),
+    unresponsive: new Set(),
+  };
+  readonly #unsubscribe: (() => void)[] = [];
+  /** Calls sent to the owner tab, by request id. */
+  readonly #pending = new Map<string, Pending>();
+  /** Calls of other tabs this tab serves now, so that a repeat is not run twice at once. */
+  readonly #serving = new Set<string>();
+  #nextRequest = 1;
+  #ended: StopReason | "closed" | null = null;
+  #leaderId: string | null = null;
+  #unresponsive = false;
+  #frozen = false;
+  #waiters: Waiter[] = [];
+  #auto: { intervalMs: number; cycle(client: EngineClient): Promise<unknown>; timer: unknown } | null = null;
+
+  constructor(options: EngineClientOptions) {
+    this.#scope = options.scope;
+    this.#lifetime = options.lifetime;
+    this.#version = options.protocolVersion ?? ENGINE_PROTOCOL_VERSION;
+    this.#timers = options.timers ?? browserTimers;
+    this.#page = options.page ?? browserPage();
+    const open = options.openChannel ?? defaultChannel;
+    this.#channel = open(engineChannelName(options.scope));
+    this.#accounts = open(ENGINE_ACCOUNTS_CHANNEL);
+    this.#owner = new EngineOwner({
+      scope: options.scope,
+      lock: engineChannelName(options.scope),
+      createWorker: options.createWorker ?? browserWorker,
+      bootstrap: options.bootstrap,
+      // An engine of an account that has stopped gets no token: the session's
+      // cookie may already belong to the next account.
+      accessTokens: (rejected) =>
+        this.#ended ? Promise.resolve({ code: "unavailable" }) : options.accessTokens(rejected),
+      onLeading: (leading) => this.#onLeading(leading),
+      onEvent: (event, data) => {
+        this.#emit(event, data);
+        this.#post({ kind: "event", event, data } as never);
+      },
+      timers: this.#timers,
+    });
+    this.#channel.addEventListener("message", (event) => this.#receive(event.data));
+    this.#accounts.addEventListener("message", (event) => this.#receiveAccount(event.data));
+    this.#unsubscribe.push(
+      this.#page.on("freeze", () => {
+        this.#frozen = true;
+        this.#owner.end();
+      }),
+      this.#page.on("resume", () => {
+        this.#frozen = false;
+        this.#rejoin();
+      }),
+      this.#page.on("pagehide", () => this.#owner.end()),
+      this.#page.on("pageshow", (persisted) => {
+        if (persisted) this.#rejoin();
+      }),
+    );
+    this.#post({ kind: "signIn" }, this.#accounts);
+    this.#post({ kind: "hello" });
+    this.#owner.start();
+  }
+
+  get isLeader(): boolean {
+    return this.#owner.serving && !this.#ended;
+  }
+
+  on<E extends keyof EngineEvents>(event: E, handler: (data: EngineEvents[E]) => void): () => void {
+    const handlers = this.#handlers[event] as Set<(data: EngineEvents[E]) => void>;
+    handlers.add(handler);
+    return () => handlers.delete(handler);
+  }
+
+  #emit<E extends keyof EngineEvents>(event: E, data: EngineEvents[E]): void {
+    for (const handler of this.#handlers[event] as Set<(data: EngineEvents[E]) => void>) {
+      try {
+        handler(data);
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  }
+
+  #post(body: Record<string, unknown>, channel: TabChannel = this.#channel): void {
+    const message = {
+      ...body,
+      scope: this.#scope,
+      lifetime: this.#lifetime,
+      protocolVersion: this.#version,
+      from: this.#id,
+    } as TabMessage;
+    try {
+      channel.postMessage(message);
+    } catch {
+      // The channel is closed: this client has ended.
+    }
+  }
+
+  // --- Calls ------------------------------------------------------------------------
+
+  call<M extends EngineMethod>(method: M, args: EngineMethods[M]["args"]): Promise<EngineMethods[M]["result"]> {
+    if (this.#ended) return Promise.reject(this.#endError());
+    if (OWN_METHODS.has(method)) {
+      return Promise.reject({ code: "internal", message: `${method} is the engine client's own` } satisfies EngineError);
+    }
+    if (!FORWARDED.has(method)) {
+      // A call with key material runs only in this tab's own engine.
+      return this.#lead("keys").then(() => this.#owned(this.#owner.serve(method, args)));
+    }
+    return new Promise((resolve, reject) => {
+      this.#dispatch({
+        requestId: `${this.#id}:${this.#nextRequest++}`,
+        method,
+        args,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        ackedBy: null,
+        timer: null,
+      });
+    });
+  }
+
+  async exclusive<T>(section: (engine: LocalEngine) => Promise<T>): Promise<T> {
+    if (this.#ended) throw this.#endError();
+    await this.#lead("keys");
+    return this.#owned(this.#owner.exclusive(section));
+  }
+
+  /** A call that needs this tab's own engine: if the tab lets go meanwhile, it is `engine_restarted`. */
+  async #owned<T>(call: Promise<T>): Promise<T> {
+    try {
+      return await call;
+    } catch (error) {
+      if (error instanceof Interrupted) throw this.#ended ? this.#endError() : RESTARTED;
+      throw error;
+    }
+  }
+
+  /** Runs a call in this tab if it owns the engine, else sends it to the owner tab. */
+  #dispatch(pending: Pending): void {
+    if (this.#ended) {
+      pending.reject(this.#endError());
+      return;
+    }
+    if (this.#owner.owns) {
+      this.#owner.serve(pending.method, pending.args as never).then(pending.resolve, (error) => {
+        // Every forwarded call is safe to repeat: the next owner runs it.
+        if (error instanceof Interrupted) this.#dispatch(pending);
+        else pending.reject(error);
+      });
+      return;
+    }
+    this.#pending.set(pending.requestId, pending);
+    this.#send(pending);
+  }
+
+  #send(pending: Pending): void {
+    pending.ackedBy = null;
+    this.#timers.clearTimeout(pending.timer);
+    pending.timer = this.#timers.setTimeout(() => this.#notTaken(pending), UNRESPONSIVE_AFTER_MS);
+    this.#post({ kind: "request", requestId: pending.requestId, method: pending.method, args: pending.args });
+  }
+
+  /** No owner took the call in time: the page says so, and asks for the engine. */
+  #notTaken(pending: Pending): void {
+    if (!this.#pending.has(pending.requestId) || pending.ackedBy) return;
+    if (!this.#unresponsive) {
+      this.#unresponsive = true;
+      this.#emit("unresponsive", { waiting: true });
+    }
+    this.#post({ kind: "handover", reason: "unresponsive", visible: !this.#page.hidden() });
+  }
+
+  #responding(): void {
+    if (!this.#unresponsive) return;
+    this.#unresponsive = false;
+    this.#emit("unresponsive", { waiting: false });
+  }
+
+  /** Waits until this tab owns the engine, asking the owner to let go; `handover_failed` after 10 s. */
+  #lead(reason: HandoverReason): Promise<void> {
+    if (this.#owner.serving) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        resolve,
+        reject,
+        timer: this.#timers.setTimeout(() => {
+          this.#waiters = this.#waiters.filter((other) => other !== waiter);
+          reject({ code: "handover_failed", message: "the tab that owns the engine did not let go of it" });
+        }, HANDOVER_TIMEOUT_MS),
+      };
+      this.#waiters.push(waiter);
+      this.#post({ kind: "handover", reason, visible: !this.#page.hidden() });
+    });
+  }
+
+  // --- Ownership ----------------------------------------------------------------------
+
+  #onLeading(leading: boolean): void {
+    if (this.#ended) return;
+    this.#emit("leader", { isLocal: leading });
+    if (!leading) {
+      this.#leaderId = null;
+      this.#timers.clearTimeout(this.#auto?.timer);
+      return;
+    }
+    this.#leaderId = this.#id;
+    this.#responding();
+    this.#post({ kind: "leader" });
+    // The calls sent to the old owner run here now.
+    const pending = [...this.#pending.values()];
+    this.#pending.clear();
+    for (const call of pending) {
+      this.#timers.clearTimeout(call.timer);
+      this.#dispatch(call);
+    }
+    for (const waiter of this.#waiters.splice(0)) {
+      this.#timers.clearTimeout(waiter.timer);
+      waiter.resolve();
+    }
+    this.#scheduleAutoSync(0);
+  }
+
+  /** After a freeze or the back-forward cache: a new worker waits for the lock. */
+  #rejoin(): void {
+    if (this.#ended) return;
+    this.#owner.start();
+    this.#post({ kind: "hello" });
+  }
+
+  /** The owner tab lets go of the engine, then waits for it again behind the other tabs. */
+  async #handOver(): Promise<void> {
+    await this.#owner.letGo("close");
+    if (!this.#ended && !this.#frozen) this.#owner.start();
+  }
+
+  // --- Messages of other tabs ---------------------------------------------------------
+
+  /** False for a message this tab must not act on; a newer protocol stops this client. */
+  #readable(message: TabMessage | undefined): message is TabMessage {
+    if (this.#ended || !message || typeof message !== "object" || message.from === this.#id) return false;
+    if (typeof message.protocolVersion !== "number") return false;
+    if (message.protocolVersion > this.#version) {
+      void this.#stop("protocol_mismatch");
+      return false;
+    }
+    if (message.protocolVersion < this.#version) {
+      // An older tab: it stops once it sees this tab's protocol.
+      this.#post({ kind: "hello" });
+      return false;
+    }
+    return true;
+  }
+
+  #receiveAccount(message: TabMessage | undefined): void {
+    if (!this.#readable(message)) return;
+    if (message.kind === "signIn" && message.scope !== this.#scope) void this.#stop("account_changed");
+  }
+
+  #receive(message: TabMessage | undefined): void {
+    if (!this.#readable(message)) return;
+    switch (message.kind) {
+      case "request":
+        this.#serve(message);
+        return;
+      case "ack":
+      case "reply":
+        if (message.to === this.#id && message.scope === this.#scope) this.#answered(message);
+        return;
+      case "leader":
+        if (message.scope === this.#scope) this.#leaderAnnounced(message.from);
+        return;
+      case "hello":
+        if (this.#owner.serving) this.#post({ kind: "leader" });
+        return;
+      case "handover":
+        if (message.scope !== this.#scope || !this.#owner.owns) return;
+        if (message.reason === "keys" || (message.visible && this.#page.hidden())) void this.#handOver();
+        return;
+      case "event":
+        if (message.scope === this.#scope && !this.#owner.serving) this.#emit(message.event, message.data as never);
+        return;
+      case "signOut":
+        if (message.scope === this.#scope) void this.#stop("signed_out");
+        return;
+    }
+  }
+
+  /** The owner tab's side of a call from another tab. */
+  #serve(request: Extract<TabMessage, { kind: "request" }>): void {
+    if (!this.#owner.owns) return;
+    const answer = (body: { ok: true; value: unknown } | { ok: false; error: EngineError }) =>
+      this.#post({ kind: "reply", to: request.from, requestId: request.requestId, ...body });
+    if (request.scope !== this.#scope) {
+      answer({ ok: false, error: STOP_ERRORS.account_changed });
+      return;
+    }
+    if (!FORWARDED.has(request.method)) {
+      answer({ ok: false, error: { code: "protocol_mismatch", message: `${request.method} is not served to other tabs` } });
+      return;
+    }
+    const key = `${request.from}\n${request.requestId}`;
+    this.#post({ kind: "ack", to: request.from, requestId: request.requestId });
+    if (this.#serving.has(key)) return;
+    this.#serving.add(key);
+    this.#owner
+      .serve(request.method as EngineMethod, request.args as never)
+      .then(
+        (value) => answer({ ok: true, value }),
+        // A call this tab let go of is sent again to the next owner by its tab.
+        (error) => {
+          if (!(error instanceof Interrupted)) answer({ ok: false, error: error as EngineError });
+        },
+      )
+      .finally(() => this.#serving.delete(key));
+  }
+
+  #answered(message: Extract<TabMessage, { kind: "ack" | "reply" }>): void {
+    const pending = this.#pending.get(message.requestId);
+    if (!pending) return;
+    this.#timers.clearTimeout(pending.timer);
+    this.#responding();
+    if (message.kind === "ack") {
+      pending.ackedBy = message.from;
+      return;
+    }
+    this.#pending.delete(message.requestId);
+    if (message.ok) pending.resolve(message.value);
+    else pending.reject(message.error);
+  }
+
+  #leaderAnnounced(leaderId: string): void {
+    if (this.#owner.owns) return;
+    if (this.#leaderId !== leaderId) {
+      this.#leaderId = leaderId;
+      this.#emit("leader", { isLocal: false });
+    }
+    this.#responding();
+    // A call the new owner has not taken goes to it again, with the same request id.
+    for (const pending of this.#pending.values()) {
+      if (pending.ackedBy !== leaderId) this.#send(pending);
+    }
+    if (this.#waiters.length) this.#post({ kind: "handover", reason: "keys", visible: !this.#page.hidden() });
+  }
+
+  // --- The end ------------------------------------------------------------------------
+
+  #endError(): EngineError {
+    return this.#ended && this.#ended !== "closed" ? STOP_ERRORS[this.#ended] : CLOSED;
+  }
+
+  async #stop(reason: StopReason | "closed"): Promise<void> {
+    if (this.#ended) return;
+    this.#ended = reason;
+    this.stopAutoSync();
+    const error = this.#endError();
+    for (const pending of this.#pending.values()) {
+      this.#timers.clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.#pending.clear();
+    for (const waiter of this.#waiters.splice(0)) {
+      this.#timers.clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    for (const unsubscribe of this.#unsubscribe.splice(0)) unsubscribe();
+    if (reason !== "closed") this.#emit("stopped", { reason });
+    await this.#owner.letGo(reason === "signed_out" ? "signOut" : "close");
+    this.#channel.close();
+    this.#accounts.close();
+  }
+
+  async signOut(): Promise<void> {
+    if (this.#ended) return;
+    this.#post({ kind: "signOut" });
+    await this.#stop("signed_out");
+  }
+
+  close(): Promise<void> {
+    return this.#stop("closed");
+  }
+
+  // --- The automatic cycle --------------------------------------------------------------
+
+  startAutoSync(intervalMs: number, cycle = (client: EngineClient) => client.call("syncSpaces", [])): void {
+    this.stopAutoSync();
+    this.#auto = { intervalMs, cycle, timer: null };
+    this.#scheduleAutoSync(0);
+  }
+
+  stopAutoSync(): void {
+    this.#timers.clearTimeout(this.#auto?.timer);
+    this.#auto = null;
+  }
+
+  /** Only the owner tab runs the cycle; a tab that becomes the owner starts it. */
+  #scheduleAutoSync(delay: number): void {
+    const auto = this.#auto;
+    if (!auto || this.#ended || !this.#owner.serving) return;
+    this.#timers.clearTimeout(auto.timer);
+    auto.timer = this.#timers.setTimeout(async () => {
+      if (this.#auto !== auto || !this.#owner.serving) return;
+      try {
+        await auto.cycle(this);
+      } catch {
+        // The cycle reports its own failures (`status`); the next one tries again.
+      }
+      if (this.#auto === auto) this.#scheduleAutoSync(auto.intervalMs);
+    }, delay);
+  }
+}

@@ -1,0 +1,472 @@
+import { describe, expect, test } from "bun:test";
+
+import { engineClient } from "./client.ts";
+import { ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
+
+// The tabs of one browser, in one process: a BroadcastChannel bus, a lock
+// manager that grants each lock in the order it was asked, and fake engine
+// workers that share one engine database, as the tabs share OPFS.
+
+const later = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+async function until(predicate, what = "the condition") {
+  for (let turn = 0; turn < 500; turn++) {
+    if (predicate()) return;
+    await later();
+  }
+  throw new Error(`${what} never came`);
+}
+
+class Bus {
+  channels = new Set();
+  open(name) {
+    const bus = this;
+    const listeners = [];
+    const channel = {
+      name,
+      closed: false,
+      /** A muted channel keeps what comes to it, as the channel of a tab whose page hangs. */
+      muted: false,
+      held: [],
+      postMessage(message) {
+        if (channel.closed) throw new Error("the channel is closed");
+        const copy = structuredClone(message);
+        for (const other of bus.channels) {
+          if (other === channel || other.name !== name) continue;
+          setTimeout(() => {
+            if (other.closed) return;
+            if (other.muted) other.held.push(copy);
+            else other.deliver(copy);
+          }, 0);
+        }
+      },
+      addEventListener(type, listener) {
+        if (type === "message") listeners.push(listener);
+      },
+      deliver(data) {
+        for (const listener of listeners) listener({ data });
+      },
+      unmute() {
+        channel.muted = false;
+        for (const data of channel.held.splice(0)) channel.deliver(data);
+      },
+      close() {
+        channel.closed = true;
+        bus.channels.delete(channel);
+      },
+    };
+    this.channels.add(channel);
+    return channel;
+  }
+}
+
+class Locks {
+  queues = new Map();
+  request(name, holder) {
+    const queue = this.queues.get(name) ?? [];
+    this.queues.set(name, queue);
+    queue.push(holder);
+    if (queue.length === 1) setTimeout(() => holder.granted(), 0);
+  }
+  /** The holder ended: the next one in the queue gets the lock. */
+  drop(name, holder) {
+    const queue = this.queues.get(name) ?? [];
+    const index = queue.indexOf(holder);
+    if (index < 0) return;
+    queue.splice(index, 1);
+    if (index === 0 && queue.length) setTimeout(() => queue[0].granted(), 0);
+  }
+  holder(name) {
+    return this.queues.get(name)?.[0] ?? null;
+  }
+}
+
+/** The engine's cache, shared by every worker of the browser. */
+class Database {
+  saves = new Map();
+  writes = 0;
+}
+
+const error = (code, message = code) => ({ code, message });
+
+class FakeWorker {
+  listeners = { message: [], error: [] };
+  calls = [];
+  ended = false;
+  /** Writes are made, but their answers are lost, as when the tab closes at that moment. */
+  loseAnswers = false;
+  lock = null;
+  /** Saves are neither made nor answered, as by an engine that hangs. */
+  hangSaves = false;
+  /** The calls whose answers were lost, which a trap answers. */
+  lost = [];
+  #engine = { open: false, keys: new Set() };
+
+  constructor(world, tab) {
+    this.world = world;
+    this.tab = tab;
+  }
+
+  addEventListener(type, listener) {
+    this.listeners[type].push(listener);
+  }
+
+  post(message) {
+    setTimeout(() => {
+      if (this.ended) return;
+      for (const listener of this.listeners.message) listener({ data: message });
+    }, 0);
+  }
+
+  granted() {
+    if (!this.ended) this.post({ type: "leading" });
+  }
+
+  postMessage(message) {
+    if (this.ended) return;
+    if (message.type === "lead") {
+      this.lock = message.lock;
+      this.world.locks.request(message.lock, this);
+      return;
+    }
+    if (message.type !== "call") return;
+    this.calls.push(message.method);
+    if (this.hangSaves && message.method === "upsertItem") return;
+    let reply;
+    try {
+      reply = { ok: true, value: this.#run(message.method, message.args) };
+    } catch (failure) {
+      reply = { ok: false, error: failure };
+    }
+    if (this.loseAnswers && message.method === "upsertItem") {
+      this.lost.push(message.id);
+      return;
+    }
+    this.post({ type: "reply", id: message.id, ...reply });
+  }
+
+  #run(method, args) {
+    const db = this.world.db;
+    if (method === "open") {
+      if (this.#engine.open) throw error("internal", "the engine is already open");
+      this.#engine.open = true;
+      return null;
+    }
+    if (method === "version") return "test";
+    if (!this.#engine.open) throw error("internal", "the engine is not open");
+    switch (method) {
+      case "registerSpaceKey":
+        this.#engine.keys.add(args[0]);
+        return null;
+      case "upsertItem": {
+        const [spaceId, edit, clientOpId] = args;
+        const first = db.saves.get(clientOpId);
+        if (first) return first.answer;
+        if (!this.#engine.keys.has(spaceId)) throw error("missing_key");
+        db.writes += 1;
+        const answer = { operationId: `op-${db.writes}`, itemId: `item-${db.writes}`, projectionId: `item-${db.writes}` };
+        db.saves.set(clientOpId, { spaceId, title: edit.fields.title.value, answer });
+        return answer;
+      }
+      case "listItems":
+        return [...db.saves.values()]
+          .filter((saved) => !args[0] || saved.spaceId === args[0])
+          .map((saved) => ({ spaceId: saved.spaceId, itemId: saved.answer.itemId, title: saved.title }));
+      case "spaceStatuses":
+        return [...this.#engine.keys].map((spaceId) => ({ spaceId, pending: db.writes }));
+      case "syncSpaces":
+        return {};
+      case "close":
+      case "signOut":
+        this.#engine.open = false;
+        return null;
+      default:
+        throw error("protocol_mismatch", `no ${method}`);
+    }
+  }
+
+  /** The engine panics in a call under way: the worker answers the calls under way and says so. */
+  trap() {
+    for (const id of this.lost.splice(0)) this.post({ type: "reply", id, ok: false, error: error("engine_restarted") });
+    this.post({ type: "trapped" });
+  }
+
+  terminate() {
+    this.ended = true;
+    if (this.lock) this.world.locks.drop(this.lock, this);
+  }
+}
+
+class Page {
+  hidden = false;
+  listeners = new Map();
+  on(type, listener) {
+    const all = this.listeners.get(type) ?? new Set();
+    this.listeners.set(type, all);
+    all.add(listener);
+    return () => all.delete(listener);
+  }
+  fire(type, persisted = false) {
+    for (const listener of this.listeners.get(type) ?? []) listener(persisted);
+  }
+}
+
+/** Timers a thousand times faster: the client's 10 s waits take 10 ms. */
+const fastTimers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms / 1000),
+  clearTimeout: (handle) => clearTimeout(handle),
+  now: () => Date.now(),
+};
+
+const SCOPE = "a".repeat(64);
+const OTHER_SCOPE = "b".repeat(64);
+const SPACE = "11111111-1111-4111-8111-111111111111";
+const task = (title) => ({ kind: "task", fields: { title: { type: "text", value: title } } });
+
+class World {
+  bus = new Bus();
+  locks = new Locks();
+  db = new Database();
+
+  /** A tab signed in to `scope`; its bootstrap opens the engine and registers the space's key. */
+  tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered } = {}) {
+    const world = this;
+    const tab = { workers: [], page: new Page(), bootstraps: 0, events: [], channels: [] };
+    tab.client = engineClient({
+      scope,
+      lifetime,
+      protocolVersion,
+      timers,
+      createWorker: () => {
+        const worker = new FakeWorker(world, tab);
+        tab.workers.push(worker);
+        return worker;
+      },
+      openChannel: (name) => {
+        const channel = world.bus.open(name);
+        tab.channels.push(channel);
+        return channel;
+      },
+      page: { on: (type, listener) => tab.page.on(type, listener), hidden: () => tab.page.hidden },
+      accessTokens: async () => ({ token: "access" }),
+      bootstrap: async (engine) => {
+        tab.bootstraps += 1;
+        await engine.call("open", [{ scope }]);
+        await keysRegistered;
+        await engine.call("registerSpaceKey", [SPACE, 1, new Uint8Array(32), "0"]);
+      },
+    });
+    for (const name of ["changed", "status", "leader", "stopped", "unresponsive"]) {
+      tab.client.on(name, (data) => tab.events.push([name, data]));
+    }
+    Object.defineProperty(tab, "worker", { get: () => tab.workers.at(-1) });
+    return tab;
+  }
+}
+
+describe("the engine client", () => {
+  test("a_request_is_answered_by_the_leader", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+
+    const saved = await second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+
+    expect(saved).toEqual({ operationId: "op-1", itemId: "item-1", projectionId: "item-1" });
+    expect(first.worker.calls).toContain("upsertItem");
+    // The second tab's worker only waits for the lock: it was never called.
+    expect(second.workers.flatMap((worker) => worker.calls)).toEqual([]);
+    expect(second.client.isLeader).toBe(false);
+    await until(() => second.events.some(([name]) => name === "changed"), "the changed event");
+    expect(second.events).toContainEqual(["changed", { spaceIds: [SPACE] }]);
+    expect(await second.client.call("listItems", [SPACE])).toEqual([{ spaceId: SPACE, itemId: "item-1", title: "Milk" }]);
+  });
+
+  test("a_pending_request_is_retried_after_the_leader_changes", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+    // The first owner writes the save, and closes before its answer leaves.
+    first.worker.loseAnswers = true;
+    const saving = second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => world.db.writes === 1, "the first write");
+    first.page.fire("pagehide");
+
+    // The second tab takes the lock, registers its keys, then sends the save again.
+    expect(await saving).toEqual({ operationId: "op-1", itemId: "item-1", projectionId: "item-1" });
+    expect(second.client.isLeader).toBe(true);
+    const engineCalls = second.worker.calls.filter((method) => method !== "spaceStatuses");
+    expect(engineCalls).toEqual(["open", "registerSpaceKey", "upsertItem"]);
+    expect(world.db.writes).toBe(1);
+    expect(second.events).toContainEqual(["leader", { isLocal: true }]);
+  });
+
+  test("a_request_of_another_account_is_refused", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    // A tab of another account, on this account's channel.
+    const stranger = world.bus.open(engineChannelName(SCOPE));
+    const answers = [];
+    stranger.addEventListener("message", ({ data }) => answers.push(data));
+    stranger.postMessage({
+      kind: "request", scope: OTHER_SCOPE, lifetime: 1, protocolVersion: ENGINE_PROTOCOL_VERSION, from: "stranger",
+      requestId: "r-1", method: "upsertItem", args: [SPACE, task("Theirs"), "save-1"],
+    });
+
+    await until(() => answers.some((answer) => answer.kind === "reply"), "the refusal");
+    const reply = answers.find((answer) => answer.kind === "reply");
+    expect(reply).toMatchObject({ to: "stranger", requestId: "r-1", ok: false, error: { code: "account_changed" } });
+    expect(reply.scope).toBe(SCOPE);
+    expect(first.worker.calls).not.toContain("upsertItem");
+    expect(world.db.writes).toBe(0);
+  });
+
+  test("an_older_protocol_is_told_to_reload", async () => {
+    const world = new World();
+    const older = world.tab();
+    await until(() => older.client.isLeader, "the older tab's lead");
+
+    const newer = world.tab({ protocolVersion: ENGINE_PROTOCOL_VERSION + 1 });
+
+    await until(() => newer.client.isLeader, "the newer tab's lead");
+    expect(older.events).toContainEqual(["stopped", { reason: "protocol_mismatch" }]);
+    expect(older.client.isLeader).toBe(false);
+    expect(older.workers.every((worker) => worker.ended)).toBe(true);
+    await expect(older.client.call("listItems", [SPACE])).rejects.toMatchObject({ code: "protocol_mismatch" });
+    expect(await newer.client.call("upsertItem", [SPACE, task("Milk"), "save-1"])).toMatchObject({ itemId: "item-1" });
+  });
+
+  test("a_call_with_keys_takes_the_engine_first", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+
+    await second.client.call("registerSpaceKey", [SPACE, 2, new Uint8Array(32), "5"]);
+
+    expect(second.client.isLeader).toBe(true);
+    expect(first.client.isLeader).toBe(false);
+    // The key went to the second tab's own worker, never over the channel.
+    expect(second.worker.calls.filter((method) => method === "registerSpaceKey")).toHaveLength(2);
+    expect(first.workers.flatMap((worker) => worker.calls).filter((method) => method === "registerSpaceKey")).toHaveLength(1);
+  });
+
+  test("a_trap_answers_engine_restarted_and_starts_a_new_engine", async () => {
+    const world = new World();
+    const only = world.tab();
+    await until(() => only.client.isLeader, "the lead");
+    const trapped = only.worker;
+    // The engine writes the save and panics before it answers.
+    trapped.loseAnswers = true;
+    const saving = only.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => world.db.writes === 1, "the write");
+    trapped.trap();
+
+    // The trapped call is not sent again by itself: it may be what panics.
+    await expect(saving).rejects.toMatchObject({ code: "engine_restarted" });
+    await until(() => trapped.ended && only.workers.length === 2 && only.client.isLeader, "the new engine");
+    expect(only.bootstraps).toBe(2);
+    // The caller sends it again with the same clientOpId: the first save answers.
+    expect(await only.client.call("upsertItem", [SPACE, task("Milk"), "save-1"])).toEqual({
+      operationId: "op-1", itemId: "item-1", projectionId: "item-1",
+    });
+    expect(world.db.writes).toBe(1);
+  });
+
+  test("sign_out_in_a_follower_stops_the_leader", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+    await second.client.call("version", []);
+
+    await second.client.signOut();
+
+    await until(() => first.events.some(([name]) => name === "stopped"), "the leader's stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "signed_out" }]);
+    expect(second.events).toContainEqual(["stopped", { reason: "signed_out" }]);
+    expect(first.worker.calls).toContain("signOut");
+    await until(() => first.worker.ended, "the end of the leader's worker");
+    expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
+    expect(second.workers.every((worker) => worker.ended)).toBe(true);
+  });
+
+  test("signing_in_to_another_account_stops_this_one", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+
+    const other = world.tab({ scope: OTHER_SCOPE });
+
+    await until(() => first.events.some(([name]) => name === "stopped"), "the old account's stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "account_changed" }]);
+    expect(first.worker.calls).toContain("close");
+    await until(() => world.locks.holder(engineChannelName(SCOPE)) === null, "the old account's lock");
+    await until(() => other.client.isLeader, "the new account's lead");
+    await expect(first.client.call("listItems", [])).rejects.toMatchObject({ code: "account_changed" });
+  });
+
+  test("a_tab_whose_calls_are_not_taken_says_so_and_asks_for_the_engine", async () => {
+    const world = new World();
+    const first = world.tab({ timers: fastTimers });
+    await until(() => first.client.isLeader, "the first tab's lead");
+    // The owner's page hangs in the background; the second tab is in front.
+    for (const channel of first.channels) channel.muted = true;
+    first.page.hidden = true;
+    const second = world.tab({ timers: fastTimers });
+
+    const saving = second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => second.events.some(([name]) => name === "unresponsive"), "the unresponsive event");
+    expect(second.events).toContainEqual(["unresponsive", { waiting: true }]);
+
+    // The owner's page comes back: it sees the request for the engine and lets go.
+    for (const channel of first.channels) channel.unmute();
+    expect(await saving).toMatchObject({ itemId: "item-1" });
+    expect(world.db.writes).toBe(1);
+    await until(() => second.client.isLeader, "the second tab's lead");
+    expect(second.events).toContainEqual(["unresponsive", { waiting: false }]);
+  });
+
+  test("a_pending_call_goes_to_the_next_owner_tab", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+    const third = world.tab();
+    await third.client.call("version", []);
+    // The first owner takes the save and closes before it runs it.
+    first.worker.hangSaves = true;
+    const saving = third.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => first.worker.calls.includes("upsertItem"), "the first owner's call");
+    first.page.fire("pagehide");
+
+    expect(await saving).toEqual({ operationId: "op-1", itemId: "item-1", projectionId: "item-1" });
+    expect(second.client.isLeader).toBe(true);
+    expect(second.worker.calls).toContain("upsertItem");
+    expect(world.db.writes).toBe(1);
+  });
+
+  test("a_new_owner_serves_calls_only_after_its_bootstrap", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    let register;
+    const second = world.tab({ keysRegistered: new Promise((resolve) => (register = resolve)) });
+    const third = world.tab();
+    await third.client.call("version", []);
+    first.page.fire("pagehide");
+    await until(() => second.worker.calls.includes("open"), "the second tab's bootstrap");
+
+    // The save reaches the new owner while it has opened the engine but not registered its keys.
+    const saving = third.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    for (let turn = 0; turn < 20; turn++) await later();
+    expect(second.worker.calls).toEqual(["open"]);
+    register();
+
+    expect(await saving).toMatchObject({ itemId: "item-1" });
+    expect(second.worker.calls.filter((method) => method !== "spaceStatuses")).toEqual(["open", "registerSpaceKey", "upsertItem"]);
+  });
+});
