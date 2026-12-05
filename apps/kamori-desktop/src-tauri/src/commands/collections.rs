@@ -15,10 +15,11 @@ use crate::{
     state::{CollectionRecord, DesktopState},
 };
 
+use super::auth::no_device_identity;
 use super::bridge::sync_runtime_tokens;
 use super::common::{
-    encode_msgpack, load_account_master_key_secure, load_or_create_device_secrets,
-    no_account_master_key, to_ui_error, wrap_recovery_space_key,
+    encode_msgpack, load_account_master_key_secure, load_device_secrets, no_account_master_key,
+    to_ui_error, wrap_recovery_space_key,
 };
 
 #[derive(Serialize)]
@@ -79,7 +80,9 @@ pub(super) async fn create_space(
     let runner = state.require_runner().await.map_err(|_| session_ended())?;
     let base = state.cloud_base_url().await;
     let username = state.username().await.ok_or_else(session_ended)?;
-    let device = load_or_create_device_secrets(&base, &username)?;
+    // Read, never created: an identity made here was never registered, and the edits
+    // that the one before signed would stay unsent.
+    let device = load_device_secrets(&base, &username)?.ok_or_else(no_device_identity)?;
     let space_id = Uuid::new_v4();
     let space_key = CryptoEngine::random_symmetric_key().0;
     let metadata = rmp_serde::to_vec_named(&SpaceMetadata {
@@ -195,7 +198,8 @@ mod tests {
     // --- Creating a space with a token that has expired. ---
 
     use super::super::common::{
-        cache_key, load_refresh_token_secure, store_account_master_key_secure,
+        cache_key, device_secrets_stored, forget_device_secrets, load_or_create_device_secrets,
+        load_refresh_token_secure, store_account_master_key_secure,
         store_refresh_credential_secure, store_session_username_secure,
     };
     use crypto_core_lib::local_bridge_runner::RefreshCredentialStore;
@@ -291,6 +295,8 @@ mod tests {
     async fn signed_in_with(state: &DesktopState, base: &str) {
         std::fs::create_dir_all(state.cache_path().parent().unwrap()).unwrap();
         store_account_master_key_secure(base, "alice", &[21; 32]).unwrap();
+        // The device identity that the sign-in registered.
+        load_or_create_device_secrets(base, "alice").unwrap();
         let key = cache_key(state, true).unwrap().unwrap();
         let credentials = RefreshCredentialStore::start_session(
             state.cache_path(),
@@ -338,6 +344,34 @@ mod tests {
         assert_eq!(remembered[0].key_epoch, 1);
         // Who creates a space owns it.
         assert!(!remembered[0].read_only);
+    }
+
+    /// The keychain lost the identity during the session. A new one would not be
+    /// registered, and the edits that the old one signed would never be sent.
+    #[tokio::test]
+    async fn creating_a_space_without_a_device_identity_creates_none() {
+        let (base, seen) = serve(|_, _| {
+            (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({})).unwrap(),
+            )
+        });
+        let state = signed_in(&base).await;
+        forget_device_secrets(&base, "alice");
+
+        let error = create_space(&state, "Family".into()).await.unwrap_err();
+
+        assert_eq!(error.code, "keychain_unavailable", "{error}");
+        assert!(
+            !device_secrets_stored(&base, "alice"),
+            "a new device identity was created"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        assert!(state.list_collections().await.is_empty());
     }
 
     #[tokio::test]

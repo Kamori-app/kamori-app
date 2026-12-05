@@ -461,7 +461,7 @@ async fn provision_device_and_spaces(
 
 /// The keychain has lost what this device needs for the account, while it is signed in.
 /// Nothing is made anew without a sign-in.
-fn no_device_identity() -> UiError {
+pub(super) fn no_device_identity() -> UiError {
     UiError::new(
         "keychain_unavailable",
         "the keychain has no device identity or DAV credentials of this account",
