@@ -76,11 +76,17 @@ function engineError(error: unknown): EngineError {
 
 scope.addEventListener("message", (event) => {
   const call = event.data;
-  if (call?.type !== "call" || typeof call.id !== "number" || !call.method || !(call.method in handlers)) return;
+  if (call?.type !== "call" || typeof call.id !== "number") return;
   const { id, method } = call;
   const args = (call.args ?? []) as unknown[];
   void loaded.then(async (ok) => {
     if (!ok) return;
+    // Only the engine's own methods, never what an object inherits.
+    if (typeof method !== "string" || !Object.hasOwn(handlers, method)) {
+      const error: EngineError = { code: "protocol_mismatch", message: `the engine has no method ${String(method)}` };
+      scope.postMessage({ type: "reply", id, ok: false, error });
+      return;
+    }
     try {
       const handler = handlers[method] as (...args: unknown[]) => unknown;
       scope.postMessage({ type: "reply", id, ok: true, value: await handler(...args) });

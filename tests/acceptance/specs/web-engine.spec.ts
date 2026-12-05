@@ -260,6 +260,14 @@ test("an engine module that fails to load is a worker error", async ({ page }) =
   await expect(outcome(page, "version")).rejects.toThrow(/The engine worker failed/);
 });
 
+test("an unknown method is answered with protocol_mismatch", async ({ page }) => {
+  await page.goto(origin);
+  for (const method of ["noSuchMethod", "toString", "__proto__"]) {
+    expect((await refusal(page, method)).code).toBe("protocol_mismatch");
+  }
+  expect(await call(page, "version")).toBe(coreVersion);
+});
+
 test("stand errors carry the Kamori error body", async ({ request }) => {
   const response = await request.get(`${origin}/missing`);
   expect(response.status()).toBe(404);
@@ -459,6 +467,22 @@ test("a_reload_between_the_steps_of_set_aside_loses_nothing", async ({ page }) =
   await call(page, "close");
   expect(await snapshot(page, generation(owner, 0))).toEqual(first);
   expect(await snapshot(page, generation(owner, 1))).toEqual(secondFiles);
+});
+
+test("a_repeated_save_of_a_new_item_is_one_item", async ({ page }) => {
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  await open(page, owner);
+  await register(page, home);
+  const clientOpId = randomUUID();
+  // No `itemId`: the engine names the item from the operation id.
+  const first = await call<Saved>(page, "upsertItem", home.spaceId, task("Only once"), clientOpId);
+  const again = await call<Saved>(page, "upsertItem", home.spaceId, task("Only once"), clientOpId);
+  expect(again).toEqual(first);
+  expect(first.operationId).toBe(clientOpId);
+  expect(await titles(page, home)).toEqual(["Only once"]);
+  expect((await statuses(page)).map(status => status.pending)).toEqual([1]);
 });
 
 test("interrupted_save_loses_nothing", async ({ page }) => {
