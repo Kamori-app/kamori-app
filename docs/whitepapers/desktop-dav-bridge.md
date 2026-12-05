@@ -103,14 +103,13 @@ or delete a blocked edit.
 
 If a DAV password was exposed or copied to the wrong application:
 
-1. Stop the bridge.
-2. Open **Show DAV Setup**.
-3. Choose **Rotate Password** and confirm.
-4. Update every DAV client that should retain access.
-5. Start the bridge again.
+1. Open **Show DAV Setup**.
+2. Choose **Rotate Password** and confirm.
+3. Update every DAV client that should retain access.
 
-The old password stops working as soon as the bridge is restarted. Rotation
-does not change your Kamori account password, encryption keys, or recovery kit.
+The old password stops working at once, also while the bridge is running; you
+do not need to restart it. Rotation does not change your Kamori account
+password, encryption keys, or recovery kit.
 
 ## Safe removal
 
