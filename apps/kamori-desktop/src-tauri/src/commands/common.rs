@@ -259,43 +259,81 @@ fn entry_after_store_init<T>(
     create()
 }
 
-pub(super) fn load_or_create_device_secrets(
-    cloud_base_url: &str,
-    username: &str,
-) -> Result<DesktopDeviceSecrets, UiError> {
-    let entry = secure_entry(
+fn device_secrets_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
+    secure_entry(
         "app.kamori.desktop.device",
         &scoped_keychain_account("device", cloud_base_url, username),
     )
-    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
-    match entry.get_password() {
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
+}
+
+/// The device identity of `username`, `None` only when the keychain answered that it has
+/// none. Nothing is created: an identity this device made without the server could not be
+/// approved, and the edits the old one signed would be left behind.
+pub(super) fn load_device_secrets(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<Option<DesktopDeviceSecrets>, UiError> {
+    match device_secrets_entry(cloud_base_url, username)?.get_password() {
         Ok(encoded) => {
-            rmp_serde::from_slice(&hex_decode(encoded.trim()).map_err(|error| {
-                keychain_unavailable("the device identity cannot be used", error)
-            })?)
-            .map_err(|error| keychain_unavailable("the device identity cannot be used", error))
+            let unusable =
+                |error: String| keychain_unavailable("the device identity cannot be used", error);
+            let bytes = hex_decode(encoded.trim()).map_err(unusable)?;
+            rmp_serde::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| unusable(error.to_string()))
         }
-        Err(KeyringError::NoEntry) => {
-            let hpke = crypto_core_lib::CryptoEngine::generate_x25519_keypair();
-            let mut signing_private_key = [0_u8; 32];
-            OsRng.fill_bytes(&mut signing_private_key);
-            let secrets = DesktopDeviceSecrets {
-                device_id: Uuid::new_v4(),
-                signing_private_key,
-                hpke_private_key: hpke.private_key,
-                hpke_public_key: hpke.public_key,
-            };
-            let encoded = rmp_serde::to_vec_named(&secrets).map_err(to_ui_error)?;
-            entry.set_password(&hex_encode(&encoded)).map_err(|error| {
-                keychain_unavailable("failed to open the system keychain", error)
-            })?;
-            Ok(secrets)
-        }
+        Err(KeyringError::NoEntry) => Ok(None),
         Err(error) => Err(keychain_unavailable(
             "failed to load device identity",
             error,
         )),
     }
+}
+
+/// As [`load_device_secrets`]; a sign-in creates the identity the keychain does not have.
+pub(super) fn load_or_create_device_secrets(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<DesktopDeviceSecrets, UiError> {
+    if let Some(secrets) = load_device_secrets(cloud_base_url, username)? {
+        return Ok(secrets);
+    }
+    let hpke = crypto_core_lib::CryptoEngine::generate_x25519_keypair();
+    let mut signing_private_key = [0_u8; 32];
+    OsRng.fill_bytes(&mut signing_private_key);
+    let secrets = DesktopDeviceSecrets {
+        device_id: Uuid::new_v4(),
+        signing_private_key,
+        hpke_private_key: hpke.private_key,
+        hpke_public_key: hpke.public_key,
+    };
+    let encoded = rmp_serde::to_vec_named(&secrets).map_err(to_ui_error)?;
+    device_secrets_entry(cloud_base_url, username)?
+        .set_password(&hex_encode(&encoded))
+        .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
+    Ok(secrets)
+}
+
+/// Removes the device identity of `username` from the keychain, as a keychain that lost
+/// it would.
+#[cfg(test)]
+pub(super) fn forget_device_secrets(cloud_base_url: &str, username: &str) {
+    match device_secrets_entry(cloud_base_url, username)
+        .unwrap()
+        .delete_credential()
+    {
+        Ok(()) | Err(KeyringError::NoEntry) => {}
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// Whether the keychain holds a device identity of `username`.
+#[cfg(test)]
+pub(super) fn device_secrets_stored(cloud_base_url: &str, username: &str) -> bool {
+    load_device_secrets(cloud_base_url, username)
+        .unwrap()
+        .is_some()
 }
 
 pub(super) fn store_account_master_key_secure(
@@ -331,45 +369,53 @@ pub(super) fn load_account_master_key_secure(
         })
 }
 
-pub(super) fn load_or_create_dav_credentials(
-    cloud_base_url: &str,
-    username: &str,
-) -> Result<(String, String), UiError> {
-    let entry = secure_entry(
+fn dav_credentials_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
+    secure_entry(
         "app.kamori.desktop.dav",
         &scoped_keychain_account("dav", cloud_base_url, username),
     )
-    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
-    match entry.get_password() {
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
+}
+
+/// The DAV credentials of `username`, `None` only when the keychain answered that it has
+/// none. Nothing is created.
+pub(super) fn load_dav_credentials(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<Option<(String, String)>, UiError> {
+    match dav_credentials_entry(cloud_base_url, username)?.get_password() {
         Ok(value) => value
             .split_once(':')
             .map(|(username, password)| (username.to_string(), password.to_string()))
             .filter(|(_, password)| password.len() >= 32)
+            .map(Some)
             .ok_or_else(|| keychain_unavailable("the DAV credential cannot be used", "invalid")),
-        Err(KeyringError::NoEntry) => {
-            let credentials = new_dav_credentials();
-            entry
-                .set_password(&format!("{}:{}", credentials.0, credentials.1))
-                .map_err(|error| {
-                    keychain_unavailable("failed to open the system keychain", error)
-                })?;
-            Ok(credentials)
-        }
+        Err(KeyringError::NoEntry) => Ok(None),
         Err(error) => Err(keychain_unavailable("failed to load DAV credential", error)),
     }
+}
+
+/// As [`load_dav_credentials`]; a sign-in creates those the keychain does not have.
+pub(super) fn load_or_create_dav_credentials(
+    cloud_base_url: &str,
+    username: &str,
+) -> Result<(String, String), UiError> {
+    if let Some(credentials) = load_dav_credentials(cloud_base_url, username)? {
+        return Ok(credentials);
+    }
+    let credentials = new_dav_credentials();
+    dav_credentials_entry(cloud_base_url, username)?
+        .set_password(&format!("{}:{}", credentials.0, credentials.1))
+        .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
+    Ok(credentials)
 }
 
 pub(super) fn rotate_dav_credentials(
     cloud_base_url: &str,
     username: &str,
 ) -> Result<(String, String), UiError> {
-    let entry = secure_entry(
-        "app.kamori.desktop.dav",
-        &scoped_keychain_account("dav", cloud_base_url, username),
-    )
-    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     let credentials = new_dav_credentials();
-    entry
+    dav_credentials_entry(cloud_base_url, username)?
         .set_password(&format!("{}:{}", credentials.0, credentials.1))
         .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     Ok(credentials)

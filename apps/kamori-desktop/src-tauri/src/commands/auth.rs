@@ -1,8 +1,8 @@
 //! Authentication IPC commands for desktop bridge.
 use crate::{
     models::{
-        BrowserLoginPollResponse, BrowserLoginStartResponse, OpaqueSigninFinishResponse,
-        OpaqueSigninStartResponse, UiError,
+        BrowserLoginPollResponse, BrowserLoginStartResponse, LogoutResult,
+        OpaqueSigninFinishResponse, OpaqueSigninStartResponse, UiError,
     },
     state::{
         CollectionRecord, DesktopState, PendingBrowserLogin, PendingTotpLogin, SIGN_IN_CANCELLED,
@@ -16,22 +16,29 @@ use crypto_core_lib::{
 };
 use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
 use rand_core::OsRng;
+use std::sync::PoisonError;
 use tauri::State;
 use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::bridge::{begin_session_runner, forget_tokens, retire_bridge, space_records};
+use super::bridge::{
+    SessionSpaces, begin_session_runner, forget_tokens, retire_bridge, space_records,
+};
 use super::common::{
     BrowserLoginPollRequest, BrowserLoginStartRequest, DesktopDeviceSecrets, DesktopOpaqueSuite,
     MSGPACK_CONTENT_TYPE, OpaqueSigninFinishRequest, OpaqueSigninStartRequest, SigninTotpRequest,
     cache_error, cache_key, check_cache, clear_refresh_token_secure, clear_session_username_secure,
     decode_msgpack, decode_msgpack_bytes, encode_msgpack, endpoint, load_account_master_key_secure,
-    load_or_create_dav_credentials, load_or_create_device_secrets, load_refresh_credential_secure,
-    load_session_username_secure, revoke_refresh_session, send_sign_in,
-    store_account_master_key_secure, store_refresh_credential_secure, store_refresh_token_secure,
-    store_session_username_secure, to_ui_error, wrap_recovery_space_key,
+    load_dav_credentials, load_device_secrets, load_or_create_dav_credentials,
+    load_or_create_device_secrets, load_refresh_credential_secure, load_session_username_secure,
+    revoke_refresh_session, send_sign_in, store_account_master_key_secure,
+    store_refresh_credential_secure, store_session_username_secure, to_ui_error,
+    wrap_recovery_space_key,
 };
+use super::session::end_session;
+use crypto_core_lib::local_bridge_runner::RefreshCredentialStore;
+use std::collections::BTreeSet;
 
 #[derive(serde::Serialize)]
 struct RegisterDeviceRequest {
@@ -44,19 +51,6 @@ struct RegisterDeviceRequest {
     #[serde(with = "serde_bytes")]
     encrypted_name: Vec<u8>,
     platform: &'static str,
-}
-
-#[derive(serde::Serialize)]
-struct RefreshRequest {
-    refresh_token: Option<String>,
-    rotation_request_id: Uuid,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct RefreshResponse {
-    access_token: String,
-    username: String,
-    refresh_token: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -402,6 +396,10 @@ async fn authenticated_post_msgpack(
     Ok(())
 }
 
+/// Registers a device that signs in with `enrollment_token`, and updates the spaces.
+/// Returns the ids of every space the server listed, with or without a usable key.
+///
+/// Without `enrollment_token` the device has an identity already and none is created.
 async fn provision_device_and_spaces(
     state: &DesktopState,
     base: &str,
@@ -410,9 +408,12 @@ async fn provision_device_and_spaces(
     enrollment_token: Option<&str>,
     master_key: &[u8; 32],
     runner: Option<&LocalBridgeRunner>,
-) -> Result<(), UiError> {
+) -> Result<BTreeSet<Uuid>, UiError> {
     store_account_master_key_secure(base, username, master_key)?;
-    let secrets = load_or_create_device_secrets(base, username)?;
+    let secrets = match enrollment_token {
+        Some(_) => load_or_create_device_secrets(base, username)?,
+        None => load_device_secrets(base, username)?.ok_or_else(no_device_identity)?,
+    };
     let encrypted_name = secret_vault::encrypt(master_key, b"Desktop").map_err(to_ui_error)?;
     if let Some(enrollment_token) = enrollment_token {
         let register_body = encode_msgpack(&RegisterDeviceRequest {
@@ -435,7 +436,7 @@ async fn provision_device_and_spaces(
     }
 
     let previous = state.collections.read().await.clone();
-    let records = reconcile_space_records(
+    let (records, listed) = reconcile_space_records(
         state.http(),
         base,
         access_token,
@@ -446,13 +447,25 @@ async fn provision_device_and_spaces(
     )
     .await?;
     // Keychain steps that can fail come first, so a failure leaves the old state whole.
-    let dav_credentials = load_or_create_dav_credentials(base, username)?;
+    let dav_credentials = match enrollment_token {
+        Some(_) => load_or_create_dav_credentials(base, username)?,
+        None => load_dav_credentials(base, username)?.ok_or_else(no_device_identity)?,
+    };
     store_session_username_secure(base, username)?;
     *state.collections.write().await = records;
     *state.device_identity.write().await = Some(secrets.bridge_identity());
     *state.dav_credentials.write().await = Some(dav_credentials);
     state.set_username(Some(username.to_string())).await;
-    Ok(())
+    Ok(listed)
+}
+
+/// The keychain has lost what this device needs for the account, while it is signed in.
+/// Nothing is made anew without a sign-in.
+fn no_device_identity() -> UiError {
+    UiError::new(
+        "keychain_unavailable",
+        "the keychain has no device identity or DAV credentials of this account",
+    )
 }
 
 // Platform credential access stays in provisioning; this is also used by the
@@ -465,9 +478,16 @@ async fn reconcile_space_records(
     secrets: &DesktopDeviceSecrets,
     runner: Option<&LocalBridgeRunner>,
     previous: &std::collections::HashMap<String, CollectionRecord>,
-) -> Result<std::collections::HashMap<String, CollectionRecord>, UiError> {
+) -> Result<
+    (
+        std::collections::HashMap<String, CollectionRecord>,
+        BTreeSet<Uuid>,
+    ),
+    UiError,
+> {
     let spaces: ListSpacesResponse =
         authenticated_get_msgpack(runner, http, base, access_token, "/spaces").await?;
+    let listed = spaces.spaces.iter().map(|space| space.space_id).collect();
     let recovery_packages: ListRecoveryKeyPackagesResponse = authenticated_get_msgpack(
         runner,
         http,
@@ -566,7 +586,7 @@ async fn reconcile_space_records(
             },
         );
     }
-    Ok(records)
+    Ok((records, listed))
 }
 
 /// Only an owner or an editor writes; a role this version does not know only reads.
@@ -641,7 +661,7 @@ pub(super) async fn reconcile_device_and_spaces(
         .cloned()
         .collect::<std::collections::HashSet<_>>();
     let access_token = runner.current_access_token().await;
-    provision_device_and_spaces(
+    let listed = provision_device_and_spaces(
         state,
         &base,
         &username,
@@ -664,21 +684,25 @@ pub(super) async fn reconcile_device_and_spaces(
         .remember_spaces(space_records(&current))
         .await
         .map_err(cache_error)?;
+    // Edits of a space the server no longer lists wait where the user sees them. A
+    // listed space whose key is missing here still exists, and its edits stay queued.
+    runner
+        .hold_edits_of_missing_spaces(&listed)
+        .await
+        .map_err(cache_error)?;
     Ok(())
 }
 
-async fn refresh_startup_credential<P, F, Fut>(
-    store: &crypto_core_lib::local_bridge_runner::RefreshCredentialStore,
+/// The refresh token a restored session continues with: the newest one the cache knows
+/// for the token of the keychain. Before the runner sends anything, the cache holds the
+/// attempt it rotates that token with, and the keychain holds the token with that
+/// attempt. A refresh whose answer was lost is then repeated exactly, and the keychain is
+/// never more than one rotation behind the cache.
+fn anchor_startup_credential(
+    store: &RefreshCredentialStore,
     keychain: (String, Uuid),
-    username: &str,
-    persist: P,
-    send: F,
-) -> Result<Option<RefreshResponse>, UiError>
-where
-    P: FnOnce(&str, Uuid) -> Result<(), UiError>,
-    F: FnOnce(RefreshRequest) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<RefreshResponse>, UiError>>,
-{
+    persist: impl FnOnce(&str, Uuid) -> Result<(), UiError>,
+) -> Result<String, UiError> {
     let token = store
         .recover(&keychain.0)
         .map_err(cache_error)?
@@ -692,31 +716,8 @@ where
     let rotation_request_id = store
         .begin_with_fallback(&token, fallback)
         .map_err(cache_error)?;
-    // Persist the selected generation before rotating it again. A crash after
-    // cache commit must always leave a keychain anchor at its immediate parent.
     persist(&token, rotation_request_id)?;
-    let Some(response) = send(RefreshRequest {
-        refresh_token: Some(token.clone()),
-        rotation_request_id,
-    })
-    .await?
-    else {
-        return Ok(None);
-    };
-    if response.username.trim() != username {
-        return Err("refresh response account does not match stored account"
-            .to_string()
-            .into());
-    }
-    let refresh = response
-        .refresh_token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| "refresh response did not contain a refresh token".to_string())?;
-    store
-        .commit(&token, &response.access_token, refresh)
-        .map_err(cache_error)?;
-    Ok(Some(response))
+    Ok(token)
 }
 
 /// Restores a keychain-backed desktop session after process restart.
@@ -730,8 +731,10 @@ async fn restore(state: &DesktopState) -> Result<bool, UiError> {
     changes.restore(continue_session(state)).await
 }
 
-/// The caller has the turn in `state.session_changes` and may drop this at any request:
-/// the keychain and the cache know the attempt before it is sent.
+/// The caller has the turn in `state.session_changes`. Nothing is sent from here: the
+/// session is restored from the keychain and the cache, the spaces as the cache remembers
+/// them. The first sync cycle then refreshes the token and the spaces, and a network that
+/// is not there leaves the session as it is.
 async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
     // Another window of Kamori has the session and the cache.
     state.require_single_instance()?;
@@ -741,108 +744,72 @@ async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
         return Ok(true);
     }
     let base = state.cloud_base_url().await;
-    // Before the server is asked, and with or without a session: the window explains a
-    // cache that cannot be opened at start, not at the next sign-in.
+    // With or without a session: the window explains a cache that cannot be opened at
+    // start, not at the next sign-in.
     check_cache(state, &base, false)?;
     let refresh_credential = load_refresh_credential_secure(&base)?;
     let stored_username = load_session_username_secure(&base)?;
-    let (Some((refresh_token, rotation_request_id)), Some(stored_username)) =
-        (refresh_credential, stored_username)
-    else {
+    let (Some(keychain), Some(username)) = (refresh_credential, stored_username) else {
         // Remove an orphan half-session so later launches are deterministic.
         clear_refresh_token_secure(&base)?;
         clear_session_username_secure(&base)?;
         return Ok(false);
     };
-    // Validate account-vault provenance before adopting legacy cache state or sending refresh.
-    let master_key = load_account_master_key_secure(&base, &stored_username)?;
+    // The account key updates the spaces later; the keychain must have it now.
+    load_account_master_key_secure(&base, &username)?;
+    // Read, never created: an identity made here could not be approved, and the edits
+    // the old one signed would be left behind.
+    let identity = load_device_secrets(&base, &username)?;
+    let dav_credentials = load_dav_credentials(&base, &username)?;
+    let (Some(secrets), Some(dav_credentials)) = (identity, dav_credentials) else {
+        // Only a new sign-in brings them back; the session of the keychain is useless.
+        if let Ok(LogoutResult {
+            warning: Some(warning),
+            ..
+        }) = end_session(state).await
+        {
+            warn!(%warning, "the session without a device identity was signed out");
+        }
+        return Err(UiError::new(
+            "session_ended",
+            "this computer has no device identity of the account: sign in again",
+        ));
+    };
     let sqlite_key = cache_key(state, true)?.ok_or_else(no_key)?;
-    let credentials = crypto_core_lib::local_bridge_runner::RefreshCredentialStore::open(
+    // Checks that the cache belongs to this account and keychain session.
+    let credentials = RefreshCredentialStore::open(
         state.cache_path(),
         sqlite_key,
         &base,
-        &refresh_token,
-        &stored_username,
+        &keychain.0,
+        &username,
     )
     .map_err(cache_error)?;
-    let refresh_base = &base;
-    let refreshed = refresh_startup_credential(
-        &credentials,
-        (refresh_token, rotation_request_id),
-        &stored_username,
-        |token, attempt| store_refresh_credential_secure(&base, token, attempt),
-        |request| async move {
-            // Any 401 ends the session here: whether only one with a Kamori body does
-            // is decided at the start of the app, not here.
-            let response = state
-                .http()
-                .post(endpoint(refresh_base, "/auth/refresh"))
-                .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-                .body(encode_msgpack(&request)?)
-                .send()
-                .await
-                .map_err(|error| UiError::transport(&error))?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                return Ok(None);
-            }
-            let response = response
-                .error_for_status()
-                .map_err(|error| UiError::transport(&error))?;
-            decode_msgpack(response).await.map(Some)
-        },
-    )
-    .await?;
-    let Some(refreshed) = refreshed else {
-        clear_refresh_token_secure(&base)?;
-        clear_session_username_secure(&base)?;
-        return Ok(false);
-    };
-    let rotated_refresh = refreshed
-        .refresh_token
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| "refresh response did not contain a refresh token".to_string())?;
-    // Signing out finds them here if the rest is given up.
-    let tokens = (refreshed.access_token.clone(), rotated_refresh.clone());
-    state.set_session_tokens(Some(tokens)).await;
-    let username = refreshed.username.trim().to_string();
-    let provisioned = async {
-        if username.is_empty() {
-            return Err("refresh response did not contain an account identity"
-                .to_string()
-                .into());
-        }
-        let access_token = &refreshed.access_token;
-        provision_device_and_spaces(
-            state,
-            &base,
-            &username,
-            access_token,
-            None,
-            &master_key,
-            None,
-        )
-        .await?;
-        store_refresh_token_secure(&base, &rotated_refresh)
-    };
-    if let Err(error) = provisioned.await {
-        let _ = revoke_refresh_session(state.http(), &base, &rotated_refresh).await;
-        let bridge = state.bridge.lock().await;
-        forget_tokens(state).await;
-        drop(bridge);
-        clear_refresh_token_secure(&base)?;
-        clear_session_username_secure(&base)?;
-        return Err(error);
-    }
-    if let Err(error) = begin_session_runner(state, &refreshed.access_token, &rotated_refresh).await
-    {
+    let refresh_token = anchor_startup_credential(&credentials, keychain, |token, attempt| {
+        store_refresh_credential_secure(&base, token, attempt)
+    })?;
+    drop(credentials);
+    *state.device_identity.write().await = Some(secrets.bridge_identity());
+    *state.dav_credentials.write().await = Some(dav_credentials);
+    state.set_username(Some(username)).await;
+    // No access token: the first request refreshes the token first.
+    let spaces = SessionSpaces::Remembered;
+    if let Err(error) = begin_session_runner(state, "", &refresh_token, spaces).await {
         // The session stays in the keychain for the next start; this window has none.
-        let bridge = state.bridge.lock().await;
-        forget_tokens(state).await;
-        drop(bridge);
+        forget_session_of_window(state).await;
         return Err(error);
     }
     Ok(true)
+}
+
+/// Forgets what this window keeps of a session that it could not begin: its tokens and
+/// everything else in memory. A reset of the cache is then not refused as for a window
+/// that is signed in.
+async fn forget_session_of_window(state: &DesktopState) {
+    let bridge = state.bridge.lock().await;
+    forget_tokens(state).await;
+    drop(bridge);
+    state.forget_session_in_memory().await;
 }
 
 fn no_key() -> UiError {
@@ -900,18 +867,25 @@ async fn sign_in(
     session: NewSession<'_>,
     issued: IssuedSession,
 ) -> Result<(), UiError> {
-    let provision = provision_device_and_spaces(
-        state,
-        session.base,
-        session.username,
-        session.access_token,
-        Some(session.enrollment_token),
-        session.master_key,
-        None,
-    );
+    // The ids of the spaces the server listed, from `provision` to `adopt`.
+    let listed = std::sync::Mutex::new(BTreeSet::new());
+    let provision = async {
+        let ids = provision_device_and_spaces(
+            state,
+            session.base,
+            session.username,
+            session.access_token,
+            Some(session.enrollment_token),
+            session.master_key,
+            None,
+        )
+        .await?;
+        *listed.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+        Ok(())
+    };
     let changes = &state.session_changes;
     match changes
-        .sign_in(attempt, provision, adopt(state, &session))
+        .sign_in(attempt, provision, adopt(state, &session, &listed))
         .await
     {
         Ok(()) => {
@@ -925,17 +899,25 @@ async fn sign_in(
     }
 }
 
-async fn adopt(state: &DesktopState, session: &NewSession<'_>) -> Result<(), UiError> {
+async fn adopt(
+    state: &DesktopState,
+    session: &NewSession<'_>,
+    listed: &std::sync::Mutex<BTreeSet<Uuid>>,
+) -> Result<(), UiError> {
+    let listed = listed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let (access, refresh) = (session.access_token, session.refresh_token);
     persist_fresh_session(state, session.base, session.username, access, refresh).await?;
-    if let Err(error) = begin_session_runner(state, access, refresh).await {
+    let spaces = SessionSpaces::Listed(&listed);
+    if let Err(error) = begin_session_runner(state, access, refresh, spaces).await {
         // The caller revokes the session at the server, so nothing of it stays here.
         let _ = clear_refresh_token_secure(session.base);
         let _ = clear_session_username_secure(session.base);
+        forget_session_of_window(state).await;
         return Err(error);
     }
-    let tokens = (access.to_string(), refresh.to_string());
-    state.set_session_tokens(Some(tokens)).await;
     Ok(())
 }
 
@@ -1373,6 +1355,29 @@ mod tests {
         .unwrap()
     }
 
+    /// What the runner of a restore sends first, once the restore has anchored the
+    /// session of `keychain`: the refresh token and the attempt id of its rotation. As
+    /// in the restore, nothing is built when `persist` fails.
+    async fn first_refresh_of_restore(
+        path: &std::path::Path,
+        (base, key): (&str, [u8; 32]),
+        keychain: (String, Uuid),
+        persist: impl FnOnce(&str, Uuid) -> Result<(), UiError>,
+    ) -> Result<(String, Uuid), UiError> {
+        let store = RefreshCredentialStore::open(path, key, base, &keychain.0, "alice").unwrap();
+        let token = anchor_startup_credential(&store, keychain, persist)?;
+        drop(store);
+        let config = LocalBridgeConfig::new(path, base, "")
+            .with_sqlite_key(key)
+            .with_refresh_token(&token);
+        let runner = LocalBridgeRunner::new(config).unwrap();
+        let (_, refresh, attempt) = runner.begin_refresh_rotation().await.unwrap().unwrap();
+        Ok((refresh, attempt))
+    }
+
+    /// The server and the cache key of [`credential_store`].
+    const STORE: (&str, [u8; 32]) = ("http://127.0.0.1:9", [9; 32]);
+
     #[tokio::test]
     async fn startup_refresh_preserves_exact_retry_and_unrelated_sessions_at_crash_boundaries() {
         for stage in ["response-lost", "cache-committed", "keychain-current"] {
@@ -1393,50 +1398,22 @@ mod tests {
                 Uuid::new_v4(),
             );
             drop(store); // process restart, OS credential can still be stale
-            let store = credential_store(&path, &keychain.0);
-            let mut unrelated_session_active = true;
-            let mut replacement_active = true;
-            let response = refresh_startup_credential(
-                &store,
-                keychain,
-                "alice",
-                |token, attempt| {
-                    let expected = if stage == "response-lost" { "T0" } else { "T1" };
-                    assert_eq!(token, expected);
-                    assert_eq!(store.begin(token).unwrap(), attempt);
-                    Ok(())
-                },
-                |request| {
-                    let exact_retry = request.refresh_token.as_deref() == Some("T0")
-                        && request.rotation_request_id == runtime_attempt;
-                    let current = request.refresh_token.as_deref() == Some("T1");
-                    if !exact_retry && !current {
-                        unrelated_session_active = false;
-                        replacement_active = false;
-                    }
-                    async move {
-                        if !exact_retry && !current {
-                            return Err("refresh_token_reuse".to_string().into());
-                        }
-                        Ok(Some(RefreshResponse {
-                            access_token: "A2".into(),
-                            username: "alice".into(),
-                            refresh_token: Some(if exact_retry { "T1" } else { "T2" }.into()),
-                        }))
-                    }
-                },
-            )
-            .await;
-            assert!(
-                response.is_ok(),
-                "{stage}: startup must recover runtime credentials: {:?}",
-                response.err()
-            );
-            assert!(
-                replacement_active && unrelated_session_active,
-                "{stage}: session reuse must never revoke account sessions"
-            );
-            drop(store);
+            let persisted = std::cell::RefCell::new(None);
+            let (token, attempt) = first_refresh_of_restore(&path, STORE, keychain, |token, id| {
+                *persisted.borrow_mut() = Some((token.to_string(), id));
+                Ok(())
+            })
+            .await
+            .unwrap();
+            // The keychain holds what the runner sends, before it is sent.
+            let persisted = persisted.into_inner();
+            assert_eq!(persisted, Some((token.clone(), attempt)), "{stage}");
+            if stage == "response-lost" {
+                // Another id for a consumed token would end every session of the account.
+                assert_eq!((token.as_str(), attempt), ("T0", runtime_attempt));
+            } else {
+                assert_eq!(token, "T1", "{stage}: never the consumed T0 again");
+            }
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1571,7 +1548,8 @@ mod tests {
                 Some(&runner),
                 &Default::default(),
             )
-            .await;
+            .await
+            .map(|(records, _)| records);
             if authorized_current_epoch {
                 let records = records.unwrap();
                 let record = &records[&space_id.to_string()];
@@ -1613,15 +1591,74 @@ mod tests {
         answer: impl Fn(&str, &str, &[u8]) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
         between: impl Fn(&str) + Send + Sync + 'static,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let answer = move |method: &str, path: &str, body: &[u8], _: Option<&str>| {
+            answer(method, path, body)
+        };
+        let (base, seen, _) = reachable_server(answer, between);
+        (base, seen)
+    }
+
+    /// Whether a test server can be reached. While it is away, its port is closed and
+    /// every connection is refused, as on a computer without a network.
+    struct Reach {
+        address: std::net::SocketAddr,
+        away: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        changed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        back: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Reach {
+        fn go_away(&self) {
+            self.away.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Wakes the listener, which closes then.
+            let _ = std::net::TcpStream::connect(self.address);
+            self.changed.lock().unwrap().recv().unwrap();
+        }
+
+        fn come_back(&self) {
+            self.back.send(()).unwrap();
+            self.changed.lock().unwrap().recv().unwrap();
+        }
+    }
+
+    /// As [`body_server_between`], and the server can go away and come back. `answer` also
+    /// gets the bearer token of the request.
+    fn reachable_server(
+        answer: impl Fn(&str, &str, &[u8], Option<&str>) -> (&'static str, Vec<u8>)
+        + Send
+        + Sync
+        + 'static,
+        between: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, Reach) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = seen.clone();
         let answer = std::sync::Arc::new(answer);
         let between = std::sync::Arc::new(between);
+        let away = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (changed_tx, changed) = std::sync::mpsc::channel();
+        let (back, back_rx) = std::sync::mpsc::channel::<()>();
+        let going = away.clone();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
+            let mut listener = listener;
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    continue;
+                };
+                if going.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(stream);
+                    drop(listener);
+                    let _ = changed_tx.send(());
+                    if back_rx.recv().is_err() {
+                        return;
+                    }
+                    going.store(false, std::sync::atomic::Ordering::SeqCst);
+                    listener = std::net::TcpListener::bind(address).unwrap();
+                    let _ = changed_tx.send(());
+                    continue;
+                }
                 let (answer, recorded) = (answer.clone(), recorded.clone());
                 let between = between.clone();
                 std::thread::spawn(move || {
@@ -1630,7 +1667,13 @@ mod tests {
                     let mut parts = line.split(' ');
                     let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                     recorded.lock().unwrap().push(format!("{method} {path}"));
-                    let (status, body) = answer(method, path, &body);
+                    let bearer = headers.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        let value = value.trim();
+                        let token = value.strip_prefix("Bearer ")?;
+                        name.eq_ignore_ascii_case("authorization").then_some(token)
+                    });
+                    let (status, body) = answer(method, path, &body, bearer);
                     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/msgpack\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                     stream.flush().unwrap();
                     between(path);
@@ -1639,7 +1682,13 @@ mod tests {
                 });
             }
         });
-        (base, seen)
+        let reach = Reach {
+            address,
+            away,
+            changed: std::sync::Mutex::new(changed),
+            back,
+        };
+        (base, seen, reach)
     }
 
     struct Fixture {
@@ -1818,6 +1867,7 @@ mod tests {
                     previous,
                 )
                 .await
+                .map(|(records, _)| records)
                 .unwrap();
                 assert_eq!(records.len(), 3);
                 for i in [0, 2] {
@@ -1864,6 +1914,7 @@ mod tests {
                     previous,
                 )
                 .await
+                .map(|(records, _)| records)
                 .unwrap();
                 assert_eq!(records.len(), 1);
                 let record = &records[&kept.to_string()];
@@ -1906,6 +1957,7 @@ mod tests {
                     &Default::default(),
                 )
                 .await
+                .map(|(records, _)| records)
                 .unwrap();
                 assert_eq!(records[&id.to_string()].cmk, key);
                 // The next update sends the package again.
@@ -1919,6 +1971,7 @@ mod tests {
                     &Default::default(),
                 )
                 .await
+                .map(|(records, _)| records)
                 .unwrap();
                 let after = seen
                     .lock()
@@ -1964,6 +2017,7 @@ mod tests {
                         &Default::default(),
                     )
                     .await
+                    .map(|(records, _)| records)
                     .unwrap();
                     assert_eq!(records[&id.to_string()].cmk, key);
                 }
@@ -2013,7 +2067,8 @@ mod tests {
                         runner.as_ref(),
                         previous,
                     )
-                    .await;
+                    .await
+                    .map(|(records, _)| records);
                     // The caller replaces nothing when this is an error.
                     assert!(result.is_err(), "{failure}");
                 }
@@ -2058,138 +2113,63 @@ mod tests {
         assert!(runner.cloud_get_msgpack("/spaces").await.is_err());
         let runtime_attempt = server.join().unwrap();
         drop(runner);
-        let store = crypto_core_lib::local_bridge_runner::RefreshCredentialStore::open(
-            &path, [7; 32], &base, "T0", "alice",
-        )
-        .unwrap();
+        let server = (base.as_str(), [7; 32]);
         let stale_keychain = ("T0".into(), Uuid::new_v4());
-        refresh_startup_credential(
-            &store,
-            stale_keychain,
-            "alice",
-            |_, _| Ok(()),
-            |request| async move {
-                assert_eq!(request.refresh_token.as_deref(), Some("T0"));
-                assert_eq!(
-                    request.rotation_request_id, runtime_attempt,
-                    "different id would revoke all account sessions"
-                );
-                Ok(Some(RefreshResponse {
-                    access_token: "A1".into(),
-                    refresh_token: Some("T1".into()),
-                    username: "alice".into(),
-                }))
-            },
-        )
-        .await
-        .unwrap();
-        // Crash after T1 cache commit/keychain T0: the next attempt first
-        // advances the OS anchor to T1, then loses its refresh response again.
+        let (token, attempt) =
+            first_refresh_of_restore(&path, server, stale_keychain, |_, _| Ok(()))
+                .await
+                .unwrap();
+        assert_eq!(token, "T0");
+        assert_eq!(
+            attempt, runtime_attempt,
+            "different id would revoke all account sessions"
+        );
+        // The retry rotated T0 into T1 in the cache; the keychain still has T0. The next
+        // start first anchors the keychain at T1, then the answer is lost again.
+        let store = RefreshCredentialStore::open(&path, [7; 32], &base, "T0", "alice").unwrap();
+        store.commit("T0", "A1", "T1").unwrap();
+        drop(store);
         let persisted = std::cell::RefCell::new(String::from("T0"));
-        let next_attempt = std::cell::Cell::new(Uuid::nil());
-        let lost = refresh_startup_credential(
-            &store,
-            ("T0".into(), Uuid::new_v4()),
-            "alice",
-            |token, _| {
+        let (token, next_attempt) =
+            first_refresh_of_restore(&path, server, ("T0".into(), Uuid::new_v4()), |token, _| {
                 *persisted.borrow_mut() = token.to_string();
                 Ok(())
-            },
-            |request| {
-                assert_eq!(persisted.borrow().as_str(), "T1");
-                assert_eq!(request.refresh_token.as_deref(), Some("T1"));
-                next_attempt.set(request.rotation_request_id);
-                async { Err("response lost after second rotation".into()) }
-            },
-        )
-        .await;
-        assert!(lost.is_err());
-        refresh_startup_credential(
-            &store,
-            (persisted.into_inner(), Uuid::new_v4()),
-            "alice",
-            |_, _| Ok(()),
-            |request| async move {
-                assert_eq!(request.refresh_token.as_deref(), Some("T1"));
-                assert_eq!(request.rotation_request_id, next_attempt.get());
-                Ok(Some(RefreshResponse {
-                    access_token: "A2".into(),
-                    refresh_token: Some("T2".into()),
-                    username: "alice".into(),
-                }))
-            },
-        )
-        .await
-        .unwrap();
-        drop(store);
+            })
+            .await
+            .unwrap();
+        assert_eq!(persisted.borrow().as_str(), "T1");
+        assert_eq!(token, "T1");
+        // The start after that repeats exactly that refresh.
+        let keychain = (persisted.into_inner(), Uuid::new_v4());
+        let again = first_refresh_of_restore(&path, server, keychain, |_, _| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(again, ("T1".to_string(), next_attempt));
         let _ = std::fs::remove_file(path);
     }
 
-    #[tokio::test]
-    async fn startup_rejects_response_for_another_account_without_committing_it() {
-        let path = std::env::temp_dir().join(format!("kamori-account-{}.sqlite3", Uuid::new_v4()));
-        let store = credential_store(&path, "T0");
-        let result = refresh_startup_credential(
-            &store,
-            ("T0".into(), Uuid::new_v4()),
-            "alice",
-            |_, _| Ok(()),
-            |_| async {
-                Ok(Some(RefreshResponse {
-                    access_token: "bob-access".into(),
-                    refresh_token: Some("bob-refresh".into()),
-                    username: "bob".into(),
-                }))
-            },
-        )
-        .await;
-        assert!(
-            result
-                .unwrap_err()
-                .message
-                .contains("account does not match")
-        );
-        assert!(store.recover("T0").unwrap().is_none());
-        drop(store);
-        let _ = std::fs::remove_file(path);
-    }
     #[tokio::test]
     async fn startup_keychain_failure_stops_network_and_preserves_retry() {
         let path =
             std::env::temp_dir().join(format!("kamori-anchor-failure-{}.sqlite3", Uuid::new_v4()));
         let store = credential_store(&path, "T0");
         store.commit("T0", "expired-A1", "T1").unwrap();
-        let result = refresh_startup_credential(
-            &store,
-            ("T0".into(), Uuid::new_v4()),
-            "alice",
-            |token, _| {
-                assert_eq!(token, "T1");
-                Err("fake OS storage failure".into())
-            },
-            |_| async { panic!("no refresh before durable keychain anchor") },
-        )
+        drop(store);
+        let keychain = ("T0".to_string(), Uuid::new_v4());
+        let failed = first_refresh_of_restore(&path, STORE, keychain.clone(), |token, _| {
+            assert_eq!(token, "T1");
+            Err("fake OS storage failure".into())
+        })
         .await;
-        assert_eq!(result.unwrap_err().message, "fake OS storage failure");
+        assert_eq!(failed.unwrap_err().message, "fake OS storage failure");
+        let store = credential_store(&path, "T0");
         assert_eq!(store.recover("T0").unwrap().unwrap().1, "T1");
         let request_id = store.begin("T1").unwrap();
-        refresh_startup_credential(
-            &store,
-            ("T0".into(), Uuid::new_v4()),
-            "alice",
-            |_, _| Ok(()),
-            |request| async move {
-                assert_eq!(request.rotation_request_id, request_id);
-                Ok(Some(RefreshResponse {
-                    access_token: "A2".into(),
-                    refresh_token: Some("T2".into()),
-                    username: "alice".into(),
-                }))
-            },
-        )
-        .await
-        .unwrap();
         drop(store);
+        let (_, attempt) = first_refresh_of_restore(&path, STORE, keychain, |_, _| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(attempt, request_id);
         let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
@@ -2197,28 +2177,19 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("kamori-keychain-only-{}.sqlite3", Uuid::new_v4()));
         let keychain_attempt = Uuid::new_v4();
-        let store = credential_store(&path, "T0");
+        drop(credential_store(&path, "T0"));
         let persisted = std::cell::Cell::new(false);
-        let result = refresh_startup_credential(
-            &store,
-            ("T0".into(), keychain_attempt),
-            "alice",
-            |token, attempt| {
-                assert_eq!(token, "T0");
-                assert_eq!(attempt, keychain_attempt);
-                assert_eq!(store.begin(token).unwrap(), attempt);
-                persisted.set(true);
-                Ok(())
-            },
-            |request| {
-                assert!(persisted.get());
-                assert_eq!(request.rotation_request_id, keychain_attempt);
-                async { Err("response lost".into()) }
-            },
-        )
-        .await;
-        assert!(result.is_err());
-        drop(store);
+        let keychain = ("T0".to_string(), keychain_attempt);
+        let first = first_refresh_of_restore(&path, STORE, keychain, |token, attempt| {
+            assert_eq!(token, "T0");
+            assert_eq!(attempt, keychain_attempt);
+            persisted.set(true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(persisted.get());
+        assert_eq!(first, ("T0".to_string(), keychain_attempt));
         let store = credential_store(&path, "T0");
         assert_eq!(store.begin("T0").unwrap(), keychain_attempt);
         drop(store);
@@ -2226,7 +2197,6 @@ mod tests {
     }
     #[tokio::test]
     async fn startup_refuses_older_than_predecessor_until_explicit_fresh_signin() {
-        use crypto_core_lib::local_bridge_runner::RefreshCredentialStore;
         let path =
             std::env::temp_dir().join(format!("kamori-old-anchor-{}.sqlite3", Uuid::new_v4()));
         let base = "http://127.0.0.1:9";
@@ -2273,22 +2243,9 @@ mod tests {
             "bob",
         )
         .unwrap();
-        refresh_startup_credential(
-            &store,
-            ("new-refresh".into(), Uuid::new_v4()),
-            "bob",
-            |_, _| Ok(()),
-            |request| async move {
-                assert_eq!(request.refresh_token.as_deref(), Some("new-refresh"));
-                Ok(Some(RefreshResponse {
-                    access_token: "new-access2".into(),
-                    refresh_token: Some("new-refresh2".into()),
-                    username: "bob".into(),
-                }))
-            },
-        )
-        .await
-        .unwrap();
+        let keychain = ("new-refresh".to_string(), Uuid::new_v4());
+        let token = anchor_startup_credential(&store, keychain, |_, _| Ok(())).unwrap();
+        assert_eq!(token, "new-refresh");
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -2322,6 +2279,9 @@ mod tests {
 
     /// Issues the tokens `T1`, `T2` and so on. Lists the spaces created on it and those a
     /// test puts in `spaces`, and accepts every edit unless `operations_down`.
+    /// The status and the body of the answer to each path a test sets.
+    type Answers = std::collections::HashMap<String, (&'static str, Vec<u8>)>;
+
     struct SessionServer {
         base: String,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -2329,12 +2289,16 @@ mod tests {
         held: std::sync::Arc<std::sync::Mutex<Option<Held>>>,
         /// As `held`, but the status and the headers of the answer are already sent.
         withheld: std::sync::Arc<std::sync::Mutex<Option<Held>>>,
-        /// Bodies a test sets for the answers to some paths.
-        answers: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<&'static str, Vec<u8>>>>,
+        /// Statuses and bodies a test sets for the answers to some paths.
+        answers: std::sync::Arc<std::sync::Mutex<Answers>>,
+        /// Whether the server can be reached at all.
+        reach: Reach,
         /// The OPAQUE setup and the password file of the one account that can sign in.
         opaque: std::sync::Arc<std::sync::Mutex<Option<OpaqueAccount>>>,
         spaces: std::sync::Arc<std::sync::Mutex<Vec<SpaceSummary>>>,
         operations_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Access tokens that have expired: requests with them are answered 401.
+        expired: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     }
 
     type OpaqueSetup = opaque_ke::ServerSetup<DesktopOpaqueSuite>;
@@ -2452,8 +2416,8 @@ mod tests {
             let held = std::sync::Arc::new(std::sync::Mutex::new(None::<Held>));
             let withheld = std::sync::Arc::new(std::sync::Mutex::new(None::<Held>));
             let answers = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
-                &str,
-                Vec<u8>,
+                String,
+                (&'static str, Vec<u8>),
             >::new()));
             let opaque = std::sync::Arc::new(std::sync::Mutex::new(None));
             let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2465,6 +2429,10 @@ mod tests {
             let (listing, down) = (spaces.clone(), operations_down.clone());
             let (answering, signing_in) = (answers.clone(), opaque.clone());
             let withholding = withheld.clone();
+            let expired = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+                String,
+            >::new()));
+            let expiring = expired.clone();
             let between = move |path: &str| {
                 let waiting = withholding.lock().unwrap().clone();
                 if let Some(waiting) = waiting.filter(|waiting| waiting.path == path) {
@@ -2472,14 +2440,17 @@ mod tests {
                     let _ = waiting.open.lock().unwrap().recv();
                 }
             };
-            let answer = move |method: &str, path: &str, body: &[u8]| {
+            let answer = move |method: &str, path: &str, body: &[u8], bearer: Option<&str>| {
+                if bearer.is_some_and(|token| expiring.lock().unwrap().contains(token)) {
+                    return ("401 Unauthorized", ended_answer());
+                }
                 let waiting = holding.lock().unwrap().clone();
                 if let Some(waiting) = waiting.filter(|waiting| waiting.path == path) {
                     let _ = waiting.arrived.send(());
                     let _ = waiting.open.lock().unwrap().recv();
                 }
-                if let Some(answer) = answering.lock().unwrap().get(path) {
-                    return ("200 OK", answer.clone());
+                if let Some((status, answer)) = answering.lock().unwrap().get(path) {
+                    return (*status, answer.clone());
                 }
                 if path == "/auth/signin/start"
                     && let Some(opaque) = signing_in.lock().unwrap().as_ref()
@@ -2511,10 +2482,11 @@ mod tests {
                 };
                 ("200 OK", rmp_serde::to_vec_named(&answer).unwrap())
             };
-            let (base, seen) = body_server_between(answer, between);
+            let (base, seen, reach) = reachable_server(answer, between);
             Self {
                 base,
                 seen,
+                reach,
                 revoked,
                 held,
                 withheld,
@@ -2522,7 +2494,13 @@ mod tests {
                 opaque,
                 spaces,
                 operations_down,
+                expired,
             }
+        }
+
+        /// The access token `token` has expired: the runner must refresh it.
+        fn expire(&self, token: &str) {
+            self.expired.lock().unwrap().insert(token.to_string());
         }
 
         fn hold(&self, path: &'static str) -> (Arrivals, std::sync::mpsc::Sender<()>) {
@@ -2556,7 +2534,20 @@ mod tests {
         }
 
         fn answer(&self, path: &'static str, body: Vec<u8>) {
-            self.answers.lock().unwrap().insert(path, body);
+            self.fail(path, "200 OK", body);
+        }
+
+        /// From now on `path` is answered with `status` and `body`.
+        fn fail(&self, path: impl Into<String>, status: &'static str, body: Vec<u8>) {
+            self.answers
+                .lock()
+                .unwrap()
+                .insert(path.into(), (status, body));
+        }
+
+        /// From now on `path` is answered as usual again.
+        fn heal(&self, path: &str) {
+            self.answers.lock().unwrap().remove(path);
         }
 
         /// Registers `username` with `password`; returns the export key of OPAQUE.
@@ -2783,18 +2774,26 @@ mod tests {
         assert_eq!(stored.as_deref(), Some("bob"));
     }
 
-    /// The window shows the button while it restores the session.
+    /// Up to `seconds`, instead of hanging the test.
+    async fn within<T>(seconds: u64, future: impl Future<Output = T>) -> T {
+        let limit = std::time::Duration::from_secs(seconds);
+        tokio::time::timeout(limit, future).await.expect("too slow")
+    }
+
+    /// A restore sends nothing: its first sync cycle does, in the background. The window
+    /// shows the button meanwhile, and a sign-out does not wait for the server. Only a
+    /// refresh that was sent already may take the grace of 5 s the runner gives it.
     #[tokio::test]
     async fn signout_does_not_wait_for_a_restore_that_hangs() {
         for (path, revoked) in [("/auth/refresh", "T0"), ("/spaces", "T1")] {
             let server = SessionServer::start();
             let state = server.signed_in_before().await;
+            server.expire("A0");
             let (mut arrivals, release) = server.hold(path);
-            let restored = restoring(&state);
+            assert!(at_once(restore(&state)).await.unwrap(), "{path}");
             at_once(arrivals.recv()).await.unwrap();
-            at_once(sign_out(&state)).await.unwrap();
+            within(8, sign_out(&state)).await.unwrap();
             server.release(release);
-            at_once(restored).await.unwrap().unwrap_err();
             // The server ends only the session of exactly this token.
             assert_eq!(*server.revoked.lock().unwrap(), [revoked], "{path}");
             server.assert_signed_out(&state).await;
@@ -2806,11 +2805,21 @@ mod tests {
         for signs_in in [true, false] {
             let server = SessionServer::start();
             let state = server.signed_in_before().await;
+            server.expire("A0");
             let (mut arrivals, release) = server.hold("/auth/refresh");
-            let restored = restoring(&state);
+            assert!(at_once(restore(&state)).await.unwrap());
             at_once(arrivals.recv()).await.unwrap();
             let expected = if signs_in {
-                at_once(server.sign_in(&state, "bob", "U0")).await;
+                let session = NewSession {
+                    base: &server.base,
+                    username: "bob",
+                    access_token: "B0",
+                    refresh_token: "U0",
+                    enrollment_token: "E0",
+                    master_key: &[21; 32],
+                };
+                // The runner it replaces may take its grace for the refresh it sent.
+                within(8, sign_in_with(&state, session)).await.unwrap();
                 server.release(release);
                 "U0"
             } else {
@@ -2818,9 +2827,13 @@ mod tests {
                 *server.held.lock().unwrap() = None;
                 assert!(at_once(restore(&state)).await.unwrap());
                 drop(release);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while state.refresh_token().await.as_deref() != Some("T1") {
+                    assert!(tokio::time::Instant::now() < deadline, "T1 was not kept");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
                 "T1"
             };
-            at_once(restored).await.unwrap().unwrap_err();
             assert_eq!(state.refresh_token().await.as_deref(), Some(expected));
             let stored = load_refresh_credential_secure(&server.base).unwrap();
             assert_eq!(stored.unwrap().0, expected);
@@ -4091,5 +4104,666 @@ mod tests {
                 .await
                 .contains_key(&space_id.to_string())
         );
+    }
+
+    // --- Starting without a network, and temporary faults. ---
+
+    use super::super::common::{device_secrets_stored, forget_device_secrets};
+    use crypto_core_lib::local_bridge_runner::SyncStopReason;
+
+    /// What Kamori answers to a request whose session has ended.
+    fn ended_answer() -> Vec<u8> {
+        rmp_serde::to_vec_named(&serde_json::json!({
+            "code": "unauthenticated", "message": "the session has ended", "request_id": "r1",
+        }))
+        .unwrap()
+    }
+
+    /// A task to do, as DAV apps send it.
+    fn todo(uid: &str, summary: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:{summary}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    /// A request of a DAV app to the listener of the session.
+    async fn dav_request(
+        state: &DesktopState,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+    ) -> (reqwest::StatusCode, String) {
+        let dav = connection_info(state).await.unwrap();
+        let address = the_runner(state).await.local_addr().await;
+        let address = address.expect("the listener runs");
+        let mut request = cloud_http_client()
+            .unwrap()
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                format!("http://{address}{path}"),
+            )
+            .basic_auth(dav.username, Some(dav.password));
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "text/calendar")
+                .body(body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        (status, response.text().await.unwrap())
+    }
+
+    async fn pending_edits(state: &DesktopState) -> u32 {
+        let statuses = the_runner(state).await.space_statuses().await.unwrap();
+        statuses.iter().map(|status| status.pending).sum()
+    }
+
+    /// Waits until the sign-out that the session began by itself is complete.
+    async fn signed_out_by_itself(server: &SessionServer, state: &DesktopState) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = state.snapshot().await;
+            let done = !snapshot.signed_in
+                && state.username().await.is_none()
+                && load_session_username_secure(&server.base)
+                    .unwrap()
+                    .is_none()
+                && snapshot.sync_problem.as_deref() == Some("session_ended");
+            if done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the session did not sign out: {snapshot:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        server.assert_signed_out(state).await;
+    }
+
+    /// Waits until the sync in the background reports `code`.
+    async fn background_sync_reports(state: &DesktopState, code: &str, limit: u64) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(limit);
+        while state.snapshot().await.sync_problem.as_deref() != Some(code) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the background sync did not report {code}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_without_a_network_keeps_the_session_and_serves_the_cache() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let space = create_space(&state, "Family".into()).await.unwrap();
+        start_listener(&state).await.unwrap();
+        let milk = format!("/caldav/{}/milk.ics", space.id);
+        let put = dav_request(&state, "PUT", &milk, Some(todo("milk", "Milk"))).await;
+        assert_eq!(put.0, reqwest::StatusCode::CREATED);
+        at_once(run_sync(&state)).await.unwrap();
+        assert_eq!(pending_edits(&state).await, 0);
+        stop_listener(&state).await.unwrap();
+
+        server.reach.go_away();
+        server.expire("A0");
+        let state = server.restart(state).await;
+        assert!(at_once(restore(&state)).await.unwrap());
+
+        let snapshot = state.snapshot().await;
+        assert!(snapshot.signed_in);
+        assert_eq!(snapshot.collections_total, 1);
+        // Every cycle tries the refresh again, and stops for the network, not the session.
+        for _ in 0..2 {
+            assert_code(at_once(run_sync(&state)).await, "offline");
+        }
+        let snapshot = state.snapshot().await;
+        assert!(snapshot.signed_in);
+        assert_eq!(snapshot.sync_problem.as_deref(), Some("offline"));
+
+        at_once(start_listener(&state)).await.unwrap();
+        let info = connection_info(&state).await.unwrap();
+        assert_eq!(info.collections.len(), 1);
+        let calendar = format!("/caldav/{}/", space.id);
+        assert!(info.collections[0].calendar_url.ends_with(&calendar));
+        let (status, body) = dav_request(&state, "GET", &milk, None).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert!(body.contains("SUMMARY:Milk"), "{body}");
+        let bread = format!("/caldav/{}/bread.ics", space.id);
+        let put = dav_request(&state, "PUT", &bread, Some(todo("bread", "Bread"))).await;
+        assert_eq!(put.0, reqwest::StatusCode::CREATED);
+        assert_eq!(pending_edits(&state).await, 1);
+        let sent = server.count_exactly("POST /operations");
+
+        server.reach.come_back();
+        at_once(run_sync(&state)).await.unwrap();
+
+        assert_eq!(pending_edits(&state).await, 0);
+        // A push of another task may try the expired token first and be refused.
+        assert!(server.count_exactly("POST /operations") > sent);
+        assert_eq!(state.snapshot().await.sync_problem, None);
+        let stored = load_refresh_credential_secure(&server.base).unwrap();
+        assert_ne!(
+            stored.unwrap().0,
+            "T0",
+            "the token was refreshed when the server came back"
+        );
+    }
+
+    /// The cache has no token of the session any more, only its key is left: the runner
+    /// begins with the refresh token alone.
+    #[tokio::test]
+    async fn startup_without_a_network_or_a_cached_token_tries_the_refresh_in_every_cycle() {
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        for ending in ["", "-wal", "-shm"] {
+            let file = format!("{}{ending}", state.cache_path().display());
+            let _ = std::fs::remove_file(file);
+        }
+        server.reach.go_away();
+        let state = server.restart(state).await;
+
+        assert!(at_once(restore(&state)).await.unwrap());
+        assert_eq!(the_runner(&state).await.current_access_token().await, "");
+        for _ in 0..2 {
+            assert_code(at_once(run_sync(&state)).await, "offline");
+        }
+        assert!(state.snapshot().await.signed_in);
+
+        server.reach.come_back();
+        at_once(run_sync(&state)).await.unwrap();
+        assert_eq!(server.count("/auth/refresh"), 1);
+        let stored = load_refresh_credential_secure(&server.base).unwrap();
+        assert_eq!(stored.unwrap().0, "T1");
+    }
+
+    #[tokio::test]
+    async fn startup_without_a_device_identity_asks_to_sign_in() {
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        forget_device_secrets(&server.base, "alice");
+        let state = server.restart(state).await;
+
+        assert_code(at_once(restore(&state)).await, "session_ended");
+
+        assert!(
+            !device_secrets_stored(&server.base, "alice"),
+            "a new device identity was created"
+        );
+        assert!(state.bridge.lock().await.is_none());
+        server.assert_signed_out(&state).await;
+    }
+
+    /// Instead of the spaces, the server is down, or a portal of the network answers.
+    #[tokio::test]
+    async fn startup_503_on_spaces_keeps_the_session() {
+        let down = ("503 Service Unavailable", b"down".to_vec());
+        let portal = ("200 OK", b"<html>sign in to the wifi</html>".to_vec());
+        let cases = [
+            ("/spaces", down.clone()),
+            ("/spaces/recovery-key-packages", down.clone()),
+            ("upload", down),
+            ("/spaces", portal),
+        ];
+        for (path, (status, body)) in cases {
+            let server = SessionServer::start();
+            let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+            let (space_id, summary) = shared_space(&secrets, "editor", [46; 32]);
+            server.spaces.lock().unwrap().push(summary);
+            let state = server.signed_in_before().await;
+            let path = match path {
+                "upload" => format!("/spaces/{space_id}/recovery-key-package"),
+                path => path.to_string(),
+            };
+            server.fail(path.clone(), status, body);
+            server.expire("A0");
+            let state = server.restart(state).await;
+
+            assert!(at_once(restore(&state)).await.unwrap(), "{path}");
+            assert_code(at_once(run_sync(&state)).await, "unavailable");
+
+            let snapshot = state.snapshot().await;
+            assert!(snapshot.signed_in, "{path}");
+            assert_eq!(snapshot.collections_total, 1, "{path}");
+            assert_eq!(snapshot.sync_problem.as_deref(), Some("unavailable"));
+            // The token of the refresh before the failure is kept for the next start.
+            let stored = load_refresh_credential_secure(&server.base).unwrap();
+            assert_eq!(stored.unwrap().0, "T1", "{path}");
+            assert_eq!(state.refresh_token().await.as_deref(), Some("T1"));
+        }
+    }
+
+    /// A 401 without the body of Kamori comes from something else on the way.
+    #[tokio::test]
+    async fn startup_proxy_401_on_refresh_keeps_the_session() {
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        server.fail(
+            "/auth/refresh",
+            "401 Unauthorized",
+            b"<html>proxy</html>".to_vec(),
+        );
+        server.expire("A0");
+        let state = server.restart(state).await;
+
+        assert!(at_once(restore(&state)).await.unwrap());
+        assert_code(at_once(run_sync(&state)).await, "unavailable");
+
+        assert!(state.snapshot().await.signed_in);
+        let stored = load_refresh_credential_secure(&server.base).unwrap();
+        assert_eq!(stored.unwrap().0, "T0");
+        server.heal("/auth/refresh");
+        at_once(run_sync(&state)).await.unwrap();
+        assert!(state.snapshot().await.signed_in);
+    }
+
+    /// The runner's client waits 20 s for an answer.
+    #[tokio::test]
+    async fn startup_timeout_on_refresh_keeps_the_session() {
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        server.expire("A0");
+        let state = server.restart(state).await;
+        let (mut arrivals, release) = server.hold("/auth/refresh");
+
+        assert!(at_once(restore(&state)).await.unwrap());
+        at_once(arrivals.recv()).await.unwrap();
+        background_sync_reports(&state, "unavailable", 40).await;
+
+        assert!(state.snapshot().await.signed_in);
+        let stored = load_refresh_credential_secure(&server.base).unwrap();
+        assert_eq!(stored.unwrap().0, "T0");
+        server.release(release);
+        at_once(run_sync(&state)).await.unwrap();
+        assert!(state.snapshot().await.signed_in);
+    }
+
+    #[tokio::test]
+    async fn startup_401_on_refresh_signs_out_and_keeps_the_cache() {
+        let server = SessionServer::start();
+        server
+            .operations_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let space = create_space(&state, "Family".into()).await.unwrap();
+        let space_id = Uuid::parse_str(&space.id).unwrap();
+        queue_an_edit(&the_runner(&state).await, space_id).await;
+        let state = server.restart(state).await;
+        server.expire("A0");
+        server.fail("/auth/refresh", "401 Unauthorized", ended_answer());
+
+        let _ = at_once(restore(&state)).await;
+
+        signed_out_by_itself(&server, &state).await;
+        let (spaces, pending) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "the keys of the spaces stay: {spaces:?}");
+        assert_eq!(pending, 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_device_is_signed_out_by_the_refused_refresh_and_keeps_its_cache() {
+        let server = SessionServer::start();
+        server
+            .operations_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let space = create_space(&state, "Family".into()).await.unwrap();
+        let space_id = Uuid::parse_str(&space.id).unwrap();
+        queue_an_edit(&the_runner(&state).await, space_id).await;
+        // The device was revoked: its access token and its refresh token are refused.
+        server.fail("/spaces", "401 Unauthorized", ended_answer());
+        server.fail("/auth/refresh", "401 Unauthorized", ended_answer());
+
+        assert_code(at_once(run_sync(&state)).await, "session_ended");
+
+        signed_out_by_itself(&server, &state).await;
+        let (spaces, pending) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "{spaces:?}");
+        assert_eq!(pending, 1);
+    }
+
+    #[tokio::test]
+    async fn session_ended_in_a_cycle_signs_out_once_and_keeps_the_unsent_edits() {
+        let server = SessionServer::start();
+        server
+            .operations_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let space = create_space(&state, "Family".into()).await.unwrap();
+        let runner = the_runner(&state).await;
+        queue_an_edit(&runner, Uuid::parse_str(&space.id).unwrap()).await;
+        server.fail("/spaces", "401 Unauthorized", ended_answer());
+        server.fail("/auth/refresh", "401 Unauthorized", ended_answer());
+
+        // The cycle in the background and one the user asked for find it at once. The
+        // one in the background does not wait for itself.
+        start_sync_task(&state, runner, true).await;
+        assert_code(at_once(run_sync(&state)).await, "session_ended");
+
+        signed_out_by_itself(&server, &state).await;
+        assert!(state.sync_task.lock().await.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(server.count("/auth/logout"), 1, "signed out once");
+        let (spaces, pending) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "{spaces:?}");
+        assert_eq!(pending, 1);
+    }
+
+    #[tokio::test]
+    async fn restore_does_not_wait_for_a_signin_that_is_still_provisioning() {
+        let server = std::sync::Arc::new(SessionServer::start());
+        let state = server.state();
+        let (mut arrivals, release) = server.hold("/devices");
+        let signing_in = {
+            let (server, state) = (server.clone(), state.clone());
+            tokio::spawn(async move { server.sign_in(&state, "alice", "T0").await })
+        };
+        at_once(arrivals.recv()).await.unwrap();
+
+        // A reloaded window asks for the session meanwhile.
+        assert!(!at_once(restore(&state)).await.unwrap());
+
+        server.release(release);
+        at_once(signing_in).await.unwrap();
+        assert!(at_once(restore(&state)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn offline_cycle_stores_the_stop_reason() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        for name in ["Family", "Work"] {
+            create_space(&state, name.into()).await.unwrap();
+        }
+        server.reach.go_away();
+
+        assert_code(at_once(run_sync(&state)).await, "offline");
+
+        let statuses = the_runner(&state).await.space_statuses().await.unwrap();
+        assert_eq!(statuses.len(), 2);
+        for status in statuses {
+            assert_eq!(status.stopped, Some(SyncStopReason::Offline), "{status:?}");
+        }
+        assert_eq!(
+            state.snapshot().await.sync_problem.as_deref(),
+            Some("offline")
+        );
+    }
+
+    /// The warnings and notes written on this thread.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Logged {
+        fn count(&self, message: &str) -> usize {
+            let logged = self.0.lock().unwrap();
+            logged.iter().filter(|logged| *logged == message).count()
+        }
+    }
+
+    struct Recorder(Logged);
+
+    impl tracing::Subscriber for Recorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.0.lock().unwrap().push(message.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn stopped_space_is_logged_once() {
+        let logged = Logged::default();
+        // With one dispatcher in the process, a place in the code that another test
+        // reaches first asks only that test's thread whether anybody listens, and keeps
+        // its "no" for every thread. With two, it asks all of them.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _recording = tracing::subscriber::set_default(Recorder(logged.clone()));
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        create_space(&state, "Family".into()).await.unwrap();
+        server.reach.go_away();
+
+        for _ in 0..3 {
+            assert_code(at_once(run_sync(&state)).await, "offline");
+        }
+
+        assert_eq!(logged.count("space sync stopped"), 1);
+        assert_eq!(logged.count("desktop sync failed"), 1);
+        server.reach.come_back();
+        for _ in 0..2 {
+            at_once(run_sync(&state)).await.unwrap();
+        }
+        assert_eq!(logged.count("space sync resumed"), 1);
+        assert_eq!(logged.count("desktop sync recovered"), 1);
+        assert_eq!(logged.count("space sync stopped"), 1);
+        assert_eq!(logged.count("desktop sync failed"), 1);
+    }
+
+    /// Alice, signed in with the listener on, who has `role` in a space shared with her.
+    async fn listening_with_role(server: &SessionServer, role: &str) -> (DesktopState, Uuid) {
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let (space_id, summary) = shared_space(&secrets, role, [47; 32]);
+        server.spaces.lock().unwrap().push(summary);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        start_listener(&state).await.unwrap();
+        (state, space_id)
+    }
+
+    /// The server gives alice `role` in the space, and the spaces are updated.
+    async fn role_becomes(server: &SessionServer, state: &DesktopState, role: &str) {
+        for space in server.spaces.lock().unwrap().iter_mut() {
+            space.role = role.into();
+        }
+        let runner = the_runner(state).await;
+        at_once(reconcile_device_and_spaces(state, &runner))
+            .await
+            .unwrap();
+    }
+
+    async fn dav_put(state: &DesktopState, space_id: Uuid, name: &str) -> reqwest::StatusCode {
+        let path = format!("/caldav/{space_id}/{name}.ics");
+        dav_request(state, "PUT", &path, Some(todo(name, name)))
+            .await
+            .0
+    }
+
+    #[tokio::test]
+    async fn reader_role_from_the_server_makes_the_dav_collection_read_only() {
+        let server = SessionServer::start();
+        let (state, space_id) = listening_with_role(&server, "editor").await;
+        assert_eq!(
+            dav_put(&state, space_id, "first").await,
+            reqwest::StatusCode::CREATED
+        );
+
+        role_becomes(&server, &state, "reader").await;
+
+        assert_eq!(
+            dav_put(&state, space_id, "second").await,
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let remembered = the_runner(&state).await.remembered_spaces().await.unwrap();
+        assert!(remembered[0].read_only);
+    }
+
+    #[tokio::test]
+    async fn editor_role_returned_makes_it_writable_again() {
+        let server = SessionServer::start();
+        let (state, space_id) = listening_with_role(&server, "reader").await;
+        assert_eq!(
+            dav_put(&state, space_id, "first").await,
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        role_becomes(&server, &state, "editor").await;
+
+        assert_eq!(
+            dav_put(&state, space_id, "second").await,
+            reqwest::StatusCode::CREATED
+        );
+        let remembered = the_runner(&state).await.remembered_spaces().await.unwrap();
+        assert!(!remembered[0].read_only);
+    }
+
+    #[tokio::test]
+    async fn unknown_role_is_read_only() {
+        let server = SessionServer::start();
+        let (state, space_id) = listening_with_role(&server, "editor").await;
+
+        role_becomes(&server, &state, "auditor").await;
+
+        assert_eq!(
+            dav_put(&state, space_id, "first").await,
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let remembered = the_runner(&state).await.remembered_spaces().await.unwrap();
+        assert!(remembered[0].read_only);
+    }
+
+    #[tokio::test]
+    async fn missing_space_holds_its_edits_and_a_listed_space_without_keys_does_not() {
+        let server = SessionServer::start();
+        server
+            .operations_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let (gone, gone_summary) = shared_space(&secrets, "editor", [48; 32]);
+        let (keyless, keyless_summary) = shared_space(&secrets, "editor", [49; 32]);
+        server
+            .spaces
+            .lock()
+            .unwrap()
+            .extend([gone_summary, keyless_summary]);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let runner = the_runner(&state).await;
+        queue_an_edit(&runner, gone).await;
+        queue_an_edit(&runner, keyless).await;
+        drop(runner);
+        sign_out(&state).await.unwrap();
+        // `gone` is not listed any more; `keyless` is, without a key for this device.
+        {
+            let mut spaces = server.spaces.lock().unwrap();
+            spaces.retain(|space| space.space_id == keyless);
+            spaces[0].device_key_packages.clear();
+        }
+        server.sign_in(&state, "alice", "T5").await;
+        let runner = the_runner(&state).await;
+
+        at_once(reconcile_device_and_spaces(&state, &runner))
+            .await
+            .unwrap();
+
+        let held = runner.held_edits().await.unwrap();
+        let held = held
+            .iter()
+            .map(|edit| edit.space_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(held, std::collections::BTreeSet::from([gone]));
+    }
+
+    /// Nothing of a session whose runner could not start stays in memory: the window is
+    /// signed out, and a reset is not refused as for a signed-in one.
+    async fn assert_nothing_of_the_session_in_memory(state: &DesktopState) {
+        assert!(state.bridge.lock().await.is_none());
+        assert_eq!(state.username().await, None);
+        assert_eq!(state.refresh_token().await, None);
+        assert!(state.collections.read().await.is_empty());
+        assert!(state.device_identity.read().await.is_none());
+        assert!(state.dav_credentials.read().await.is_none());
+        let reset = reset_cache(state).await;
+        assert_ne!(
+            reset.map_err(|error| error.code).err().as_deref(),
+            Some("signed_in")
+        );
+    }
+
+    /// A space the runner cannot register: its key epoch is 0.
+    fn unusable_space(secrets: &DesktopDeviceSecrets) -> SpaceSummary {
+        let (_, mut summary) = shared_space(secrets, "editor", [50; 32]);
+        summary.key_epoch = 0;
+        summary.device_key_packages[0].key_epoch = 0;
+        summary
+    }
+
+    #[tokio::test]
+    async fn runner_that_cannot_start_leaves_nothing_of_the_session_in_memory() {
+        // At a sign-in.
+        let server = SessionServer::start();
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        server.spaces.lock().unwrap().push(unusable_space(&secrets));
+        let state = server.state();
+        let session = NewSession {
+            base: &server.base,
+            username: "alice",
+            access_token: "A0",
+            refresh_token: "T0",
+            enrollment_token: "E0",
+            master_key: &[21; 32],
+        };
+        sign_in_with(&state, session).await.unwrap_err();
+        assert_nothing_of_the_session_in_memory(&state).await;
+
+        // At a restore: the cache remembers a space that cannot be registered.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        let key = stored_cache_key(&state).unwrap().unwrap();
+        let config = LocalBridgeConfig::new(state.cache_path(), &server.base, "A0")
+            .with_sqlite_key(key)
+            .with_refresh_token("T0");
+        let earlier = LocalBridgeRunner::new(config).unwrap();
+        let space = SpaceRecord {
+            space_id: Uuid::new_v4(),
+            name: "Broken".into(),
+            key_epoch: 0,
+            cmk: [6; 32],
+            sync_start_seq: 0,
+            read_only: false,
+        };
+        earlier.remember_space(space).await.unwrap_err();
+        assert_eq!(earlier.remembered_spaces().await.unwrap().len(), 1);
+        drop(earlier);
+        let state = server.restart(state).await;
+
+        at_once(restore(&state)).await.unwrap_err();
+
+        assert_nothing_of_the_session_in_memory(&state).await;
     }
 }

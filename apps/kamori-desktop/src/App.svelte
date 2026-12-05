@@ -8,6 +8,7 @@
     saveBackendSettings,
     saveWindowPreferences,
     session,
+    sessionFromSnapshot,
     windowPreferences,
   } from './lib/stores/app';
   import { api, describeError, toUiError } from './lib/tauri';
@@ -165,13 +166,7 @@
       );
 
       const snap = await api.dashboardSnapshot();
-      session.set({
-        hasSession: snap.signed_in,
-        serverRunning: snap.server.running,
-        bindAddr: snap.server.bind_addr,
-        collectionsTotal: snap.collections_total,
-        syncedItemsTotal: snap.synced_items_total,
-      });
+      session.set(sessionFromSnapshot(snap));
 
       if (snap.signed_in && $route === '/login') {
         navigate('/dashboard');

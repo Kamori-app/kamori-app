@@ -1,22 +1,24 @@
 //! The runner of the session: sync for as long as the session lasts, and the local DAV
 //! listener whenever the user has it on.
 use crate::{
-    models::{DavCollectionEndpoint, DavConnectionInfo, LocalServerStatus, UiError},
-    state::{CollectionRecord, DesktopState, not_signed_in},
+    models::{DavCollectionEndpoint, DavConnectionInfo, LocalServerStatus, LogoutResult, UiError},
+    state::{CollectionRecord, DesktopState, SyncStatus, not_signed_in},
 };
 use crypto_core_lib::local_bridge_runner::{
     LocalBridgeConfig, LocalBridgeRunner, SpaceRecord, SpaceSyncReport,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tauri::State;
 use tokio::time::{Duration, MissedTickBehavior};
-use tracing::warn;
+use tracing::{info, warn};
+use uuid::Uuid;
 
 use super::auth::reconcile_device_and_spaces;
 use super::common::{
     cache_error, rotate_dav_credentials as rotate_dav_credentials_secure,
     store_refresh_token_secure, stored_cache_key, with_sqlite_key,
 };
+use super::session::end_session;
 
 /// Keeps the tokens of the live runner for the next start. One that was retired
 /// meanwhile belongs to a session that may have ended, so its tokens are left alone.
@@ -99,17 +101,30 @@ pub(super) fn space_records(collections: &HashMap<String, CollectionRecord>) -> 
         .collect()
 }
 
+/// Where the spaces of a session that begins come from.
+pub(super) enum SessionSpaces<'a> {
+    /// The server listed them a moment ago, with the ids in `listed`; `state.collections`
+    /// holds those that have a key.
+    Listed(&'a BTreeSet<Uuid>),
+    /// The cache remembers them: a restore uses them before it asks the server.
+    Remembered,
+}
+
 /// Builds the runner of a session that has just begun or been restored. It stays until
 /// the sign-out: sync runs from now on, and the DAV listener starts only if the user
 /// had it on.
 ///
-/// The caller has the turn in `state.session_changes` and has set the device identity,
-/// the DAV credentials and the spaces of the session. Once the runner is in
-/// `state.bridge` nothing fails any more.
+/// The caller has the turn in `state.session_changes` and has set the device identity
+/// and the DAV credentials of the session, and with [`SessionSpaces::Listed`] its
+/// spaces. Once the runner is in `state.bridge` nothing fails any more.
+///
+/// An empty `access_token` is refreshed by the first request: a restore without a
+/// network keeps its session and works from the cache.
 pub(super) async fn begin_session_runner(
     state: &DesktopState,
     access_token: &str,
     refresh_token: &str,
+    spaces: SessionSpaces<'_>,
 ) -> Result<(), UiError> {
     let base = state.cloud_base_url().await;
     // The cache was opened with it a moment ago; a new one is never made here.
@@ -135,8 +150,40 @@ pub(super) async fn begin_session_runner(
     let runner = LocalBridgeRunner::new(with_sqlite_key(config, key)).map_err(cache_error)?;
     // Every space the runner knows is remembered with its role: the DAV bridge treats a
     // space it never remembered as writable.
-    let spaces = space_records(&*state.collections.read().await);
-    runner.remember_spaces(spaces).await.map_err(cache_error)?;
+    let ask_for_spaces_first = match spaces {
+        SessionSpaces::Listed(listed) => {
+            let spaces = space_records(&*state.collections.read().await);
+            runner.remember_spaces(spaces).await.map_err(cache_error)?;
+            runner
+                .hold_edits_of_missing_spaces(listed)
+                .await
+                .map_err(cache_error)?;
+            // The spaces were fetched a moment ago.
+            false
+        }
+        SessionSpaces::Remembered => {
+            let remembered = runner.remembered_spaces().await.map_err(cache_error)?;
+            for space in &remembered {
+                runner
+                    .register_collection_key_epoch_from(
+                        space.space_id.to_string(),
+                        space.key_epoch,
+                        space.cmk,
+                        space.sync_start_seq,
+                    )
+                    .await
+                    .map_err(cache_error)?;
+            }
+            *state.collections.write().await = remembered
+                .iter()
+                .map(|space| {
+                    let record = collection_record(space);
+                    (record.id.clone(), record)
+                })
+                .collect();
+            true
+        }
+    };
 
     let mut bridge = state.bridge.lock().await;
     // A sign-in replaces the session before; its runner is gone already.
@@ -144,8 +191,15 @@ pub(super) async fn begin_session_runner(
         let _ = earlier.stop().await;
     }
     *bridge = Some(runner.clone());
-    // The spaces were fetched a moment ago.
-    start_sync_task(state, runner.clone(), false).await;
+    // Before the first cycle, which may replace them.
+    let refresh_token = runner
+        .current_refresh_token()
+        .await
+        .unwrap_or_else(|| refresh_token.to_string());
+    let tokens = (runner.current_access_token().await, refresh_token);
+    state.set_session_tokens(Some(tokens)).await;
+    *state.sync_status() = SyncStatus::default();
+    start_sync_task(state, runner.clone(), ask_for_spaces_first).await;
     // Still held: a sign-out waits, and finds the listener to stop.
     match runner.dav_enabled().await {
         Ok(false) => {}
@@ -161,30 +215,102 @@ pub(super) async fn begin_session_runner(
     Ok(())
 }
 
+/// A space the cache remembers, as the session keeps it in memory.
+fn collection_record(space: &SpaceRecord) -> CollectionRecord {
+    CollectionRecord {
+        id: space.space_id.to_string(),
+        name: space.name.clone(),
+        cmk: space.cmk,
+        key_epoch: space.key_epoch,
+        sync_start_seq: space.sync_start_seq,
+        synced_items: 0,
+        read_only: space.read_only,
+    }
+}
+
 /// One sync cycle: the spaces of the account (when `ask_for_spaces`) and then their
-/// changes, both ways.
+/// changes, both ways. The changes are synced also when the spaces could not be updated:
+/// every space then stores why it stopped. A failure of the update is reported first.
+///
+/// A cycle that finds the session ended hands the sign-out to a task of its own.
 async fn sync_cycle(
     state: &DesktopState,
     runner: &LocalBridgeRunner,
     ask_for_spaces: bool,
 ) -> Result<u64, UiError> {
-    let result = async {
-        if ask_for_spaces {
-            reconcile_device_and_spaces(state, runner).await?;
-        }
-        Ok::<_, UiError>(runner.sync_spaces().await)
-    }
-    .await;
+    let updated = match ask_for_spaces {
+        true => reconcile_device_and_spaces(state, runner).await,
+        false => Ok(()),
+    };
+    let reports = match &updated {
+        Err(error) if error.code == SESSION_ENDED => BTreeMap::new(),
+        _ => runner.sync_spaces().await,
+    };
     // Rotation persistence is independent from application-request success.
     // A refresh response may have been committed before a later request failed.
     let token_result = sync_runtime_tokens(state, runner).await;
-    let applied = record_sync_reports(state, &result?).await;
-    token_result?;
-    applied
+    let synced = record_sync_reports(state, &reports).await;
+    let result = updated
+        .and(synced)
+        .and_then(|applied| token_result.map(|()| applied));
+    record_cycle(state, &result);
+    if result
+        .as_ref()
+        .is_err_and(|error| error.code == SESSION_ENDED)
+    {
+        hand_off_sign_out(state, runner);
+    }
+    result
+}
+
+/// The code of a session that the server has ended. Only it signs the session out.
+const SESSION_ENDED: &str = "session_ended";
+
+/// The server has ended the session of `runner`. The sign-out runs in a task of its own,
+/// because it stops the sync task, which may be the caller. A sign-out or a newer session
+/// that took the place of `runner` meanwhile is left alone, so the session ends once.
+fn hand_off_sign_out(state: &DesktopState, runner: &LocalBridgeRunner) {
+    let (state, ended) = (state.clone(), runner.clone());
+    tokio::spawn(async move {
+        let changes = state.session_changes.clone();
+        changes
+            .sign_out_ended(async {
+                let live = state.bridge.lock().await.clone();
+                if !live.is_some_and(|live| live.same_instance(&ended)) {
+                    return;
+                }
+                info!("the server ended the session: signing out");
+                match end_session(&state).await {
+                    Ok(LogoutResult {
+                        warning: Some(warning),
+                        ..
+                    }) => warn!(%warning, "the ended session was signed out"),
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "the ended session could not be signed out"),
+                }
+            })
+            .await;
+    });
+}
+
+/// Logs the outcome of a cycle only when it differs from the one before, and keeps it
+/// for the window.
+fn record_cycle(state: &DesktopState, result: &Result<u64, UiError>) {
+    let problem = result.as_ref().err();
+    let mut status = state.sync_status();
+    if status.problem.as_deref() != problem.map(|error| error.code.as_str()) {
+        match problem {
+            Some(error) => {
+                warn!(code = %error.code, detail = %error.message, "desktop sync failed")
+            }
+            None => info!("desktop sync recovered"),
+        }
+    }
+    status.problem = problem.map(|error| error.code.clone());
 }
 
 /// Counts what was applied in every space. Fails with the reason of the first space
-/// that stopped, if there is one.
+/// that stopped, if there is one. A space is logged only when its reason changes.
 async fn record_sync_reports(
     state: &DesktopState,
     reports: &BTreeMap<uuid::Uuid, SpaceSyncReport>,
@@ -195,12 +321,27 @@ async fn record_sync_reports(
         .collect::<BTreeMap<_, _>>();
     state.record_sync_results(&applied_by_space).await;
     let mut first_stop = None;
+    let mut status = state.sync_status();
+    status
+        .stops
+        .retain(|space_id, _| reports.contains_key(space_id));
     for (space_id, report) in reports {
+        let before = match &report.stopped {
+            Some(stop) => status.stops.insert(*space_id, stop.reason),
+            None => status.stops.remove(space_id),
+        };
+        match &report.stopped {
+            Some(stop) if before != Some(stop.reason) => {
+                warn!(%space_id, reason = stop.reason.code(), detail = %stop.message, "space sync stopped");
+            }
+            None if before.is_some() => info!(%space_id, "space sync resumed"),
+            _ => {}
+        }
         if let Some(stop) = &report.stopped {
-            warn!(%space_id, reason = ?stop.reason, message = %stop.message, "space sync stopped");
             first_stop.get_or_insert_with(|| UiError::new(stop.reason.code(), &stop.message));
         }
     }
+    drop(status);
     match first_stop {
         Some(stop) => Err(stop),
         None => Ok(applied_by_space
@@ -210,9 +351,9 @@ async fn record_sync_reports(
     }
 }
 
-/// Syncs every minute, from now on, until the runner is retired. It never ends the
-/// session itself. The first cycle asks for the spaces only if `ask_for_spaces_first`;
-/// a sign-in or restore has fetched them a moment ago.
+/// Syncs every minute, from now on, until the runner is retired or the server ends the
+/// session. The first cycle asks for the spaces only if `ask_for_spaces_first`; a sign-in
+/// has fetched them a moment ago.
 pub(super) async fn start_sync_task(
     state: &DesktopState,
     runner: LocalBridgeRunner,
@@ -226,8 +367,10 @@ pub(super) async fn start_sync_task(
         let mut ask_for_spaces = ask_for_spaces_first;
         loop {
             interval.tick().await;
-            if let Err(error) = sync_cycle(&task_state, &runner, ask_for_spaces).await {
-                warn!(%error, "desktop background sync failed");
+            let synced = sync_cycle(&task_state, &runner, ask_for_spaces).await;
+            // The cycle has handed the sign-out over, which stops this task.
+            if synced.is_err_and(|error| error.code == SESSION_ENDED) {
+                return;
             }
             ask_for_spaces = true;
         }

@@ -7,6 +7,7 @@
         blockingError,
         loginNotice,
         session,
+        sessionFromSnapshot,
     } from "../stores/app";
     import Card from "../components/ui/Card.svelte";
     import Button from "../components/ui/Button.svelte";
@@ -36,6 +37,11 @@
                 already_running: "Kamori is already open. Use the window that is already running.",
                 signed_in: "Sign out before setting the local data aside.",
                 reset_refused: "The local data was not set aside: it can be opened, or it is in use. Restart Kamori and try again.",
+                session_ended: "Your session has ended. Sign in again.",
+                unauthenticated: "The Kamori service did not accept the sign-in. Sign in again.",
+                offline: "No network. Check the connection and sign in again.",
+                unavailable: "The Kamori service is not answering right now. Try again in a while.",
+                rate_limited: "Too many attempts. Wait a while and try again.",
             } as Partial<Record<string, string>>,
             resetAction: "Set local data aside…", resetTitle: "Set local data aside?",
             resetBody: "Nothing is deleted: the old data is kept in the app folder under a new name, together with its key. Kamori then starts with empty local data and downloads your spaces again when you sign in. Edits that were never sent stay only in the old data.",
@@ -62,6 +68,11 @@
                 already_running: "Kamori уже открыт. Перейдите в уже открытое окно.",
                 signed_in: "Перед тем как отложить локальные данные, выйдите из аккаунта.",
                 reset_refused: "Локальные данные не отложены: они открываются или заняты. Перезапустите Kamori и попробуйте снова.",
+                session_ended: "Сеанс завершён. Войдите снова.",
+                unauthenticated: "Сервис Kamori не принял вход. Войдите снова.",
+                offline: "Нет сети. Проверьте подключение и войдите снова.",
+                unavailable: "Сервис Kamori сейчас не отвечает. Попробуйте позже.",
+                rate_limited: "Слишком много попыток. Подождите и попробуйте снова.",
             } as Partial<Record<string, string>>,
             resetAction: "Отложить локальные данные…", resetTitle: "Отложить локальные данные?",
             resetBody: "Ничего не удаляется: старые данные остаются в папке приложения под новым именем вместе со своим ключом. Затем Kamori начнёт с пустыми локальными данными и снова загрузит пространства после входа. Правки, которые не были отправлены, останутся только в старых данных.",
@@ -133,13 +144,7 @@
 
     const completeLogin = async (notice: string) => {
         const snap = await api.dashboardSnapshot();
-        session.set({
-            hasSession: snap.signed_in,
-            serverRunning: snap.server.running,
-            bindAddr: snap.server.bind_addr,
-            collectionsTotal: snap.collections_total,
-            syncedItemsTotal: snap.synced_items_total,
-        });
+        session.set(sessionFromSnapshot(snap));
 
         blockingError.set(null);
         loginNotice.set(notice);

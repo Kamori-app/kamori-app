@@ -88,6 +88,10 @@ pub struct DashboardSnapshot {
     pub server: LocalServerStatus,
     pub collections_total: usize,
     pub synced_items_total: u64,
+    /// Why the last sync cycle did not complete, as the code of its error: `offline`,
+    /// `unavailable`, a stop reason of a space, and so on. `None` after a complete one.
+    /// After the server ended the session it stays `session_ended`.
+    pub sync_problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

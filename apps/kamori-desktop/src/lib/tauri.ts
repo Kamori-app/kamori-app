@@ -84,6 +84,8 @@ export interface DashboardSnapshot {
   server: LocalServerStatus;
   collections_total: number;
   synced_items_total: number;
+  /** The code of what stopped the last sync cycle, or of why the session ended. */
+  sync_problem?: string | null;
 }
 
 export interface CollectionSummary {

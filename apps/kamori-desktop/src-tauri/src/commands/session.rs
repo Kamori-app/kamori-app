@@ -100,11 +100,22 @@ pub(super) async fn sign_out(state: &DesktopState) -> Result<LogoutResult, UiErr
     // The session in the keychain belongs to the window that holds the instance lock.
     state.require_single_instance()?;
     let changes = &state.session_changes;
-    Ok(changes.sign_out(end_session(state)).await?)
+    let signed_out = changes
+        .sign_out(async {
+            let signed_out = end_session(state).await;
+            // The user ended it: there is nothing to explain.
+            state.sync_status().problem = None;
+            signed_out
+        })
+        .await;
+    Ok(signed_out?)
 }
 
+/// Ends the session of this window: the runner and its listener, the session at the
+/// server, and what the keychain, the cache and the memory keep of it. The queue stays.
+///
 /// The caller has the turn in `state.session_changes`, until everything is erased.
-async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
+pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     let cloud_base_url = state.cloud_base_url().await;
     let mut bridge = state.bridge.lock().await;
     let retired = retire_bridge(state, &mut bridge).await;
@@ -148,20 +159,7 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     }
     let keychain_warning = clear_refresh_token_secure(&cloud_base_url).err();
     let username_keychain_warning = clear_session_username_secure(&cloud_base_url).err();
-    state.set_username(None).await;
-    let mut collections = state.collections.write().await;
-    for (_, mut collection) in collections.drain() {
-        collection.name.zeroize();
-        collection.cmk.zeroize();
-    }
-    drop(collections);
-    if let Some(mut identity) = state.device_identity.write().await.take() {
-        identity.signing_private_key.zeroize();
-    }
-    if let Some((mut username, mut password)) = state.dav_credentials.write().await.take() {
-        username.zeroize();
-        password.zeroize();
-    }
+    state.forget_session_in_memory().await;
     if let Some(mut pending) = state.pending_totp_login.lock().await.take() {
         pending.username.zeroize();
         pending.continuation_token.zeroize();

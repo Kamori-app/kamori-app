@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import type { CloseBehavior, UiError } from '../tauri';
+import type { CloseBehavior, DashboardSnapshot, UiError } from '../tauri';
 
 export interface SessionState {
   /** Signed in: the session has its runner. */
@@ -8,6 +8,8 @@ export interface SessionState {
   bindAddr: string;
   collectionsTotal: number;
   syncedItemsTotal: number;
+  /** The code of what stopped the last sync cycle; null while sync works. */
+  syncProblem: string | null;
 }
 
 export const session = writable<SessionState>({
@@ -16,6 +18,17 @@ export const session = writable<SessionState>({
   bindAddr: '127.0.0.1:8181',
   collectionsTotal: 0,
   syncedItemsTotal: 0,
+  syncProblem: null,
+});
+
+/** The state of the window from what the desktop reports. */
+export const sessionFromSnapshot = (snap: DashboardSnapshot): SessionState => ({
+  hasSession: snap.signed_in,
+  serverRunning: snap.server.running,
+  bindAddr: snap.server.bind_addr,
+  collectionsTotal: snap.collections_total,
+  syncedItemsTotal: snap.synced_items_total,
+  syncProblem: snap.sync_problem ?? null,
 });
 
 export const loginNotice = writable<string>('');

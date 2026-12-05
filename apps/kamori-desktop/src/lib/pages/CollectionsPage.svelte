@@ -4,7 +4,7 @@
   import Button from '../components/ui/Button.svelte';
   import Input from '../components/ui/Input.svelte';
   import { api, describeError, type CollectionSummary } from '../tauri';
-  import { session } from '../stores/app';
+  import { session, sessionFromSnapshot } from '../stores/app';
   import { locale } from '../i18n';
 
   const copies = {
@@ -20,13 +20,7 @@
   const refresh = async () => {
     collections = await api.listCollections();
     const snap = await api.dashboardSnapshot();
-    session.set({
-      hasSession: snap.signed_in,
-      serverRunning: snap.server.running,
-      bindAddr: snap.server.bind_addr,
-      collectionsTotal: snap.collections_total,
-      syncedItemsTotal: snap.synced_items_total,
-    });
+    session.set(sessionFromSnapshot(snap));
   };
 
   const createCollection = async () => {

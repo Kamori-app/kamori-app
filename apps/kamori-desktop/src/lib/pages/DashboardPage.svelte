@@ -4,7 +4,8 @@
   import Button from '../components/ui/Button.svelte';
   import Badge from '../components/ui/Badge.svelte';
   import { api, describeError, type DavConnectionInfo } from '../tauri';
-  import { session, loginNotice } from '../stores/app';
+  import { session, loginNotice, sessionFromSnapshot } from '../stores/app';
+  import { navigate } from '../router';
   import { locale } from '../i18n';
 
   const copies = {
@@ -20,6 +21,21 @@
       username: 'Username', password: 'Dedicated DAV password', copy: 'Copy', noSpaces: 'Create a space before connecting a DAV app.', calendar: 'Calendar URL', addressBook: 'Address book URL',
       davFootnote: 'Use a direct collection URL in an app that supports custom CalDAV/CardDAV servers. Your Kamori account password is never exposed to DAV.',
       general: (code: string) => `Something went wrong (code ${code}).`,
+      syncStopped: (code: string) => `Sync stopped (code ${code}).`,
+      problems: {
+        offline: 'No network. Kamori works with the data on this computer and syncs when the connection is back.',
+        unavailable: 'The Kamori service is not answering right now. Kamori works with the data on this computer and tries again.',
+        rate_limited: 'The Kamori service asked to wait. Kamori works with the data on this computer and syncs a little later.',
+        unauthenticated: 'The Kamori service did not accept this session. Kamori tries again; if this stays, sign out and sign in again.',
+        session_ended: 'Your session has ended. Sign in again.',
+        access_lost: 'You no longer have access to a space. Its edits that were not sent stay on this computer.',
+        space_trashed: 'A space was moved to the trash. Its edits that were not sent stay on this computer.',
+        missing_key: 'This computer does not have the key of a space yet. Kamori tries again.',
+        invalid_history: 'The history of a space on the server could not be verified. Its sync stopped to keep your data safe.',
+        storage: 'Kamori cannot write its local data. Check the disk.',
+        keychain_unavailable: 'Kamori cannot read its key from the system keychain. Unlock the keychain or allow access.',
+      } as Partial<Record<string, string>>,
+      ended: 'Your session has ended. Sign in again.',
       errors: {
         cache_unreadable: 'The local data on this computer cannot be opened. Sign out and sign in again to see what can be done.',
         keychain_unavailable: 'Kamori cannot read its key from the system keychain. Unlock the keychain or allow access, then try again.',
@@ -37,6 +53,21 @@
       username: 'Имя пользователя', password: 'Отдельный пароль DAV', copy: 'Копировать', noSpaces: 'Создайте пространство перед подключением DAV-приложения.', calendar: 'URL календаря', addressBook: 'URL адресной книги',
       davFootnote: 'Используйте прямой URL коллекции в приложении с поддержкой собственных CalDAV/CardDAV-серверов. Пароль аккаунта Kamori никогда не передаётся в DAV.',
       general: (code: string) => `Что-то пошло не так (код ${code}).`,
+      syncStopped: (code: string) => `Синхронизация остановлена (код ${code}).`,
+      problems: {
+        offline: 'Нет сети. Kamori работает с данными на этом компьютере и синхронизирует их, когда связь вернётся.',
+        unavailable: 'Сервис Kamori сейчас не отвечает. Kamori работает с данными на этом компьютере и попробует снова.',
+        rate_limited: 'Сервис Kamori попросил подождать. Kamori работает с данными на этом компьютере и синхронизирует их чуть позже.',
+        unauthenticated: 'Сервис Kamori не принял этот сеанс. Kamori попробует снова; если это не пройдёт, выйдите и войдите снова.',
+        session_ended: 'Сеанс завершён. Войдите снова.',
+        access_lost: 'У вас больше нет доступа к одному из пространств. Его неотправленные правки остаются на этом компьютере.',
+        space_trashed: 'Пространство перемещено в корзину. Его неотправленные правки остаются на этом компьютере.',
+        missing_key: 'На этом компьютере пока нет ключа одного из пространств. Kamori попробует снова.',
+        invalid_history: 'Историю пространства на сервере не удалось проверить. Его синхронизация остановлена, чтобы сохранить данные.',
+        storage: 'Kamori не может записать свои локальные данные. Проверьте диск.',
+        keychain_unavailable: 'Kamori не может прочитать свой ключ из связки ключей. Разблокируйте связку ключей или разрешите доступ.',
+      } as Partial<Record<string, string>>,
+      ended: 'Сеанс завершён. Войдите снова.',
       errors: {
         cache_unreadable: 'Локальные данные на этом компьютере не открываются. Выйдите и войдите снова, чтобы увидеть, что можно сделать.',
         keychain_unavailable: 'Kamori не может прочитать свой ключ из связки ключей. Разблокируйте связку ключей или разрешите доступ и повторите.',
@@ -53,15 +84,32 @@
   const errorMessage = (error: unknown) =>
     describeError(error, copy.errors, copy.general);
 
+  $: problemText = $session.syncProblem
+    ? copy.problems[$session.syncProblem] ?? copy.syncStopped($session.syncProblem)
+    : '';
+
   const refresh = async () => {
+    // A reloaded window may show this page while it still restores the session.
+    const hadSession = $session.hasSession;
     const snap = await api.dashboardSnapshot();
-    session.set({
-      hasSession: snap.signed_in,
-      serverRunning: snap.server.running,
-      bindAddr: snap.server.bind_addr,
-      collectionsTotal: snap.collections_total,
-      syncedItemsTotal: snap.synced_items_total,
-    });
+    session.set(sessionFromSnapshot(snap));
+    if (hadSession && !snap.signed_in) {
+      // The session ended in the background: the sign-in page says why. After a
+      // sign-out of the user, the notice of the sign-out stays.
+      if (snap.sync_problem === 'session_ended') loginNotice.set(copy.ended);
+      navigate('/login');
+    }
+  };
+
+  /** Background sync changes what the window shows; it asks again every few seconds. */
+  const POLL_MS = 5_000;
+  let poll: ReturnType<typeof setInterval> | null = null;
+  const pollSnapshot = async () => {
+    try {
+      await refresh();
+    } catch {
+      // The next poll asks again.
+    }
   };
 
   const startServer = async () => {
@@ -144,8 +192,17 @@
     }
   };
 
-  onMount(refresh);
-  onDestroy(hideDavSetup);
+  onMount(() => {
+    void pollSnapshot();
+    poll = setInterval(pollSnapshot, POLL_MS);
+  });
+  onDestroy(() => {
+    hideDavSetup();
+    if (poll) {
+      clearInterval(poll);
+      poll = null;
+    }
+  });
 </script>
 
 <section class="animate-fade-slide">
@@ -186,6 +243,10 @@
       {davInfo ? copy.hide : copy.show}
     </Button>
   </div>
+
+  {#if problemText}
+    <p role="status" class="mt-4 rounded-xl border border-amber-700/30 bg-amber-50 p-3 text-sm text-slate">{problemText}</p>
+  {/if}
 
   {#if operationError}
     <p class="mt-4 rounded-xl bg-red-50 p-3 text-sm text-red-800">{operationError}</p>

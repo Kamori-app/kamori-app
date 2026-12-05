@@ -1,7 +1,7 @@
 use crate::models::{CollectionSummary, DashboardSnapshot, LocalServerStatus, UiError};
 use anyhow::Result;
 use crypto_core_lib::local_bridge_runner::{
-    LocalBridgeRunner, LocalDeviceIdentity, cloud_http_client,
+    LocalBridgeRunner, LocalDeviceIdentity, SyncStopReason, cloud_http_client,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -9,7 +9,7 @@ use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock as StdRwLock},
+    sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock},
 };
 use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tokio::task::JoinHandle;
@@ -107,6 +107,9 @@ pub struct SessionChanges {
     /// goes on to store its session. A value, unlike a notification, is not missed by
     /// a sign-in that looks only later.
     sign_ins: watch::Sender<u64>,
+    /// How many sign-ins are storing their session: from the moment they end the others
+    /// until they are done. Such a sign-in holds the turn while its requests take.
+    storing: watch::Sender<u32>,
 }
 
 impl Default for SessionChanges {
@@ -115,7 +118,24 @@ impl Default for SessionChanges {
             turn: Mutex::default(),
             end_restore: Notify::new(),
             sign_ins: watch::Sender::new(0),
+            storing: watch::Sender::new(0),
         }
+    }
+}
+
+/// One sign-in that is storing its session, counted in [`SessionChanges::storing`].
+struct Storing<'a>(&'a watch::Sender<u32>);
+
+impl<'a> Storing<'a> {
+    fn begin(storing: &'a watch::Sender<u32>) -> Self {
+        storing.send_modify(|count| *count += 1);
+        Self(storing)
+    }
+}
+
+impl Drop for Storing<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -163,13 +183,17 @@ pub fn sign_in_cancelled() -> UiError {
 }
 
 impl SessionChanges {
-    pub async fn restore<T, E: From<String>>(
+    /// A restore that a newer sign-in or restore ends fails with [`REPLACED`]. One that
+    /// finds a sign-in storing its session finds no session for this window: it does not
+    /// wait for the requests of that sign-in, which brings its own session.
+    pub async fn restore(
         &self,
-        restore: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
+        restore: impl Future<Output = Result<bool, UiError>>,
+    ) -> Result<bool, UiError> {
         self.end_restore.notify_waiters();
         // From here on, also while this one waits for its turn.
         let newer = self.end_restore.notified();
+        let mut storing = self.storing.subscribe();
         let restore = async {
             let _turn = self.turn.lock().await;
             restore.await
@@ -177,6 +201,7 @@ impl SessionChanges {
         tokio::select! {
             biased;
             () = newer => Err(REPLACED.to_string().into()),
+            _ = storing.wait_for(|storing| *storing > 0) => Ok(false),
             restored = restore => restored,
         }
     }
@@ -211,6 +236,7 @@ impl SessionChanges {
             return Err(sign_in_cancelled());
         }
         attempt.began = began + 1;
+        let _storing = Storing::begin(&self.storing);
         let provision = async {
             let turn = self.turn.lock().await;
             provision.await.map(|()| turn)
@@ -231,6 +257,14 @@ impl SessionChanges {
     pub async fn sign_out<T>(&self, sign_out: impl Future<Output = T>) -> T {
         self.end_restore.notify_waiters();
         self.sign_ins.send_modify(|now| *now += 1);
+        let _turn = self.turn.lock().await;
+        sign_out.await
+    }
+
+    /// The sign-out of a session that the server has ended, which a sync cycle hands
+    /// over. It waits for the turn like any sign-out, but ends no sign-in: the user may
+    /// be signing in again already.
+    pub async fn sign_out_ended<T>(&self, sign_out: impl Future<Output = T>) -> T {
         let _turn = self.turn.lock().await;
         sign_out.await
     }
@@ -261,7 +295,20 @@ pub struct DesktopState {
     pub dav_credentials: Arc<RwLock<Option<(String, String)>>>,
     pub pending_totp_login: Arc<Mutex<Option<PendingTotpLogin>>>,
     pub pending_browser_login: Arc<Mutex<Option<PendingBrowserLogin>>>,
+    /// What the sync cycles of the session have found. Never held across an await.
+    pub sync_status: Arc<StdMutex<SyncStatus>>,
     close_behavior: Arc<StdRwLock<CloseBehavior>>,
+}
+
+/// What the sync cycles have found, so that the window can say why sync stopped and the
+/// log tells only of changes.
+#[derive(Default)]
+pub struct SyncStatus {
+    /// The code of the failure of the last cycle, `None` after a complete one. After the
+    /// server ended the session it stays `session_ended` until the next session begins.
+    pub problem: Option<String>,
+    /// Why each space stopped in the last cycle that reported on it.
+    pub stops: HashMap<uuid::Uuid, SyncStopReason>,
 }
 
 #[derive(Clone)]
@@ -337,6 +384,7 @@ impl DesktopState {
             dav_credentials: Arc::new(RwLock::new(None)),
             pending_totp_login: Arc::new(Mutex::new(None)),
             pending_browser_login: Arc::new(Mutex::new(None)),
+            sync_status: Arc::default(),
             close_behavior: Arc::new(StdRwLock::new(CloseBehavior::Quit)),
         }
     }
@@ -465,6 +513,33 @@ impl DesktopState {
         *self.username.write().await = username;
     }
 
+    /// Forgets what the session keeps in memory besides its tokens and its runner: the
+    /// account, the keys of its spaces, the device identity, the DAV credentials and the
+    /// stop reasons of its spaces. The problem of the last cycle stays for the window.
+    pub async fn forget_session_in_memory(&self) {
+        self.set_username(None).await;
+        let mut collections = self.collections.write().await;
+        for (_, mut collection) in collections.drain() {
+            collection.name.zeroize();
+            collection.cmk.zeroize();
+        }
+        drop(collections);
+        if let Some(mut identity) = self.device_identity.write().await.take() {
+            identity.signing_private_key.zeroize();
+        }
+        if let Some((mut username, mut password)) = self.dav_credentials.write().await.take() {
+            username.zeroize();
+            password.zeroize();
+        }
+        self.sync_status().stops.clear();
+    }
+
+    pub fn sync_status(&self) -> std::sync::MutexGuard<'_, SyncStatus> {
+        self.sync_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub async fn set_backend(&self, cloud_base_url: String) {
         *self.cloud_base_url.write().await = cloud_base_url;
     }
@@ -528,6 +603,7 @@ impl DesktopState {
             server,
             collections_total: collections.len(),
             synced_items_total,
+            sync_problem: self.sync_status().problem.clone(),
         }
     }
 }

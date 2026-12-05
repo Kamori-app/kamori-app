@@ -9,7 +9,7 @@ type Call = { command: string; payload?: any };
 type IpcFailure = { code: string; message: string };
 const failure = (value: string | IpcFailure): IpcFailure =>
   typeof value === "string" ? { code: "unknown", message: value } : value;
-async function desktop(page: Page, restored = false, running = false, startFailure?: IpcFailure) {
+async function desktop(page: Page, restored = false, running = false, startFailure?: IpcFailure, syncProblem: string | null = null) {
   const calls: Call[] = [];
   const failures = new Map<string, string | IpcFailure>();
   const pending = new Map<string, { resolve: (value?: any) => void; reject: (error: IpcFailure) => void }>();
@@ -25,7 +25,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "restore_session": return restored;
       case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
-      case "dashboard_snapshot": return { signed_in: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4 };
+      case "dashboard_snapshot": return { signed_in: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4, sync_problem: syncProblem };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
       case "stop_local_server": running = false; return { running, bind_addr: "127.0.0.1:8181" };
       case "sync_now": return 3;
@@ -40,7 +40,9 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   await page.goto(host.origin);
   const started = startFailure ? "restore_session" : "dashboard_snapshot";
   await expect.poll(() => calls.filter(c => c.command === started).length).toBeGreaterThan(0);
-  return { calls, failures, holds, pending };
+  // The server ends the session, and the background signs it out.
+  const endSession = () => { restored = false; running = false; syncProblem = "session_ended"; };
+  return { calls, failures, holds, pending, endSession };
 }
 
 test("desktop is sign-in-only, blocks blank credentials, and recovers after a rejected sign-in", async ({ page }) => {
@@ -233,4 +235,35 @@ test("a sign-in ended by a sign-out says why, in English and in Russian", async 
   await page.locator("form input").nth(1).fill("synthetic-password");
   await page.getByRole("button", { name: "Войти", exact: true }).click();
   await expect(page.getByText("Вход прерван: вы вышли из аккаунта или начали другой вход.", { exact: false })).toBeVisible();
+});
+
+test("a restore without a network shows the dashboard and says that there is no network", async ({ page }) => {
+  await desktop(page, true, true, undefined, "offline");
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+  await expect(page.getByText("No network. Kamori works with the data on this computer and syncs when the connection is back.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop DAV bridge", exact: true })).toBeEnabled();
+  await page.evaluate(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await page.reload();
+  await expect(page.getByText("Нет сети. Kamori работает с данными на этом компьютере и синхронизирует их, когда связь вернётся.", { exact: true })).toBeVisible();
+});
+
+test("a sync problem without its own text names its code", async ({ page }) => {
+  await desktop(page, true, false, undefined, "synthetic_stop");
+  await expect(page.getByText("Sync stopped (code synthetic_stop).", { exact: true })).toBeVisible();
+});
+
+test("a session the server ended returns to the sign-in page and says why", async ({ page }) => {
+  const ipc = await desktop(page, true);
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+  ipc.endSession();
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Your session has ended. Sign in again.", { exact: false })).toBeVisible();
+});
+
+test("a restore whose session has ended explains it on the sign-in page, in Russian as well", async ({ page }) => {
+  await desktop(page, false, false, { code: "session_ended", message: "synthetic" });
+  await expect(page.getByText("Your session has ended. Sign in again.", { exact: false })).toBeVisible();
+  await page.evaluate(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await page.reload();
+  await expect(page.getByText("Сеанс завершён. Войдите снова.", { exact: false })).toBeVisible();
 });
