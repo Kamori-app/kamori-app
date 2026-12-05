@@ -159,7 +159,7 @@ pub(crate) async fn dav_dispatch(
 }
 
 fn is_authorized(state: &LocalBridgeState, headers: &HeaderMap) -> bool {
-    let Some((username, password)) = state.dav_credentials.as_ref() else {
+    let Some((username, password)) = state.dav_credentials() else {
         return false;
     };
     let expected = format!(

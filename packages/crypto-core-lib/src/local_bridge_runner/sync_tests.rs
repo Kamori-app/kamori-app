@@ -66,6 +66,8 @@ struct CloudState {
     requests: Vec<(&'static str, Uuid)>,
     /// Runs while the next read of the log waits for its answer.
     during_next_read: Option<Hook>,
+    /// Every request in order, with the token it carried.
+    seen: Vec<(String, Option<String>)>,
 }
 
 struct Cloud {
@@ -201,6 +203,8 @@ fn ok(value: &impl Serialize) -> Reply {
 }
 
 fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
+    let seen = (request.path.clone(), request.bearer.clone());
+    state.lock().unwrap().seen.push(seen);
     let held = state.lock().unwrap().held.clone();
     if let Some((path, gate)) = held
         && request.path.starts_with(path)
@@ -2627,4 +2631,130 @@ async fn pending_counts_only_own_edits() {
     bob.edit(FIRST, REMOTE_ITEM, "Bob's too").await;
     assert_eq!(bob.counts(FIRST).await, (2, 0, 0));
     bob.remove();
+}
+
+fn tokenless(path: PathBuf, endpoint: &str, refresh: Option<&str>) -> LocalBridgeConfig {
+    let config = LocalBridgeConfig::new(path, endpoint, "")
+        .with_sqlite_key(durability_tests::KEY)
+        .with_device_identity(LocalDeviceIdentity {
+            device_id: Uuid::from_u128(44),
+            signing_private_key: [7; 32],
+        });
+    match refresh {
+        Some(token) => config.with_refresh_token(token),
+        None => config,
+    }
+}
+
+#[tokio::test]
+async fn runner_without_an_access_token_refreshes_on_the_first_request() {
+    let cloud = Cloud::start();
+    cloud.allow_refresh();
+    let path = std::env::temp_dir().join(format!("kamori-sync-{}.sqlite3", Uuid::new_v4()));
+    let runner =
+        LocalBridgeRunner::new(tokenless(path.clone(), &cloud.server.endpoint, Some("T0")))
+            .unwrap();
+    let device = Device { runner, path };
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let seen = cloud.state().seen.clone();
+    assert_eq!(seen[0], ("/auth/refresh".to_string(), None));
+    assert!(seen.len() > 1);
+    for (path, bearer) in &seen[1..] {
+        assert_eq!(bearer.as_deref(), Some("A1"), "{path}");
+    }
+    assert_eq!(cloud.server.count("/auth/refresh"), 1);
+    assert_eq!(device.stored_credentials().0.as_deref(), Some("T1"));
+    // The cache keeps the pair, so a start without an access token needs no own one.
+    let Device { runner, path } = device;
+    drop(runner);
+    let config = tokenless(path.clone(), &cloud.server.endpoint, Some("T0"));
+    let runner = LocalBridgeRunner::new(config).unwrap();
+    assert_eq!(runner.current_access_token().await, "A1");
+    remove_cache(runner, path);
+}
+
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn runner_without_an_access_token_serves_dav_offline() {
+    let path = std::env::temp_dir().join(format!("kamori-sync-{}.sqlite3", Uuid::new_v4()));
+    let mut config =
+        tokenless(path.clone(), "http://127.0.0.1:1", Some("T0")).with_dav_credentials("u", "p");
+    config.bind_addr = "127.0.0.1:0".parse().unwrap();
+    let runner = LocalBridgeRunner::new(config).unwrap();
+    runner.start().await.unwrap();
+    let address = runner.local_addr().await.unwrap();
+    let device = Device { runner, path };
+    device.register(FIRST, 1).await;
+    let dav = DavClient {
+        http: reqwest::Client::new(),
+        collection: format!("http://{address}/caldav/{FIRST}"),
+    };
+    assert_eq!(dav.put("offline", "Saved offline").await.status(), 201);
+    assert_eq!(device.titles(FIRST).await, ["Saved offline"]);
+    assert_eq!(device.queued().len(), 1);
+    device.remove();
+}
+
+#[test]
+fn runner_without_any_token_is_refused() {
+    let path = std::env::temp_dir().join(format!("kamori-sync-{}.sqlite3", Uuid::new_v4()));
+    let refused = LocalBridgeRunner::new(tokenless(path.clone(), "http://127.0.0.1:1", None));
+    assert!(refused.is_err());
+    let config = tokenless(path.clone(), "http://127.0.0.1:1", Some(""));
+    assert!(LocalBridgeRunner::new(config).is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(feature = "local-bridge")]
+#[tokio::test]
+async fn rotated_dav_password_is_the_only_one_the_listener_accepts() {
+    let cloud = Cloud::start();
+    let (device, dav) = DavClient::start(&cloud).await;
+    let status = |password: &'static str| {
+        let request = dav
+            .http
+            .get(&dav.collection)
+            .basic_auth("u", Some(password));
+        async move { soon(request.send()).await.unwrap().status() }
+    };
+    assert_ne!(status("p").await, 401);
+    device.runner.set_dav_credentials("u".into(), "q".into());
+    assert_eq!(status("p").await, 401);
+    assert_ne!(status("q").await, 401);
+    device.remove();
+}
+
+#[test]
+fn codes_are_stable() {
+    let reasons = [
+        (SyncStopReason::Offline, "offline"),
+        (SyncStopReason::RateLimited, "rate_limited"),
+        (SyncStopReason::Unavailable, "unavailable"),
+        (SyncStopReason::SessionEnded, "session_ended"),
+        (SyncStopReason::AccessLost, "access_lost"),
+        (SyncStopReason::SpaceTrashed, "space_trashed"),
+        (SyncStopReason::MissingKey, "missing_key"),
+        (SyncStopReason::InvalidHistory, "invalid_history"),
+        (SyncStopReason::Storage, "storage"),
+    ];
+    for (reason, code) in reasons {
+        assert_eq!(reason.code(), code);
+    }
+    assert_eq!(HoldState::Blocked.code(), "blocked");
+    assert_eq!(HoldState::WaitingForKeys.code(), "waiting_for_keys");
+    let refused = CloudError::Refused {
+        status: 403,
+        code: "space_read_only".into(),
+    };
+    let errors = [
+        (CloudError::Offline, "offline"),
+        (CloudError::Unavailable, "unavailable"),
+        (CloudError::RateLimited, "rate_limited"),
+        (CloudError::SessionEnded, "session_ended"),
+        (refused, "space_read_only"),
+    ];
+    for (error, code) in errors {
+        assert_eq!(error.code(), code);
+    }
 }

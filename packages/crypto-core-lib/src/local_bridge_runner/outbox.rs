@@ -57,6 +57,11 @@ pub enum HoldState {
 }
 
 impl HoldState {
+    /// The stable code the app shows and stores.
+    pub fn code(&self) -> &str {
+        self.as_str()
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Blocked => "blocked",

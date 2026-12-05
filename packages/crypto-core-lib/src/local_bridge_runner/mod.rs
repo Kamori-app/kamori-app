@@ -15,7 +15,7 @@ mod sync_tests;
 mod types;
 
 pub use cache::{SetAside, reset_unreadable_cache};
-pub use cloud::{CloudError, send_checked};
+pub use cloud::{CloudError, cloud_http_client, send_checked};
 pub use outbox::HoldState;
 pub use types::{
     CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
@@ -180,8 +180,8 @@ impl RefreshCredentialStore {
 
 impl LocalBridgeRunner {
     pub fn new(config: LocalBridgeConfig) -> Result<Self> {
-        if config.cloud_base_url.trim().is_empty() || config.access_token.trim().is_empty() {
-            return Err(anyhow!("cloud URL and access token are required"));
+        if config.cloud_base_url.trim().is_empty() {
+            return Err(anyhow!("cloud URL is required"));
         }
         let LocalBridgeConfig {
             sqlite_path,
@@ -205,6 +205,9 @@ impl LocalBridgeRunner {
             .recover_rotated_credentials(refresh_token.as_deref())?
             .unwrap_or((access_token, refresh_token.unwrap_or_default()));
         let refresh_token = (!refresh_token.is_empty()).then_some(refresh_token);
+        if access_token.trim().is_empty() && refresh_token.is_none() {
+            return Err(anyhow!("an access token or a refresh token is required"));
+        }
         let attempt_cache = cache.clone();
         let rotation_attempt_source =
             Arc::new(move |refresh: &str| attempt_cache.begin_refresh_rotation(refresh));
@@ -231,13 +234,23 @@ impl LocalBridgeRunner {
                 background: std::sync::Mutex::default(),
                 clock: sync::Clock::default(),
                 #[cfg(feature = "local-bridge")]
-                dav_credentials: dav_username.zip(dav_password),
+                dav_credentials: std::sync::RwLock::new(dav_username.zip(dav_password)),
             }),
             #[cfg(feature = "local-bridge")]
             bind_addr,
             #[cfg(feature = "local-bridge")]
             lifecycle: Arc::new(Mutex::new(ServerLifecycle::default())),
         })
+    }
+
+    #[cfg(feature = "local-bridge")]
+    pub fn set_dav_credentials(&self, username: String, password: String) {
+        let mut credentials = self
+            .state
+            .dav_credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *credentials = Some((username, password));
     }
 
     #[cfg(all(test, feature = "frb"))]
@@ -266,7 +279,7 @@ impl LocalBridgeRunner {
         if lifecycle.handle.is_some() {
             return Ok(());
         }
-        if self.state.dav_credentials.is_none() {
+        if self.state.dav_credentials().is_none() {
             return Err(anyhow!("dedicated DAV credentials are required"));
         }
         if !self.bind_addr.ip().is_loopback() {
@@ -752,10 +765,19 @@ pub(crate) struct LocalBridgeState {
     background: std::sync::Mutex<sync::BackgroundSending>,
     clock: sync::Clock,
     #[cfg(feature = "local-bridge")]
-    dav_credentials: Option<(String, String)>,
+    dav_credentials: std::sync::RwLock<Option<(String, String)>>,
 }
 
 impl LocalBridgeState {
+    /// The pair the listener accepts now; a replacement takes effect at the next request.
+    #[cfg(feature = "local-bridge")]
+    fn dav_credentials(&self) -> Option<(String, String)> {
+        let credentials = self.dav_credentials.read();
+        credentials
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     async fn list_materialized_pim_branches(
         &self,
         space_id: Uuid,

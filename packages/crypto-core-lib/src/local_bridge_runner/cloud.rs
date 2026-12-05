@@ -61,6 +61,19 @@ pub enum CloudError {
     Refused { status: u16, code: String },
 }
 
+impl CloudError {
+    /// The server's code for a refusal, otherwise a stable word for the failure.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Offline => "offline",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::SessionEnded => "session_ended",
+            Self::Refused { code, .. } => code,
+        }
+    }
+}
+
 /// The body every Kamori error carries. All three fields are required, so a
 /// proxy's body that merely resembles it is not taken for one.
 #[derive(Deserialize)]
@@ -459,10 +472,13 @@ impl CloudSyncClient {
             self.unless_stopped(answer).await?
         };
         let access_token = self.tokens.read().await.access_token.clone();
-        match send(&access_token).await? {
-            Ok(response) => return Ok(response),
-            Err(CloudError::SessionEnded) => {}
-            Err(error) => return Err(with_operation(error, operation)),
+        // Without an access token the refresh comes first: an empty one is never sent.
+        if !access_token.is_empty() {
+            match send(&access_token).await? {
+                Ok(response) => return Ok(response),
+                Err(CloudError::SessionEnded) => {}
+                Err(error) => return Err(with_operation(error, operation)),
+            }
         }
         self.try_refresh_tokens(&access_token)
             .await
@@ -700,6 +716,14 @@ pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Respo
         let text = format!("decode msgpack payload: {kind}");
         anyhow::Error::new(error).context(kind).context(text)
     })
+}
+
+/// The client every request to the server goes through: connection timeout 5 s,
+/// request timeout 20 s.
+pub fn cloud_http_client() -> Result<reqwest::Client> {
+    cloud_http_client_builder()
+        .build()
+        .context("build cloud HTTP client")
 }
 
 fn cloud_http_client_builder() -> reqwest::ClientBuilder {

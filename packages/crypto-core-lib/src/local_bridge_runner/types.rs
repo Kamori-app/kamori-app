@@ -256,6 +256,11 @@ impl SyncStopReason {
         Self::Storage,
     ];
 
+    /// The stable code the app shows and stores.
+    pub fn code(&self) -> &str {
+        self.as_str()
+    }
+
     /// The form the cache and the app use.
     pub(crate) fn as_str(self) -> &'static str {
         match self {

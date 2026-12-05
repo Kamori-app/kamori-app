@@ -2065,6 +2065,7 @@ pub(super) fn list_spaces(conn: &Connection, server: &str) -> Result<Vec<SpaceRe
     Ok(spaces)
 }
 
+#[cfg(feature = "local-bridge")]
 pub(super) fn space_is_read_only(conn: &Connection, server: &str, space_id: Uuid) -> Result<bool> {
     let account = scope_account(conn)?;
     Ok(conn
