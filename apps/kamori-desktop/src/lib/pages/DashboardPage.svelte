@@ -10,6 +10,7 @@
 
   const copies = {
     en: {
+      states: 'Space states',
       title: 'Desktop control center', intro: 'Encrypted sync is primary. The local DAV bridge is an optional compatibility layer.', running: 'Running', stopped: 'Stopped',
       server: 'Local DAV bridge', port: 'Address', spaces: 'Spaces', vaults: 'Encrypted spaces', items: 'Synced items', cache: 'Applied to local cache',
       start: 'Start DAV bridge', stop: 'Stop DAV bridge', syncing: 'Syncing…', sync: 'Sync now', hide: 'Hide DAV details', show: 'Set up a DAV app',
@@ -42,6 +43,7 @@
       } as Partial<Record<string, string>>,
     },
     ru: {
+      states: 'Состояние пространств',
       title: 'Центр управления', intro: 'Основа продукта — зашифрованная синхронизация. Локальный DAV-мост остаётся необязательным слоем совместимости.', running: 'Работает', stopped: 'Остановлен',
       server: 'Локальный DAV-мост', port: 'Адрес', spaces: 'Пространства', vaults: 'Зашифрованные пространства', items: 'Синхронизировано', cache: 'Применено к локальному кешу',
       start: 'Запустить DAV-мост', stop: 'Остановить DAV-мост', syncing: 'Синхронизация…', sync: 'Синхронизировать', hide: 'Скрыть данные DAV', show: 'Настроить DAV-приложение',
@@ -239,6 +241,7 @@
     <Button disabled={$session.serverRunning} on:click={startServer}>{copy.start}</Button>
     <Button variant="ghost" disabled={!$session.serverRunning} on:click={stopServer}>{copy.stop}</Button>
     <Button variant="secondary" disabled={syncing} on:click={syncNow}>{syncing ? copy.syncing : copy.sync}</Button>
+    <Button variant="ghost" on:click={() => navigate('/states')}>{copy.states}</Button>
     <Button variant="secondary" on:click={davInfo ? hideDavSetup : showDavSetup}>
       {davInfo ? copy.hide : copy.show}
     </Button>

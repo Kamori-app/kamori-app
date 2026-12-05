@@ -1,7 +1,10 @@
 //! The runner of the session: sync for as long as the session lasts, and the local DAV
 //! listener whenever the user has it on.
 use crate::{
-    models::{DavCollectionEndpoint, DavConnectionInfo, LocalServerStatus, LogoutResult, UiError},
+    models::{
+        DavCollectionEndpoint, DavConnectionInfo, HeldEditView, LocalServerStatus, LogoutResult,
+        SpaceState, UiError,
+    },
     state::{CollectionRecord, DesktopState, SyncStatus, not_signed_in},
 };
 use crypto_core_lib::local_bridge_runner::{
@@ -496,6 +499,135 @@ pub(super) async fn run_sync(state: &DesktopState) -> Result<u64, UiError> {
     sync_cycle(state, &runner, true).await
 }
 
+/// The state of every space the session knows, from the cache: no request is made, so
+/// the window may ask every few seconds. Spaces without a key come last.
+#[tauri::command]
+pub async fn space_states(state: State<'_, DesktopState>) -> Result<Vec<SpaceState>, UiError> {
+    read_space_states(state.inner()).await
+}
+
+pub(super) async fn read_space_states(state: &DesktopState) -> Result<Vec<SpaceState>, UiError> {
+    // The runner is cloned out: nothing waits for the cache while `state.bridge` is held.
+    let runner = state.require_runner().await?;
+    let statuses = runner.space_statuses().await.map_err(cache_error)?;
+    let collections = state.collections.read().await;
+    let mut states = statuses
+        .into_iter()
+        .map(|status| {
+            let space_id = status.space_id.to_string();
+            let known = collections.get(&space_id).filter(|_| status.available);
+            SpaceState {
+                name: known.map(|space| space.name.clone()).unwrap_or_default(),
+                read_only: known.is_some_and(|space| space.read_only),
+                space_id,
+                available: status.available,
+                synced_at_ms: status.synced_at_ms,
+                stopped: status.stopped.map(|reason| reason.code().to_string()),
+                pending: status.pending,
+                blocked: status.blocked,
+                waiting_for_keys: status.waiting_for_keys,
+            }
+        })
+        .collect::<Vec<_>>();
+    states.sort_by(|left, right| {
+        (!left.available, &left.name, &left.space_id).cmp(&(
+            !right.available,
+            &right.name,
+            &right.space_id,
+        ))
+    });
+    Ok(states)
+}
+
+/// The edits of this device that are not being sent, oldest first.
+#[tauri::command]
+pub async fn held_edits(state: State<'_, DesktopState>) -> Result<Vec<HeldEditView>, UiError> {
+    read_held_edits(state.inner()).await
+}
+
+pub(super) async fn read_held_edits(state: &DesktopState) -> Result<Vec<HeldEditView>, UiError> {
+    let runner = state.require_runner().await?;
+    let held = runner.held_edits().await.map_err(cache_error)?;
+    let collections = state.collections.read().await;
+    Ok(held
+        .into_iter()
+        .map(|edit| HeldEditView {
+            space_name: collections
+                .get(&edit.space_id.to_string())
+                .map(|space| space.name.clone())
+                .unwrap_or_default(),
+            space_id: edit.space_id.to_string(),
+            operation_id: edit.operation_id.to_string(),
+            title: edit.title,
+            deletes_item: edit.deletes_item,
+            state: edit.state.code().to_string(),
+            reason_code: edit.reason_code,
+            dependents: edit.dependents,
+        })
+        .collect())
+}
+
+/// Lifts the hold of the blocked edits of a space and sends them at once. If the server
+/// refuses them again they are blocked again, and the next read of the states says so.
+#[tauri::command]
+pub async fn retry_space(state: State<'_, DesktopState>, space_id: String) -> Result<(), UiError> {
+    retry_space_now(state.inner(), parse_id(&space_id)?).await
+}
+
+fn parse_id(id: &str) -> Result<Uuid, UiError> {
+    Uuid::parse_str(id).map_err(|_| UiError::new("invalid_id", "the id is no UUID"))
+}
+
+pub(super) async fn retry_space_now(state: &DesktopState, space_id: Uuid) -> Result<(), UiError> {
+    let runner = state.require_runner().await?;
+    runner
+        .release_blocked_edits(space_id)
+        .await
+        .map_err(cache_error)?;
+    let report = runner.sync_space(space_id).await;
+    state
+        .record_sync_results(&BTreeMap::from([(space_id, report.applied)]))
+        .await;
+    // A refresh during the send rotated the tokens.
+    sync_runtime_tokens(state, &runner).await?;
+    if let Some(stop) = &report.stopped
+        && stop.reason.code() == SESSION_ENDED
+    {
+        hand_off_sign_out(state, &runner);
+        return Err(UiError::new(stop.reason.code(), &stop.message));
+    }
+    Ok(())
+}
+
+/// Gives up one blocked edit of the user and the edits made from it, and returns how
+/// many were lost. The core refuses an edit that waits for keys and an edit of another
+/// account.
+#[tauri::command]
+pub async fn discard_edit(
+    state: State<'_, DesktopState>,
+    space_id: String,
+    operation_id: String,
+) -> Result<u32, UiError> {
+    discard_edit_now(
+        state.inner(),
+        parse_id(&space_id)?,
+        parse_id(&operation_id)?,
+    )
+    .await
+}
+
+pub(super) async fn discard_edit_now(
+    state: &DesktopState,
+    space_id: Uuid,
+    operation_id: Uuid,
+) -> Result<u32, UiError> {
+    let runner = state.require_runner().await?;
+    runner
+        .discard_blocked_edit(space_id, operation_id)
+        .await
+        .map_err(|error| UiError::new("edit_not_discarded", format!("{error:#}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +658,298 @@ mod tests {
         assert!(state.require_access_token().await.is_err());
         drop(runner);
         std::fs::remove_file(path).unwrap();
+    }
+
+    const SPACE: uuid::Uuid = uuid::Uuid::from_u128(0x51);
+    const ITEM: uuid::Uuid = uuid::Uuid::from_u128(0x61);
+
+    /// A server that keeps no log. Uploads are refused with `refusal` while it is set.
+    struct Cloud {
+        base: String,
+        refusal: std::sync::Arc<std::sync::Mutex<Option<(u16, &'static str)>>>,
+        uploads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Cloud {
+        fn start() -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let refusal = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let uploads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (shared, counted) = (refusal.clone(), uploads.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let (shared, counted) = (shared.clone(), counted.clone());
+                    std::thread::spawn(move || {
+                        let mut bytes = Vec::new();
+                        let mut chunk = [0; 4096];
+                        let (head, length) = loop {
+                            let count = stream.read(&mut chunk).unwrap();
+                            bytes.extend_from_slice(&chunk[..count]);
+                            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                                continue;
+                            };
+                            let head = String::from_utf8_lossy(&bytes[..end]).to_string();
+                            let length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            if bytes.len() >= end + 4 + length {
+                                break (head, length);
+                            }
+                        };
+                        let _ = length;
+                        let path = head.split_whitespace().nth(1).unwrap().to_string();
+                        let (status, body) = if path == "/operations" {
+                            match *shared.lock().unwrap() {
+                                Some((status, code)) => (
+                                    status,
+                                    serde_json::json!({"code": code, "message": "m", "request_id": "r"}),
+                                ),
+                                None => {
+                                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    (
+                                        200,
+                                        serde_json::json!({"accepted": true, "duplicate": false, "space_seq": 1}),
+                                    )
+                                }
+                            }
+                        } else if path.contains("/devices") {
+                            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+                            let device = serde_json::json!({
+                                "device_id": uuid::Uuid::from_u128(44),
+                                "signing_public_key": key.verifying_key().to_bytes().to_vec(),
+                            });
+                            (200, serde_json::json!({ "devices": [device] }))
+                        } else {
+                            let since = path.rsplit("since=").next().unwrap_or("0");
+                            let since =
+                                since.split('&').next().unwrap().parse::<u64>().unwrap_or(0);
+                            (
+                                200,
+                                serde_json::json!({"operations": [], "next_cursor": since}),
+                            )
+                        };
+                        let body = rmp_serde::to_vec_named(&body).unwrap();
+                        write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/msgpack\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                        stream.write_all(&body).unwrap();
+                    });
+                }
+            });
+            Self {
+                base,
+                refusal,
+                uploads,
+            }
+        }
+
+        fn refuse(&self, status: u16, code: &'static str) {
+            *self.refusal.lock().unwrap() = Some((status, code));
+        }
+
+        fn accept(&self) {
+            *self.refusal.lock().unwrap() = None;
+        }
+
+        fn uploads(&self) -> usize {
+            self.uploads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn runner_at(path: &std::path::Path, base: &str, device: u128) -> LocalBridgeRunner {
+        use crypto_core_lib::local_bridge_runner::LocalDeviceIdentity;
+        let config = LocalBridgeConfig::new(path.to_path_buf(), base, "A0")
+            .with_sqlite_key([7; 32])
+            .with_refresh_token("T0")
+            .with_device_identity(LocalDeviceIdentity {
+                device_id: uuid::Uuid::from_u128(device),
+                signing_private_key: if device == 44 { [7; 32] } else { [9; 32] },
+            });
+        LocalBridgeRunner::new(config).unwrap()
+    }
+
+    async fn signed_in(
+        base: &str,
+        name: &str,
+        read_only: bool,
+    ) -> (DesktopState, LocalBridgeRunner) {
+        let state = DesktopState::for_tests(base);
+        let path = state.cache_path().to_path_buf();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let runner = runner_at(&path, base, 44);
+        runner
+            .register_collection_key_epoch_from(SPACE.to_string(), 1, [1; 32], 0)
+            .await
+            .unwrap();
+        state
+            .upsert_collection(CollectionRecord {
+                id: SPACE.to_string(),
+                name: name.into(),
+                cmk: [1; 32],
+                key_epoch: 1,
+                sync_start_seq: 0,
+                synced_items: 0,
+                read_only,
+            })
+            .await;
+        *state.bridge.lock().await = Some(runner.clone());
+        (state, runner)
+    }
+
+    async fn edit(runner: &LocalBridgeRunner, item: uuid::Uuid, title: &str) -> uuid::Uuid {
+        use crypto_core_lib::pim::{PimResourceKind, PimValue};
+        let fields = BTreeMap::from([("title".to_string(), PimValue::Text(title.into()))]);
+        runner
+            .upsert_pim_item(SPACE, item, PimResourceKind::Task, fields)
+            .await
+            .unwrap()
+    }
+
+    /// The window asks again every few seconds: reading must need no network.
+    #[tokio::test]
+    async fn space_states_name_the_space_and_are_read_without_a_network() {
+        let (state, runner) = signed_in("http://127.0.0.1:9", "Family", true).await;
+        let queued = edit(&runner, ITEM, "Milk").await;
+
+        let states = read_space_states(&state).await.unwrap();
+        assert_eq!(states.len(), 1);
+        let space = &states[0];
+        assert_eq!(space.space_id, SPACE.to_string());
+        assert_eq!(space.name, "Family");
+        assert!(space.available && space.read_only);
+        assert_eq!(
+            (space.pending, space.blocked, space.waiting_for_keys),
+            (1, 0, 0)
+        );
+        assert_eq!((space.stopped.as_deref(), space.synced_at_ms), (None, None));
+        assert!(read_held_edits(&state).await.unwrap().is_empty());
+
+        // The key is gone: only the edit is left, and the name with it.
+        runner
+            .unregister_collection_key(SPACE.to_string())
+            .await
+            .unwrap();
+        state.collections.write().await.clear();
+        let states = read_space_states(&state).await.unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!((states[0].available, states[0].name.as_str()), (false, ""));
+        assert_eq!(states[0].pending, 1);
+        let _ = queued;
+    }
+
+    #[tokio::test]
+    async fn space_states_need_a_session() {
+        let state = DesktopState::for_tests("http://127.0.0.1:9");
+        assert_eq!(
+            read_space_states(&state).await.unwrap_err().code,
+            "session_ended"
+        );
+        assert_eq!(
+            read_held_edits(&state).await.unwrap_err().code,
+            "session_ended"
+        );
+        assert_eq!(
+            retry_space_now(&state, SPACE).await.unwrap_err().code,
+            "session_ended"
+        );
+        assert_eq!(
+            discard_edit_now(&state, SPACE, ITEM)
+                .await
+                .unwrap_err()
+                .code,
+            "session_ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_space_sends_the_edit_that_was_released() {
+        let cloud = Cloud::start();
+        let (state, runner) = signed_in(&cloud.base, "Family", false).await;
+        let blocked = edit(&runner, ITEM, "Milk").await;
+        cloud.refuse(403, "space_read_only");
+        let reports = runner.sync_spaces().await;
+        assert!(reports[&SPACE].stopped.is_none(), "{:?}", reports[&SPACE]);
+        let held = read_held_edits(&state).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].operation_id, blocked.to_string());
+        assert_eq!(held[0].space_name, "Family");
+        assert_eq!(
+            (
+                held[0].title.as_str(),
+                held[0].state.as_str(),
+                held[0].reason_code.as_str()
+            ),
+            ("Milk", "blocked", "space_read_only")
+        );
+        assert_eq!(read_space_states(&state).await.unwrap()[0].blocked, 1);
+        assert_eq!(cloud.uploads(), 0);
+
+        // Retrying while the server still refuses blocks the edit again.
+        retry_space_now(&state, SPACE).await.unwrap();
+        assert_eq!(read_space_states(&state).await.unwrap()[0].blocked, 1);
+
+        cloud.accept();
+        retry_space_now(&state, SPACE).await.unwrap();
+        assert_eq!(cloud.uploads(), 1);
+        let space = &read_space_states(&state).await.unwrap()[0];
+        assert_eq!((space.pending, space.blocked), (0, 0));
+        assert!(read_held_edits(&state).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discard_edit_removes_a_blocked_edit_and_its_dependants() {
+        let cloud = Cloud::start();
+        let (state, runner) = signed_in(&cloud.base, "Family", false).await;
+        let root = edit(&runner, ITEM, "Milk").await;
+        edit(&runner, ITEM, "Milk and bread").await;
+        cloud.refuse(403, "space_read_only");
+        runner.sync_spaces().await;
+        let held = read_held_edits(&state).await.unwrap();
+        assert_eq!((held.len(), held[0].dependents), (1, 1));
+
+        let removed = discard_edit_now(&state, SPACE, root).await.unwrap();
+        assert_eq!(removed, 2);
+        assert!(read_held_edits(&state).await.unwrap().is_empty());
+        assert!(read_space_states(&state).await.unwrap()[0].pending == 0);
+    }
+
+    #[tokio::test]
+    async fn discard_edit_refuses_edits_that_wait_for_keys_and_edits_of_other_accounts() {
+        let cloud = Cloud::start();
+        let (state, runner) = signed_in(&cloud.base, "Family", false).await;
+        let waiting = edit(&runner, ITEM, "Milk").await;
+        cloud.refuse(409, "stale_key_epoch");
+        runner.sync_spaces().await;
+        let held = read_held_edits(&state).await.unwrap();
+        assert_eq!(held[0].state, "waiting_for_keys");
+        assert_eq!(
+            read_space_states(&state).await.unwrap()[0].waiting_for_keys,
+            1
+        );
+        assert!(discard_edit_now(&state, SPACE, waiting).await.is_err());
+        assert_eq!(read_held_edits(&state).await.unwrap().len(), 1);
+
+        // Another account of this computer shares the cache and sees none of it.
+        let blocked = edit(&runner, uuid::Uuid::from_u128(0x62), "Bread").await;
+        cloud.refuse(403, "space_read_only");
+        runner.sync_spaces().await;
+        let path = state.cache_path().to_path_buf();
+        let other = runner_at(&path, &cloud.base, 45);
+        other
+            .register_collection_key_epoch_from(SPACE.to_string(), 1, [1; 32], 0)
+            .await
+            .unwrap();
+        *state.bridge.lock().await = Some(other);
+        assert!(read_held_edits(&state).await.unwrap().is_empty());
+        assert!(discard_edit_now(&state, SPACE, blocked).await.is_err());
+        *state.bridge.lock().await = Some(runner);
+        assert_eq!(read_held_edits(&state).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

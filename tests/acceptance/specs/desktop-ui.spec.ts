@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import { uiHost } from "./uiHost";
 let host: Awaited<ReturnType<typeof uiHost>>;
 test.beforeAll(async () => { host = await uiHost("desktop"); });
@@ -16,6 +17,8 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const holds = new Set<string>();
   if (startFailure) failures.set("restore_session", startFailure);
   let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4 }];
+  let spaceStates: any[] = [];
+  let heldEdits: any[] = [];
   await page.exposeFunction("uiIpc", async (call: Call) => {
     calls.push(call);
     if (failures.has(call.command)) throw failure(failures.get(call.command)!);
@@ -29,6 +32,14 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
       case "stop_local_server": running = false; return { running, bind_addr: "127.0.0.1:8181" };
       case "sync_now": return 3;
+      case "space_states": return spaceStates;
+      case "held_edits": return heldEdits;
+      case "retry_space": return;
+      case "discard_edit": {
+        const edit = heldEdits.find(one => one.operation_id === call.payload.operationId);
+        heldEdits = heldEdits.filter(one => one !== edit);
+        return 1 + (edit?.dependents ?? 0);
+      }
       case "list_collections": return collections;
       case "create_collection": {
         const collection = { id: "space-2", name: call.payload.name, synced_items: 0 };
@@ -42,7 +53,9 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   await expect.poll(() => calls.filter(c => c.command === started).length).toBeGreaterThan(0);
   // The server ends the session, and the background signs it out.
   const endSession = () => { restored = false; running = false; syncProblem = "session_ended"; };
-  return { calls, failures, holds, pending, endSession };
+  const setStates = (next: any[]) => { spaceStates = next; };
+  const setHeld = (next: any[]) => { heldEdits = next; };
+  return { calls, failures, holds, pending, endSession, setStates, setHeld };
 }
 
 test("desktop is sign-in-only, blocks blank credentials, and recovers after a rejected sign-in", async ({ page }) => {
@@ -267,3 +280,273 @@ test("a restore whose session has ended explains it on the sign-in page, in Russ
   await page.reload();
   await expect(page.getByText("Сеанс завершён. Войдите снова.", { exact: false })).toBeVisible();
 });
+
+// What the desktop reports of a space and of an edit that is not being sent.
+const SYNCED_AT = 1_796_466_000_000;
+const space = (over: Record<string, unknown> = {}) => ({
+  space_id: "space-1", name: "Family", available: true, read_only: false, synced_at_ms: SYNCED_AT,
+  stopped: null, pending: 0, blocked: 0, waiting_for_keys: 0, ...over,
+});
+const heldEdit = (over: Record<string, unknown> = {}) => ({
+  space_id: "space-1", space_name: "Family", operation_id: "op-1", title: "Milk", deletes_item: false,
+  state: "blocked", reason_code: "space_read_only", dependents: 0, ...over,
+});
+const openStates = async (page: Page, ru = false) => {
+  await page.getByRole("button", { name: ru ? "Состояние пространств" : "Space states", exact: true }).click();
+  await expect(page.getByRole("heading", { name: ru ? "Состояние пространств" : "Space states", exact: true })).toBeVisible();
+};
+
+const everyState = [
+  space({ space_id: "s-synced", name: "Synced space" }),
+  space({ space_id: "s-never", name: "Never space", synced_at_ms: null }),
+  space({ space_id: "s-queued", name: "Queued space", pending: 3 }),
+  space({ space_id: "s-blocked", name: "Blocked space", blocked: 2 }),
+  space({ space_id: "s-keys", name: "Keys space", waiting_for_keys: 1 }),
+  space({ space_id: "s-stopped", name: "Stopped space", stopped: "offline", pending: 1 }),
+  space({ space_id: "s-reader", name: "Reader space", read_only: true }),
+  space({ space_id: "s-odd", name: "Odd space", stopped: "synthetic_stop" }),
+  space({ space_id: "s-gone", name: "", available: false, pending: 0, blocked: 2 }),
+];
+const rowOf = (page: Page, name: string) => page.getByRole("listitem").filter({ hasText: name }).first();
+
+test("the screen shows every state of a space in English", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates(everyState);
+  await openStates(page);
+  await expect(rowOf(page, "Synced space")).toContainText(/Synced · .*2026/);
+  await expect(rowOf(page, "Never space")).toContainText("Not synced yet");
+  await expect(rowOf(page, "Queued space")).toContainText("Not sent: 3");
+  await expect(rowOf(page, "Queued space")).not.toContainText("Synced");
+  await expect(rowOf(page, "Blocked space")).toContainText("Blocked: 2");
+  await expect(rowOf(page, "Keys space")).toContainText("Waiting for new keys: 1");
+  await expect(rowOf(page, "Stopped space")).toContainText("Stopped: No connection");
+  await expect(rowOf(page, "Stopped space")).toContainText("Not sent: 1");
+  await expect(rowOf(page, "Reader space")).toContainText("Read only");
+  await expect(rowOf(page, "Synced space")).not.toContainText("Read only");
+  await expect(rowOf(page, "Odd space")).toContainText("Stopped: Something went wrong (code synthetic_stop).");
+  await expect(page.getByRole("listitem").filter({ hasText: "Space unavailable" })).toContainText("2 edits");
+});
+
+test("the screen shows every state of a space in Russian", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([...everyState.slice(0, 8), space({ space_id: "s-gone", name: "", available: false, blocked: 1 }), space({ space_id: "s-gone-2", name: "", available: false, blocked: 3 })]);
+  await openStates(page, true);
+  await expect(rowOf(page, "Synced space")).toContainText(/Синхронизировано · .*2026/);
+  await expect(rowOf(page, "Never space")).toContainText("Ещё не синхронизировано");
+  await expect(rowOf(page, "Queued space")).toContainText("Не отправлено: 3");
+  await expect(rowOf(page, "Blocked space")).toContainText("Заблокировано: 2");
+  await expect(rowOf(page, "Keys space")).toContainText("Ждут новых ключей: 1");
+  await expect(rowOf(page, "Stopped space")).toContainText("Остановлено: Нет соединения");
+  await expect(rowOf(page, "Reader space")).toContainText("Только чтение");
+  await expect(rowOf(page, "Odd space")).toContainText("Остановлено: Что-то пошло не так (код synthetic_stop).");
+  const gone = page.getByRole("listitem").filter({ hasText: "Пространство недоступно" });
+  await expect(gone.nth(0)).toContainText("1 правка");
+  await expect(gone.nth(1)).toContainText("3 правки");
+});
+
+test("every stop reason has its own words in both languages", async ({ page }) => {
+  const reasons: Record<string, [string, string]> = {
+    offline: ["No connection", "Нет соединения"], rate_limited: ["The server asks to wait", "Сервер просит подождать"],
+    unavailable: ["The server is not responding", "Сервер не отвечает"], session_ended: ["The session ended, sign in again", "Сеанс закончился, войдите снова"],
+    access_lost: ["Access to the space was removed", "Доступ к пространству закрыт"], space_trashed: ["The space is in the trash", "Пространство в корзине"],
+    missing_key: ["The key of the space is missing", "Нет ключа пространства"], invalid_history: ["The history of the space cannot be verified", "Историю пространства не удаётся проверить"],
+    storage: ["Local data could not be read or written", "Не удалось прочитать или записать локальные данные"],
+  };
+  const ipc = await desktop(page, true, true);
+  ipc.setStates(Object.keys(reasons).map(code => space({ space_id: code, name: `Space ${code}`, stopped: code })));
+  await openStates(page);
+  for (const [code, [en]] of Object.entries(reasons)) await expect(rowOf(page, `Space ${code}`)).toContainText(`Stopped: ${en}`);
+  await page.evaluate(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Состояние пространств", exact: true })).toBeVisible();
+  for (const [code, [, ru]] of Object.entries(reasons)) await expect(rowOf(page, `Space ${code}`)).toContainText(`Остановлено: ${ru}`);
+});
+
+test("held edits name what they change and why the server refused them", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space({ blocked: 3 })]);
+  ipc.setHeld([
+    heldEdit({ operation_id: "op-1", title: "Milk" }),
+    heldEdit({ operation_id: "op-2", title: "Bread", deletes_item: true, reason_code: "quota_exceeded" }),
+    heldEdit({ operation_id: "op-3", title: "", reason_code: "synthetic_refusal" }),
+  ]);
+  await openStates(page);
+  await expect(page.getByRole("heading", { name: "Edits not sent", exact: true })).toBeVisible();
+  await expect(rowOf(page, "Milk")).toContainText("Change");
+  await expect(rowOf(page, "Milk")).toContainText("You can only read this space");
+  await expect(rowOf(page, "Bread")).toContainText("Deletion");
+  await expect(rowOf(page, "Bread")).toContainText("The limit of the space was reached");
+  await expect(rowOf(page, "Untitled")).toContainText("The server refused the edit (code: synthetic_refusal)");
+  await page.evaluate(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Состояние пространств", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Неотправленные правки", exact: true })).toBeVisible();
+  await expect(rowOf(page, "Milk")).toContainText("Изменение");
+  await expect(rowOf(page, "Milk")).toContainText("Вам разрешено только читать это пространство");
+  await expect(rowOf(page, "Bread")).toContainText("Удаление");
+  await expect(rowOf(page, "Без названия")).toContainText("Сервер отклонил правку (код: synthetic_refusal)");
+});
+
+test("no held edits says so", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space()]);
+  await openStates(page);
+  await expect(page.getByText("No edits are held", { exact: true })).toBeVisible();
+});
+
+test("retry lifts the block of the space and reads the states again", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space({ blocked: 1 })]);
+  ipc.setHeld([heldEdit()]);
+  await openStates(page);
+  const before = ipc.calls.filter(c => c.command === "space_states").length;
+  ipc.setStates([space()]);
+  ipc.setHeld([]);
+  await rowOf(page, "Milk").getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByText("No edits are held", { exact: true })).toBeVisible();
+  expect(ipc.calls.filter(c => c.command === "retry_space")).toEqual([{ command: "retry_space", payload: { spaceId: "space-1" } }]);
+  expect(ipc.calls.filter(c => c.command === "space_states").length).toBeGreaterThan(before);
+});
+
+test("deleting an edit asks first, names the dependent edits and defaults to Cancel", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space({ blocked: 1 })]);
+  ipc.setHeld([heldEdit({ dependents: 2 })]);
+  await openStates(page);
+  const remove = rowOf(page, "Milk").getByRole("button", { name: "Delete edit", exact: true });
+  await remove.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("The edit “Milk” will be deleted from this computer only. It was never saved on the server.");
+  await expect(dialog).toContainText("2 more edits made from it will be deleted too.");
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await remove.click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([]);
+  await expect(rowOf(page, "Milk")).toBeVisible();
+  ipc.setStates([space()]);
+  await remove.click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete edit", exact: true }).click();
+  await expect(page.getByText("No edits are held", { exact: true })).toBeVisible();
+  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1" } }]);
+});
+
+test("the deletion confirmation is in Russian and names one dependent edit", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space({ blocked: 1 })]);
+  ipc.setHeld([heldEdit({ dependents: 1 }), heldEdit({ operation_id: "op-5", title: "Хлеб", dependents: 5 })]);
+  await openStates(page, true);
+  await rowOf(page, "Milk").getByRole("button", { name: "Удалить правку", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Правка «Milk» будет удалена только с этого компьютера. Она не была сохранена на сервере.");
+  await expect(dialog).toContainText("Вместе с ней будет удалена ещё 1 правка, сделанная на её основе.");
+  await expect(dialog.getByRole("button", { name: "Отмена", exact: true })).toBeFocused();
+  await dialog.getByRole("button", { name: "Отмена", exact: true }).click();
+  await rowOf(page, "Хлеб").getByRole("button", { name: "Удалить правку", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("Вместе с ней будут удалены ещё 5 правок, сделанных на её основе.");
+  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([]);
+});
+
+test("an edit that waits for new keys has no buttons, only the explanation", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space({ waiting_for_keys: 1 })]);
+  ipc.setHeld([heldEdit({ state: "waiting_for_keys", reason_code: "stale_key_epoch" })]);
+  await openStates(page);
+  const row = rowOf(page, "Milk");
+  await expect(row).toContainText("The keys of the space changed before this edit was sent. It stays on this computer.");
+  await expect(row.getByRole("button")).toHaveCount(0);
+  await page.evaluate(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Состояние пространств", exact: true })).toBeVisible();
+  await expect(rowOf(page, "Milk")).toContainText("Ключи пространства сменились, пока правка не была отправлена. Она остаётся на этом компьютере.");
+  await expect(rowOf(page, "Milk").getByRole("button")).toHaveCount(0);
+});
+
+test("a refused deletion is explained and the edit stays", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space({ blocked: 1 })]);
+  ipc.setHeld([heldEdit()]);
+  await openStates(page);
+  ipc.failures.set("discard_edit", { code: "edit_not_discarded", message: "the edit is not blocked and was not discarded" });
+  await rowOf(page, "Milk").getByRole("button", { name: "Delete edit", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete edit", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("The edit could not be deleted: it is not blocked any more.");
+  await expect(rowOf(page, "Milk")).toBeVisible();
+  ipc.failures.set("retry_space", { code: "synthetic_new_code", message: "synthetic detail" });
+  await rowOf(page, "Milk").getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Something went wrong (code synthetic_new_code).");
+});
+
+test("a new state appears without any action of the user", async ({ page }) => {
+  await page.clock.install();
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space()]);
+  await openStates(page);
+  await expect(rowOf(page, "Family")).toContainText("Synced");
+  ipc.setStates([space({ pending: 2, stopped: "unavailable" })]);
+  ipc.setHeld([heldEdit()]);
+  await expect(rowOf(page, "Family")).not.toContainText("Not sent: 2");
+  await page.clock.runFor(5_000);
+  await expect(rowOf(page, "Family").first()).toContainText("Not sent: 2");
+  await expect(rowOf(page, "Family").first()).toContainText("Stopped: The server is not responding");
+  await expect(rowOf(page, "Milk")).toBeVisible();
+  // It stops asking when the page is left.
+  await page.getByRole("button", { name: "Dashboard", exact: true }).click();
+  const asked = ipc.calls.filter(c => c.command === "space_states").length;
+  await page.clock.runFor(20_000);
+  expect(ipc.calls.filter(c => c.command === "space_states").length).toBe(asked);
+});
+
+test("the dashboard links to the screen and shows why background sync stopped", async ({ page }) => {
+  const ipc = await desktop(page, true, true, undefined, "unavailable");
+  ipc.setStates([space({ stopped: "unavailable" })]);
+  await expect(page.getByRole("status")).toContainText("The Kamori service is not answering right now.");
+  await openStates(page);
+  await expect(rowOf(page, "Family")).toContainText("Stopped: The server is not responding");
+  await page.getByRole("button", { name: "Dashboard", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+});
+
+test("an ended session found by the screen returns to the sign-in page", async ({ page }) => {
+  const ipc = await desktop(page, true, true);
+  ipc.setStates([space()]);
+  await openStates(page);
+  ipc.failures.set("space_states", { code: "session_ended", message: "sign in again" });
+  ipc.endSession();
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible({ timeout: 15_000 });
+});
+
+// Screenshots for the task report: `KAMORI_SCREENSHOT_DIR=… bun run --filter kamori-desktop test`.
+for (const [language, ru] of [["en", false], ["ru", true]] as const) {
+  test(`screenshot of the states screen in ${language}`, async ({ page }) => {
+    test.skip(!process.env.KAMORI_SCREENSHOT_DIR, "only when asked for");
+    await page.setViewportSize({ width: 1100, height: 1500 });
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true, true);
+    ipc.setStates([
+      space({ space_id: "a", name: ru ? "Семья" : "Family" }),
+      space({ space_id: "b", name: ru ? "Работа" : "Work", pending: 2, stopped: "offline" }),
+      space({ space_id: "c", name: ru ? "Проект" : "Project", read_only: true, blocked: 2 }),
+      space({ space_id: "d", name: ru ? "Соседи" : "Neighbours", waiting_for_keys: 1 }),
+      space({ space_id: "e", name: ru ? "Клуб" : "Club", synced_at_ms: null }),
+      space({ space_id: "f", name: "", available: false, blocked: 3 }),
+    ]);
+    ipc.setHeld([
+      heldEdit({ space_id: "c", space_name: ru ? "Проект" : "Project", title: ru ? "Купить молоко" : "Buy milk", dependents: 1 }),
+      heldEdit({ operation_id: "op-2", space_id: "c", space_name: ru ? "Проект" : "Project", title: ru ? "Встреча" : "Meeting", deletes_item: true, reason_code: "quota_exceeded" }),
+      heldEdit({ operation_id: "op-3", space_id: "d", space_name: ru ? "Соседи" : "Neighbours", title: ru ? "Собрание" : "Gathering", state: "waiting_for_keys", reason_code: "stale_key_epoch" }),
+    ]);
+    await openStates(page, ru);
+    // The gate serves no stylesheet; the report's shots use the one that `vite build` made.
+    if (process.env.KAMORI_SCREENSHOT_CSS) await page.addStyleTag({ content: readFileSync(process.env.KAMORI_SCREENSHOT_CSS, "utf8") });
+    await expect(page.getByText(ru ? "Собрание" : "Gathering")).toBeVisible();
+    await page.waitForTimeout(800); // the page fades in
+    await page.screenshot({ path: `${process.env.KAMORI_SCREENSHOT_DIR}/states-${language}.png`, fullPage: true });
+    await rowOf(page, ru ? "Купить молоко" : "Buy milk").getByRole("button", { name: ru ? "Удалить правку" : "Delete edit", exact: true }).click();
+    await page.screenshot({ path: `${process.env.KAMORI_SCREENSHOT_DIR}/states-${language}-confirm.png` });
+  });
+}

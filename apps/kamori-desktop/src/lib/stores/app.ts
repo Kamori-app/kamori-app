@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import type { CloseBehavior, DashboardSnapshot, UiError } from '../tauri';
+import type { CloseBehavior, DashboardSnapshot, HeldEditView, SpaceState, UiError } from '../tauri';
 
 export interface SessionState {
   /** Signed in: the session has its runner. */
@@ -30,6 +30,10 @@ export const sessionFromSnapshot = (snap: DashboardSnapshot): SessionState => ({
   syncedItemsTotal: snap.synced_items_total,
   syncProblem: snap.sync_problem ?? null,
 });
+
+/** What the states screen last read. It starts empty each time the window starts. */
+export const spaceStates = writable<SpaceState[]>([]);
+export const heldEdits = writable<HeldEditView[]>([]);
 
 export const loginNotice = writable<string>('');
 

@@ -94,6 +94,41 @@ pub struct DashboardSnapshot {
     pub sync_problem: Option<String>,
 }
 
+/// What the window shows of one space: the counts of the edits and why the space stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpaceState {
+    pub space_id: String,
+    /// Empty when the key of the space is gone and only its unsent edits are left.
+    pub name: String,
+    pub available: bool,
+    /// The account reads this space and cannot change it.
+    pub read_only: bool,
+    /// When everything the server had was last received, in Unix milliseconds. The core
+    /// keeps it in the cache, so it outlives a restart.
+    pub synced_at_ms: Option<i64>,
+    /// The code of why the last sync of the space stopped.
+    pub stopped: Option<String>,
+    pub pending: u32,
+    pub blocked: u32,
+    pub waiting_for_keys: u32,
+}
+
+/// An edit that is not being sent, as the window lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldEditView {
+    pub space_id: String,
+    /// Empty when the space is no longer known.
+    pub space_name: String,
+    pub operation_id: String,
+    pub title: String,
+    pub deletes_item: bool,
+    /// `blocked` or `waiting_for_keys`.
+    pub state: String,
+    /// Why the server refused the edit, as its own code.
+    pub reason_code: String,
+    pub dependents: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogoutResult {
     pub server_session_revoked: bool,

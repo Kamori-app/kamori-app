@@ -94,6 +94,37 @@ export interface CollectionSummary {
   synced_items: number;
 }
 
+/** One space as the desktop reports it, read from the cache without a request. */
+export interface SpaceState {
+  space_id: string;
+  /** Empty when the key of the space is gone and only its unsent edits are left. */
+  name: string;
+  available: boolean;
+  read_only: boolean;
+  /** When everything the server had was last received (Unix ms); null if it never was. */
+  synced_at_ms?: number | null;
+  /** The code of why the last sync of the space stopped. */
+  stopped?: string | null;
+  pending: number;
+  blocked: number;
+  waiting_for_keys: number;
+}
+
+/** An edit that is not being sent. */
+export interface HeldEditView {
+  space_id: string;
+  space_name: string;
+  operation_id: string;
+  title: string;
+  deletes_item: boolean;
+  /** `blocked`, or `waiting_for_keys` for an edit that has no buttons. */
+  state: string;
+  /** The server's code for the refusal. */
+  reason_code: string;
+  /** How many other edits are deleted together with this one. */
+  dependents: number;
+}
+
 export interface OpaqueSigninFinishResponse {
   access_token?: string | null;
   refresh_token?: string | null;
@@ -172,6 +203,14 @@ export const api = {
   rotateDavCredentials: () =>
     call<DavConnectionInfo>("rotate_dav_credentials"),
   syncNow: () => call<number>("sync_now"),
+
+  spaceStates: () => call<SpaceState[]>("space_states"),
+  heldEdits: () => call<HeldEditView[]>("held_edits"),
+  /** Lifts the block of the space and sends its edits at once. */
+  retrySpace: (spaceId: string) => call<void>("retry_space", { spaceId }),
+  /** Deletes one blocked edit and the edits made from it; returns how many were lost. */
+  discardEdit: (spaceId: string, operationId: string) =>
+    call<number>("discard_edit", { spaceId, operationId }),
 
   createCollection: (name: string) =>
     call<CollectionSummary>("create_collection", { name }),

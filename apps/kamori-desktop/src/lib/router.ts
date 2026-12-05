@@ -1,9 +1,9 @@
 import { writable } from 'svelte/store';
 
-export type Route = '/login' | '/dashboard' | '/collections';
+export type Route = '/login' | '/dashboard' | '/collections' | '/states';
 
 const normalize = (path: string): Route => {
-  if (path === '/dashboard' || path === '/collections' || path === '/login') {
+  if (path === '/dashboard' || path === '/collections' || path === '/states' || path === '/login') {
     return path;
   }
   return '/login';

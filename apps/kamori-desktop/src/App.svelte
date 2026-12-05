@@ -15,6 +15,7 @@
   import LoginPage from './lib/pages/LoginPage.svelte';
   import DashboardPage from './lib/pages/DashboardPage.svelte';
   import CollectionsPage from './lib/pages/CollectionsPage.svelte';
+  import SpaceStatesPage from './lib/pages/SpaceStatesPage.svelte';
   import TopNav from './lib/components/TopNav.svelte';
   import Modal from './lib/components/ui/Modal.svelte';
   import Input from './lib/components/ui/Input.svelte';
@@ -220,6 +221,8 @@
       <TopNav />
       {#if $route === '/dashboard'}
         <DashboardPage />
+      {:else if $route === '/states'}
+        <SpaceStatesPage />
       {:else}
         <CollectionsPage />
       {/if}
