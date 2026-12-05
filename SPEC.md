@@ -248,10 +248,16 @@ without changing this envelope or tying durable history to MLS messages.
 - A desktop that was signed in before starts without a network: it shows the
   cached spaces with the reason "offline", the DAV bridge listens again if it
   was on, and edits made through DAV wait in the queue until the network
-  returns. A temporary server fault at launch (no connection, timeout, 5xx,
-  429, a captive-portal page) never signs the user out; only an ended session
-  does (a 401 with a Kamori error body on the token refresh or on the request
-  after it).
+  returns. A network fault, a timeout, a server error, 429 or a captive-portal
+  page never signs the user out. The desktop signs the user out, and revokes
+  the server session, only when the server says the session has ended (a 401
+  with a Kamori error body on the token refresh or on the request after it), or
+  when the keychain answers that it no longer has what the session needs: the
+  device identity, the account key or the DAV credentials. A locked or refused
+  keychain signs nobody out. Sign-out keeps the encrypted cache, with its key
+  in the keychain, and the queue of unsent edits; it removes the session's
+  tokens from the keychain and the spaces it remembered, with their keys, from
+  the cache.
 - A cache whose key is lost, or that cannot be opened with its key, is never
   deleted and never gets a new key next to it. If the credential store itself
   is unavailable, nothing is offered or changed. Otherwise the user can confirm

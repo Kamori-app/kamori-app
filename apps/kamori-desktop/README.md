@@ -49,7 +49,11 @@ Security/behavior notes:
   does not open the cache.
 - Offline start: after a previous sign-in the app starts without a network,
   shows cached spaces with the reason, and restarts the DAV listener if it was
-  on. Only an ended session signs the user out.
+  on. The app signs the user out only when the server says the session has
+  ended, or when the keychain has lost what the session needs (device
+  identity, account key, DAV credentials); network faults, timeouts, server
+  errors and captive portals never sign out. Sign-out keeps the encrypted
+  cache and the queue of unsent edits.
 - A lost cache key or unreadable cache is never deleted: a confirmed reset
   renames the files to `<name>.unreadable-<unix ms>`. An unavailable keychain
   offers no reset.
