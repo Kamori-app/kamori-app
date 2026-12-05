@@ -1,3 +1,4 @@
+import 'package:kamori_mobile/src/services/secure_storage_options.dart';
 import 'dart:convert';
 import 'dart:math';
 
@@ -84,9 +85,6 @@ class SecureDeviceVaultStorage implements DeviceVaultStorage {
       : _storage = storage ?? const FlutterSecureStorage();
 
   static const _legacyStorageKey = 'kamori.mobile.device_vault.v1';
-  // A read error must reach Dart: with the default, the plugin deletes what it
-  // could not read and answers "no entry".
-  static const _androidOptions = AndroidOptions(resetOnError: false);
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -102,7 +100,7 @@ class SecureDeviceVaultStorage implements DeviceVaultStorage {
   Future<MobileDeviceVault?> _readKey(String key) async {
     final value = await _storage.read(
       key: key,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     if (value == null || value.isEmpty) {
@@ -119,7 +117,7 @@ class SecureDeviceVaultStorage implements DeviceVaultStorage {
   Future<void> write(MobileDeviceVault vault) => _storage.write(
         key: _scopedStorageKey(vault.cloudBaseUrl, vault.username),
         value: jsonEncode(vault.toJson()),
-        aOptions: _androidOptions,
+        aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
       );
 
@@ -152,7 +150,7 @@ class SecureDeviceVaultStorage implements DeviceVaultStorage {
     await write(legacy);
     await _storage.delete(
       key: _legacyStorageKey,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     return legacy;
@@ -270,9 +268,6 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
       : _storage = storage ?? const FlutterSecureStorage();
 
   static const _storageKey = 'kamori.mobile.local_cache_key.v1';
-  // A read error must reach Dart: with the default, the plugin deletes what it
-  // could not read and answers "no entry".
-  static const _androidOptions = AndroidOptions(resetOnError: false);
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -283,7 +278,7 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
   Future<List<int>?> read() async {
     final encoded = await _storage.read(
       key: _storageKey,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     if (encoded == null || encoded.isEmpty) {
@@ -311,7 +306,7 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
     await _storage.write(
       key: _storageKey,
       value: base64UrlEncode(key),
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     return key;
@@ -321,7 +316,7 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
   Future<void> setAside(String suffix) async {
     final encoded = await _storage.read(
       key: _storageKey,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     if (encoded == null || encoded.isEmpty) {
@@ -330,12 +325,12 @@ class SecureLocalCacheKeyStorage implements LocalCacheKeyStorage {
     await _storage.write(
       key: '$_storageKey$suffix',
       value: encoded,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     await _storage.delete(
       key: _storageKey,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
   }
@@ -346,9 +341,6 @@ class SecureSyncRuntimeStorage implements SyncRuntimeStorage {
       : _storage = storage ?? const FlutterSecureStorage();
 
   static const _storageKey = 'kamori.mobile.sync_runtime.v1';
-  // A read error must reach Dart: with the default, the plugin deletes what it
-  // could not read and answers "no entry".
-  static const _androidOptions = AndroidOptions(resetOnError: false);
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -359,7 +351,7 @@ class SecureSyncRuntimeStorage implements SyncRuntimeStorage {
   Future<void> write(MobileSyncRuntimeSnapshot snapshot) => _storage.write(
         key: _storageKey,
         value: jsonEncode(snapshot.toJson()),
-        aOptions: _androidOptions,
+        aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
       );
 
@@ -367,7 +359,7 @@ class SecureSyncRuntimeStorage implements SyncRuntimeStorage {
   Future<MobileSyncRuntimeSnapshot?> read() async {
     final encoded = await _storage.read(
       key: _storageKey,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     if (encoded == null || encoded.isEmpty) {
@@ -383,7 +375,7 @@ class SecureSyncRuntimeStorage implements SyncRuntimeStorage {
   @override
   Future<void> delete() => _storage.delete(
         key: _storageKey,
-        aOptions: _androidOptions,
+        aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
       );
 }

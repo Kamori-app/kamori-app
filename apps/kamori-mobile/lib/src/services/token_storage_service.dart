@@ -1,3 +1,4 @@
+import 'package:kamori_mobile/src/services/secure_storage_options.dart';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -52,8 +53,6 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
 
   static const String _refreshTokenKeyPrefix = 'kamori.refresh_token.';
   static const String _revocationKey = 'kamori.pending_revocation.v1';
-  static const AndroidOptions _androidOptions =
-      AndroidOptions(resetOnError: false);
   static const IOSOptions _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -81,7 +80,7 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
         'refreshToken': normalizedToken,
         'rotationRequestId': normalizedRequestId,
       }),
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
   }
@@ -96,7 +95,7 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
       {required String cloudBaseUrl}) async {
     final encoded = await _storage.read(
       key: _storageKey(cloudBaseUrl),
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     final normalized = encoded?.trim();
@@ -136,7 +135,7 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
   Future<void> delete({required String cloudBaseUrl}) async {
     await _storage.delete(
       key: _storageKey(cloudBaseUrl),
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
   }
@@ -152,7 +151,7 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
         'cloudBaseUrl': cloudBaseUrl,
         'refreshToken': refreshToken,
       }),
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
   }
@@ -161,7 +160,7 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
   Future<PendingRefreshRevocation?> readQueuedRevocation() async {
     final encoded = await _storage.read(
       key: _revocationKey,
-      aOptions: _androidOptions,
+      aOptions: kSecureAndroidOptions,
       iOptions: _iosOptions,
     );
     if (encoded == null) return null;
@@ -175,7 +174,7 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
   @override
   Future<void> deleteQueuedRevocation() => _storage.delete(
         key: _revocationKey,
-        aOptions: _androidOptions,
+        aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
       );
 

@@ -1,3 +1,4 @@
+import 'package:kamori_mobile/src/services/secure_storage_options.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -60,7 +61,6 @@ class NativeSystemProjectionService implements SystemProjectionService {
   static const _eventMapKey = 'kamori.projection.calendar.events';
   static const _contactMapKey = 'kamori.projection.contacts.items';
   static const _descriptionPrefix = 'Kamori encrypted projection';
-  static const _androidOptions = AndroidOptions();
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -684,14 +684,14 @@ class NativeSystemProjectionService implements SystemProjectionService {
 
   Future<String?> _read(String key) => _storage.read(
         key: _scopedKey(key),
-        aOptions: _androidOptions,
+        aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
       );
 
   Future<void> _write(String key, String value) => _storage.write(
         key: _scopedKey(key),
         value: value,
-        aOptions: _androidOptions,
+        aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
       );
 }
