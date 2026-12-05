@@ -18,7 +18,7 @@ use super::common::{
 
 /// Keeps the tokens of the live runner for the next start. One that was retired
 /// meanwhile belongs to a session that may have ended, so its tokens are left alone.
-async fn sync_runtime_tokens(
+pub(super) async fn sync_runtime_tokens(
     state: &DesktopState,
     runner: &LocalBridgeRunner,
 ) -> Result<(), String> {

@@ -1,18 +1,20 @@
 //! Server-backed security-space commands surfaced as collections in the desktop UI.
 
-use crypto_core_lib::{CryptoEngine, secret_vault};
+use crypto_core_lib::{CryptoEngine, local_bridge_runner::LocalBridgeRunner, secret_vault};
 use serde::Serialize;
 use tauri::State;
 use uuid::Uuid;
 
 use crate::{
-    models::CollectionSummary,
+    models::{CollectionSummary, UiError},
     state::{CollectionRecord, DesktopState},
 };
 
+use super::auth::rotate_session_tokens;
+use super::bridge::sync_runtime_tokens;
 use super::common::{
     MSGPACK_CONTENT_TYPE, encode_msgpack, endpoint, load_account_master_key_secure,
-    load_or_create_device_secrets, to_ui_error, wrap_recovery_space_key,
+    load_or_create_device_secrets, send, to_ui_error, wrap_recovery_space_key,
 };
 
 #[derive(Serialize)]
@@ -45,21 +47,37 @@ struct CreateSpaceRequest {
 pub async fn create_collection(
     state: State<'_, DesktopState>,
     name: String,
-) -> Result<CollectionSummary, String> {
+) -> Result<CollectionSummary, UiError> {
+    create_space(state.inner(), name).await
+}
+
+pub(super) async fn create_space(
+    state: &DesktopState,
+    name: String,
+) -> Result<CollectionSummary, UiError> {
     let name = name.trim().to_string();
     if name.is_empty() {
-        return Err("collection name is required".to_string());
+        return Err("collection name is required".to_string().into());
     }
     if name.chars().count() > 120 {
-        return Err("collection name must not exceed 120 characters".to_string());
+        return Err("collection name must not exceed 120 characters"
+            .to_string()
+            .into());
     }
 
-    let access_token = state.require_access_token().await.map_err(to_ui_error)?;
+    let access_token = state.require_access_token().await.map_err(|_| {
+        UiError::new(
+            "session_ended",
+            "sign in again before creating a collection",
+        )
+    })?;
     let base = state.cloud_base_url().await;
-    let username = state
-        .username()
-        .await
-        .ok_or_else(|| "sign in again before creating a collection".to_string())?;
+    let username = state.username().await.ok_or_else(|| {
+        UiError::new(
+            "session_ended",
+            "sign in again before creating a collection",
+        )
+    })?;
     let device = load_or_create_device_secrets(&base, &username)?;
     let space_id = Uuid::new_v4();
     let space_key = CryptoEngine::random_symmetric_key().0;
@@ -86,17 +104,7 @@ pub async fn create_collection(
         }],
         encrypted_recovery_key_package,
     })?;
-    reqwest::Client::new()
-        .post(endpoint(&base, "/spaces"))
-        .bearer_auth(access_token)
-        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .body(body)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
+    post_space(state, &base, &access_token, body).await?;
 
     let id = space_id.to_string();
     let record = CollectionRecord {
@@ -120,6 +128,60 @@ pub async fn create_collection(
         name,
         synced_items: 0,
     })
+}
+
+/// Sends the new space. A refused access token is replaced once, as the runner does, and
+/// the request is repeated with the same bytes.
+async fn post_space(
+    state: &DesktopState,
+    base: &str,
+    access_token: &str,
+    body: Vec<u8>,
+) -> Result<(), UiError> {
+    let live = state.bridge.lock().await.clone();
+    if let Some(runner) = live {
+        return post_through(state, &runner, body).await;
+    }
+    let send_with = |access_token: String, body: Vec<u8>| async move {
+        send(
+            state
+                .http()
+                .post(endpoint(base, "/spaces"))
+                .bearer_auth(access_token)
+                .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+                .body(body),
+        )
+        .await
+        .map(drop)
+    };
+    match send_with(access_token.to_string(), body.clone()).await {
+        Err(error) if error.code == "session_ended" => {}
+        other => return other,
+    }
+    // No runner starts, and none is retired, while the token rotates.
+    let bridge = state.bridge.lock().await;
+    if let Some(runner) = bridge.as_ref().cloned() {
+        drop(bridge);
+        return post_through(state, &runner, body).await;
+    }
+    let renewed = rotate_session_tokens(state, base, access_token).await?;
+    drop(bridge);
+    send_with(renewed, body).await
+}
+
+/// The runner sends, and rotates the tokens itself; the keychain gets what it ends with.
+async fn post_through(
+    state: &DesktopState,
+    runner: &LocalBridgeRunner,
+    body: Vec<u8>,
+) -> Result<(), UiError> {
+    let posted = runner.cloud_post_msgpack("/spaces", body).await;
+    // The runner may have rotated the tokens whatever came of the request.
+    let stored = sync_runtime_tokens(state, runner).await;
+    posted?;
+    stored?;
+    Ok(())
 }
 
 /// Lists all security spaces whose key is available on this device.
@@ -151,5 +213,227 @@ mod tests {
         );
         let other = CryptoEngine::derive_account_recovery_keypair(&[32; 32]);
         assert!(CryptoEngine::decrypt_group_key_from_peer(&encrypted, &other.private_key).is_err());
+    }
+
+    // --- Creating a space with a token that has expired. ---
+
+    use super::super::common::{
+        cache_key, load_refresh_token_secure, store_account_master_key_secure,
+        store_refresh_credential_secure, store_session_username_secure,
+    };
+    use crypto_core_lib::local_bridge_runner::RefreshCredentialStore;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// Answers `answer(path, authorization)` and records "path authorization".
+    fn serve(
+        answer: impl Fn(&str, &str) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (recorded, answer) = (seen.clone(), Arc::new(answer));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (recorded, answer) = (recorded.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0; 4096];
+                    let (headers, length) = loop {
+                        let count = stream.read(&mut buffer).unwrap();
+                        assert_ne!(count, 0);
+                        bytes.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+                            let headers = String::from_utf8(bytes[..end].to_vec()).unwrap();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|value| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            break (headers, end + 4 + length);
+                        }
+                    };
+                    while bytes.len() < length {
+                        let count = stream.read(&mut buffer).unwrap();
+                        bytes.extend_from_slice(&buffer[..count]);
+                    }
+                    let path = headers
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .split(' ')
+                        .nth(1)
+                        .unwrap()
+                        .to_string();
+                    let authorization = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .starts_with("authorization:")
+                                .then(|| line.split_once(':').unwrap().1.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("{path} {authorization}"));
+                    let (status, body) = answer(&path, &authorization);
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/msgpack\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&body).unwrap();
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// The body every Kamori error carries.
+    fn kamori_error(code: &str) -> Vec<u8> {
+        rmp_serde::to_vec_named(&serde_json::json!({
+            "code": code, "message": "synthetic", "request_id": "r1",
+        }))
+        .unwrap()
+    }
+
+    /// A window with the session of an earlier sign-in: tokens `A0` and `T0` in memory,
+    /// the keychain and the cache, and no runner.
+    async fn signed_in(base: &str) -> DesktopState {
+        let state = DesktopState::for_tests(base);
+        signed_in_with(&state, base).await;
+        state
+    }
+
+    async fn signed_in_with(state: &DesktopState, base: &str) {
+        std::fs::create_dir_all(state.cache_path().parent().unwrap()).unwrap();
+        store_account_master_key_secure(base, "alice", &[21; 32]).unwrap();
+        let key = cache_key(state, true).unwrap().unwrap();
+        let credentials = RefreshCredentialStore::start_session(
+            state.cache_path(),
+            key,
+            base,
+            "alice",
+            "A0",
+            "T0",
+        )
+        .unwrap();
+        store_refresh_credential_secure(base, "T0", credentials.begin("T0").unwrap()).unwrap();
+        store_session_username_secure(base, "alice").unwrap();
+        state.set_username(Some("alice".into())).await;
+        state.set_access_token(Some("A0".into())).await;
+        state.set_refresh_token(Some("T0".into())).await;
+    }
+
+    #[tokio::test]
+    async fn creating_a_space_refreshes_an_expired_token() {
+        let created = std::sync::atomic::AtomicBool::new(false);
+        let (base, seen) = serve(move |path, authorization| match path {
+            "/spaces" if authorization == "Bearer A0" => {
+                ("401 Unauthorized", kamori_error("unauthenticated"))
+            }
+            "/spaces" => {
+                created.store(true, std::sync::atomic::Ordering::SeqCst);
+                (
+                    "200 OK",
+                    rmp_serde::to_vec_named(&serde_json::json!({})).unwrap(),
+                )
+            }
+            "/auth/refresh" => (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({
+                    "access_token": "A1", "username": "alice", "refresh_token": "T1",
+                }))
+                .unwrap(),
+            ),
+            _ => ("404 Not Found", Vec::new()),
+        });
+        let state = signed_in(&base).await;
+
+        let space = create_space(&state, "Family".into()).await.unwrap();
+
+        assert_eq!(space.name, "Family");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["/spaces Bearer A0", "/auth/refresh ", "/spaces Bearer A1"]
+        );
+        assert_eq!(state.require_access_token().await.unwrap(), "A1");
+        assert_eq!(state.refresh_token().await.as_deref(), Some("T1"));
+        assert_eq!(
+            load_refresh_token_secure(&base).unwrap().as_deref(),
+            Some("T1")
+        );
+        assert_eq!(state.list_collections().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn creating_a_space_reports_an_ended_session_and_a_failing_server() {
+        let (base, seen) = serve(|path, _| match path {
+            "/spaces" => ("401 Unauthorized", kamori_error("unauthenticated")),
+            _ => ("401 Unauthorized", kamori_error("unauthenticated")),
+        });
+        let state = signed_in(&base).await;
+        let error = create_space(&state, "Family".into()).await.unwrap_err();
+        assert_eq!(error.code, "session_ended", "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(state.list_collections().await.is_empty());
+
+        let (base, _) = serve(|_, _| ("503 Service Unavailable", Vec::new()));
+        let state = signed_in(&base).await;
+        let error = create_space(&state, "Family".into()).await.unwrap_err();
+        assert_eq!(error.code, "unavailable", "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_running_runner_rotates_the_token_and_the_keychain_follows() {
+        let (base, seen) = serve(|path, authorization| match path {
+            "/spaces" if authorization == "Bearer A0" => {
+                ("401 Unauthorized", kamori_error("unauthenticated"))
+            }
+            "/spaces" => (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({})).unwrap(),
+            ),
+            "/auth/refresh" => (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({
+                    "access_token": "A1", "username": "alice", "refresh_token": "T1",
+                }))
+                .unwrap(),
+            ),
+            _ => ("404 Not Found", Vec::new()),
+        });
+        let state = signed_in(&base).await;
+        let key = cache_key(&state, true).unwrap().unwrap();
+        let config = crypto_core_lib::local_bridge_runner::LocalBridgeConfig::new(
+            state.cache_path(),
+            &base,
+            "A0",
+        )
+        .with_refresh_token("T0")
+        .with_sqlite_key(key);
+        *state.bridge.lock().await = Some(LocalBridgeRunner::new(config).unwrap());
+
+        create_space(&state, "Family".into()).await.unwrap();
+
+        // One rotation only: a second one with the same token would look like theft.
+        let refreshes = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("/auth/refresh"))
+            .count();
+        assert_eq!(refreshes, 1, "{:?}", seen.lock().unwrap());
+        assert_eq!(state.require_access_token().await.unwrap(), "A1");
+        assert_eq!(
+            load_refresh_token_secure(&base).unwrap().as_deref(),
+            Some("T1")
+        );
     }
 }

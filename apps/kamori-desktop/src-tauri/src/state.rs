@@ -1,6 +1,8 @@
 use crate::models::{CollectionSummary, DashboardSnapshot, LocalServerStatus, UiError};
 use anyhow::{Result, anyhow};
-use crypto_core_lib::local_bridge_runner::{LocalBridgeRunner, LocalDeviceIdentity};
+use crypto_core_lib::local_bridge_runner::{
+    LocalBridgeRunner, LocalDeviceIdentity, cloud_http_client,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, TryLockError},
@@ -121,11 +123,11 @@ impl SessionChanges {
     }
 
     /// Only `provision` is given up. `adopt` replaces the stored session and is completed.
-    pub async fn sign_in(
+    pub async fn sign_in<E: From<String>>(
         &self,
-        provision: impl Future<Output = Result<(), String>>,
-        adopt: impl Future<Output = Result<(), String>>,
-    ) -> Result<(), String> {
+        provision: impl Future<Output = Result<(), E>>,
+        adopt: impl Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
         self.end_restore.notify_waiters();
         self.end_sign_in.notify_waiters();
         let newer = self.end_sign_in.notified();
@@ -135,7 +137,7 @@ impl SessionChanges {
         };
         let _turn = tokio::select! {
             biased;
-            () = newer => return Err(REPLACED.to_string()),
+            () = newer => return Err(REPLACED.to_string().into()),
             provisioned = provision => provisioned?,
         };
         adopt.await
@@ -162,6 +164,8 @@ const REPLACED: &str = "a newer sign-in or sign-out took the place of this one";
 #[derive(Clone)]
 pub struct DesktopState {
     pub session_changes: Arc<SessionChanges>,
+    /// The one client for every request outside the runner: it has timeouts.
+    http: reqwest::Client,
     pub cloud_base_url: Arc<RwLock<String>>,
     cache_path: Arc<PathBuf>,
     cache_key_account: Arc<str>,
@@ -208,11 +212,27 @@ impl DesktopState {
         default_cloud_base_url: impl Into<String>,
         cache_path: impl Into<PathBuf>,
         cache_key_account: impl Into<String>,
+    ) -> Result<Self> {
+        Ok(Self::with_http(
+            default_cloud_base_url,
+            cache_path,
+            cache_key_account,
+            cloud_http_client()?,
+        ))
+    }
+
+    /// As [`Self::new`], with a client of the caller: the tests shorten its timeouts.
+    pub fn with_http(
+        default_cloud_base_url: impl Into<String>,
+        cache_path: impl Into<PathBuf>,
+        cache_key_account: impl Into<String>,
+        http: reqwest::Client,
     ) -> Self {
         let cache_path = cache_path.into();
         let instance = InstanceLock::acquire(&cache_path);
         Self {
             session_changes: Arc::default(),
+            http,
             cloud_base_url: Arc::new(RwLock::new(default_cloud_base_url.into())),
             cache_path: Arc::new(cache_path),
             cache_key_account: Arc::from(cache_key_account.into()),
@@ -231,6 +251,11 @@ impl DesktopState {
         }
     }
 
+    /// Every request to the server goes through this client.
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub async fn cloud_base_url(&self) -> String {
         self.cloud_base_url.read().await.clone()
     }
@@ -244,6 +269,23 @@ impl DesktopState {
             default_cloud_base_url,
             folder.join(FIXED_SQLITE_CACHE_PATH),
             format!("{CACHE_KEY_ACCOUNT}-test-{id}"),
+        )
+        .unwrap()
+    }
+
+    /// As [`Self::for_tests`], with a client of the test.
+    #[cfg(test)]
+    pub fn for_tests_with_http(
+        default_cloud_base_url: impl Into<String>,
+        http: reqwest::Client,
+    ) -> Self {
+        let id = uuid::Uuid::new_v4();
+        let folder = std::env::temp_dir().join(format!("kamori-desktop-{id}"));
+        Self::with_http(
+            default_cloud_base_url,
+            folder.join(FIXED_SQLITE_CACHE_PATH),
+            format!("{CACHE_KEY_ACCOUNT}-test-{id}"),
+            http,
         )
     }
 
@@ -394,7 +436,7 @@ mod tests {
         );
         assert!(cache_path_in(Path::new("relative/folder")).is_err());
 
-        let state = DesktopState::new("https://api.kamori.app", &path, CACHE_KEY_ACCOUNT);
+        let state = DesktopState::new("https://api.kamori.app", &path, CACHE_KEY_ACCOUNT).unwrap();
         state.set_backend("http://127.0.0.1:3000".to_string()).await;
         assert_eq!(state.cache_path(), path);
         assert_eq!(state.cache_key_account(), "local-cache-key");

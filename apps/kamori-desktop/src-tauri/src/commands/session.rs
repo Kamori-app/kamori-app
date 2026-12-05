@@ -117,7 +117,9 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     forget_tokens(state).await;
     drop(bridge);
     let server_result = match refresh_token.as_deref() {
-        Some(refresh_token) => revoke_refresh_session(&cloud_base_url, refresh_token).await,
+        Some(refresh_token) => {
+            revoke_refresh_session(state.http(), &cloud_base_url, refresh_token).await
+        }
         None => Ok(false),
     };
 

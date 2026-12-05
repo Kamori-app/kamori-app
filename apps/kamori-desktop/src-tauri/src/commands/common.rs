@@ -1,6 +1,8 @@
 //! Shared command helpers and request payload models.
 use crate::{models::UiError, state::DesktopState};
-use crypto_core_lib::local_bridge_runner::{CacheKey, CacheOpenError, LocalBridgeConfig};
+use crypto_core_lib::local_bridge_runner::{
+    CacheKey, CacheOpenError, LocalBridgeConfig, send_checked,
+};
 use keyring_core::{Entry, Error as KeyringError};
 use opaque_ke::{
     Ristretto255, argon2::Argon2, ciphersuite::CipherSuite, key_exchange::tripledh::TripleDh,
@@ -117,17 +119,39 @@ pub(super) fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
-/// Decodes a MessagePack response into the expected model.
+/// Decodes a MessagePack response into the expected model. A body that cannot be read
+/// or decoded is no answer of the server, so it is a temporary failure.
 pub(super) async fn decode_msgpack<T: DeserializeOwned>(
     response: reqwest::Response,
-) -> Result<T, String> {
-    let bytes = response.bytes().await.map_err(to_ui_error)?;
+) -> Result<T, UiError> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| UiError::transport(&error))?;
     decode_msgpack_bytes(&bytes)
 }
 
-pub(super) fn decode_msgpack_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+pub(super) fn decode_msgpack_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, UiError> {
     let mut deserializer = rmp_serde::Deserializer::new(bytes).with_human_readable();
-    T::deserialize(&mut deserializer).map_err(to_ui_error)
+    T::deserialize(&mut deserializer).map_err(UiError::not_an_answer)
+}
+
+/// Sends one request. A failure arrives with the code of `CloudError`.
+pub(super) async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, UiError> {
+    send_checked(request).await.map_err(UiError::from)
+}
+
+/// Sends a request that asks for a sign-in. Its 401 is a refusal of the person, not the
+/// end of a session.
+pub(super) async fn send_sign_in(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, UiError> {
+    send(request).await.map_err(|mut error| {
+        if error.code == "session_ended" {
+            error.code = "unauthenticated".to_string();
+        }
+        error
+    })
 }
 
 pub(super) fn wrap_recovery_space_key(
@@ -143,24 +167,21 @@ pub(super) fn wrap_recovery_space_key(
 
 /// Revokes a body-transport refresh session without depending on a live access token.
 pub(super) async fn revoke_refresh_session(
+    http: &reqwest::Client,
     cloud_base_url: &str,
     refresh_token: &str,
-) -> Result<bool, String> {
+) -> Result<bool, UiError> {
     let body = encode_msgpack(&LogoutRequest {
         refresh_token: Some(refresh_token.to_string()),
     })?;
-    let response = reqwest::Client::new()
-        .post(endpoint(cloud_base_url, "/auth/logout"))
-        // Signing out waits for this before it erases the local credentials.
-        .timeout(std::time::Duration::from_secs(20))
-        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        .body(body)
-        .send()
-        .await
-        .map_err(to_ui_error)?
-        .error_for_status()
-        .map_err(to_ui_error)?;
+    // Signing out waits for this before it erases the local credentials.
+    let response = send(
+        http.post(endpoint(cloud_base_url, "/auth/logout"))
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+            .body(body),
+    )
+    .await?;
     Ok(decode_msgpack::<LogoutResponse>(response).await?.revoked)
 }
 
@@ -241,14 +262,19 @@ fn entry_after_store_init<T>(
 pub(super) fn load_or_create_device_secrets(
     cloud_base_url: &str,
     username: &str,
-) -> Result<DesktopDeviceSecrets, String> {
+) -> Result<DesktopDeviceSecrets, UiError> {
     let entry = secure_entry(
         "app.kamori.desktop.device",
         &scoped_keychain_account("device", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?;
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     match entry.get_password() {
-        Ok(encoded) => rmp_serde::from_slice(&hex_decode(encoded.trim())?).map_err(to_ui_error),
+        Ok(encoded) => {
+            rmp_serde::from_slice(&hex_decode(encoded.trim()).map_err(|error| {
+                keychain_unavailable("the device identity cannot be used", error)
+            })?)
+            .map_err(|error| keychain_unavailable("the device identity cannot be used", error))
+        }
         Err(KeyringError::NoEntry) => {
             let hpke = crypto_core_lib::CryptoEngine::generate_x25519_keypair();
             let mut signing_private_key = [0_u8; 32];
@@ -260,12 +286,15 @@ pub(super) fn load_or_create_device_secrets(
                 hpke_public_key: hpke.public_key,
             };
             let encoded = rmp_serde::to_vec_named(&secrets).map_err(to_ui_error)?;
-            entry
-                .set_password(&hex_encode(&encoded))
-                .map_err(to_ui_error)?;
+            entry.set_password(&hex_encode(&encoded)).map_err(|error| {
+                keychain_unavailable("failed to open the system keychain", error)
+            })?;
             Ok(secrets)
         }
-        Err(error) => Err(format!("failed to load device identity: {error}")),
+        Err(error) => Err(keychain_unavailable(
+            "failed to load device identity",
+            error,
+        )),
     }
 }
 
@@ -273,71 +302,76 @@ pub(super) fn store_account_master_key_secure(
     cloud_base_url: &str,
     username: &str,
     master_key: &[u8; 32],
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     secure_entry(
         "app.kamori.desktop.account-master",
         &scoped_keychain_account("account-master", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?
     .set_password(&hex_encode(master_key))
-    .map_err(|error| format!("failed to store account master key: {error}"))
+    .map_err(|error| keychain_unavailable("failed to store account master key", error))
 }
 
 pub(super) fn load_account_master_key_secure(
     cloud_base_url: &str,
     username: &str,
-) -> Result<[u8; 32], String> {
+) -> Result<[u8; 32], UiError> {
     let value = secure_entry(
         "app.kamori.desktop.account-master",
         &scoped_keychain_account("account-master", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?
     .get_password()
-    .map_err(|error| format!("unlock this device once with your password: {error}"))?;
-    hex_decode(value.trim())?
+    .map_err(|error| keychain_unavailable("unlock this device once with your password", error))?;
+    hex_decode(value.trim())
+        .map_err(|error| keychain_unavailable("the account master key cannot be used", error))?
         .try_into()
-        .map_err(|_| "stored account master key has invalid length".to_string())
+        .map_err(|_| {
+            keychain_unavailable("the account master key cannot be used", "invalid length")
+        })
 }
 
 pub(super) fn load_or_create_dav_credentials(
     cloud_base_url: &str,
     username: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), UiError> {
     let entry = secure_entry(
         "app.kamori.desktop.dav",
         &scoped_keychain_account("dav", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?;
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     match entry.get_password() {
         Ok(value) => value
             .split_once(':')
             .map(|(username, password)| (username.to_string(), password.to_string()))
             .filter(|(_, password)| password.len() >= 32)
-            .ok_or_else(|| "stored DAV credential is invalid".to_string()),
+            .ok_or_else(|| keychain_unavailable("the DAV credential cannot be used", "invalid")),
         Err(KeyringError::NoEntry) => {
             let credentials = new_dav_credentials();
             entry
                 .set_password(&format!("{}:{}", credentials.0, credentials.1))
-                .map_err(to_ui_error)?;
+                .map_err(|error| {
+                    keychain_unavailable("failed to open the system keychain", error)
+                })?;
             Ok(credentials)
         }
-        Err(error) => Err(format!("failed to load DAV credential: {error}")),
+        Err(error) => Err(keychain_unavailable("failed to load DAV credential", error)),
     }
 }
 
 pub(super) fn rotate_dav_credentials(
     cloud_base_url: &str,
     username: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), UiError> {
     let entry = secure_entry(
         "app.kamori.desktop.dav",
         &scoped_keychain_account("dav", cloud_base_url, username),
     )
-    .map_err(to_ui_error)?;
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     let credentials = new_dav_credentials();
     entry
         .set_password(&format!("{}:{}", credentials.0, credentials.1))
-        .map_err(to_ui_error)?;
+        .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?;
     Ok(credentials)
 }
 
@@ -514,11 +548,12 @@ fn refresh_token_account(cloud_base_url: &str) -> String {
     format!("refresh-token:{}", hex_encode(&digest))
 }
 
-fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, String> {
+fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
     const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.refresh-token";
     let account = refresh_token_account(cloud_base_url);
-    secure_entry(KEYCHAIN_SERVICE, &account)
-        .map_err(|error| format!("failed to initialize refresh token keychain entry: {error}"))
+    secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {
+        keychain_unavailable("failed to initialize refresh token keychain entry", error)
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -528,16 +563,16 @@ struct StoredRefreshCredential {
     rotation_request_id: Uuid,
 }
 
-fn encode_refresh_credential(token: &str, rotation_request_id: Uuid) -> Result<String, String> {
+fn encode_refresh_credential(token: &str, rotation_request_id: Uuid) -> Result<String, UiError> {
     serde_json::to_string(&StoredRefreshCredential {
         version: 1,
         refresh_token: token.to_string(),
         rotation_request_id,
     })
-    .map_err(|error| format!("failed to encode refresh credential: {error}"))
+    .map_err(|error| UiError::from(format!("failed to encode refresh credential: {error}")))
 }
 
-fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredential>, String> {
+fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredential>, UiError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -550,25 +585,32 @@ fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredenti
         }));
     }
     let credential: StoredRefreshCredential = serde_json::from_str(trimmed)
-        .map_err(|error| format!("failed to decode refresh credential: {error}"))?;
+        .map_err(|error| keychain_unavailable("failed to decode refresh credential", error))?;
     if credential.version != 1 || credential.refresh_token.trim().is_empty() {
-        return Err("stored refresh credential is invalid".to_string());
+        return Err(keychain_unavailable(
+            "the refresh credential cannot be used",
+            "invalid",
+        ));
     }
     Ok(Some(credential))
 }
 
-fn session_username_entry(cloud_base_url: &str) -> Result<Entry, String> {
+fn session_username_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
     const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.session-username";
     let account = refresh_token_account(cloud_base_url);
-    secure_entry(KEYCHAIN_SERVICE, &account)
-        .map_err(|error| format!("failed to initialize session username keychain entry: {error}"))
+    secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {
+        keychain_unavailable(
+            "failed to initialize session username keychain entry",
+            error,
+        )
+    })
 }
 
 /// Stores refresh token in OS secure keychain storage.
-pub(super) fn store_refresh_token_secure(cloud_base_url: &str, token: &str) -> Result<(), String> {
+pub(super) fn store_refresh_token_secure(cloud_base_url: &str, token: &str) -> Result<(), UiError> {
     let token = token.trim();
     if token.is_empty() {
-        return Err("refresh token must not be empty".to_string());
+        return Err("refresh token must not be empty".to_string().into());
     }
     store_refresh_credential_secure(cloud_base_url, token, Uuid::new_v4())
 }
@@ -577,21 +619,24 @@ pub(super) fn store_refresh_credential_secure(
     cloud_base_url: &str,
     token: &str,
     rotation_request_id: Uuid,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     entry
         .set_password(&encode_refresh_credential(token, rotation_request_id)?)
-        .map_err(|error| format!("failed to store refresh credential in keychain: {error}"))
+        .map_err(|error| {
+            keychain_unavailable("failed to store refresh credential in keychain", error)
+        })
 }
 
 /// Loads refresh token from OS secure keychain storage.
-pub(super) fn load_refresh_token_secure(cloud_base_url: &str) -> Result<Option<String>, String> {
+pub(super) fn load_refresh_token_secure(cloud_base_url: &str) -> Result<Option<String>, UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     match entry.get_password() {
         Ok(value) => Ok(decode_refresh_credential(&value)?.map(|value| value.refresh_token)),
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "failed to read refresh credential from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to read refresh credential from keychain",
+            error,
         )),
     }
 }
@@ -600,7 +645,7 @@ pub(super) fn load_refresh_token_secure(cloud_base_url: &str) -> Result<Option<S
 /// Legacy plain-token entries are upgraded before the caller sends a request.
 pub(super) fn load_refresh_credential_secure(
     cloud_base_url: &str,
-) -> Result<Option<(String, Uuid)>, String> {
+) -> Result<Option<(String, Uuid)>, UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     match entry.get_password() {
         Ok(value) => {
@@ -615,7 +660,10 @@ pub(super) fn load_refresh_credential_secure(
                         credential.rotation_request_id,
                     )?)
                     .map_err(|error| {
-                        format!("failed to upgrade refresh credential in keychain: {error}")
+                        keychain_unavailable(
+                            "failed to upgrade refresh credential in keychain",
+                            error,
+                        )
                     })?;
             }
             Ok(Some((
@@ -624,19 +672,21 @@ pub(super) fn load_refresh_credential_secure(
             )))
         }
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "failed to read refresh credential from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to read refresh credential from keychain",
+            error,
         )),
     }
 }
 
 /// Removes refresh token from OS secure keychain storage. Idempotent.
-pub(super) fn clear_refresh_token_secure(cloud_base_url: &str) -> Result<(), String> {
+pub(super) fn clear_refresh_token_secure(cloud_base_url: &str) -> Result<(), UiError> {
     let entry = refresh_token_entry(cloud_base_url)?;
     match entry.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(format!(
-            "failed to remove refresh token from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to remove refresh token from keychain",
+            error,
         )),
     }
 }
@@ -644,34 +694,40 @@ pub(super) fn clear_refresh_token_secure(cloud_base_url: &str) -> Result<(), Str
 pub(super) fn store_session_username_secure(
     cloud_base_url: &str,
     username: &str,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let username = username.trim();
     if username.is_empty() {
-        return Err("session username must not be empty".to_string());
+        return Err("session username must not be empty".to_string().into());
     }
     session_username_entry(cloud_base_url)?
         .set_password(username)
-        .map_err(|error| format!("failed to store session username in keychain: {error}"))
+        .map_err(|error| {
+            keychain_unavailable("failed to store session username in keychain", error)
+        })
 }
 
-pub(super) fn load_session_username_secure(cloud_base_url: &str) -> Result<Option<String>, String> {
+pub(super) fn load_session_username_secure(
+    cloud_base_url: &str,
+) -> Result<Option<String>, UiError> {
     match session_username_entry(cloud_base_url)?.get_password() {
         Ok(value) => {
             let username = value.trim().to_string();
             Ok((!username.is_empty()).then_some(username))
         }
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "failed to read session username from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to read session username from keychain",
+            error,
         )),
     }
 }
 
-pub(super) fn clear_session_username_secure(cloud_base_url: &str) -> Result<(), String> {
+pub(super) fn clear_session_username_secure(cloud_base_url: &str) -> Result<(), UiError> {
     match session_username_entry(cloud_base_url)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(format!(
-            "failed to remove session username from keychain: {error}"
+        Err(error) => Err(keychain_unavailable(
+            "failed to remove session username from keychain",
+            error,
         )),
     }
 }

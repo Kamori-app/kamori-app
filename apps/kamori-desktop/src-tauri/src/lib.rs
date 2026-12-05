@@ -17,7 +17,7 @@ pub fn run() {
                 "https://api.kamori.app",
                 cache_path,
                 CACHE_KEY_ACCOUNT,
-            ));
+            )?);
             Ok(())
         })
         .on_window_event(|window, event| {

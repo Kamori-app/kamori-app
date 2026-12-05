@@ -1,3 +1,4 @@
+use crypto_core_lib::local_bridge_runner::CloudError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -111,10 +112,66 @@ impl UiError {
     }
 }
 
+impl UiError {
+    /// A failure to get an answer: nothing is "unknown" about it. A refused connection
+    /// is `offline`, anything else (a timeout included) `unavailable`.
+    pub fn transport(error: &reqwest::Error) -> Self {
+        let code = if !error.is_timeout() && error.is_connect() {
+            "offline"
+        } else {
+            "unavailable"
+        };
+        // The text names no URL.
+        let mut text = error.to_string();
+        if let Some(url) = error.url() {
+            text = text.replace(url.as_str(), "the server");
+        }
+        Self::new(code, text)
+    }
+
+    /// The answer of the server is not what Kamori sends (a portal's page, for one).
+    pub fn not_an_answer(error: impl std::fmt::Display) -> Self {
+        Self::new(
+            "unavailable",
+            format!("the answer of the server cannot be read: {error}"),
+        )
+    }
+}
+
+/// A failure of the server's answer carries `CloudError` in the chain, and its code is
+/// the code of the window. Failures of the transport that carry none are classified as
+/// transport; the rest has no code yet.
+impl From<anyhow::Error> for UiError {
+    fn from(error: anyhow::Error) -> Self {
+        if let Some(cloud) = error.downcast_ref::<CloudError>() {
+            return Self::new(cloud.code(), format!("{error:#}"));
+        }
+        if let Some(transport) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        {
+            return Self::transport(transport);
+        }
+        Self::new("unknown", format!("{error:#}"))
+    }
+}
+
+impl From<CloudError> for UiError {
+    fn from(error: CloudError) -> Self {
+        Self::new(error.code(), error.to_string())
+    }
+}
+
 /// Errors that have no code yet.
 impl From<String> for UiError {
     fn from(message: String) -> Self {
         Self::new("unknown", message)
+    }
+}
+
+impl From<&str> for UiError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
     }
 }
 
