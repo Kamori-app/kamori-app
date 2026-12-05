@@ -108,6 +108,17 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
     let cloud_base_url = state.cloud_base_url().await;
     let mut bridge = state.bridge.lock().await;
     let retired = retire_bridge(state, &mut bridge).await;
+    let mut local_warnings = Vec::new();
+    // Before anything is forgotten: the DAV bridge treats a space without a remembered
+    // role as writable, so no DAV app may reach it from here on.
+    if let Some(runner) = &retired
+        && let Err(error) = runner.stop().await
+    {
+        local_warnings.push(format!(
+            "The local DAV bridge could not be stopped cleanly: {}",
+            to_ui_error(error)
+        ));
+    }
     // The server ends only the session of exactly this token, and the runner may have
     // replaced the one that was stored last.
     let refresh_token = match &retired {
@@ -126,17 +137,8 @@ async fn end_session(state: &DesktopState) -> Result<LogoutResult, String> {
         None => Ok(false),
     };
 
-    let mut local_warnings = Vec::new();
     match retired {
-        Some(runner) => {
-            local_warnings.extend(forget_session_in_cache(&runner).await);
-            if let Err(error) = runner.stop().await {
-                local_warnings.push(format!(
-                    "The local DAV bridge could not be stopped cleanly: {}",
-                    to_ui_error(error)
-                ));
-            }
-        }
+        Some(runner) => local_warnings.extend(forget_session_in_cache(&runner).await),
         // A restore that was given up, or none at all: the cache still has the session.
         None => match open_cache_of_ended_session(state, &cloud_base_url) {
             Ok(Some(cache)) => local_warnings.extend(forget_session_in_cache(&cache).await),

@@ -105,6 +105,9 @@ pub(super) async fn create_space(
         }],
         encrypted_recovery_key_package,
     })?;
+    // A space created while the spaces are updated would be missing from an answer the
+    // server gave before, and that answer would replace it.
+    let _update = state.space_updates.lock().await;
     post_through(state, &runner, body).await?;
 
     let id = space_id.to_string();

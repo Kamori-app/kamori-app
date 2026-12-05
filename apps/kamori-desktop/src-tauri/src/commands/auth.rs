@@ -487,6 +487,8 @@ pub(super) async fn reconcile_device_and_spaces(
         .await
         .ok_or_else(|| "sign in again to refresh security-space keys".to_string())?;
     let master_key = load_account_master_key_secure(&base, &username)?;
+    // Held to the end, from before the spaces are asked for.
+    let _update = state.space_updates.lock().await;
     let previous_ids = state
         .collections
         .read()
@@ -3291,5 +3293,134 @@ mod tests {
         let (spaces, pending) = kept_for_alice(&state, &server.base).await;
         assert!(spaces.is_empty(), "with a runner: {spaces:?}");
         assert_eq!(pending, 1, "with a runner");
+    }
+
+    /// A space someone shared with alice in `role`, with a key package for this device.
+    fn shared_space(
+        secrets: &DesktopDeviceSecrets,
+        role: &str,
+        key: [u8; 32],
+    ) -> (Uuid, SpaceSummary) {
+        let space_id = Uuid::new_v4();
+        let package = DeviceKeyPackage {
+            device_id: secrets.device_id,
+            key_epoch: 1,
+            encrypted_key_package: rmp_serde::to_vec_named(
+                &CryptoEngine::encrypt_group_key_for_peer(&key, &secrets.hpke_public_key).unwrap(),
+            )
+            .unwrap(),
+        };
+        let summary = SpaceSummary {
+            space_id,
+            role: role.into(),
+            key_epoch: 1,
+            history_start_seq: 0,
+            current_state_start_seq: 0,
+            encrypted_metadata: secret_vault::encrypt(
+                &key,
+                &rmp_serde::to_vec_named(&serde_json::json!({"name": role})).unwrap(),
+            )
+            .unwrap(),
+            device_key_packages: vec![package],
+        };
+        (space_id, summary)
+    }
+
+    /// Once a sign-out has begun, no DAV app reaches the listener: the remembered roles
+    /// are forgotten afterwards, and a space without one would count as writable.
+    #[tokio::test]
+    async fn sign_out_stops_the_listener_before_it_forgets_the_spaces() {
+        let server = SessionServer::start();
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let (space_id, summary) = shared_space(&secrets, "reader", [44; 32]);
+        server.spaces.lock().unwrap().push(summary);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        start_listener(&state).await.unwrap();
+        let dav = connection_info(&state).await.unwrap();
+        let address = the_runner(&state).await.local_addr().await.unwrap();
+        let (mut arrivals, release) = server.hold("/auth/logout");
+
+        let signed_out = signing_out(&state);
+        at_once(arrivals.recv()).await.unwrap();
+        let put = cloud_http_client()
+            .unwrap()
+            .put(format!("http://{address}/caldav/{space_id}/milk.ics"))
+            .basic_auth(dav.username, Some(dav.password))
+            .header(reqwest::header::CONTENT_TYPE, "text/calendar")
+            .body("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:milk\r\nSUMMARY:Milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n")
+            .send()
+            .await;
+        server.release(release);
+        at_once(signed_out).await.unwrap().unwrap();
+
+        assert!(
+            put.is_err(),
+            "the listener still answered during the sign-out: {:?}",
+            put.map(|response| response.status())
+        );
+        let (spaces, pending) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "{spaces:?}");
+        assert_eq!(pending, 0);
+    }
+
+    /// Two updates of the spaces at once: the one that asked first ends last. Every
+    /// space the runner knows is still remembered, with the server's current role.
+    #[tokio::test]
+    async fn an_older_update_of_the_spaces_does_not_forget_a_newer_space() {
+        let server = SessionServer::start();
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        // The first update has its list, without the space, and waits for the rest.
+        let (mut arrivals, release) = server.hold("/spaces/recovery-key-packages");
+        let older = {
+            let state = state.clone();
+            tokio::spawn(async move { run_sync(&state).await })
+        };
+        at_once(arrivals.recv()).await.unwrap();
+        // Now the space is shared, and a second update finds it.
+        let (space_id, summary) = shared_space(&secrets, "reader", [45; 32]);
+        server.spaces.lock().unwrap().push(summary);
+        *server.held.lock().unwrap() = None;
+        let mut newer = {
+            let state = state.clone();
+            tokio::spawn(async move { run_sync(&state).await })
+        };
+        // It may finish now, or wait for the older one.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut newer).await;
+        drop(release);
+        at_once(older).await.unwrap().unwrap();
+        match early {
+            Ok(finished) => finished.unwrap().unwrap(),
+            Err(_) => at_once(newer).await.unwrap().unwrap(),
+        };
+
+        let runner = the_runner(&state).await;
+        let remembered = runner
+            .remembered_spaces()
+            .await
+            .unwrap()
+            .iter()
+            .map(|space| (space.space_id, space.read_only))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            remembered,
+            std::collections::BTreeMap::from([(space_id, true)])
+        );
+        for status in runner.space_statuses().await.unwrap() {
+            assert!(
+                !status.available || remembered.contains_key(&status.space_id),
+                "{} has a key but no remembered role",
+                status.space_id
+            );
+        }
+        assert!(
+            state
+                .collections
+                .read()
+                .await
+                .contains_key(&space_id.to_string())
+        );
     }
 }

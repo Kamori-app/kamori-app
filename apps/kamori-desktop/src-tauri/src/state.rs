@@ -180,6 +180,9 @@ pub struct DesktopState {
     pub username: Arc<RwLock<Option<String>>>,
     pub bridge: Arc<Mutex<Option<LocalBridgeRunner>>>,
     pub sync_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// One update of the spaces at a time, from the request to the server until the
+    /// runner remembers the result: an older answer never replaces a newer one.
+    pub space_updates: Arc<Mutex<()>>,
     pub collections: Arc<RwLock<HashMap<String, CollectionRecord>>>,
     pub device_identity: Arc<RwLock<Option<LocalDeviceIdentity>>>,
     pub dav_credentials: Arc<RwLock<Option<(String, String)>>>,
@@ -255,6 +258,7 @@ impl DesktopState {
             username: Arc::new(RwLock::new(None)),
             bridge: Arc::new(Mutex::new(None)),
             sync_task: Arc::new(Mutex::new(None)),
+            space_updates: Arc::default(),
             collections: Arc::new(RwLock::new(HashMap::new())),
             device_identity: Arc::new(RwLock::new(None)),
             dav_credentials: Arc::new(RwLock::new(None)),
