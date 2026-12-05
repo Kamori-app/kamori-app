@@ -24,6 +24,19 @@
       "fallback": "target",
       "relativeTo": "repository-root"
     },
+    "rustflags": [
+      "--remap-path-prefix",
+      "<repository-root>=/kamori",
+      "--remap-path-prefix",
+      "<cargo-home>=/cargo",
+      "--remap-path-prefix",
+      "<rust-sysroot>=/rustc"
+    ],
+    "cflags": [
+      "-ffile-prefix-map=<repository-root>=/kamori",
+      "-ffile-prefix-map=<cargo-home>=/cargo",
+      "-ffile-prefix-map=<rust-sysroot>=/rustc"
+    ],
     "bindgenArgs": [
       "--target",
       "web"
@@ -49,7 +62,7 @@
     "packages/crypto-core-lib/src/frb_api/transport.rs": "4f5e8cb452d96ecee5a05fe482dfd4685695249296f81a47e8ab16e05e794304",
     "packages/crypto-core-lib/src/frb_api/types.rs": "89b4ee0c1578305d7766a3bda457658a1632e6fd3c33b57877990f6440bd846a",
     "packages/crypto-core-lib/src/frb_generated.rs": "e87e3d5c8727ed8a8d39befacfd4974a96e9138f2e6d31e6d628f12134e7dbbc",
-    "packages/crypto-core-lib/src/lib.rs": "716bd33aa1f04d592278271bd2bd57ccc4b03480d341bf819fa3127d88d38817",
+    "packages/crypto-core-lib/src/lib.rs": "6b08d7120c56926d9604fc492c60349e49b8a0c82030544fdd702a0f2809c886",
     "packages/crypto-core-lib/src/local_bridge_runner/apply.rs": "a4bd8d3c543b2cbf5b0232514c10ca258c8ea18df4bf1b609294d947f51e4a0f",
     "packages/crypto-core-lib/src/local_bridge_runner/cache.rs": "c83c7082823cef9ac94bd06930f9c2c2aa76ac9d8f1b0a85e1fcd2eee7fa132f",
     "packages/crypto-core-lib/src/local_bridge_runner/cloud.rs": "a6a0c3471c81e92c0710f65c7fc84c4ab2ed68db86628c3ab52ed3655cf67e5a",
@@ -70,13 +83,14 @@
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
     "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
+    "packages/crypto-core-lib/src/web_api.rs": "b870791aecf0a75951f8f9bedbf2e1be4b7814c34fa6d1a030c886c11ae9f1d2",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
-    "scripts/web-crypto-wasm.mjs": "a3b67e2c7f159bbb0e4b72427fc554c3da95ec7079e48b07973954c651f9c06e"
+    "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "4c52500b1bebb49c8222b40e9ac4a73da93a8535bfb532b13adcd7905de7dcd3",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "351ec508a2ec8ab42881d29a151f1629382796266f0dc9a45d71d1a5f669eac4",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "ce615f645c5ec120f590cab5d2f438e8a6821335354c072d6b4cb5ce5d919b28",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "1510fed04771c438438852e314f8f1e8aae80b7550af0142af59b9079ce221d1",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "8b854b6a1e2b18542b262c864cb259496d2198364b125606554abc40956dfb2a"
   }
 }

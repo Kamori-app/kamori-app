@@ -1,10 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, chmodSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, chmodSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { check, inventory, recipe, artifactDirectory, outputs } from './web-crypto-wasm.mjs';
+import { fileURLToPath } from 'node:url';
+import { check, inventory, recipe, artifactDirectory, outputs, artifacts, engineClang } from './web-crypto-wasm.mjs';
+
+const engine = artifacts.engine;
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'kamori-wasm-guard-'));
@@ -21,6 +24,9 @@ function fixture(t) {
   for (const name of outputs) put(`${artifactDirectory}/${name}`, `generated ${name}`);
   const manifest = `${artifactDirectory}/manifest.json`;
   put(manifest, JSON.stringify({ schema: 1, recipe: recipe(root), inputs: inventory(root, 'inputs'), outputs: inventory(root, 'outputs') }));
+  for (const name of engine.outputs) put(`${engine.directory}/${name}`, `generated ${name}`);
+  put(`${engine.directory}/manifest.json`, JSON.stringify({ schema: 1, recipe: recipe(root, engine),
+    inputs: inventory(root, 'inputs'), outputs: inventory(root, 'outputs', engine) }));
   return { root, put, manifest, remove: path => rmSync(join(root, path)), read: path => readFileSync(join(root, path), 'utf8') };
 }
 
@@ -47,56 +53,207 @@ for (const [name, mutate] of [
   assert.throws(() => check(f.root), /bun run wasm:build/);
 });
 
-for (const explicitTarget of [undefined, 'explicit-cache']) {
-  test(`generator binds fresh Cargo output with configured target-dir (${explicitTarget ?? 'default'})`, t => {
-    const f = fixture(t);
-    f.put('scripts/web-crypto-wasm.mjs', readFileSync(new URL('./web-crypto-wasm.mjs', import.meta.url)));
-    f.put('.cargo/config.toml', '[build]\ntarget-dir = "configured-cache"\n');
-    const wasmRelativePath = 'wasm32-unknown-unknown/release/crypto_core_lib.wasm';
-    f.put(`target/${wasmRelativePath}`, 'stale default artifact');
-    f.put(`configured-cache/${wasmRelativePath}`, 'stale configured artifact');
-    f.put('packages/crypto-core-lib/src/lib.rs', 'fresh source bytes');
-    // Subprocess command fixtures model Cargo's output selection and bindgen's
-    // input consumption, while executing the real canonical generator CLI.
-    const command = String.raw`#!/usr/bin/env node
+test('both artifacts are checked', t => {
+  const engineManifest = `${engine.directory}/manifest.json`;
+  for (const [name, mutate] of [
+    ['engine output tampered', f => f.put(`${engine.directory}/kamori_engine_bg.wasm`, 'tampered')],
+    ['engine output missing', f => f.remove(`${engine.directory}/kamori_engine.js`)],
+    ['engine output added', f => f.put(`${engine.directory}/kamori_engine_unexpected.js`, 'extra')],
+    ['engine manifest missing', f => f.remove(engineManifest)],
+    ['engine recipe tampered', f => {
+      const m = JSON.parse(f.read(engineManifest)); m.recipe.profile = 'release'; f.put(engineManifest, JSON.stringify(m));
+    }],
+    ['engine inputs stale', f => {
+      const m = JSON.parse(f.read(engineManifest)); m.inputs['Cargo.lock'] = '0'.repeat(64); f.put(engineManifest, JSON.stringify(m));
+    }],
+  ]) {
+    const f = fixture(t); mutate(f);
+    assert.throws(() => check(f.root), /Web engine WASM is stale or unverifiable: .*bun run wasm:build/, name);
+  }
+  // The engine is a second module beside the crypto one, with its own profile, features and file names.
+  const { root } = fixture(t);
+  assert.equal(recipe(root).clang, undefined);
+  const built = recipe(root, engine);
+  assert.equal(built.profile, 'wasm-engine');
+  assert.deepEqual(built.cargoArgs, ['build', '-p', 'crypto-core-lib', '--locked', '--profile', 'wasm-engine',
+    '--target', 'wasm32-unknown-unknown', '--features', 'web-runner', '--no-default-features', '--target-dir', '<target-directory>']);
+  assert.deepEqual(built.bindgenArgs, ['--target', 'web', '--out-name', 'kamori_engine']);
+  assert.equal(engine.directory, 'apps/web-frontend/src/lib/wasm/kamori-engine');
+  assert.deepEqual(engine.outputs.toSorted(), ['kamori_engine.d.ts', 'kamori_engine.js', 'kamori_engine_bg.wasm', 'kamori_engine_bg.wasm.d.ts']);
+});
+
+test('a different clang version fails the check', t => {
+  const f = fixture(t);
+  const path = `${engine.directory}/manifest.json`;
+  const m = JSON.parse(f.read(path));
+  assert.equal(m.recipe.clang, engineClang);
+  m.recipe.clang = '18.1.3';
+  f.put(path, JSON.stringify(m));
+  assert.throws(() => check(f.root), /Web engine WASM is stale or unverifiable: Build recipe changed.*bun run wasm:build/);
+});
+
+const manifestFor = (f, artifact) => JSON.stringify({ schema: 1, recipe: recipe(f.root, artifact),
+  inputs: inventory(f.root, 'inputs'), outputs: inventory(f.root, 'outputs', artifact) });
+
+for (const home of ['/Users/someone/.cargo/registry/src/x.rs', '/home/someone/.rustup/toolchains/x/lib.rs']) {
+  test(`rejects an output that holds a machine path (${home.split('/')[1]}) even when the manifest matches`, t => {
+    for (const artifact of Object.values(artifacts)) {
+      const f = fixture(t);
+      f.put(`${artifact.directory}/${artifact.name}_bg.wasm`, `panic location ${home}:1:1`);
+      f.put(`${artifact.directory}/manifest.json`, manifestFor(f, artifact));
+      assert.throws(() => check(f.root), new RegExp(`${artifact.label} is stale or unverifiable: Output holds a machine path: ${artifact.directory}/${artifact.name}_bg\\.wasm`));
+    }
+  });
+}
+
+test('the committed web WASM outputs hold no home path', () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const modules = join(root, 'apps/web-frontend/src/lib/wasm');
+  const files = readdirSync(modules, { recursive: true }).filter(path => /\.(wasm|js)$/.test(path));
+  assert.ok(files.length >= 4, files.join(', '));
+  for (const path of files) {
+    const bytes = readFileSync(join(modules, path));
+    for (const home of ['/Users/', '/home/']) assert.equal(bytes.includes(home), false, `${path} holds ${home}`);
+  }
+});
+
+// Subprocess command fixtures model Cargo's output selection, bindgen's input
+// consumption and clang's wasm32 support, while executing the real generator CLI.
+const command = String.raw`#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
 const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
-if (args[0] === '--version') {
-  console.log(name + ' ' + (name === 'wasm-bindgen' ? '0.2.127' : '1.99.0'));
+const record = entry => fs.appendFileSync('invocations.jsonl', JSON.stringify({ name, ...entry }) + '\n');
+if (name === 'rustc' && args[0] === '--print' && args[1] === 'sysroot') {
+  console.log(path.resolve('toolchains/1.99.0-host'));
+} else if (args[0] === '--version') {
+  const banners = { 'wasm-bindgen': 'wasm-bindgen 0.2.127', clang: process.env.FAKE_CLANG_BANNER ?? 'Fake clang version ${engineClang} (fixture)', 'llvm-ar': 'LLVM version ${engineClang}' };
+  console.log(banners[name] ?? name + ' 1.99.0');
+} else if (name === 'clang') {
+  // Apple clang has no WebAssembly backend: model it by refusing the wasm32 probe.
+  if (process.env.FAKE_CLANG_NO_WASM || !args.includes('--target=wasm32-unknown-unknown')) {
+    console.error("error: unable to create target: 'No available targets are compatible with triple \"wasm32-unknown-unknown\"'");
+    process.exit(1);
+  }
+  fs.writeFileSync(args[args.indexOf('-o') + 1], 'probe object');
 } else if (name === 'cargo') {
   const configured = fs.readFileSync('.cargo/config.toml', 'utf8').match(/target-dir = "([^"]+)"/)[1];
   const target = path.resolve(args.includes('--target-dir') ? args[args.indexOf('--target-dir') + 1] : process.env.CARGO_TARGET_DIR || configured);
-  const output = path.join(target, 'wasm32-unknown-unknown/release/crypto_core_lib.wasm');
+  const profile = args.includes('--profile') ? args[args.indexOf('--profile') + 1] : 'release';
+  const output = path.join(target, 'wasm32-unknown-unknown', profile, 'crypto_core_lib.wasm');
   fs.mkdirSync(path.dirname(output), { recursive: true });
-  fs.writeFileSync(output, fs.readFileSync('packages/crypto-core-lib/src/lib.rs'));
-  fs.writeFileSync('cargo-invocation.json', JSON.stringify({ args, output }));
+  fs.writeFileSync(output, profile + ':' + fs.readFileSync('packages/crypto-core-lib/src/lib.rs'));
+  record({ args, output, cc: process.env.CC_wasm32_unknown_unknown ?? null, ar: process.env.AR_wasm32_unknown_unknown ?? null,
+    rustflags: process.env.CARGO_ENCODED_RUSTFLAGS ?? null, cflags: process.env.CFLAGS_wasm32_unknown_unknown ?? null });
 } else if (name === 'wasm-bindgen') {
   const input = args.at(-1);
   const out = args[args.indexOf('--out-dir') + 1];
-  for (const file of ['crypto_core_lib.js', 'crypto_core_lib.d.ts', 'crypto_core_lib_bg.wasm', 'crypto_core_lib_bg.wasm.d.ts']) {
+  const stem = args.includes('--out-name') ? args[args.indexOf('--out-name') + 1] : path.basename(input, '.wasm');
+  for (const file of [stem + '.js', stem + '.d.ts', stem + '_bg.wasm', stem + '_bg.wasm.d.ts']) {
     fs.writeFileSync(path.join(out, file), file.endsWith('.wasm') ? fs.readFileSync(input) : 'generated companion');
   }
-  fs.writeFileSync('bindgen-input.txt', input);
+  record({ args, input });
 } else process.exit(1);
 `;
-    for (const name of ['rustc', 'cargo', 'wasm-bindgen']) {
-      f.put(`commands/${name}`, command);
-      chmodSync(join(f.root, 'commands', name), 0o755);
+
+function generator(t, environment = {}) {
+  const f = fixture(t);
+  f.put('scripts/web-crypto-wasm.mjs', readFileSync(new URL('./web-crypto-wasm.mjs', import.meta.url)));
+  f.put('.cargo/config.toml', '[build]\ntarget-dir = "configured-cache"\n');
+  f.put('packages/crypto-core-lib/src/lib.rs', 'fresh source bytes');
+  const install = (directory, names, source = command) => {
+    for (const name of names) {
+      f.put(`${directory}/${name}`, source);
+      chmodSync(join(f.root, directory, name), 0o755);
     }
-    const env = { ...process.env, PATH: `${join(f.root, 'commands')}:${process.env.PATH}` };
-    delete env.CARGO_TARGET_DIR;
-    if (explicitTarget) env.CARGO_TARGET_DIR = explicitTarget;
-    const result = spawnSync(process.execPath, ['scripts/web-crypto-wasm.mjs', 'build'], { cwd: f.root, env, encoding: 'utf8' });
+  };
+  install('commands', ['rustc', 'cargo', 'wasm-bindgen', 'clang', 'llvm-ar']);
+  const env = { ...process.env, PATH: `${join(f.root, 'commands')}:${process.env.PATH}` };
+  for (const name of ['CARGO_HOME', 'CARGO_TARGET_DIR', 'CC_wasm32_unknown_unknown', 'AR_wasm32_unknown_unknown', 'FAKE_CLANG_BANNER', 'FAKE_CLANG_NO_WASM']) delete env[name];
+  Object.assign(env, typeof environment === 'function' ? environment(f.root) : environment);
+  const run = () => spawnSync(process.execPath, ['scripts/web-crypto-wasm.mjs', 'build'], { cwd: f.root, env, encoding: 'utf8' });
+  const invocations = () => {
+    try { return f.read('invocations.jsonl').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; }
+  };
+  return { ...f, install, run, invocations };
+}
+
+for (const explicitTarget of [undefined, 'explicit-cache']) {
+  test(`generator binds fresh Cargo output with configured target-dir (${explicitTarget ?? 'default'})`, t => {
+    const f = generator(t, root => ({ CARGO_HOME: join(realpathSync(root), 'cargo-home'), ...(explicitTarget ? { CARGO_TARGET_DIR: explicitTarget } : {}) }));
+    const canonical = join(f.root, explicitTarget ?? 'target');
+    for (const profile of ['release', 'wasm-engine']) {
+      f.put(`target/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`, 'stale default artifact');
+      f.put(`configured-cache/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`, 'stale configured artifact');
+    }
+    const result = f.run();
     assert.equal(result.status, 0, result.stdout + result.stderr);
     check(f.root);
-    assert.equal(f.read(`${artifactDirectory}/crypto_core_lib_bg.wasm`), 'fresh source bytes');
-    const cargo = JSON.parse(f.read('cargo-invocation.json'));
-    const canonical = join(f.root, explicitTarget ?? 'target');
-    assert.equal(f.read('bindgen-input.txt'), cargo.output);
-    assert.equal(realpathSync(cargo.output), realpathSync(join(canonical, wasmRelativePath)));
-    assert.equal(f.read(`configured-cache/${wasmRelativePath}`), 'stale configured artifact');
-    if (explicitTarget) assert.equal(f.read(`target/${wasmRelativePath}`), 'stale default artifact');
+    assert.equal(f.read(`${artifactDirectory}/crypto_core_lib_bg.wasm`), 'release:fresh source bytes');
+    assert.equal(f.read(`${engine.directory}/kamori_engine_bg.wasm`), 'wasm-engine:fresh source bytes');
+    // The crypto module is built and bound first; each bindgen run consumes the build just before it.
+    const calls = f.invocations();
+    assert.deepEqual(calls.map(call => call.name), ['cargo', 'wasm-bindgen', 'cargo', 'wasm-bindgen']);
+    const [cryptoCargo, cryptoBindgen, engineCargo, engineBindgen] = calls;
+    assert.equal(cryptoBindgen.input, cryptoCargo.output);
+    assert.equal(engineBindgen.input, engineCargo.output);
+    assert.equal(realpathSync(cryptoCargo.output), realpathSync(join(canonical, 'wasm32-unknown-unknown/release/crypto_core_lib.wasm')));
+    assert.equal(realpathSync(engineCargo.output), realpathSync(join(canonical, 'wasm32-unknown-unknown/wasm-engine/crypto_core_lib.wasm')));
+    assert.deepEqual(engineCargo.args.slice(0, -2), recipe(f.root, engine).cargoArgs.slice(0, -2));
+    assert.deepEqual(engineBindgen.args.slice(0, 4), ['--target', 'web', '--out-name', 'kamori_engine']);
+    // The engine's C sources are compiled by the clang found on PATH, with the llvm-ar beside it.
+    assert.equal(engineCargo.cc, join(f.root, 'commands/clang'));
+    assert.equal(engineCargo.ar, join(f.root, 'commands/llvm-ar'));
+    assert.equal(JSON.parse(f.read(`${engine.directory}/manifest.json`)).recipe.clang, engineClang);
+    // Both builds map the machine's paths to fixed prefixes; the manifests name only the placeholders.
+    const root = realpathSync(f.root);
+    const prefixes = [[root, '/kamori'], [join(root, 'cargo-home'), '/cargo'], [join(root, 'toolchains/1.99.0-host'), '/rustc']];
+    for (const call of [cryptoCargo, engineCargo]) {
+      assert.deepEqual(call.rustflags.split('\x1f'), prefixes.flatMap(([from, to]) => ['--remap-path-prefix', `${from}=${to}`]));
+      assert.deepEqual(call.cflags.split(' '), prefixes.map(([from, to]) => `-ffile-prefix-map=${from}=${to}`));
+    }
+    for (const artifact of Object.values(artifacts)) {
+      const written = f.read(`${artifact.directory}/manifest.json`);
+      assert.equal(written.includes(root), false);
+      assert.deepEqual(JSON.parse(written).recipe.rustflags, ['--remap-path-prefix', '<repository-root>=/kamori',
+        '--remap-path-prefix', '<cargo-home>=/cargo', '--remap-path-prefix', '<rust-sysroot>=/rustc']);
+      assert.deepEqual(JSON.parse(written).recipe.cflags, ['-ffile-prefix-map=<repository-root>=/kamori',
+        '-ffile-prefix-map=<cargo-home>=/cargo', '-ffile-prefix-map=<rust-sysroot>=/rustc']);
+    }
+    for (const profile of ['release', 'wasm-engine']) {
+      assert.equal(f.read(`configured-cache/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`), 'stale configured artifact');
+      if (explicitTarget) assert.equal(f.read(`target/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`), 'stale default artifact');
+    }
   });
 }
+
+test('the generator takes clang and llvm-ar from the wasm32 variables', t => {
+  const f = generator(t, root => ({
+    CC_wasm32_unknown_unknown: join(root, 'llvm/bin/clang'), AR_wasm32_unknown_unknown: join(root, 'llvm/bin/llvm-ar'),
+  }));
+  // The clang on PATH has no wasm32 target, as on macOS; the variables win.
+  f.install('commands', ['clang', 'llvm-ar'], '#!/bin/sh\nexit 1\n');
+  f.install('llvm/bin', ['clang', 'llvm-ar']);
+  const result = f.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  check(f.root);
+  const engineCargo = f.invocations().filter(call => call.name === 'cargo')[1];
+  assert.equal(engineCargo.cc, join(f.root, 'llvm/bin/clang'));
+  assert.equal(engineCargo.ar, join(f.root, 'llvm/bin/llvm-ar'));
+});
+
+for (const [name, environment, pattern] of [
+  ['a clang without the wasm32 target', { FAKE_CLANG_NO_WASM: '1' }, /needs LLVM clang with the wasm32 target/],
+  ['a different clang version', { FAKE_CLANG_BANNER: 'Ubuntu clang version 18.1.3 (1ubuntu1)' },
+    new RegExp(`clang must be ${engineClang.replaceAll('.', '\\.')}; found Ubuntu clang version 18\\.1\\.3`)],
+]) test(`the generator refuses ${name} before building anything`, t => {
+  const f = generator(t, environment);
+  const before = { crypto: f.read(`${artifactDirectory}/manifest.json`), engine: f.read(`${engine.directory}/manifest.json`) };
+  const result = f.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, pattern);
+  assert.deepEqual(f.invocations().filter(call => call.name === 'cargo'), []);
+  assert.equal(f.read(`${artifactDirectory}/manifest.json`), before.crypto);
+  assert.equal(f.read(`${engine.directory}/manifest.json`), before.engine);
+});

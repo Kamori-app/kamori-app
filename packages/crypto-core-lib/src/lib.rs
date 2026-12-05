@@ -26,6 +26,9 @@ pub mod local_bridge_runner;
 #[cfg(feature = "wasm")]
 mod wasm_bindings;
 
+#[cfg(feature = "web-runner")]
+mod web_api;
+
 #[cfg(feature = "frb")]
 #[flutter_rust_bridge::frb]
 mod frb_api {

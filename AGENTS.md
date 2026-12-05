@@ -61,6 +61,13 @@ Web frontend (targeted):
 - `bun run --filter web-frontend test:unit`
 - `bun run --filter web-frontend build`
 
+Web WASM modules (generated, committed with their `manifest.json`):
+- `apps/web-frontend/src/lib/wasm/crypto-core-lib/`: crypto module of the sign-in and portal pages (`--features wasm`, profile `release`).
+- `apps/web-frontend/src/lib/wasm/kamori-engine/`: sync engine module (`kamori_engine`), loaded only by the engine worker `apps/web-frontend/src/lib/engine/worker.ts` (`--features web-runner`, profile `wasm-engine`). The service worker does not precache it.
+- `bun run wasm:check`: verify both manifests against the sources, without a compiler. It also fails if a generated file holds a home path (`/Users/`, `/home/`); the build maps the repository, Cargo home and Rust sysroot to `/kamori`, `/cargo` and `/rustc` (`--remap-path-prefix`, `-ffile-prefix-map`).
+- `bun run wasm:build`: rebuild both after any change to the core's `.rs` files, `Cargo.lock` or the toolchain, then commit the generated files and both manifests. It needs `wasm-bindgen` at the `Cargo.lock` version, and LLVM clang with the wasm32 target at the version pinned in `scripts/web-crypto-wasm.mjs` (`engineClang`, recorded in the engine manifest); Apple clang cannot target wasm32. The script takes `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`, or else `clang` from `PATH` and the `llvm-ar` beside it. On macOS: `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar bun run wasm:build`.
+- `bun run --cwd tests/acceptance engine`: the web engine stand (`tests/acceptance/web-engine.config.ts`) in Chromium, Firefox and WebKit. Install the browsers once with `bun run --cwd tests/acceptance playwright install chromium firefox webkit`.
+
 FRB codegen:
 - `flutter_rust_bridge_codegen generate` (from repo root with current config)
 - Regenerated bindings in `apps/kamori-mobile/lib/src/rust/gen/` and `packages/crypto-core-lib/src/frb_generated.rs` are committed.

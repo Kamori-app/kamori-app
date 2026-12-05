@@ -70,9 +70,10 @@ else
       Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml|packages/crypto-core-lib/*|apps/*/Cargo.toml|apps/*/*/Cargo.toml|packages/*/Cargo.toml|scripts/web-crypto-wasm.mjs|scripts/web-crypto-wasm.test.mjs|scripts/frontend-server.mjs|scripts/frontend-server.test.mjs|package.json|bun.lock|bunfig.toml|turbo.json|apps/*/package.json|packages/*/package.json|tests/*/package.json|apps/web-frontend/*|apps/admin-frontend/*|apps/kamori-desktop/*)
         frontend=true
         ;;
-      tests/acceptance/ui-gates.config.ts|tests/acceptance/specs/uiHost.ts|tests/acceptance/specs/*-ui.spec.ts|tests/acceptance/fixtures/uiGates.bundle.mjs|tests/acceptance/fixtures/*Ui.js|tests/acceptance/specs/pim-recurrence.spec.ts|tests/acceptance/fixtures/calendarCorpus.js|tests/acceptance/fixtures/taskEditor.bundle.mjs)
-        # Default frontend package tests consume these shared UI inputs. The
-        # acceptance PR smoke subset alone does not execute these gates.
+      tests/acceptance/ui-gates.config.ts|tests/acceptance/specs/uiHost.ts|tests/acceptance/specs/*-ui.spec.ts|tests/acceptance/fixtures/uiGates.bundle.mjs|tests/acceptance/fixtures/*Ui.js|tests/acceptance/specs/pim-recurrence.spec.ts|tests/acceptance/fixtures/calendarCorpus.js|tests/acceptance/fixtures/taskEditor.bundle.mjs|tests/acceptance/web-engine.config.ts|tests/acceptance/specs/web-engine.spec.ts|tests/acceptance/fixtures/webEngine.*)
+        # Default frontend package tests and the web engine stand consume these
+        # shared UI inputs. The acceptance PR smoke subset alone does not
+        # execute these gates.
         frontend=true
         ;;
     esac

@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "recipe": {
+    "rust": "1.100.0",
+    "wasmBindgen": "0.2.130",
+    "clang": "23.1.6",
+    "profile": "wasm-engine",
+    "target": "wasm32-unknown-unknown",
+    "cargoArgs": [
+      "build",
+      "-p",
+      "crypto-core-lib",
+      "--locked",
+      "--profile",
+      "wasm-engine",
+      "--target",
+      "wasm32-unknown-unknown",
+      "--features",
+      "web-runner",
+      "--no-default-features",
+      "--target-dir",
+      "<target-directory>"
+    ],
+    "targetDirectory": {
+      "environment": "CARGO_TARGET_DIR",
+      "fallback": "target",
+      "relativeTo": "repository-root"
+    },
+    "rustflags": [
+      "--remap-path-prefix",
+      "<repository-root>=/kamori",
+      "--remap-path-prefix",
+      "<cargo-home>=/cargo",
+      "--remap-path-prefix",
+      "<rust-sysroot>=/rustc"
+    ],
+    "cflags": [
+      "-ffile-prefix-map=<repository-root>=/kamori",
+      "-ffile-prefix-map=<cargo-home>=/cargo",
+      "-ffile-prefix-map=<rust-sysroot>=/rustc"
+    ],
+    "bindgenArgs": [
+      "--target",
+      "web",
+      "--out-name",
+      "kamori_engine"
+    ]
+  },
+  "inputs": {
+    "Cargo.lock": "44a4d088453450a2018c9df2ea52c586fc4fdc31eb1f29d97a1acf06eef6ad8e",
+    "Cargo.toml": "ff8c95fd34548e3916f51fea32e1472235f9bab274c4bac081bac601c88c83fc",
+    "apps/cloud-server/Cargo.toml": "d96be8891f3bd258d3dd1125010bb005a9e5b15d0a784269f44cfd5ab477e3a2",
+    "apps/kamori-desktop/src-tauri/Cargo.toml": "ff21d790091ca7b7e5f2b2490cfb7566e9e3cf92f9d59415e4f7bd2e92423eb0",
+    "packages/crypto-core-lib/Cargo.toml": "82fa8b1253e4190711a67f225deddd36b9d817e2214781692436f53e5518c9bb",
+    "packages/crypto-core-lib/src/account_keys.rs": "12f0c987b878852b2ba118673b70ded7beeb73edb1ae4079f128572318a3b6bb",
+    "packages/crypto-core-lib/src/crypto.rs": "739ddc259980b7dcbac37ff77525ce83c2fed71a9bfc892eb1e7161291c3b274",
+    "packages/crypto-core-lib/src/frb_api.rs": "402fc1d42aa3728509c3949d9255ea37640a22e6e3d901716616de0ee1065b98",
+    "packages/crypto-core-lib/src/frb_api/auth.rs": "249d93ce3cb031c7eff7153cf10925ebb3a68650f80fe677bde05b90bdc92e72",
+    "packages/crypto-core-lib/src/frb_api/bridge.rs": "64c32c950c34bb1ce19da762f08c7aabbd7ed3bc5cf7e840c315a3190dea7d5c",
+    "packages/crypto-core-lib/src/frb_api/bridge_corpus_tests.rs": "4d345bfb9936532ec18cbce57f12b43bc531a95e931c943903c4bc7f207e36ca",
+    "packages/crypto-core-lib/src/frb_api/credential_tests.rs": "de050328269ee3b7da9069121304c8ade58a03f8013c01656ab4eddc5b464738",
+    "packages/crypto-core-lib/src/frb_api/crypto_exports.rs": "a817d0576e2f5f01616d297461d25bc70d8615fd1cbe2065243621871cce210d",
+    "packages/crypto-core-lib/src/frb_api/devices.rs": "c07b063244ccb691a70f6a4535cc1fa0e29c858b611a75136a72e7672326bac2",
+    "packages/crypto-core-lib/src/frb_api/invites.rs": "5a0d474025f651f9ace3890967850a2666a6d1da81ddb711b30f92d4dc6dbccd",
+    "packages/crypto-core-lib/src/frb_api/state.rs": "b0d7f5953737158b7fd49da8bfe398c378a2a25387fb5413e29df8059d8caa8c",
+    "packages/crypto-core-lib/src/frb_api/transport.rs": "4f5e8cb452d96ecee5a05fe482dfd4685695249296f81a47e8ab16e05e794304",
+    "packages/crypto-core-lib/src/frb_api/types.rs": "89b4ee0c1578305d7766a3bda457658a1632e6fd3c33b57877990f6440bd846a",
+    "packages/crypto-core-lib/src/frb_generated.rs": "e87e3d5c8727ed8a8d39befacfd4974a96e9138f2e6d31e6d628f12134e7dbbc",
+    "packages/crypto-core-lib/src/lib.rs": "6b08d7120c56926d9604fc492c60349e49b8a0c82030544fdd702a0f2809c886",
+    "packages/crypto-core-lib/src/local_bridge_runner/apply.rs": "a4bd8d3c543b2cbf5b0232514c10ca258c8ea18df4bf1b609294d947f51e4a0f",
+    "packages/crypto-core-lib/src/local_bridge_runner/cache.rs": "c83c7082823cef9ac94bd06930f9c2c2aa76ac9d8f1b0a85e1fcd2eee7fa132f",
+    "packages/crypto-core-lib/src/local_bridge_runner/cloud.rs": "a6a0c3471c81e92c0710f65c7fc84c4ab2ed68db86628c3ab52ed3655cf67e5a",
+    "packages/crypto-core-lib/src/local_bridge_runner/dav.rs": "c1e32945d0bc3cabdf8c48ac4f46ac5e09a36ed4af9b0550bf8ed775e433e565",
+    "packages/crypto-core-lib/src/local_bridge_runner/durability_tests.rs": "808043fe58588adffbacbce01da30b3dab5643a8ba31f891d6dcd1395dda9529",
+    "packages/crypto-core-lib/src/local_bridge_runner/listener.rs": "e9aa7739ed6385b5946793557df600dc021a06bcb55976d0745c6391dc4c22aa",
+    "packages/crypto-core-lib/src/local_bridge_runner/mod.rs": "86d2d008b59c86c1686f3f409a6d60a3748baf9b221c50a26f9289f6a194b1ee",
+    "packages/crypto-core-lib/src/local_bridge_runner/outbox.rs": "bb950f3c2d6b4d09a1183c356fe63caad6411a07568d50c5ed80311d921d4ab1",
+    "packages/crypto-core-lib/src/local_bridge_runner/rt.rs": "a7c7c00a4b137c7d40df1493655a99168abf8efacb455d6d8619d9778819a7ba",
+    "packages/crypto-core-lib/src/local_bridge_runner/sqlite.rs": "356df7a67cc83c30b801f4fbaee17b551dbc708751ea9303c52e2e79c9e6f92c",
+    "packages/crypto-core-lib/src/local_bridge_runner/sync.rs": "5f54180766fc2f3fbac57216bdb42a17df54aa1a8a65cf13b78de39b0273066c",
+    "packages/crypto-core-lib/src/local_bridge_runner/sync_tests.rs": "73d1db11eb485702ca677aa98e89214a591640d85607fe8de1fd097d69bcced2",
+    "packages/crypto-core-lib/src/local_bridge_runner/types.rs": "5ab017452ed1ac4ac7467d05170cf6749ea5289acd037af281d3d3ba5b0567b5",
+    "packages/crypto-core-lib/src/native_http.rs": "65be3fbec6e7f95581ba5cbdc6a75f64164f88ba1dfa6dfda04293c30d57b9dc",
+    "packages/crypto-core-lib/src/operation_envelope.rs": "8500ac9aa3828fd53da2628229532b9b73190eb2f302340220836efdc1d299de",
+    "packages/crypto-core-lib/src/pim.rs": "71358d4b5e8969eea546e2b7ea48412a5b8f53ab7cf5bab0f348a7d706a783c3",
+    "packages/crypto-core-lib/src/recovery.rs": "93bfa1b239ef107ccf070f8999016bb1bba9dc139e8d13bb82aa554a9e0ad276",
+    "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
+    "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
+    "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
+    "packages/crypto-core-lib/src/web_api.rs": "b870791aecf0a75951f8f9bedbf2e1be4b7814c34fa6d1a030c886c11ae9f1d2",
+    "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
+    "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
+  },
+  "outputs": {
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "78b8206de2144d281caa388608f81fe3937c2bf4d2e9b4f7f3204f22c1ad29f1",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "617b0a5a99e0bde67c4814a41dc239536ea432caec237bf9c5b886e4f23feeaa",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "fcc635d5deaba1fb9c6f6b2410917bc43bd0c699816f78c17b858d996bf4df45",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "b857fffd3d5198e25425ee05dd6f3e75d02949ebd4f955806d4c38440be0dc1d"
+  }
+}

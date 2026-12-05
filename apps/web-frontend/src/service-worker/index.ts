@@ -5,18 +5,21 @@ import { immutable, assets } from "$app/manifest";
 import type { PathnameWithSearchOrHash } from "$app/types";
 import { resolve } from "$app/paths";
 import { self as worker } from "$app/service-worker";
+import { isEngineAsset } from "#lib/engine/precache.ts";
 
 const cacheName = `kamori-shell-${version}`;
 // Generated immutable asset paths are strings, outside the generated route union.
 const shellAssets: string[] = [...immutable, ...assets].map(({ path }) =>
   resolve(path as PathnameWithSearchOrHash),
 );
+// The engine is cached on first load, not at install (see isEngineAsset).
+const precachedAssets = shellAssets.filter((path) => !isEngineAsset(path));
 
 worker.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(cacheName)
-      .then((cache) => cache.addAll(shellAssets))
+      .then((cache) => cache.addAll(precachedAssets))
       .then(() => worker.skipWaiting()),
   );
 });
@@ -42,7 +45,7 @@ worker.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== worker.location.origin) return;
 
-  if (shellAssets.includes(url.pathname)) {
+  if (shellAssets.includes(url.pathname) || isEngineAsset(url.pathname)) {
     event.respondWith(
       caches.open(cacheName).then(async (cache) => {
         const cached = await cache.match(request);
