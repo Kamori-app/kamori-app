@@ -190,7 +190,7 @@
 <svelte:window on:keydown|capture={onAppKeydown} />
 
 <main class="min-h-screen px-4 py-6 md:px-8">
-  <div class="fixed right-4 top-4 z-40 flex items-center gap-2">
+  <div class="mx-auto mb-3 flex max-w-6xl items-center justify-end gap-2">
   <button
     class="inline-flex h-11 w-11 items-center justify-center border border-slate/20 bg-paper text-slate transition hover:bg-sand/50"
     on:click={openSettings}

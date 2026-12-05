@@ -1,5 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { uiHost } from "./uiHost";
 let host: Awaited<ReturnType<typeof uiHost>>;
 test.beforeAll(async () => { host = await uiHost("desktop"); });
@@ -551,4 +554,30 @@ for (const [language, ru] of [["en", false], ["ru", true]] as const) {
     await rowOf(page, ru ? "Купить молоко" : "Buy milk").getByRole("button", { name: ru ? "Удалить правку" : "Delete edit", exact: true }).click();
     await page.screenshot({ path: `${process.env.KAMORI_SCREENSHOT_DIR}/states-${language}-confirm.png` });
   });
+}
+
+// The gate serves no stylesheet, so layout checks load the one that `vite build` makes.
+function builtCss() {
+  const out = mkdtempSync(join(tmpdir(), "kamori-desktop-layout-"));
+  try {
+    const root = new URL("../../../apps/kamori-desktop/", import.meta.url).pathname;
+    const built = spawnSync("bunx", ["vite", "build", "--outDir", out, "--emptyOutDir"], { cwd: root, encoding: "utf8" });
+    if (built.status !== 0) throw new Error(built.stderr || built.stdout);
+    return readdirSync(join(out, "assets")).filter(f => f.endsWith(".css")).map(f => readFileSync(join(out, "assets", f), "utf8")).join("\n");
+  } finally { rmSync(out, { recursive: true, force: true }); }
+}
+for (const [language, ru, gear, signOut] of [["en", false, "Open desktop settings", "Log out"], ["ru", true, "Открыть настройки приложения", "Выйти"]] as const) {
+  for (const width of [1100, 800]) {
+    test(`the settings button stays clear of the header in ${language} at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+      await desktop(page, true, true);
+      await page.addStyleTag({ content: builtCss() });
+      const a = (await page.getByRole("button", { name: gear, exact: true }).boundingBox())!;
+      const b = (await page.getByRole("button", { name: signOut, exact: true }).boundingBox())!;
+      expect(a.width).toBeGreaterThan(0);
+      const apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+      expect(apart, `gear ${JSON.stringify(a)} vs sign-out ${JSON.stringify(b)}`).toBe(true);
+    });
+  }
 }
