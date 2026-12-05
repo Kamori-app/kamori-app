@@ -4094,6 +4094,43 @@ mod tests {
         assert_eq!(pending, 0);
     }
 
+    /// The spaces of the session as a reader of the cache finds them: one that neither
+    /// sends nor writes, as a sign-out of an ended session opens it.
+    async fn remembered_now(state: &DesktopState, base: &str) -> Vec<SpaceRecord> {
+        let key = stored_cache_key(state).unwrap().unwrap();
+        let config =
+            LocalBridgeConfig::new(state.cache_path(), base, "reader").with_sqlite_key(key);
+        let reader = LocalBridgeRunner::new(config).unwrap();
+        reader.remembered_spaces().await.unwrap()
+    }
+
+    /// The server may take 20 s to revoke the session. Kamori quit meanwhile must not
+    /// leave the spaces of the account, with their keys, in the cache.
+    #[tokio::test]
+    async fn signout_forgets_the_spaces_before_the_server_answers() {
+        let server = SessionServer::start();
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let (_, summary) = shared_space(&secrets, "editor", [47; 32]);
+        server.spaces.lock().unwrap().push(summary);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        assert_eq!(remembered_now(&state, &server.base).await.len(), 1);
+        let (mut arrivals, release) = server.hold("/auth/logout");
+
+        let signed_out = signing_out(&state);
+        at_once(arrivals.recv()).await.unwrap();
+
+        let spaces = remembered_now(&state, &server.base).await;
+        assert!(spaces.is_empty(), "kept during the revoke: {spaces:?}");
+        server.release(release);
+        let signed_out = at_once(signed_out).await.unwrap().unwrap();
+        assert!(signed_out.server_session_revoked);
+        assert_eq!(signed_out.warning, None);
+        let (spaces, _) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "alice's rows: {spaces:?}");
+        server.revokes_exactly(&["T0"]).await;
+    }
+
     /// Two updates of the spaces at once: the one that asked first ends last. Every
     /// space the runner knows is still remembered, with the server's current role.
     #[tokio::test]

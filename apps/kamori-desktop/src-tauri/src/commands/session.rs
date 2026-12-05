@@ -141,17 +141,11 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         refresh_token.or_else(|| load_refresh_token_secure(&cloud_base_url).ok().flatten());
     forget_tokens(state).await;
     drop(bridge);
-    // Before the request, which may take 20 s: Kamori quit meanwhile must not find the
-    // session at its next start. The token to revoke is in hand.
+    // Before the request, which may take 20 s: Kamori quit meanwhile must find neither
+    // the session at its next start nor the spaces of the account, with their keys, in
+    // the cache. The token to revoke is in hand.
     let keychain_warning = clear_refresh_token_secure(&cloud_base_url).err();
     let username_keychain_warning = clear_session_username_secure(&cloud_base_url).err();
-    let server_result = match refresh_token.as_deref() {
-        Some(refresh_token) => {
-            revoke_refresh_session(state.http(), &cloud_base_url, refresh_token).await
-        }
-        None => Ok(false),
-    };
-
     match retired {
         Some(runner) => local_warnings.extend(forget_session_in_cache(&runner).await),
         // A restore that was given up, or none at all: the cache still has the session.
@@ -161,6 +155,12 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
             Err(warning) => local_warnings.push(warning),
         },
     }
+    let server_result = match refresh_token.as_deref() {
+        Some(refresh_token) => {
+            revoke_refresh_session(state.http(), &cloud_base_url, refresh_token).await
+        }
+        None => Ok(false),
+    };
     state.forget_session_in_memory().await;
     if let Some(mut pending) = state.pending_totp_login.lock().await.take() {
         pending.username.zeroize();
