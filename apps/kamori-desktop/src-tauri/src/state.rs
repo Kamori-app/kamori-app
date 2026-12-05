@@ -298,7 +298,19 @@ pub struct DesktopState {
     /// What the sync cycles of the session have found. Never held across an await.
     pub sync_status: Arc<StdMutex<SyncStatus>>,
     close_behavior: Arc<StdRwLock<CloseBehavior>>,
+    /// A test stops the next update of the spaces here, after the server answered and
+    /// before anything is stored: it is told, and the update goes on when it says so.
+    #[cfg(test)]
+    pub before_space_commit: Arc<StdMutex<Option<SpaceCommitPause>>>,
 }
+
+/// Where [`DesktopState::before_space_commit`] stops an update: it says it has arrived,
+/// then waits.
+#[cfg(test)]
+pub type SpaceCommitPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// What the sync cycles have found, so that the window can say why sync stopped and the
 /// log tells only of changes.
@@ -386,6 +398,8 @@ impl DesktopState {
             pending_browser_login: Arc::new(Mutex::new(None)),
             sync_status: Arc::default(),
             close_behavior: Arc::new(StdRwLock::new(CloseBehavior::Quit)),
+            #[cfg(test)]
+            before_space_commit: Arc::default(),
         }
     }
 
@@ -532,6 +546,20 @@ impl DesktopState {
             password.zeroize();
         }
         self.sync_status().stops.clear();
+    }
+
+    /// Stops here if a test asked for it with [`Self::before_space_commit`].
+    #[cfg(test)]
+    pub async fn pause_before_space_commit(&self) {
+        let pause = self
+            .before_space_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((arrived, go_on)) = pause {
+            let _ = arrived.send(());
+            let _ = go_on.await;
+        }
     }
 
     pub fn sync_status(&self) -> std::sync::MutexGuard<'_, SyncStatus> {

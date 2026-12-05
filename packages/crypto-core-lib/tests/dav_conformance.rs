@@ -50,6 +50,15 @@ impl TestBridge {
         })
         .with_dav_credentials(DAV_USERNAME, DAV_PASSWORD);
         let runner = LocalBridgeRunner::new(config).expect("create local bridge");
+        // Signed in, as a sign-in leaves the cache: a remembered space belongs to the
+        // account. The test cache has no key, so the row is written directly.
+        rusqlite::Connection::open(&database_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, 'alice')",
+                ["http://127.0.0.1:9"],
+            )
+            .unwrap();
         runner
             .register_collection_key_epoch(space_id.to_string(), 1, [11_u8; 32])
             .await;
@@ -1332,6 +1341,39 @@ async fn sign_out_leaves_no_space_key_in_the_cache() {
         .unwrap();
     assert_eq!(raw_count(&path, "remembered_spaces"), 1);
     runner.clear_persisted_credentials().await.unwrap();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 0);
+    cleanup_database(&path);
+}
+
+/// A runner that a sign-out has stopped, or a cache whose session is gone, would store
+/// keys that no sign-out deletes any more.
+#[tokio::test]
+async fn a_stopped_runner_or_a_cache_without_an_account_remembers_no_space() {
+    let path = temporary_database_path();
+    RefreshCredentialStore::start_session(&path, CACHE_KEY, ENDPOINT, "alice", "A0", "T0").unwrap();
+    let runner = keyed_runner(&path, "T0");
+    runner.stop_sending().await;
+    runner
+        .remember_spaces(vec![space(Uuid::new_v4(), false)])
+        .await
+        .unwrap_err();
+    runner
+        .remember_space(space(Uuid::new_v4(), false))
+        .await
+        .unwrap_err();
+    assert_eq!(raw_count(&path, "remembered_spaces"), 0);
+    drop(runner);
+
+    let runner = keyed_runner(&path, "T0");
+    runner.clear_persisted_credentials().await.unwrap();
+    runner
+        .remember_spaces(vec![space(Uuid::new_v4(), false)])
+        .await
+        .unwrap_err();
+    runner
+        .remember_space(space(Uuid::new_v4(), false))
+        .await
+        .unwrap_err();
     assert_eq!(raw_count(&path, "remembered_spaces"), 0);
     cleanup_database(&path);
 }

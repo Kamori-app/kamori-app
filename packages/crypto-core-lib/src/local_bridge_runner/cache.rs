@@ -1997,6 +1997,11 @@ fn scope_account(conn: &Connection) -> Result<String> {
         .unwrap_or_default())
 }
 
+/// Whether the cache is signed in with an account, so that its rows have an owner.
+pub(super) fn has_signed_in_account(conn: &Connection) -> Result<bool> {
+    Ok(!scope_account(conn)?.is_empty())
+}
+
 pub(super) fn put_space(conn: &Connection, server: &str, space: &SpaceRecord) -> Result<()> {
     let account = scope_account(conn)?;
     conn.execute(

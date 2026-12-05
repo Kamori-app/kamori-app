@@ -389,25 +389,33 @@ impl LocalBridgeRunner {
     }
 
     /// Replaces the spaces remembered for the signed-in account and registers their
-    /// keys the way [`Self::register_collection_key_epoch_from`] does.
+    /// keys the way [`Self::register_collection_key_epoch_from`] does. Refused once the
+    /// runner is stopped or the cache has no signed-in account.
     pub async fn remember_spaces(&self, spaces: Vec<SpaceRecord>) -> Result<()> {
-        let cache = self.state.cache.clone();
+        let state = self.state.clone();
         let base_url = self.state.cloud.base_url().to_string();
         let rows: Vec<SpaceRecord> = spaces.to_vec();
         tokio::task::spawn_blocking(move || {
-            cache.write(|tx| cache::replace_spaces(tx, &base_url, &rows))
+            state.cache.write(|tx| {
+                may_remember_spaces(tx, &state)?;
+                cache::replace_spaces(tx, &base_url, &rows)
+            })
         })
         .await??;
         self.register_space_keys(&spaces).await
     }
 
-    /// Remembers one more space, for example one just created.
+    /// Remembers one more space, for example one just created. Refused as
+    /// [`Self::remember_spaces`] is.
     pub async fn remember_space(&self, space: SpaceRecord) -> Result<()> {
-        let cache = self.state.cache.clone();
+        let state = self.state.clone();
         let base_url = self.state.cloud.base_url().to_string();
         let row = space.clone();
         tokio::task::spawn_blocking(move || {
-            cache.write(|tx| cache::put_space(tx, &base_url, &row))
+            state.cache.write(|tx| {
+                may_remember_spaces(tx, &state)?;
+                cache::put_space(tx, &base_url, &row)
+            })
         })
         .await??;
         self.register_space_keys(std::slice::from_ref(&space)).await
@@ -750,6 +758,21 @@ pub(crate) struct DavPutRequest {
     pub(crate) updated_at_ms: i64,
     pub(crate) if_match: Option<DavIfMatch>,
     pub(crate) require_absence: bool,
+}
+
+/// A sign-out stops the runner first and then forgets its spaces and the account of the
+/// cache. Space rows written by a request of that runner afterwards would never be
+/// deleted, so they are refused, in the transaction that would write them.
+fn may_remember_spaces(tx: &Connection, state: &LocalBridgeState) -> Result<()> {
+    anyhow::ensure!(
+        !state.cloud.is_stopped(),
+        "the runner is stopped: its spaces are not remembered"
+    );
+    anyhow::ensure!(
+        cache::has_signed_in_account(tx)?,
+        "the cache has no signed-in account: no space is remembered"
+    );
+    Ok(())
 }
 
 pub(crate) struct LocalBridgeState {

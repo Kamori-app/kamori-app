@@ -6,7 +6,7 @@ use crate::{
     },
     state::{
         CollectionRecord, DesktopState, PendingBrowserLogin, PendingTotpLogin, SIGN_IN_CANCELLED,
-        SignInAttempt, sign_in_cancelled,
+        SignInAttempt, not_signed_in, sign_in_cancelled,
     },
 };
 use crypto_core_lib::{
@@ -446,16 +446,36 @@ async fn provision_device_and_spaces(
         &previous,
     )
     .await?;
+    #[cfg(test)]
+    state.pause_before_space_commit().await;
     // Keychain steps that can fail come first, so a failure leaves the old state whole.
     let dav_credentials = match enrollment_token {
         Some(_) => load_or_create_dav_credentials(base, username)?,
         None => load_dav_credentials(base, username)?.ok_or_else(no_device_identity)?,
+    };
+    // An update of a session that has its runner is stored only while that runner is
+    // still the live one: a sign-out meanwhile has erased the session, and nothing of it
+    // may come back. Held to the end, so the sign-out waits for what is stored here.
+    let live = match runner {
+        Some(runner) => {
+            let bridge = state.bridge.lock().await;
+            if !bridge
+                .as_ref()
+                .is_some_and(|live| live.same_instance(runner))
+            {
+                return Err(not_signed_in());
+            }
+            Some(bridge)
+        }
+        // A sign-in: the turn keeps every sign-out away until it is stored.
+        None => None,
     };
     store_session_username_secure(base, username)?;
     *state.collections.write().await = records;
     *state.device_identity.write().await = Some(secrets.bridge_identity());
     *state.dav_credentials.write().await = Some(dav_credentials);
     state.set_username(Some(username.to_string())).await;
+    drop(live);
     Ok(listed)
 }
 
@@ -4354,6 +4374,73 @@ mod tests {
         assert_code(at_once(run_sync(&state)).await, "session_ended");
 
         signed_out_by_itself(&server, &state).await;
+    }
+
+    /// The spaces that the server listed arrive after the user signed out: nothing of
+    /// them is stored, neither in memory nor in the keychain nor in the cache.
+    #[tokio::test]
+    async fn signout_during_a_space_update_leaves_nothing_of_it() {
+        let server = SessionServer::start();
+        let secrets = load_or_create_device_secrets(&server.base, "alice").unwrap();
+        let (_, summary) = shared_space(&secrets, "editor", [46; 32]);
+        server.spaces.lock().unwrap().push(summary);
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (arrived, at_commit) = tokio::sync::oneshot::channel();
+        let (go_on, waiting) = tokio::sync::oneshot::channel();
+        *state.before_space_commit.lock().unwrap() = Some((arrived, waiting));
+        let syncing = {
+            let state = state.clone();
+            tokio::spawn(async move { run_sync(&state).await })
+        };
+        at_once(at_commit).await.unwrap();
+
+        at_once(sign_out(&state)).await.unwrap();
+        go_on.send(()).unwrap();
+        let _ = at_once(syncing).await.unwrap();
+
+        assert_eq!(state.username().await, None);
+        assert!(state.collections.read().await.is_empty());
+        assert!(state.device_identity.read().await.is_none());
+        assert!(state.dav_credentials.read().await.is_none());
+        server.assert_signed_out(&state).await;
+        // The scope of the session is gone, so rows written now would have no account.
+        let key = stored_cache_key(&state).unwrap().unwrap();
+        let config =
+            LocalBridgeConfig::new(state.cache_path(), &server.base, "A9").with_sqlite_key(key);
+        let without_account = LocalBridgeRunner::new(config).unwrap();
+        let spaces = without_account.remembered_spaces().await.unwrap();
+        assert!(spaces.is_empty(), "rows without an account: {spaces:?}");
+        drop(without_account);
+        let (spaces, _) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "alice's rows: {spaces:?}");
+    }
+
+    /// The server created the space, and the user signed out before it was stored: the
+    /// next sign-in finds it in the server's list.
+    #[tokio::test]
+    async fn signout_during_a_space_creation_leaves_nothing_of_it() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        let (arrived, at_commit) = tokio::sync::oneshot::channel();
+        let (go_on, waiting) = tokio::sync::oneshot::channel();
+        *state.before_space_commit.lock().unwrap() = Some((arrived, waiting));
+        let creating = {
+            let state = state.clone();
+            tokio::spawn(async move { create_space(&state, "Family".into()).await })
+        };
+        at_once(at_commit).await.unwrap();
+
+        at_once(sign_out(&state)).await.unwrap();
+        go_on.send(()).unwrap();
+        let created = at_once(creating).await.unwrap();
+
+        assert_code(created, "session_ended");
+        assert!(state.collections.read().await.is_empty());
+        server.assert_signed_out(&state).await;
+        let (spaces, _) = kept_for_alice(&state, &server.base).await;
+        assert!(spaces.is_empty(), "alice's rows: {spaces:?}");
     }
 
     /// Instead of the spaces, the server is down, or a portal of the network answers.

@@ -113,6 +113,8 @@ pub(super) async fn create_space(
     // server gave before, and that answer would replace it.
     let _update = state.space_updates.lock().await;
     post_through(state, &runner, body).await?;
+    #[cfg(test)]
+    state.pause_before_space_commit().await;
 
     let id = space_id.to_string();
     let record = CollectionRecord {
@@ -125,7 +127,17 @@ pub(super) async fn create_space(
         // Who creates a space owns it.
         read_only: false,
     };
+    // Only while the runner is the live one: a sign-out meanwhile has erased the session,
+    // and its next sign-in finds the space in the server's list.
+    let bridge = state.bridge.lock().await;
+    if !bridge
+        .as_ref()
+        .is_some_and(|live| live.same_instance(&runner))
+    {
+        return Err(session_ended());
+    }
     state.upsert_collection(record.clone()).await;
+    drop(bridge);
     let space = SpaceRecord {
         space_id,
         name: name.clone(),
