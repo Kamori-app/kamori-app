@@ -86,11 +86,6 @@ export interface EngineClient {
    */
   call<M extends EngineMethod>(method: M, args: EngineMethods[M]["args"]): Promise<EngineMethods[M]["result"]>;
   on<E extends keyof EngineEvents>(event: E, handler: (data: EngineEvents[E]) => void): () => void;
-  /**
-   * Takes the engine into this tab and runs `section` alone on it: no other
-   * call and no automatic sync runs meanwhile. It must not wait for the network.
-   */
-  exclusive<T>(section: (engine: LocalEngine) => Promise<T>): Promise<T>;
   /** Runs `cycle` every `intervalMs` while this tab owns the engine; by default `syncSpaces`. */
   startAutoSync(intervalMs: number, cycle?: (client: EngineClient) => Promise<unknown>): void;
   stopAutoSync(): void;
@@ -288,12 +283,6 @@ class TabEngineClient implements EngineClient {
         timer: null,
       });
     });
-  }
-
-  async exclusive<T>(section: (engine: LocalEngine) => Promise<T>): Promise<T> {
-    if (this.#ended) throw this.#endError();
-    await this.#lead("keys");
-    return this.#owned(this.#owner.exclusive(section));
   }
 
   /** A call that needs this tab's own engine: if the tab lets go meanwhile, it is `engine_restarted`. */

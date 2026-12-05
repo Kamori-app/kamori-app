@@ -88,9 +88,7 @@ const handlers: Handlers = {
   discardBlockedEdit: (spaceId, operationId, expectedDependents, clientOpId) =>
     opened().discardBlockedEdit(spaceId, operationId, expectedDependents, clientOpId),
   spaceCursor: (spaceId) => opened().spaceCursor(spaceId),
-  buildRotationSnapshots: (spaceId, newEpoch, newKey, coversThroughSpaceSeq) =>
-    opened().buildRotationSnapshots(spaceId, newEpoch, newKey, coversThroughSpaceSeq),
-  quarantinedStreamIds: (spaceId, throughSpaceSeq) => opened().quarantinedStreamIds(spaceId, throughSpaceSeq),
+  rotationInputs: (spaceId, newEpoch, newKey) => opened().rotationInputs(spaceId, newEpoch, newKey),
   close: () => shut((closing) => closing.close()),
   signOut: () => shut((closing) => closing.signOut()),
 };

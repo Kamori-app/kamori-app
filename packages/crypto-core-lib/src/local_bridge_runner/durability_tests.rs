@@ -2088,6 +2088,58 @@ async fn item_with_a_quarantined_edit_is_not_sent_as_a_snapshot() {
     remove_cache(other, other_path);
 }
 
+/// A key rotation's base, its snapshots and its quarantined items come from one read
+/// of the cache: the snapshots cover the log through that base, and the items left
+/// out are exactly those quarantined through it.
+#[tokio::test]
+async fn rotation_inputs_share_one_base() {
+    let (runner, path) = offline_runner().await;
+    receive(
+        &runner,
+        vec![remote_edit(1, 1, H, None, Some("Old")), edit(2, A, None)],
+    );
+    apply_page(&runner, &page(vec![undecodable_edit(3, R)])).unwrap();
+
+    let inputs = runner.rotation_inputs(SPACE, 2, [9; 32]).await.unwrap();
+
+    assert_eq!(inputs.base, runner.space_cursor(SPACE).await.unwrap());
+    assert_eq!(inputs.base, 3);
+    for envelope in &inputs.snapshots {
+        let snapshot = PimSnapshotV2::decode(&envelope.open(&[9; 32]).unwrap()).unwrap();
+        assert_eq!(snapshot.covers_through_space_seq, inputs.base);
+        assert_eq!(envelope.key_epoch, 2);
+    }
+    let log = (inputs.base + 1..).zip(inputs.snapshots.clone());
+    let log: Vec<_> = log
+        .map(|(space_seq, envelope)| stored(space_seq, envelope))
+        .collect();
+    assert_eq!(streams(&log), [A]);
+    assert_eq!(inputs.quarantined_streams, [ITEM]);
+    assert_eq!(
+        inputs.quarantined_streams,
+        runner
+            .quarantined_stream_ids(SPACE, inputs.base)
+            .await
+            .unwrap()
+    );
+
+    // After more of the log, both parts move to the new base together.
+    receive(&runner, vec![edit(4, B, None)]);
+    let later = runner.rotation_inputs(SPACE, 3, [9; 32]).await.unwrap();
+    assert_eq!(later.base, 4);
+    for envelope in &later.snapshots {
+        let snapshot = PimSnapshotV2::decode(&envelope.open(&[9; 32]).unwrap()).unwrap();
+        assert_eq!(snapshot.covers_through_space_seq, 4);
+    }
+    let log = (later.base + 1..).zip(later.snapshots);
+    let log: Vec<_> = log
+        .map(|(space_seq, envelope)| stored(space_seq, envelope))
+        .collect();
+    assert_eq!(streams(&log), [A, B]);
+    assert_eq!(later.quarantined_streams, [ITEM]);
+    remove_cache(runner, path);
+}
+
 /// An earlier rotation left the item out, so nothing replaced the skipped edit.
 #[tokio::test]
 async fn item_changed_in_a_skipped_part_of_the_log_is_not_sent_as_a_snapshot() {

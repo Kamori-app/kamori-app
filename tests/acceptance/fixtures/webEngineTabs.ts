@@ -105,6 +105,14 @@ function callLater(name: string, method: string, args: unknown[] = []) {
   void call(method, args).then((result) => outcomes.set(name, result));
 }
 
+/** Starts the reads of a key rotation of `spaceId`, as Task 8 makes them; `outcome(name)` reads the result. */
+function rotateLater(name: string, spaceId: string) {
+  void client!
+    .call("rotationInputs", [spaceId, 2, crypto.getRandomValues(new Uint8Array(32))])
+    .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }))
+    .then((result) => outcomes.set(name, result));
+}
+
 /** Posts `message` on the account's channel as some other tab, and keeps what comes back. */
 function stranger(scope: string, message: Record<string, unknown>) {
   const channel = new BroadcastChannel(engineChannelName(scope));
@@ -121,6 +129,7 @@ Object.assign(globalThis, {
     start,
     call,
     callLater,
+    rotateLater,
     outcome: (name: string) => outcomes.get(name) ?? null,
     isLeader: () => client?.isLeader ?? false,
     events: () => events,

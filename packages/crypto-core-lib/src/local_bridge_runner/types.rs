@@ -232,6 +232,16 @@ pub struct DeletedPimItem {
     pub deleted_at_ms: Option<i64>,
 }
 
+/// What a key rotation of a space sends, from one read of the cache: the log
+/// position it covers, a signed snapshot under the new key for each item known in
+/// full through it, and the items known only in part, which it names instead.
+#[derive(Clone, Debug)]
+pub struct RotationInputs {
+    pub base: u64,
+    pub snapshots: Vec<crate::operation_envelope::OperationEnvelopeV1>,
+    pub quarantined_streams: Vec<Uuid>,
+}
+
 /// How many items a space has, and how many deleted branches its trash shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemCount {

@@ -21,35 +21,6 @@ export class WebEngine {
         wasm.__wbg_webengine_free(ptr, 0);
     }
     /**
-     * One signed snapshot per item under the new key, for a key rotation that covers
-     * the log through `covers_through_space_seq`. The items of
-     * [`Self::quarantined_stream_ids`] get none.
-     * @param {string} space_id
-     * @param {number} new_epoch
-     * @param {Uint8Array | number[]} new_key
-     * @param {string} covers_through_space_seq
-     * @returns {Promise<any>}
-     */
-    buildRotationSnapshots(space_id, new_epoch, new_key, covers_through_space_seq) {
-        const val4 = +new_epoch;
-        let ptr0, len0, ptr1, len1, ptr2, len2;
-        try {
-            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passArray8ToWasm0(new_key, wasm.__wbindgen_malloc);
-            len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(covers_through_space_seq, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len2 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.webengine_buildRotationSnapshots(this.__wbg_ptr, ptr0, len0, val4, ptr1, len1, ptr2, len2);
-        return ret;
-    }
-    /**
      * Stops sending, waits for the calls under way, closes the cache and lets go of
      * the pool, so that another worker can open it. Closing twice does nothing.
      * @returns {Promise<void>}
@@ -178,28 +149,6 @@ export class WebEngine {
         return ret;
     }
     /**
-     * The items this device knows only in part through `through_space_seq`: a key
-     * rotation names them instead of sending their snapshots.
-     * @param {string} space_id
-     * @param {string} through_space_seq
-     * @returns {Promise<any>}
-     */
-    quarantinedStreamIds(space_id, through_space_seq) {
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(through_space_seq, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.webengine_quarantinedStreamIds(this.__wbg_ptr, ptr0, len0, ptr1, len1);
-        return ret;
-    }
-    /**
      * @param {string} space_id
      * @param {number} epoch
      * @param {Uint8Array | number[]} key
@@ -269,6 +218,32 @@ export class WebEngine {
             throw e;
         }
         const ret = wasm.webengine_restoreItem(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        return ret;
+    }
+    /**
+     * What a key rotation of the space sends, from one read of the cache: `base`
+     * (how far its log has been received), a signed snapshot under the new key for
+     * each item known in full through `base`, and the items known only in part
+     * (`quarantinedStreams`), which the rotation names instead.
+     * @param {string} space_id
+     * @param {number} new_epoch
+     * @param {Uint8Array | number[]} new_key
+     * @returns {Promise<any>}
+     */
+    rotationInputs(space_id, new_epoch, new_key) {
+        const val3 = +new_epoch;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(new_key, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.webengine_rotationInputs(this.__wbg_ptr, ptr0, len0, val3, ptr1, len1);
         return ret;
     }
     /**
@@ -1584,12 +1559,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1692, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1687, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 912, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 907, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_);
             return ret;
         },

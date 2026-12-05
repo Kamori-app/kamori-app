@@ -1079,66 +1079,25 @@ impl LocalCache {
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<ConfirmedItem>> {
-        let collection_id = &space_id.to_string();
+        self.read(|conn| confirmed_items(conn, space_id, through_space_seq))
+    }
+
+    /// What a key rotation of a space sends, read at once in one read transaction:
+    /// how far its log has been received (`base`), its confirmed items through
+    /// `base`, and the items known only in part through `base`. Nothing written
+    /// meanwhile can give the two lists different bases.
+    pub(crate) fn rotation_inputs(
+        &self,
+        space_id: Uuid,
+        scope: &str,
+    ) -> Result<(u64, Vec<ConfirmedItem>, Vec<Uuid>)> {
         self.read(|conn| {
-            let incomplete = incomplete_streams(conn, space_id, through_space_seq)?;
-            let mut statement = conn.prepare(
-                r#"
-                SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
-                       stream_id, logical_resource_id
-                FROM operation_states
-                WHERE collection_id = ?1 AND space_seq > 0
-                ORDER BY space_seq
-                "#,
-            )?;
-            let mut rows = statement.query([collection_id])?;
-            // The name comes from the newest version, as after replaying the log.
-            let mut streams = BTreeMap::<Uuid, (String, Vec<PimBranchNodeV1>)>::new();
-            while let Some(row) = rows.next()? {
-                let node = map_branch_node(row)?;
-                let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
-                if incomplete.contains(&stream_id) {
-                    continue;
-                }
-                let (name, nodes) = streams.entry(stream_id).or_default();
-                *name = row.get(4)?;
-                nodes.push(node);
-            }
-            streams
-                .into_iter()
-                .map(|(stream_id, (name, nodes))| {
-                    let mut branches = Vec::new();
-                    for branch in assign_pim_branches(&name, &nodes)? {
-                        if !branch.head {
-                            continue;
-                        }
-                        let mut head =
-                            load_operation_state(conn, collection_id, branch.operation_id)?
-                                .context("PIM branch head operation is missing")?;
-                        head.materialized_resource_id = branch.projection_resource_id;
-                        branches.push(head);
-                    }
-                    branches.sort_by(|a, b| {
-                        a.materialized_resource_id.cmp(&b.materialized_resource_id)
-                    });
-                    let mut last_content = None;
-                    if branches.iter().all(|branch| branch.deleted) {
-                        for node in nodes.iter().rev() {
-                            let version =
-                                load_operation_state(conn, collection_id, node.operation_id)?;
-                            last_content = version.filter(|version| version.payload.is_some());
-                            if last_content.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(ConfirmedItem {
-                        stream_id,
-                        branches,
-                        last_content,
-                    })
-                })
-                .collect()
+            let read = conn.unchecked_transaction()?;
+            let base = load_last_seq(&read, scope)?;
+            let items = confirmed_items(&read, space_id, base)?;
+            let quarantined = quarantined_streams(&read, space_id, base)?;
+            read.finish()?;
+            Ok((base, items, quarantined))
         })
     }
 
@@ -1213,10 +1172,7 @@ impl LocalCache {
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<Uuid>> {
-        let incomplete = self.read(|conn| incomplete_streams(conn, space_id, through_space_seq))?;
-        let mut streams = Vec::from_iter(incomplete);
-        streams.sort_unstable();
-        Ok(streams)
+        self.read(|conn| quarantined_streams(conn, space_id, through_space_seq))
     }
 
     #[cfg(test)]
@@ -1239,6 +1195,80 @@ impl LocalCache {
 
 // Building blocks for transactions that span several tables. They never open a
 // transaction of their own.
+
+/// See [`LocalCache::list_confirmed_items`].
+fn confirmed_items(
+    conn: &Connection,
+    space_id: Uuid,
+    through_space_seq: u64,
+) -> Result<Vec<ConfirmedItem>> {
+    let collection_id = &space_id.to_string();
+    let incomplete = incomplete_streams(conn, space_id, through_space_seq)?;
+    let mut statement = conn.prepare(
+        r#"
+            SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
+                   stream_id, logical_resource_id
+            FROM operation_states
+            WHERE collection_id = ?1 AND space_seq > 0
+            ORDER BY space_seq
+            "#,
+    )?;
+    let mut rows = statement.query([collection_id])?;
+    // The name comes from the newest version, as after replaying the log.
+    let mut streams = BTreeMap::<Uuid, (String, Vec<PimBranchNodeV1>)>::new();
+    while let Some(row) = rows.next()? {
+        let node = map_branch_node(row)?;
+        let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
+        if incomplete.contains(&stream_id) {
+            continue;
+        }
+        let (name, nodes) = streams.entry(stream_id).or_default();
+        *name = row.get(4)?;
+        nodes.push(node);
+    }
+    streams
+        .into_iter()
+        .map(|(stream_id, (name, nodes))| {
+            let mut branches = Vec::new();
+            for branch in assign_pim_branches(&name, &nodes)? {
+                if !branch.head {
+                    continue;
+                }
+                let mut head = load_operation_state(conn, collection_id, branch.operation_id)?
+                    .context("PIM branch head operation is missing")?;
+                head.materialized_resource_id = branch.projection_resource_id;
+                branches.push(head);
+            }
+            branches.sort_by(|a, b| a.materialized_resource_id.cmp(&b.materialized_resource_id));
+            let mut last_content = None;
+            if branches.iter().all(|branch| branch.deleted) {
+                for node in nodes.iter().rev() {
+                    let version = load_operation_state(conn, collection_id, node.operation_id)?;
+                    last_content = version.filter(|version| version.payload.is_some());
+                    if last_content.is_some() {
+                        break;
+                    }
+                }
+            }
+            Ok(ConfirmedItem {
+                stream_id,
+                branches,
+                last_content,
+            })
+        })
+        .collect()
+}
+
+/// See [`LocalCache::quarantined_stream_ids`].
+fn quarantined_streams(
+    conn: &Connection,
+    space_id: Uuid,
+    through_space_seq: u64,
+) -> Result<Vec<Uuid>> {
+    let mut streams = Vec::from_iter(incomplete_streams(conn, space_id, through_space_seq)?);
+    streams.sort_unstable();
+    Ok(streams)
+}
 
 /// Reads `sync_cursors.last_seq_id` for a workspace scope.
 pub(super) fn load_last_seq(conn: &Connection, scope: &str) -> Result<u64> {

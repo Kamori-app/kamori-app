@@ -9,12 +9,6 @@ export class WebEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * One signed snapshot per item under the new key, for a key rotation that covers
-     * the log through `covers_through_space_seq`. The items of
-     * [`Self::quarantined_stream_ids`] get none.
-     */
-    buildRotationSnapshots(space_id: string, new_epoch: number, new_key: Uint8Array | number[], covers_through_space_seq: string): Promise<any>;
-    /**
      * Stops sending, waits for the calls under way, closes the cache and lets go of
      * the pool, so that another worker can open it. Closing twice does nothing.
      */
@@ -64,11 +58,6 @@ export class WebEngine {
      * answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
      */
     static open(options: any, access_tokens: Function): Promise<WebEngine>;
-    /**
-     * The items this device knows only in part through `through_space_seq`: a key
-     * rotation names them instead of sending their snapshots.
-     */
-    quarantinedStreamIds(space_id: string, through_space_seq: string): Promise<any>;
     registerSpaceKey(space_id: string, epoch: number, key: Uint8Array | number[], sync_start_seq: string): Promise<void>;
     /**
      * Puts the blocked edits of a space back in the queue; the next pass sends them.
@@ -83,6 +72,13 @@ export class WebEngine {
      * answers what the first one wrote.
      */
     restoreItem(space_id: string, tombstone_operation_id: string, client_op_id: string): Promise<any>;
+    /**
+     * What a key rotation of the space sends, from one read of the cache: `base`
+     * (how far its log has been received), a signed snapshot under the new key for
+     * each item known in full through `base`, and the items known only in part
+     * (`quarantinedStreams`), which the rotation names instead.
+     */
+    rotationInputs(space_id: string, new_epoch: number, new_key: Uint8Array | number[]): Promise<any>;
     /**
      * Sends what is queued. Answers a report by space id for the spaces that had any.
      */
@@ -215,7 +211,6 @@ export interface InitOutput {
     readonly seal_operation_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => [number, number, number];
     readonly unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
-    readonly webengine_buildRotationSnapshots: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly webengine_close: (a: number) => any;
     readonly webengine_deleteItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
     readonly webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
@@ -225,11 +220,11 @@ export interface InitOutput {
     readonly webengine_listDeletedItems: (a: number, b: number, c: number) => any;
     readonly webengine_listItems: (a: number, b: number, c: number) => any;
     readonly webengine_open: (a: any, b: any) => any;
-    readonly webengine_quarantinedStreamIds: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly webengine_releaseBlockedEdits: (a: number, b: number, c: number) => any;
     readonly webengine_rememberSpaces: (a: number, b: any) => any;
     readonly webengine_restoreItem: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly webengine_rotationInputs: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly webengine_sendPending: (a: number) => any;
     readonly webengine_setAsideUnreadable: (a: any) => any;
     readonly webengine_signOut: (a: number) => any;

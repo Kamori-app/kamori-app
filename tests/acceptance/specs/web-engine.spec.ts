@@ -979,31 +979,35 @@ test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
   expect((await refusal(page, "unregisterSpaceKey", "not-a-space")).code).toBe("internal");
 });
 
-test("rotation_snapshots_are_what_the_server_takes", async ({ page }) => {
+test("rotation_inputs_are_what_the_server_takes", async ({ page }) => {
   const { owner, home } = await engineWithASpace(page);
   devicesOfTheSpace(owner);
   const saved = await save(page, home, "Milk");
   expect((await sync(page, home)).stopped).toBeNull();
-  const base = await call<string>(page, "spaceCursor", home.spaceId);
-  expect(base).toBe("1");
+  expect(await call<string>(page, "spaceCursor", home.spaceId)).toBe("1");
 
-  const snapshots = await call<Record<string, unknown>[]>(
-    page, "buildRotationSnapshots", home.spaceId, 2, bytes(randomBytes(32)), base,
-  );
+  // One call: the base, and the snapshots and quarantined items through it.
+  const inputs = await call<Record<string, unknown>>(page, "rotationInputs", home.spaceId, 2, bytes(randomBytes(32)));
 
-  expect(snapshots).toEqual([{
-    space_id: home.spaceId,
-    stream_id: saved.itemId,
-    client_op_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
-    author_device_id: owner.device.deviceId,
-    key_epoch: 2,
-    envelope_kind: "snapshot",
-    cipher_suite: "xchacha20_poly1305",
-    nonce: expect.any(Object),
-    ciphertext: expect.any(Object),
-    signature: expect.any(Object),
-  }]);
-  expect(await call(page, "quarantinedStreamIds", home.spaceId, base)).toEqual([]);
+  expect(inputs).toEqual({
+    base: "1",
+    snapshots: [{
+      space_id: home.spaceId,
+      stream_id: saved.itemId,
+      client_op_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      author_device_id: owner.device.deviceId,
+      key_epoch: 2,
+      envelope_kind: "snapshot",
+      cipher_suite: "xchacha20_poly1305",
+      nonce: expect.any(Object),
+      ciphertext: expect.any(Object),
+      signature: expect.any(Object),
+    }],
+    quarantinedStreams: [],
+  });
+  for (const removed of ["buildRotationSnapshots", "quarantinedStreamIds"]) {
+    expect((await refusal(page, removed, home.spaceId)).code).toBe("protocol_mismatch");
+  }
 });
 
 test("a_branch_can_be_deleted_alone", async ({ page }) => {
@@ -1436,3 +1440,31 @@ test("a_hanging_request_of_the_owner_does_not_make_it_unresponsive", async ({ pa
   await expect.poll(() => tabs(second, "outcome", "sync")).not.toBeNull();
 });
 
+test("a_save_does_not_wait_for_a_rotation_while_a_sync_hangs", async ({ page, context }) => {
+  const owner = account();
+  const home = space();
+  const first = await openTab(context, owner, [home], {}, page);
+  await leads(first);
+  const second = await openTab(context, owner, [home]);
+  await tabCall(second, "version");
+  let release!: () => void;
+  const held = new Promise<void>(resolve => (release = resolve));
+  cloud.answer = (request, response, url) => {
+    if (request.method !== "GET" || url.pathname !== "/operations") return false;
+    void held.then(() => fail(response, 503, "unavailable", "The stand let the request go"));
+    return true;
+  };
+  await tabs(first, "callLater", "sync", "syncSpace", [home.spaceId]);
+  await expect.poll(() => requests.some(seen => seen.method === "GET" && seen.path === "/operations")).toBe(true);
+
+  // The owner reads what a key rotation sends while its sync waits for the server.
+  await tabs(first, "rotateLater", "rotation", home.spaceId);
+  const started = Date.now();
+  await tabSave(second, home, "Milk");
+  await tabSave(first, home, "Bread");
+  expect(Date.now() - started).toBeLessThan(2_000);
+  await expect.poll(() => tabs(first, "outcome", "rotation"), { timeout: 2_000 }).toMatchObject({ ok: true });
+  expect(await tabs(first, "outcome", "sync")).toBeNull();
+  release();
+  await expect.poll(() => tabs(first, "outcome", "sync")).not.toBeNull();
+});

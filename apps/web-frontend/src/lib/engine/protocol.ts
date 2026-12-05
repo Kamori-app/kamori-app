@@ -187,6 +187,13 @@ export interface OperationEnvelope {
   signature: Uint8Array;
 }
 
+/** See {@link EngineMethods.rotationInputs}. */
+export interface RotationInputs {
+  base: string;
+  snapshots: OperationEnvelope[];
+  quarantinedStreams: string[];
+}
+
 export interface SpaceStatus {
   spaceId: string;
   available: boolean;
@@ -254,13 +261,16 @@ export interface EngineMethods {
   };
   /** How far the space's log has been received. */
   spaceCursor: { args: [spaceId: string]; result: string };
-  /** For a key rotation; the streams of `quarantinedStreamIds` get none. */
-  buildRotationSnapshots: {
-    args: [spaceId: string, newEpoch: number, newKey: Uint8Array, coversThroughSpaceSeq: string];
-    result: OperationEnvelope[];
+  /**
+   * What a key rotation sends, from one read of the cache: how far the log has been
+   * received (`base`), a signed snapshot under the new key for each item known in
+   * full through it, and the items known only in part, which the rotation names
+   * instead. It carries the new key, so it runs only in the owner tab.
+   */
+  rotationInputs: {
+    args: [spaceId: string, newEpoch: number, newKey: Uint8Array];
+    result: RotationInputs;
   };
-  /** The streams a key rotation names instead of sending their snapshots. */
-  quarantinedStreamIds: { args: [spaceId: string, throughSpaceSeq: string]; result: string[] };
   close: { args: []; result: null };
   /** Stops sending, closes the cache and lets go of it; nothing is deleted. */
   signOut: { args: []; result: null };
@@ -354,7 +364,7 @@ export const ENGINE_ACCOUNTS_CHANNEL = "kamori-web-engine";
 /**
  * The calls another tab may send to the owner tab. None carries key material
  * (`open`, `setAsideUnreadable`, `registerSpaceKey`, `rememberSpaces` and
- * `buildRotationSnapshots` do), and none ends the engine. Each one is safe to
+ * `rotationInputs` do), and none ends the engine. Each one is safe to
  * send again to a new owner: it reads, syncs, is idempotent, or carries a
  * `clientOpId` whose repeat answers the first time.
  */
@@ -376,7 +386,6 @@ export const FORWARDED_METHODS = [
   "releaseBlockedEdits",
   "discardBlockedEdit",
   "spaceCursor",
-  "quarantinedStreamIds",
 ] as const satisfies readonly EngineMethod[];
 
 export type ForwardedMethod = (typeof FORWARDED_METHODS)[number];

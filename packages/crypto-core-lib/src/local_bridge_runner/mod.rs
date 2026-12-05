@@ -34,8 +34,8 @@ pub use types::{
     BranchChanged, CacheKey, CacheOpenError, DavResourceKind, DeletedPimItem, EditChanged,
     ErrorCode, HeldEdit, ItemCount, KeyNotRegistered, LocalBridgeConfig, LocalDeviceIdentity,
     LocalResource, MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem,
-    SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome,
-    error_code,
+    RotationInputs, SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
+    UpsertOutcome, error_code,
 };
 
 use rt::now_unix_ms;
@@ -891,11 +891,61 @@ impl LocalBridgeRunner {
         new_space_key: [u8; 32],
         covers_through_space_seq: u64,
     ) -> Result<Vec<OperationEnvelopeV1>> {
-        anyhow::ensure!(new_key_epoch > 0, "new key epoch must be positive");
+        self.ensure_rotation(space_id, new_key_epoch).await?;
         let identity = self.state.device_identity.read().await;
         let identity = identity
             .as_ref()
             .ok_or_else(|| anyhow!("approved device identity is required for snapshots"))?;
+        let cache = self.state.cache.clone();
+        let items = rt::spawn_blocking(move || {
+            cache.list_confirmed_items(space_id, covers_through_space_seq)
+        })
+        .await??;
+        seal_rotation_snapshots(
+            space_id,
+            items,
+            new_key_epoch,
+            &new_space_key,
+            covers_through_space_seq,
+            identity,
+        )
+    }
+
+    /// A key rotation's base, snapshots and quarantined items from one read of the
+    /// cache, so that no sync between two reads can give them different bases.
+    pub async fn rotation_inputs(
+        &self,
+        space_id: Uuid,
+        new_key_epoch: u32,
+        new_space_key: [u8; 32],
+    ) -> Result<RotationInputs> {
+        self.ensure_rotation(space_id, new_key_epoch).await?;
+        let identity = self.state.device_identity.read().await;
+        let identity = identity
+            .as_ref()
+            .ok_or_else(|| anyhow!("approved device identity is required for snapshots"))?;
+        let cache = self.state.cache.clone();
+        let scope = sync_scope(space_id);
+        let (base, items, quarantined_streams) =
+            rt::spawn_blocking(move || cache.rotation_inputs(space_id, &scope)).await??;
+        let snapshots = seal_rotation_snapshots(
+            space_id,
+            items,
+            new_key_epoch,
+            &new_space_key,
+            base,
+            identity,
+        )?;
+        Ok(RotationInputs {
+            base,
+            snapshots,
+            quarantined_streams,
+        })
+    }
+
+    /// A rotation needs a positive epoch and the space's current key.
+    async fn ensure_rotation(&self, space_id: Uuid, new_key_epoch: u32) -> Result<()> {
+        anyhow::ensure!(new_key_epoch > 0, "new key epoch must be positive");
         anyhow::ensure!(
             self.state
                 .collection_keys
@@ -904,15 +954,7 @@ impl LocalBridgeRunner {
                 .contains_key(&space_id),
             "security-space key is not registered"
         );
-        self.state
-            .build_rotation_snapshots(
-                space_id,
-                new_key_epoch,
-                new_space_key,
-                covers_through_space_seq,
-                identity,
-            )
-            .await
+        Ok(())
     }
 }
 
@@ -1120,68 +1162,6 @@ impl LocalBridgeState {
         let cache = self.cache.clone();
         let scope = scope.to_string();
         rt::spawn_blocking(move || cache.load_last_seq(&scope)).await?
-    }
-
-    async fn build_rotation_snapshots(
-        &self,
-        space_id: Uuid,
-        new_key_epoch: u32,
-        new_space_key: [u8; 32],
-        covers_through_space_seq: u64,
-        identity: &LocalDeviceIdentity,
-    ) -> Result<Vec<OperationEnvelopeV1>> {
-        let cache = self.cache.clone();
-        let items = rt::spawn_blocking(move || {
-            cache.list_confirmed_items(space_id, covers_through_space_seq)
-        })
-        .await??;
-        let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
-        items
-            .into_iter()
-            .map(|item| {
-                let (stream_id, states) = (item.stream_id, item.branches);
-                // A deleted branch has no contents that tell an event from a task.
-                let live = || states.iter().filter(|state| !state.deleted);
-                let resource_kind = live()
-                    .next()
-                    .or(item.last_content.as_ref())
-                    .or(states.first())
-                    .map(pim_kind_from_cached_state)
-                    .ok_or_else(|| anyhow::anyhow!("snapshot stream contains no branches"))?;
-                anyhow::ensure!(
-                    live().all(|state| pim_kind_from_cached_state(state) == resource_kind),
-                    "snapshot stream contains mixed PIM resource kinds"
-                );
-                let snapshot = PimSnapshotV2 {
-                    schema_version: PimSnapshotV2::SCHEMA_VERSION,
-                    covers_through_space_seq,
-                    resource_kind,
-                    resource_id: stream_id,
-                    branches: states
-                        .into_iter()
-                        .map(|state| PimSnapshotBranchV2 {
-                            projection_resource_id: state.materialized_resource_id,
-                            head_operation_id: state.client_op_id,
-                            deleted: state.deleted,
-                            materialized_projection: state.payload.unwrap_or_default().into_bytes(),
-                        })
-                        .collect(),
-                };
-                OperationEnvelopeV1::seal_xchacha(
-                    OperationSealContext {
-                        space_id,
-                        stream_id,
-                        client_op_id: Uuid::new_v4(),
-                        author_device_id: identity.device_id,
-                        key_epoch: new_key_epoch,
-                        envelope_kind: EnvelopeKind::Snapshot,
-                    },
-                    &snapshot.encode()?,
-                    &new_space_key,
-                    &signing_key,
-                )
-            })
-            .collect()
     }
 
     /// With a `raw_projection`, that text is the new version, as for a restore.
@@ -1792,6 +1772,64 @@ fn pim_kind(kind: DavResourceKind, payload: &str) -> Result<PimResourceKind> {
 }
 
 /// Name of a security space's cursor.
+/// One signed snapshot under the new key for each confirmed item.
+fn seal_rotation_snapshots(
+    space_id: Uuid,
+    items: Vec<cache::ConfirmedItem>,
+    new_key_epoch: u32,
+    new_space_key: &[u8; 32],
+    covers_through_space_seq: u64,
+    identity: &LocalDeviceIdentity,
+) -> Result<Vec<OperationEnvelopeV1>> {
+    let signing_key = SigningKey::from_bytes(&identity.signing_private_key);
+    items
+        .into_iter()
+        .map(|item| {
+            let (stream_id, states) = (item.stream_id, item.branches);
+            // A deleted branch has no contents that tell an event from a task.
+            let live = || states.iter().filter(|state| !state.deleted);
+            let resource_kind = live()
+                .next()
+                .or(item.last_content.as_ref())
+                .or(states.first())
+                .map(pim_kind_from_cached_state)
+                .ok_or_else(|| anyhow::anyhow!("snapshot stream contains no branches"))?;
+            anyhow::ensure!(
+                live().all(|state| pim_kind_from_cached_state(state) == resource_kind),
+                "snapshot stream contains mixed PIM resource kinds"
+            );
+            let snapshot = PimSnapshotV2 {
+                schema_version: PimSnapshotV2::SCHEMA_VERSION,
+                covers_through_space_seq,
+                resource_kind,
+                resource_id: stream_id,
+                branches: states
+                    .into_iter()
+                    .map(|state| PimSnapshotBranchV2 {
+                        projection_resource_id: state.materialized_resource_id,
+                        head_operation_id: state.client_op_id,
+                        deleted: state.deleted,
+                        materialized_projection: state.payload.unwrap_or_default().into_bytes(),
+                    })
+                    .collect(),
+            };
+            OperationEnvelopeV1::seal_xchacha(
+                OperationSealContext {
+                    space_id,
+                    stream_id,
+                    client_op_id: Uuid::new_v4(),
+                    author_device_id: identity.device_id,
+                    key_epoch: new_key_epoch,
+                    envelope_kind: EnvelopeKind::Snapshot,
+                },
+                &snapshot.encode()?,
+                new_space_key,
+                &signing_key,
+            )
+        })
+        .collect()
+}
+
 fn sync_scope(space_id: Uuid) -> String {
     format!("space:{space_id}")
 }

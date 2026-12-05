@@ -310,6 +310,14 @@ struct SpaceStatus {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct RotationInputs {
+    base: String,
+    snapshots: Vec<crate::operation_envelope::OperationEnvelopeV1>,
+    quarantined_streams: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SyncStop {
     reason: String,
     message: String,
@@ -792,44 +800,29 @@ impl WebEngine {
         Ok(cursor.to_string())
     }
 
-    /// One signed snapshot per item under the new key, for a key rotation that covers
-    /// the log through `covers_through_space_seq`. The items of
-    /// [`Self::quarantined_stream_ids`] get none.
-    #[wasm_bindgen(js_name = buildRotationSnapshots)]
-    pub async fn build_rotation_snapshots(
+    /// What a key rotation of the space sends, from one read of the cache: `base`
+    /// (how far its log has been received), a signed snapshot under the new key for
+    /// each item known in full through `base`, and the items known only in part
+    /// (`quarantinedStreams`), which the rotation names instead.
+    #[wasm_bindgen(js_name = rotationInputs)]
+    pub async fn rotation_inputs(
         &self,
         space_id: String,
         new_epoch: u32,
         new_key: Vec<u8>,
-        covers_through_space_seq: String,
     ) -> Result<JsValue, JsValue> {
         let runner = self.runner()?;
         let space_id = uuid(&space_id, "the space id")?;
         let new_key = exact_key(ByteBuf::from(new_key), "the new key").map_err(engine_error)?;
-        let covers = number(&covers_through_space_seq, "the rotation's base")?;
-        let snapshots = runner
-            .build_rotation_snapshots(space_id, new_epoch, *new_key, covers)
+        let inputs = runner
+            .rotation_inputs(space_id, new_epoch, *new_key)
             .await
             .map_err(engine_error)?;
-        to_js(&snapshots)
-    }
-
-    /// The items this device knows only in part through `through_space_seq`: a key
-    /// rotation names them instead of sending their snapshots.
-    #[wasm_bindgen(js_name = quarantinedStreamIds)]
-    pub async fn quarantined_stream_ids(
-        &self,
-        space_id: String,
-        through_space_seq: String,
-    ) -> Result<JsValue, JsValue> {
-        let runner = self.runner()?;
-        let space_id = uuid(&space_id, "the space id")?;
-        let through = number(&through_space_seq, "the rotation's base")?;
-        let streams = runner
-            .quarantined_stream_ids(space_id, through)
-            .await
-            .map_err(engine_error)?;
-        to_js(&streams)
+        to_js(&RotationInputs {
+            base: inputs.base.to_string(),
+            snapshots: inputs.snapshots,
+            quarantined_streams: inputs.quarantined_streams,
+        })
     }
 
     /// Stops sending, waits for the calls under way, closes the cache and lets go of

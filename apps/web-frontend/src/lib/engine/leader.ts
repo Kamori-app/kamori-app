@@ -102,10 +102,6 @@ export class EngineOwner {
   #bootstrapped: Promise<void> = Promise.resolve();
   #failure: { error: EngineError; at: number } | null = null;
   #announced = false;
-  /** Set while an exclusive section runs; calls wait for it. */
-  #exclusive: Promise<void> | null = null;
-  /** Calls under way, which an exclusive section waits for. */
-  #served = new Set<Promise<unknown>>();
   #traps: number[] = [];
   #restart: unknown = null;
   #statuses: string | null = null;
@@ -189,7 +185,7 @@ export class EngineOwner {
     })();
   }
 
-  /** The engine as the bootstrap and exclusive sections use it: only for this account. */
+  /** The engine as the bootstrap uses it: only for this account. */
   #local(generation: number): LocalEngine {
     return {
       call: (method, args) => {
@@ -216,7 +212,8 @@ export class EngineOwner {
   }
 
   /**
-   * Serves a call once the engine is bootstrapped and no exclusive section runs.
+   * Serves a call once the engine is bootstrapped. Calls run side by side: none
+   * waits for another, so no save waits for a sync's network.
    * Throws {@link Interrupted} if this tab does not own the engine, or lets go of it meanwhile.
    */
   async serve<M extends EngineMethod>(method: M, args: EngineMethods[M]["args"]): Promise<EngineMethods[M]["result"]> {
@@ -231,44 +228,11 @@ export class EngineOwner {
         continue;
       }
       if (this.#state === "bootstrapping") continue;
-      if (this.#exclusive) {
-        await this.#exclusive;
-        continue;
-      }
       break;
     }
-    const call = this.#send(method, args);
-    this.#served.add(call);
-    try {
-      const value = await call;
-      this.#after(method, args, value);
-      return value as EngineMethods[M]["result"];
-    } finally {
-      this.#served.delete(call);
-    }
-  }
-
-  /**
-   * Runs `section` alone on this tab's engine: calls and the automatic cycle
-   * wait until it ends, after the calls under way. It must not wait for the
-   * network, since every tab's calls wait for it.
-   */
-  async exclusive<T>(section: (engine: LocalEngine) => Promise<T>): Promise<T> {
-    for (;;) {
-      if (!this.serving) throw new Interrupted();
-      if (!this.#exclusive) break;
-      await this.#exclusive;
-    }
-    if (this.#state === "failed") throw this.#failure!.error;
-    let release!: () => void;
-    this.#exclusive = new Promise((resolve) => (release = resolve));
-    try {
-      await Promise.allSettled([...this.#served]);
-      return await section(this.#local(this.#generation));
-    } finally {
-      this.#exclusive = null;
-      release();
-    }
+    const value = await this.#send(method, args);
+    this.#after(method, args, value);
+    return value as EngineMethods[M]["result"];
   }
 
   #after(method: EngineMethod, args: readonly unknown[], value: unknown): void {
