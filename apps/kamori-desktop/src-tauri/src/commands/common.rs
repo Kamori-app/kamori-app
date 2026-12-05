@@ -336,37 +336,70 @@ pub(super) fn device_secrets_stored(cloud_base_url: &str, username: &str) -> boo
         .is_some()
 }
 
+fn account_master_key_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
+    secure_entry(
+        "app.kamori.desktop.account-master",
+        &scoped_keychain_account("account-master", cloud_base_url, username),
+    )
+    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
+}
+
+/// Removes the account key of `username` from the keychain, as a keychain that lost it
+/// would.
+#[cfg(test)]
+pub(super) fn forget_account_master_key(cloud_base_url: &str, username: &str) {
+    match account_master_key_entry(cloud_base_url, username)
+        .unwrap()
+        .delete_credential()
+    {
+        Ok(()) | Err(KeyringError::NoEntry) => {}
+        Err(error) => panic!("{error}"),
+    }
+}
+
 pub(super) fn store_account_master_key_secure(
     cloud_base_url: &str,
     username: &str,
     master_key: &[u8; 32],
 ) -> Result<(), UiError> {
-    secure_entry(
-        "app.kamori.desktop.account-master",
-        &scoped_keychain_account("account-master", cloud_base_url, username),
-    )
-    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?
-    .set_password(&hex_encode(master_key))
-    .map_err(|error| keychain_unavailable("failed to store account master key", error))
+    account_master_key_entry(cloud_base_url, username)?
+        .set_password(&hex_encode(master_key))
+        .map_err(|error| keychain_unavailable("failed to store account master key", error))
 }
 
+/// The account key of `username`, `None` only when the keychain answered that it has
+/// none: then only a sign-in with the password brings it back. Every other failure is
+/// `keychain_unavailable`.
 pub(super) fn load_account_master_key_secure(
     cloud_base_url: &str,
     username: &str,
-) -> Result<[u8; 32], UiError> {
-    let value = secure_entry(
-        "app.kamori.desktop.account-master",
-        &scoped_keychain_account("account-master", cloud_base_url, username),
-    )
-    .map_err(|error| keychain_unavailable("failed to open the system keychain", error))?
-    .get_password()
-    .map_err(|error| keychain_unavailable("unlock this device once with your password", error))?;
+) -> Result<Option<[u8; 32]>, UiError> {
+    let value = match account_master_key_entry(cloud_base_url, username)?.get_password() {
+        Ok(value) => value,
+        Err(KeyringError::NoEntry) => return Ok(None),
+        Err(error) => {
+            return Err(keychain_unavailable(
+                "failed to load the account master key",
+                error,
+            ));
+        }
+    };
     hex_decode(value.trim())
         .map_err(|error| keychain_unavailable("the account master key cannot be used", error))?
         .try_into()
+        .map(Some)
         .map_err(|_| {
             keychain_unavailable("the account master key cannot be used", "invalid length")
         })
+}
+
+/// The keychain has lost the account key of the session. Restarting does not bring it
+/// back, so the session is over: the user signs in again with the password.
+pub(super) fn no_account_master_key() -> UiError {
+    UiError::new(
+        "session_ended",
+        "the keychain has no account key of this account: sign in again",
+    )
 }
 
 fn dav_credentials_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {

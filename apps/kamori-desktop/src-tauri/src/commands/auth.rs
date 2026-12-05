@@ -32,7 +32,7 @@ use super::common::{
     decode_msgpack, decode_msgpack_bytes, encode_msgpack, endpoint, load_account_master_key_secure,
     load_dav_credentials, load_device_secrets, load_or_create_dav_credentials,
     load_or_create_device_secrets, load_refresh_credential_secure, load_session_username_secure,
-    revoke_refresh_session, send_sign_in, store_account_master_key_secure,
+    no_account_master_key, revoke_refresh_session, send_sign_in, store_account_master_key_secure,
     store_refresh_credential_secure, store_session_username_secure, to_ui_error,
     wrap_recovery_space_key,
 };
@@ -650,7 +650,8 @@ pub(super) async fn reconcile_device_and_spaces(
         .username()
         .await
         .ok_or_else(|| "sign in again to refresh security-space keys".to_string())?;
-    let master_key = load_account_master_key_secure(&base, &username)?;
+    let master_key =
+        load_account_master_key_secure(&base, &username)?.ok_or_else(no_account_master_key)?;
     // Held to the end, from before the spaces are asked for.
     let _update = state.space_updates.lock().await;
     let previous_ids = state
@@ -756,23 +757,24 @@ async fn continue_session(state: &DesktopState) -> Result<bool, UiError> {
         return Ok(false);
     };
     // The account key updates the spaces later; the keychain must have it now.
-    load_account_master_key_secure(&base, &username)?;
+    let has_account_key = load_account_master_key_secure(&base, &username)?.is_some();
     // Read, never created: an identity made here could not be approved, and the edits
     // the old one signed would be left behind.
     let identity = load_device_secrets(&base, &username)?;
     let dav_credentials = load_dav_credentials(&base, &username)?;
-    let (Some(secrets), Some(dav_credentials)) = (identity, dav_credentials) else {
+    let (true, Some(secrets), Some(dav_credentials)) = (has_account_key, identity, dav_credentials)
+    else {
         // Only a new sign-in brings them back; the session of the keychain is useless.
         if let Ok(LogoutResult {
             warning: Some(warning),
             ..
         }) = end_session(state).await
         {
-            warn!(%warning, "the session without a device identity was signed out");
+            warn!(%warning, "the session without a device identity or account key was signed out");
         }
         return Err(UiError::new(
             "session_ended",
-            "this computer has no device identity of the account: sign in again",
+            "this computer has no device identity or account key of the account: sign in again",
         ));
     };
     let sqlite_key = cache_key(state, true)?.ok_or_else(no_key)?;
@@ -4108,7 +4110,9 @@ mod tests {
 
     // --- Starting without a network, and temporary faults. ---
 
-    use super::super::common::{device_secrets_stored, forget_device_secrets};
+    use super::super::common::{
+        device_secrets_stored, forget_account_master_key, forget_device_secrets,
+    };
     use crypto_core_lib::local_bridge_runner::SyncStopReason;
 
     /// What Kamori answers to a request whose session has ended.
@@ -4294,6 +4298,36 @@ mod tests {
         );
         assert!(state.bridge.lock().await.is_none());
         server.assert_signed_out(&state).await;
+    }
+
+    /// Without the account key the spaces cannot be updated, and restarting does not bring
+    /// it back: only a sign-in does.
+    #[tokio::test]
+    async fn startup_without_the_account_key_asks_to_sign_in() {
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        forget_account_master_key(&server.base, "alice");
+        let state = server.restart(state).await;
+
+        assert_code(at_once(restore(&state)).await, "session_ended");
+
+        assert!(state.bridge.lock().await.is_none());
+        server.assert_signed_out(&state).await;
+        server.revokes_exactly(&["T0"]).await;
+    }
+
+    /// The keychain lost the account key while the session runs: the next update of the
+    /// spaces ends the session, as the server would.
+    #[tokio::test]
+    async fn account_key_lost_in_a_session_signs_it_out() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        forget_account_master_key(&server.base, "alice");
+
+        assert_code(at_once(run_sync(&state)).await, "session_ended");
+
+        signed_out_by_itself(&server, &state).await;
     }
 
     /// Instead of the spaces, the server is down, or a portal of the network answers.

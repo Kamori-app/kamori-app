@@ -17,8 +17,8 @@ use crate::{
 
 use super::bridge::sync_runtime_tokens;
 use super::common::{
-    encode_msgpack, load_account_master_key_secure, load_or_create_device_secrets, to_ui_error,
-    wrap_recovery_space_key,
+    encode_msgpack, load_account_master_key_secure, load_or_create_device_secrets,
+    no_account_master_key, to_ui_error, wrap_recovery_space_key,
 };
 
 #[derive(Serialize)]
@@ -93,7 +93,8 @@ pub(super) async fn create_space(
         CryptoEngine::encrypt_group_key_for_peer(&space_key, &device.hpke_public_key)
             .map_err(to_ui_error)?;
     let encrypted_key_package = rmp_serde::to_vec_named(&encrypted_key).map_err(to_ui_error)?;
-    let master_key = load_account_master_key_secure(&base, &username)?;
+    let master_key =
+        load_account_master_key_secure(&base, &username)?.ok_or_else(no_account_master_key)?;
     let encrypted_recovery_key_package = wrap_recovery_space_key(&master_key, &space_key)?;
     let body = encode_msgpack(&CreateSpaceRequest {
         space_id,
