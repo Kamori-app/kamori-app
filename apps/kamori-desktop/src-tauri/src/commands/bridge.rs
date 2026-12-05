@@ -8,7 +8,7 @@ use crate::{
     state::{CollectionRecord, DesktopState, SyncStatus, not_signed_in},
 };
 use crypto_core_lib::local_bridge_runner::{
-    LocalBridgeConfig, LocalBridgeRunner, SpaceRecord, SpaceSyncReport,
+    EditChanged, LocalBridgeConfig, LocalBridgeRunner, SpaceRecord, SpaceSyncReport,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tauri::State;
@@ -601,17 +601,21 @@ pub(super) async fn retry_space_now(state: &DesktopState, space_id: Uuid) -> Res
 
 /// Gives up one blocked edit of the user and the edits made from it, and returns how
 /// many were lost. The core refuses an edit that waits for keys and an edit of another
-/// account.
+/// account. `expected_dependents` is the number of edits made from it that the user
+/// confirmed: if a DAV app has changed that meanwhile, nothing is deleted and the code
+/// is `edit_changed`.
 #[tauri::command]
 pub async fn discard_edit(
     state: State<'_, DesktopState>,
     space_id: String,
     operation_id: String,
+    expected_dependents: u32,
 ) -> Result<u32, UiError> {
     discard_edit_now(
         state.inner(),
         parse_id(&space_id)?,
         parse_id(&operation_id)?,
+        expected_dependents,
     )
     .await
 }
@@ -620,12 +624,19 @@ pub(super) async fn discard_edit_now(
     state: &DesktopState,
     space_id: Uuid,
     operation_id: Uuid,
+    expected_dependents: u32,
 ) -> Result<u32, UiError> {
     let runner = state.require_runner().await?;
     runner
-        .discard_blocked_edit(space_id, operation_id)
+        .discard_blocked_edit(space_id, operation_id, Some(expected_dependents))
         .await
-        .map_err(|error| UiError::new("edit_not_discarded", format!("{error:#}")))
+        .map_err(|error| {
+            let code = match error.chain().any(|cause| cause.is::<EditChanged>()) {
+                true => "edit_changed",
+                false => "edit_not_discarded",
+            };
+            UiError::new(code, format!("{error:#}"))
+        })
 }
 
 #[cfg(test)]
@@ -859,7 +870,7 @@ mod tests {
             "session_ended"
         );
         assert_eq!(
-            discard_edit_now(&state, SPACE, ITEM)
+            discard_edit_now(&state, SPACE, ITEM, 0)
                 .await
                 .unwrap_err()
                 .code,
@@ -913,10 +924,33 @@ mod tests {
         let held = read_held_edits(&state).await.unwrap();
         assert_eq!((held.len(), held[0].dependents), (1, 1));
 
-        let removed = discard_edit_now(&state, SPACE, root).await.unwrap();
+        let removed = discard_edit_now(&state, SPACE, root, 1).await.unwrap();
         assert_eq!(removed, 2);
         assert!(read_held_edits(&state).await.unwrap().is_empty());
         assert!(read_space_states(&state).await.unwrap()[0].pending == 0);
+    }
+
+    /// A DAV app saved the item again while the confirmation was open: the user agreed
+    /// to lose one edit made from it, not two.
+    #[tokio::test]
+    async fn discard_edit_refuses_a_chain_that_grew_since_it_was_shown() {
+        let cloud = Cloud::start();
+        let (state, runner) = signed_in(&cloud.base, "Family", false).await;
+        let root = edit(&runner, ITEM, "Milk").await;
+        edit(&runner, ITEM, "Milk and bread").await;
+        cloud.refuse(403, "space_read_only");
+        runner.sync_spaces().await;
+        let shown = read_held_edits(&state).await.unwrap()[0].dependents;
+        assert_eq!(shown, 1);
+        edit(&runner, ITEM, "Milk, bread and eggs").await;
+
+        let refused = discard_edit_now(&state, SPACE, root, shown).await;
+
+        assert_eq!(refused.unwrap_err().code, "edit_changed");
+        let held = read_held_edits(&state).await.unwrap();
+        assert_eq!((held.len(), held[0].dependents), (1, 2));
+        assert_eq!(discard_edit_now(&state, SPACE, root, 2).await.unwrap(), 3);
+        assert!(read_held_edits(&state).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -932,7 +966,7 @@ mod tests {
             read_space_states(&state).await.unwrap()[0].waiting_for_keys,
             1
         );
-        assert!(discard_edit_now(&state, SPACE, waiting).await.is_err());
+        assert!(discard_edit_now(&state, SPACE, waiting, 0).await.is_err());
         assert_eq!(read_held_edits(&state).await.unwrap().len(), 1);
 
         // Another account of this computer shares the cache and sees none of it.
@@ -947,7 +981,7 @@ mod tests {
             .unwrap();
         *state.bridge.lock().await = Some(other);
         assert!(read_held_edits(&state).await.unwrap().is_empty());
-        assert!(discard_edit_now(&state, SPACE, blocked).await.is_err());
+        assert!(discard_edit_now(&state, SPACE, blocked, 0).await.is_err());
         *state.bridge.lock().await = Some(runner);
         assert_eq!(read_held_edits(&state).await.unwrap().len(), 2);
     }

@@ -2,7 +2,7 @@
   import { createEventDispatcher } from 'svelte';
   import Button from './ui/Button.svelte';
   import Modal from './ui/Modal.svelte';
-  import { api, describeError, type HeldEditView } from '../tauri';
+  import { api, describeError, toUiError, type HeldEditView } from '../tauri';
   import { locale } from '../i18n';
 
   /** The edits that are not being sent, oldest first. */
@@ -34,6 +34,7 @@
       general: (code: string) => `Something went wrong (code ${code}).`,
       errors: {
         edit_not_discarded: 'The edit could not be deleted: it is not blocked any more.',
+        edit_changed: 'The edit changed while you were deciding. Check what will be deleted and confirm again.',
         session_ended: 'Your session has ended. Sign in again.',
       } as Partial<Record<string, string>>,
     },
@@ -64,6 +65,7 @@
       general: (code: string) => `Что-то пошло не так (код ${code}).`,
       errors: {
         edit_not_discarded: 'Правку не удалось удалить: она больше не заблокирована.',
+        edit_changed: 'Правка изменилась, пока вы решали. Проверьте, что будет удалено, и подтвердите снова.',
         session_ended: 'Сеанс завершён. Войдите снова.',
       } as Partial<Record<string, string>>,
     },
@@ -91,6 +93,8 @@
   let retrying: string | null = null;
   let failure = '';
   let toDelete: HeldEditView | null = null;
+  /** The confirmation is asked again because the edit changed after it was shown. */
+  let askedAgain = false;
 
   const run = async (action: () => Promise<unknown>) => {
     working = true;
@@ -112,10 +116,39 @@
     return run(() => api.retrySpace(edit.space_id));
   };
 
+  const askToDelete = (edit: HeldEditView) => {
+    askedAgain = false;
+    toDelete = edit;
+  };
+
+  const closeConfirmation = () => {
+    toDelete = null;
+    askedAgain = false;
+  };
+
+  /** The edit as the desktop holds it now, or null if it is gone. */
+  const readAgain = async (edit: HeldEditView) =>
+    (await api.heldEdits()).find(
+      (held) => held.space_id === edit.space_id && held.operation_id === edit.operation_id,
+    ) ?? null;
+
   const confirmDelete = async () => {
     const edit = toDelete;
-    toDelete = null;
-    if (edit) await run(() => api.discardEdit(edit.space_id, edit.operation_id));
+    closeConfirmation();
+    if (!edit) return;
+    await run(async () => {
+      try {
+        await api.discardEdit(edit.space_id, edit.operation_id, edit.dependents);
+      } catch (error) {
+        // A DAV app added an edit made from it: nothing was deleted, and the user
+        // decides again on what would be deleted now.
+        if (toUiError(error).code !== 'edit_changed') throw error;
+        const current = await readAgain(edit);
+        if (!current || current.state !== 'blocked') throw error;
+        toDelete = current;
+        askedAgain = true;
+      }
+    });
   };
 
   const focusOnOpen = (node: HTMLElement) => {
@@ -148,7 +181,7 @@
               <Button variant="secondary" disabled={working} on:click={() => retry(edit)}>
                 {retrying === edit.space_id ? copy.retrying : copy.retry}
               </Button>
-              <Button variant="ghost" disabled={working} on:click={() => (toDelete = edit)}>{copy.deleteEdit}</Button>
+              <Button variant="ghost" disabled={working} on:click={() => askToDelete(edit)}>{copy.deleteEdit}</Button>
             </div>
           {/if}
         </li>
@@ -157,9 +190,12 @@
   {/if}
 </section>
 
-<Modal open={toDelete !== null} title={copy.deleteTitle} onClose={() => (toDelete = null)}>
+<Modal open={toDelete !== null} title={copy.deleteTitle} onClose={closeConfirmation}>
   {#if toDelete}
     <div class="space-y-3">
+      {#if askedAgain}
+        <p role="alert" class="rounded-xl bg-red-50 p-3 text-sm text-red-800">{copy.errors.edit_changed}</p>
+      {/if}
       <p class="text-sm text-slate">{copy.deleteBody[0]}<bdi>{shown(toDelete.title)}</bdi>{copy.deleteBody[1]}</p>
       {#if toDelete.dependents > 0}
         <p class="text-sm text-slate">{dependentsText(toDelete.dependents)}</p>
@@ -170,7 +206,7 @@
           type="button"
           use:focusOnOpen
           class="border border-slate/20 bg-white/70 px-4 py-2 text-sm font-semibold text-slate transition hover:bg-white"
-          on:click={() => (toDelete = null)}
+          on:click={closeConfirmation}
         >
           {copy.cancel}
         </button>

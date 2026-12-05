@@ -1409,7 +1409,7 @@ async fn edits_of_a_lost_space_stay_listed() {
     assert!(reports.keys().eq([&THIRD]));
     let device = device.restart(&cloud.server.endpoint);
     assert_eq!(check(&device).await, 1);
-    let discarded = device.runner.discard_blocked_edit(FIRST, edit).await;
+    let discarded = device.runner.discard_blocked_edit(FIRST, edit, None).await;
     assert_eq!(discarded.unwrap(), 1);
     assert!(device.runner.space_statuses().await.unwrap().is_empty());
     device.remove();
@@ -1450,14 +1450,20 @@ async fn held_edits_name_what_they_change() {
     ]));
     assert_eq!(device.counts(FIRST).await, (0, 5, 0));
 
-    let discarded = device.runner.discard_blocked_edit(FIRST, edit).await;
+    let discarded = device.runner.discard_blocked_edit(FIRST, edit, None).await;
     assert_eq!(discarded.unwrap(), 3);
     assert_eq!(device.counts(FIRST).await, (0, 2, 0));
     assert!(device.titles(FIRST).await.is_empty());
-    let discarded = device.runner.discard_blocked_edit(FIRST, deletion).await;
+    let discarded = device
+        .runner
+        .discard_blocked_edit(FIRST, deletion, None)
+        .await;
     assert_eq!(discarded.unwrap(), 1);
     assert_eq!(device.titles(FIRST).await, ["Shopping"]);
-    let again = device.runner.discard_blocked_edit(FIRST, deletion).await;
+    let again = device
+        .runner
+        .discard_blocked_edit(FIRST, deletion, None)
+        .await;
     assert!(again.is_err());
     device.remove();
 }
@@ -1479,7 +1485,7 @@ async fn discarding_counts_only_edits_the_server_does_not_have() {
         &format!("UPDATE operation_states SET space_seq = 5 WHERE client_op_id = '{root}'"),
     );
     assert_eq!(device.held().await[0].dependents, 1);
-    let discarded = device.runner.discard_blocked_edit(FIRST, root).await;
+    let discarded = device.runner.discard_blocked_edit(FIRST, root, None).await;
     assert_eq!(discarded.unwrap(), 1);
     assert_eq!(device.titles(FIRST).await, ["Root"]);
     device.remove();
@@ -2287,7 +2293,7 @@ async fn another_account_sees_and_deletes_nothing_of_the_first_ones_edits() {
     assert!(bob.held().await.is_empty());
     assert!(
         bob.runner
-            .discard_blocked_edit(FIRST, blocked)
+            .discard_blocked_edit(FIRST, blocked, None)
             .await
             .is_err()
     );
@@ -2419,7 +2425,7 @@ async fn offline_edit_of_a_space_that_left_the_list_can_be_deleted() {
     assert_eq!(
         device
             .runner
-            .discard_blocked_edit(FIRST, lost)
+            .discard_blocked_edit(FIRST, lost, None)
             .await
             .unwrap(),
         1
@@ -2553,7 +2559,7 @@ async fn an_edit_of_another_account_in_the_chain_keeps_the_discard_from_deleting
     assert!(
         alice
             .runner
-            .discard_blocked_edit(FIRST, root)
+            .discard_blocked_edit(FIRST, root, None)
             .await
             .is_err()
     );

@@ -18,9 +18,9 @@ pub use cache::{SetAside, reset_unreadable_cache};
 pub use cloud::{CloudError, cloud_http_client, send_checked};
 pub use outbox::HoldState;
 pub use types::{
-    CacheKey, CacheOpenError, DavResourceKind, HeldEdit, LocalBridgeConfig, LocalDeviceIdentity,
-    LocalResource, MaterializedPimBranch, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop,
-    SyncStopReason, UpsertOutcome,
+    CacheKey, CacheOpenError, DavResourceKind, EditChanged, HeldEdit, LocalBridgeConfig,
+    LocalDeviceIdentity, LocalResource, MaterializedPimBranch, SpaceRecord, SpaceStatus,
+    SpaceSyncReport, SyncStop, SyncStopReason, UpsertOutcome,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

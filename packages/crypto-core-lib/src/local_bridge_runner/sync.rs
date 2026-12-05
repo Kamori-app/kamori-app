@@ -175,13 +175,23 @@ impl LocalBridgeRunner {
 
     /// Gives up a blocked edit of this device and the edits made from it. Returns how
     /// many were lost.
-    pub async fn discard_blocked_edit(&self, space_id: Uuid, operation_id: Uuid) -> Result<u32> {
+    ///
+    /// With `shown_dependents`, the number of edits made from it that the user confirmed,
+    /// a different number refuses with [`super::EditChanged`] and changes nothing.
+    pub async fn discard_blocked_edit(
+        &self,
+        space_id: Uuid,
+        operation_id: Uuid,
+        shown_dependents: Option<u32>,
+    ) -> Result<u32> {
         let author = self.own_device_id().await.context("no device identity")?;
         // The edit must not be on its way to the server at the same time.
         let _sending = self.state.outbox_flush_lock.lock().await;
         let discarded = self
             .state
-            .write_cache(move |tx| outbox::discard(tx, space_id, operation_id, Some(author)))
+            .write_cache(move |tx| {
+                outbox::discard(tx, space_id, operation_id, Some(author), shown_dependents)
+            })
             .await?;
         Ok(u32::try_from(discarded.len())?)
     }

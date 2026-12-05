@@ -208,9 +208,13 @@ export const api = {
   heldEdits: () => call<HeldEditView[]>("held_edits"),
   /** Lifts the block of the space and sends its edits at once. */
   retrySpace: (spaceId: string) => call<void>("retry_space", { spaceId }),
-  /** Deletes one blocked edit and the edits made from it; returns how many were lost. */
-  discardEdit: (spaceId: string, operationId: string) =>
-    call<number>("discard_edit", { spaceId, operationId }),
+  /**
+   * Deletes one blocked edit and the edits made from it; returns how many were lost.
+   * `expectedDependents` is the number the user confirmed: if it changed meanwhile,
+   * nothing is deleted and the code is `edit_changed`.
+   */
+  discardEdit: (spaceId: string, operationId: string, expectedDependents: number) =>
+    call<number>("discard_edit", { spaceId, operationId, expectedDependents }),
 
   createCollection: (name: string) =>
     call<CollectionSummary>("create_collection", { name }),

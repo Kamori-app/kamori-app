@@ -40,6 +40,10 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "retry_space": return;
       case "discard_edit": {
         const edit = heldEdits.find(one => one.operation_id === call.payload.operationId);
+        // As the core: a chain that differs from what the user confirmed stays whole.
+        if (edit && edit.dependents !== call.payload.expectedDependents) {
+          throw failure({ code: "edit_changed", message: "the edit changed and was not discarded" });
+        }
         heldEdits = heldEdits.filter(one => one !== edit);
         return 1 + (edit?.dependents ?? 0);
       }
@@ -434,8 +438,34 @@ test("deleting an edit asks first, names the dependent edits and defaults to Can
   await remove.click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete edit", exact: true }).click();
   await expect(page.getByText("No edits are held", { exact: true })).toBeVisible();
-  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1" } }]);
+  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedDependents: 2 } }]);
 });
+
+for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
+  test(`an edit that changed while the deletion was asked about is asked about again in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true, true);
+    ipc.setStates([space({ blocked: 1 })]);
+    ipc.setHeld([heldEdit({ dependents: 1 })]);
+    await openStates(page, ru);
+    const deleteEdit = ru ? "Удалить правку" : "Delete edit";
+    await rowOf(page, "Milk").getByRole("button", { name: deleteEdit, exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText(ru ? "Вместе с ней будет удалена ещё 1 правка" : "One more edit made from it will be deleted too.");
+    // A DAV app saves the item again while the dialog is open.
+    ipc.setHeld([heldEdit({ dependents: 2 })]);
+    await dialog.getByRole("button", { name: deleteEdit, exact: true }).click();
+    await expect(dialog).toContainText(ru
+      ? "Правка изменилась, пока вы решали. Проверьте, что будет удалено, и подтвердите снова."
+      : "The edit changed while you were deciding. Check what will be deleted and confirm again.");
+    await expect(dialog).toContainText(ru ? "Вместе с ней будут удалены ещё 2 правки" : "2 more edits made from it will be deleted too.");
+    await expect(dialog.getByRole("button", { name: ru ? "Отмена" : "Cancel", exact: true })).toBeFocused();
+    await dialog.getByRole("button", { name: deleteEdit, exact: true }).click();
+    await expect(page.getByText(ru ? "Задержанных правок нет" : "No edits are held", { exact: true })).toBeVisible();
+    expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([1, 2].map(expectedDependents => (
+      { command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedDependents } })));
+  });
+}
 
 test("the deletion confirmation is in Russian and names one dependent edit", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));

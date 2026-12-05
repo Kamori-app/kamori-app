@@ -14,7 +14,7 @@ use rusqlite::{
 use uuid::Uuid;
 
 use super::{
-    HeldEdit,
+    EditChanged, HeldEdit,
     cache::{
         CachedOperationState, acknowledge_operation, delete_resource, is_covered,
         load_live_version, load_operation_state, reconcile_pim_stream, stream_names, uuid_column,
@@ -518,6 +518,7 @@ pub(super) fn discard(
     space_id: Uuid,
     operation_id: Uuid,
     author: Option<Uuid>,
+    shown_dependents: Option<u32>,
 ) -> Result<Vec<Uuid>> {
     let collection_id = space_id.to_string();
     anyhow::ensure!(
@@ -544,6 +545,14 @@ pub(super) fn discard(
                     || queued_author(tx, space_id, *id)? == author,
                 "the chain holds an edit of another account and was not discarded"
             );
+        }
+    }
+    // The user confirmed the number of edits that go with this one, and a DAV app may
+    // have added one since.
+    if let Some(shown) = shown_dependents {
+        let found = dependents(tx, &collection_id, operation_id, &chain)?;
+        if found != shown {
+            return Err(EditChanged { shown, found }.into());
         }
     }
     let mut discarded = Vec::new();
@@ -582,6 +591,17 @@ pub(super) fn discard(
     Ok(discarded)
 }
 
+/// How many edits of `chain`, the queued chain of `root`, are lost with it besides
+/// `root` itself.
+fn dependents(conn: &Connection, collection_id: &str, root: Uuid, chain: &[Uuid]) -> Result<u32> {
+    let mut count = 0;
+    for id in chain {
+        let is_dependent = *id != root && !is_confirmed(conn, collection_id, *id)?;
+        count += u32::from(is_dependent);
+    }
+    Ok(count)
+}
+
 /// Stage 2A could leave an edit in the queue after the server confirmed it.
 fn is_confirmed(conn: &Connection, collection_id: &str, operation_id: Uuid) -> Result<bool> {
     Ok(conn.query_row(
@@ -615,11 +635,8 @@ pub(super) fn held_edits(conn: &Connection, author: Option<Uuid>) -> Result<Vec<
         if queued_author(conn, space_id, operation_id)? != Some(author) {
             continue;
         }
-        let mut dependents = 0;
-        for id in queued_chain(conn, space_id, operation_id)? {
-            let is_dependent = id != operation_id && !is_confirmed(conn, &collection_id, id)?;
-            dependents += u32::from(is_dependent);
-        }
+        let chain = queued_chain(conn, space_id, operation_id)?;
+        let dependents = dependents(conn, &collection_id, operation_id, &chain)?;
         let version = load_operation_state(conn, &collection_id, operation_id)?;
         edits.push(HeldEdit {
             space_id,
@@ -1238,13 +1255,13 @@ mod tests {
         ] {
             test.interrupt(statement);
             test.cache
-                .write(|tx| discard(tx, SPACE, A, None))
+                .write(|tx| discard(tx, SPACE, A, None, None))
                 .expect_err(statement);
             assert_eq!(test.everything(), before, "{statement}");
             test.resume();
         }
 
-        let mut removed = test.write(|tx| discard(tx, SPACE, A, None));
+        let mut removed = test.write(|tx| discard(tx, SPACE, A, None, None));
         removed.sort_unstable();
         assert_eq!(removed, [A, B]);
         assert_eq!(
@@ -1272,7 +1289,7 @@ mod tests {
         test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
         test.edit(ITEM, B, Some(A), Some("b"));
         test.block(A);
-        assert_eq!(test.write(|tx| discard(tx, SPACE, B, None)), [B]);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, B, None, None)), [B]);
         assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);
         assert_eq!(test.head(ITEM), Some(A));
         assert_eq!(test.queued(), [A]);
@@ -1287,7 +1304,7 @@ mod tests {
         test.edit(ITEM, B, Some(A), Some("b"));
         test.block(A);
         let revision = test.dav_revision();
-        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None)).len(), 2);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None, None)).len(), 2);
         assert!(test.visible().is_empty());
         assert_eq!(test.head(ITEM), None);
         assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(true));
@@ -1303,7 +1320,7 @@ mod tests {
         test.block(A);
         assert!(test.visible().is_empty());
         let revision = test.dav_revision();
-        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None)), [A]);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None, None)), [A]);
         assert_eq!(test.visible(), [(name(ITEM), "confirmed".to_string())]);
         assert_eq!(test.head(ITEM), Some(CONFIRMED));
         assert_eq!(test.last_change_is_deletion(ITEM, revision), Some(false));
@@ -1326,7 +1343,10 @@ mod tests {
             assert_eq!(test.visible().len(), 2);
 
             test.block(local);
-            assert_eq!(test.write(|tx| discard(tx, SPACE, local, None)), [local]);
+            assert_eq!(
+                test.write(|tx| discard(tx, SPACE, local, None, None)),
+                [local]
+            );
             assert_eq!(test.visible(), [(name(ITEM), "remote".to_string())]);
             assert_eq!(test.head(ITEM), Some(remote));
             assert_eq!(test.rows("SELECT * FROM resource_heads").len(), 1);
@@ -1348,11 +1368,40 @@ mod tests {
             )?)
         });
         test.block(A);
-        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None)), [B]);
+        assert_eq!(test.write(|tx| discard(tx, SPACE, A, None, None)), [B]);
         assert!(test.queued().is_empty());
         assert_eq!(test.space_seq(A), Some(5));
         assert_eq!(test.visible(), [(name(ITEM), "a".to_string())]);
         assert_eq!(test.head(ITEM), Some(A));
+        test.remove();
+    }
+
+    /// A DAV app can add an edit on top of the blocked one while the user decides. The
+    /// user confirmed the number shown, so a chain that differs is left whole.
+    #[test]
+    fn discard_refuses_a_chain_that_changed_since_it_was_shown() {
+        let test = TestCache::with_confirmed_item();
+        test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.block(A);
+        // The user is shown one edit made from A, and meanwhile another one arrives.
+        test.edit(ITEM, C, Some(B), Some("c"));
+        let before = test.everything();
+
+        let error = test
+            .cache
+            .write(|tx| discard(tx, SPACE, A, None, Some(1)))
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<EditChanged>(),
+            Some(&EditChanged { shown: 1, found: 2 }),
+            "{error:#}"
+        );
+        assert_eq!(test.everything(), before);
+        let mut removed = test.write(|tx| discard(tx, SPACE, A, None, Some(2)));
+        removed.sort_unstable();
+        assert_eq!(removed, [A, B, C]);
         test.remove();
     }
 
@@ -1366,7 +1415,7 @@ mod tests {
         for operation_id in [A, B, CONFIRMED, C] {
             let error = test
                 .cache
-                .write(|tx| discard(tx, SPACE, operation_id, None))
+                .write(|tx| discard(tx, SPACE, operation_id, None, None))
                 .unwrap_err();
             assert!(error.to_string().contains("not blocked"), "{error}");
             assert_eq!(test.everything(), before);

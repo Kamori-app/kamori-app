@@ -332,9 +332,11 @@ pub(super) async fn mobile_discard_blocked_edit_impl(
     let space_id = parse_space_id(&space_id)?;
     let operation_id = uuid::Uuid::parse_str(&operation_id)
         .map_err(|error| format!("invalid operation id: {error}"))?;
+    // Only the user of the phone adds edits, and not while the dialog is open: nothing
+    // can make the chain longer than the dialog said.
     mobile_runner()
         .await?
-        .discard_blocked_edit(space_id, operation_id)
+        .discard_blocked_edit(space_id, operation_id, None)
         .await
         .map_err(|error| format!("{error:#}"))
 }

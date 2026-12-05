@@ -1925,7 +1925,7 @@ async fn edit_from_another_device_confirms_the_edit_it_was_made_from() {
     let discarded = runner
         .state
         .cache
-        .write(|tx| outbox::discard(tx, SPACE, F, None));
+        .write(|tx| outbox::discard(tx, SPACE, F, None, None));
     assert_eq!(discarded.unwrap(), [F]);
     assert_eq!(
         visible_titles(&runner).await,

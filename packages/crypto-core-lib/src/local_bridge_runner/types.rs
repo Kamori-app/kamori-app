@@ -329,6 +329,28 @@ pub struct HeldEdit {
     pub dependents: u32,
 }
 
+/// A blocked edit that was not discarded because edits were made from it, or left the
+/// queue, after the user was shown how many would be deleted with it. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditChanged {
+    /// The number of edits made from it that the user was shown.
+    pub shown: u32,
+    /// The number there is now.
+    pub found: u32,
+}
+
+impl std::fmt::Display for EditChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the edit changed and was not discarded: {} edits were made from it, not {}",
+            self.found, self.shown
+        )
+    }
+}
+
+impl std::error::Error for EditChanged {}
+
 /// A security space the signed-in account remembers in the encrypted cache, so that
 /// the DAV bridge can serve it without the network. The key is wiped on drop.
 #[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
