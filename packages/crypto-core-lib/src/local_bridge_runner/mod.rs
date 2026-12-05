@@ -1105,6 +1105,13 @@ impl LocalBridgeState {
         expected_head_operation_id: Option<Uuid>,
         client_op_id: Uuid,
     ) -> Result<SavedEdit> {
+        // A repeat answers as the first time, even without the key or the signer.
+        if let Some(saved) = self
+            .saved_before(space_id, client_op_id, resource_id, false)
+            .await?
+        {
+            return Ok(saved);
+        }
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self.operation_signer().await.ok_or(NotApproved)?;
         let projection_resource_id = projection_resource_id
@@ -1194,6 +1201,30 @@ impl LocalBridgeState {
         .await
     }
 
+    /// The edit saved before under `client_op_id`. The write's own transaction asks
+    /// again, for a repeat that arrives meanwhile.
+    async fn saved_before(
+        &self,
+        space_id: Uuid,
+        client_op_id: Uuid,
+        resource_id: Uuid,
+        deleted: bool,
+    ) -> Result<Option<SavedEdit>> {
+        let cache = self.cache.clone();
+        rt::spawn_blocking(move || {
+            cache.read(|conn| {
+                earlier_edit(
+                    conn,
+                    &space_id.to_string(),
+                    client_op_id,
+                    resource_id,
+                    deleted,
+                )
+            })
+        })
+        .await?
+    }
+
     async fn delete_pim_item(
         &self,
         space_id: Uuid,
@@ -1203,6 +1234,13 @@ impl LocalBridgeState {
         expected_head_operation_id: Option<Uuid>,
         client_op_id: Uuid,
     ) -> Result<SavedEdit> {
+        // A repeat answers as the first time, even without the key or the signer.
+        if let Some(saved) = self
+            .saved_before(space_id, client_op_id, resource_id, true)
+            .await?
+        {
+            return Ok(saved);
+        }
         let (key_epoch, space_key) = self.current_space_key(space_id).await?;
         let (author_device_id, signing_key) = self.operation_signer().await.ok_or(NotApproved)?;
         let projection_resource_id = projection_resource_id
@@ -1969,6 +2007,101 @@ mod first_party_pim_tests {
         assert!(titles(&runner).await.is_empty());
         assert_eq!(queued(&runner), [created.operation_id, deletion]);
         drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_save_after_the_space_key_was_removed_is_the_first_answer() {
+        let (runner, path) = web_runner("repeat-without-key").await;
+        let operation = Uuid::from_u128(0x91);
+        let item = Uuid::from_u128(0x92);
+        let kind = PimResourceKind::Task;
+        let first = runner
+            .upsert_pim_branch_as(SPACE, item, None, None, kind, title("Bread"), operation)
+            .await
+            .unwrap();
+        // Access was lost: the space's key is gone.
+        runner
+            .unregister_collection_key(SPACE.to_string())
+            .await
+            .unwrap();
+
+        let again = runner
+            .upsert_pim_branch_as(SPACE, item, None, None, kind, title("Bread"), operation)
+            .await
+            .unwrap();
+
+        assert_eq!(again, first);
+        assert_eq!(queued(&runner), [operation]);
+        // A new edit still needs the key.
+        let new_edit = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                None,
+                None,
+                kind,
+                title("Rye"),
+                Uuid::from_u128(0x93),
+            )
+            .await
+            .unwrap_err();
+        assert!(new_edit.downcast_ref::<MissingSpaceKey>().is_some());
+        drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_before_keys_and_identity_are_back_is_the_first_answer() {
+        let (runner, path) = web_runner("repeat-after-restart").await;
+        let item = Uuid::from_u128(0xa1);
+        let kind = PimResourceKind::Task;
+        let saved = runner
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                None,
+                None,
+                kind,
+                title("Eggs"),
+                Uuid::from_u128(0xa2),
+            )
+            .await
+            .unwrap();
+        let deletion = Uuid::from_u128(0xa3);
+        let projection = Some(saved.projection_id.clone());
+        let head = Some(saved.operation_id);
+        let deleted = runner
+            .delete_pim_branch_as(SPACE, item, projection.clone(), head, kind, deletion)
+            .await
+            .unwrap();
+        drop(runner);
+
+        // The worker started again: no space key is registered and no identity is set.
+        let config = LocalBridgeConfig::new(path.clone(), "http://127.0.0.1:9", "web-access")
+            .with_sqlite_key(CacheKey::with_salt([3; 32], [4; 16]));
+        let restarted = LocalBridgeRunner::new(config).unwrap();
+        let saved_again = restarted
+            .upsert_pim_branch_as(
+                SPACE,
+                item,
+                None,
+                None,
+                kind,
+                title("Eggs"),
+                Uuid::from_u128(0xa2),
+            )
+            .await
+            .unwrap();
+        let deleted_again = restarted
+            .delete_pim_branch_as(SPACE, item, projection, head, kind, deletion)
+            .await
+            .unwrap();
+
+        assert_eq!(saved_again, saved);
+        assert_eq!(deleted_again, deleted);
+        assert_eq!(queued(&restarted), [saved.operation_id, deletion]);
+        drop(restarted);
         let _ = std::fs::remove_file(path);
     }
 
