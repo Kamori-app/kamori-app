@@ -548,7 +548,7 @@ fn refresh_token_account(cloud_base_url: &str) -> String {
     format!("refresh-token:{}", hex_encode(&digest))
 }
 
-fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
+pub(super) fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
     const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.refresh-token";
     let account = refresh_token_account(cloud_base_url);
     secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {

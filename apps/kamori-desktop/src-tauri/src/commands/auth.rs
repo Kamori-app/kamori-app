@@ -699,6 +699,10 @@ pub(super) async fn rotate_session_tokens(
         return Ok(current);
     }
     let session_ended = || UiError::new("session_ended", "the session has ended");
+    // A sign-out has forgotten the tokens: it is final, nothing is sent.
+    if state.require_access_token().await.is_err() || state.refresh_token().await.is_none() {
+        return Err(session_ended());
+    }
     let (token, attempt) = load_refresh_credential_secure(base)?.ok_or_else(session_ended)?;
     let username = state.username().await.ok_or_else(session_ended)?;
     let key = cache_key(state, true)?.ok_or_else(no_key)?;
@@ -754,11 +758,13 @@ pub(super) async fn rotate_session_tokens(
         .ok_or_else(|| UiError::not_an_answer("no refresh token"))?;
     // Before anything is sent with the new access token: a failed request must not lose
     // the token that the server has issued.
-    store_refresh_token_secure(base, &rotated_refresh)?;
-    state.set_refresh_token(Some(rotated_refresh)).await;
+    // In memory first, as at the start of the app: the server and the cache have moved on,
+    // so a sign-out must find this pair even if the keychain cannot be written.
+    state.set_refresh_token(Some(rotated_refresh.clone())).await;
     state
         .set_access_token(Some(refreshed.access_token.clone()))
         .await;
+    store_refresh_token_secure(base, &rotated_refresh)?;
     Ok(refreshed.access_token)
 }
 
@@ -970,7 +976,7 @@ async fn start_browser_login(
         hpke_public_key: bootstrap_identity.public_key.to_vec(),
     };
     let body = encode_msgpack(&request)?;
-    let response = send(
+    let response = send_sign_in(
         state
             .http()
             .post(url)
@@ -1035,7 +1041,7 @@ async fn poll_browser_login(
         device_secret,
     };
     let body = encode_msgpack(&request)?;
-    let response = send(
+    let response = send_sign_in(
         state
             .http()
             .post(url)
@@ -2962,5 +2968,28 @@ mod tests {
         assert!(state.require_access_token().await.is_err());
         assert_eq!(state.refresh_token().await, None);
         assert_eq!(*server.revoked.lock().unwrap(), ["T0"]);
+    }
+
+    #[tokio::test]
+    async fn refused_browser_sign_in_is_not_an_ended_session() {
+        let (base, _) = route_server(|_, _| {
+            let body = rmp_serde::to_vec_named(&serde_json::json!({
+                "code": "unauthenticated", "message": "expired", "request_id": "r1",
+            }))
+            .unwrap();
+            ("401 Unauthorized", body)
+        });
+        let state = DesktopState::for_tests(&base);
+
+        let started = start_browser_login(&state, |_| panic!("no browser")).await;
+        assert_code(started, "unauthenticated");
+
+        let flow_id = Uuid::new_v4();
+        *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
+            flow_id,
+            hpke_private_key: Zeroizing::new([42; 32]),
+        });
+        let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into()).await;
+        assert_code(polled, "unauthenticated");
     }
 }

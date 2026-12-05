@@ -436,4 +436,68 @@ mod tests {
             Some("T1")
         );
     }
+
+    #[tokio::test]
+    async fn a_sign_out_between_the_refusal_and_the_rotation_is_final() {
+        let (base, seen) = serve(|_, _| ("500 Internal Server Error", Vec::new()));
+        let state = signed_in(&base).await;
+        super::super::bridge::forget_tokens(&state).await;
+
+        let error = rotate_session_tokens(&state, &base, "A0")
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "session_ended", "{error}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        assert!(state.require_access_token().await.is_err());
+        assert_eq!(state.refresh_token().await, None);
+        assert_eq!(
+            load_refresh_token_secure(&base).unwrap().as_deref(),
+            Some("T0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_keychain_write_after_the_rotation_keeps_the_new_tokens_in_memory() {
+        let base_for_server = Arc::new(std::sync::OnceLock::<String>::new());
+        let on_server = base_for_server.clone();
+        let (base, _) = serve(move |path, authorization| match path {
+            "/spaces" if authorization == "Bearer A0" => {
+                ("401 Unauthorized", kamori_error("unauthenticated"))
+            }
+            "/auth/refresh" => {
+                // The keychain fails at the next write, which is the one after the rotation.
+                let entry =
+                    super::super::common::refresh_token_entry(on_server.get().unwrap()).unwrap();
+                let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+                cred.set_error(keyring_core::Error::NoStorageAccess(Box::new(
+                    std::io::Error::other("synthetic locked keychain"),
+                )));
+                (
+                    "200 OK",
+                    rmp_serde::to_vec_named(&serde_json::json!({
+                        "access_token": "A1", "username": "alice", "refresh_token": "T1",
+                    }))
+                    .unwrap(),
+                )
+            }
+            _ => (
+                "200 OK",
+                rmp_serde::to_vec_named(&serde_json::json!({})).unwrap(),
+            ),
+        });
+        base_for_server.set(base.clone()).unwrap();
+        let state = signed_in(&base).await;
+
+        let error = create_space(&state, "Family".into()).await.unwrap_err();
+
+        assert_eq!(error.code, "keychain_unavailable", "{error}");
+        // The server and the cache have moved on: a sign-out must revoke this one.
+        assert_eq!(state.refresh_token().await.as_deref(), Some("T1"));
+        assert_eq!(state.require_access_token().await.unwrap(), "A1");
+    }
 }
