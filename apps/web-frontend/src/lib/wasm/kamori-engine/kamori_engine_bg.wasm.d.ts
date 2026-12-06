@@ -39,6 +39,7 @@ export const webengine_registerRememberedSpaces: (a: number) => any;
 export const webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
 export const webengine_releaseBlockedEdits: (a: number, b: number, c: number) => any;
 export const webengine_rememberSpaces: (a: number, b: any) => any;
+export const webengine_rememberedSpaces: (a: number) => any;
 export const webengine_restoreItem: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
 export const webengine_rotationInputs: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
 export const webengine_sendPending: (a: number) => any;

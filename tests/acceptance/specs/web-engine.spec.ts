@@ -239,7 +239,7 @@ const space = (): Space => ({ spaceId: randomUUID(), key: randomBytes(32) });
 const register = (page: Page, space: Space) => call(page, "registerSpaceKey", space.spaceId, 1, bytes(space.key), "0");
 
 const task = (title: string) => ({ kind: "task", fields: { title: { type: "text", value: title } } });
-type Saved = { operationId: string; itemId: string; projectionId: string };
+type Saved = { operationId: string; itemId: string; projectionId: string; repeated?: boolean };
 const save = (page: Page, space: Space, title: string, clientOpId = randomUUID()) =>
   call<Saved>(page, "upsertItem", space.spaceId, task(title), clientOpId);
 
@@ -504,7 +504,9 @@ test("a_repeated_save_of_a_new_item_is_one_item", async ({ page }) => {
   // No `itemId`: the engine names the item from the operation id.
   const first = await call<Saved>(page, "upsertItem", home.spaceId, task("Only once"), clientOpId);
   const again = await call<Saved>(page, "upsertItem", home.spaceId, task("Only once"), clientOpId);
-  expect(again).toEqual(first);
+  // The repeat answers the first save, and says it is a repeat.
+  expect(first.repeated).toBe(false);
+  expect(again).toEqual({ ...first, repeated: true });
   expect(first.operationId).toBe(clientOpId);
   expect(await titles(page, home)).toEqual(["Only once"]);
   expect((await statuses(page)).map(status => status.pending)).toEqual([1]);
@@ -1244,7 +1246,7 @@ test("closing_the_leader_during_a_save_loses_and_duplicates_nothing", async ({ p
 
   // The second tab takes the engine and sends the save again, with its clientOpId.
   await expect.poll(() => tabs(second, "outcome", "save"), { timeout: 20_000 }).not.toBeNull();
-  expect(await tabs(second, "outcome", "save")).toEqual({ ok: true, value: lostAnswer.value });
+  expect(await tabs(second, "outcome", "save")).toEqual({ ok: true, value: { ...lostAnswer.value, repeated: true } });
   expect(await isLeader(second)).toBe(true);
   expect(await tabTitles(second, home)).toEqual(["Milk"]);
 });
@@ -1330,7 +1332,7 @@ test("a_trapped_engine_restarts_and_loses_nothing", async ({ page, context }) =>
   // A new engine (in either tab) serves the repeat, with the same clientOpId.
   await expect.poll(async () => (await isLeader(first)) || (await isLeader(second)), { timeout: 20_000 }).toBe(true);
   const saved = await tabSave(second, home, "Bread", clientOpId);
-  expect(await tabSave(second, home, "Bread", clientOpId)).toEqual(saved);
+  expect(await tabSave(second, home, "Bread", clientOpId)).toEqual({ ...saved, repeated: true });
   expect(await tabTitles(second, home)).toEqual(["Bread", "Milk"]);
   // A trapped engine is ended, never closed: its memory may be torn.
   const logs = await tabs<string[][]>(first, "workerLogs");

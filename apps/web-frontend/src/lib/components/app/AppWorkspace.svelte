@@ -11,6 +11,7 @@
     import { engineClient, RELOAD_TEXT, UNRESPONSIVE_TEXT, type EngineClient } from "#lib/engine/client.ts";
     import { accessTokenAnswers } from "#lib/engine/tokens.ts";
     import type {
+        CachedSpace,
         EngineMethod,
         EngineMethods,
         RememberedSpace,
@@ -27,6 +28,7 @@
         SubmitAttempts,
         catalogIsStale,
         replaceSpaces,
+        saveAttempt,
         saveThenShow,
         trashEntry,
         viewItem,
@@ -448,6 +450,15 @@
                 ),
             ));
             await inWorkspace(storeSpaceKey(spaceId, 1, spaceKey));
+            spacesVersion += 1;
+            await inWorkspace(registerNewSpace({
+                spaceId,
+                name,
+                keyEpoch: 1,
+                key: spaceKey,
+                syncStartSeq: "0",
+                readOnly: false,
+            }));
             const entry: SpaceEntry = {
                 id: spaceId,
                 name,
@@ -471,7 +482,6 @@
 
             selectedCollectionId = entry.id;
             collectionName = "";
-            // The owner tab registers the new key from a catalog fetched again.
             spacesChangedHere();
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -1175,14 +1185,6 @@
         })();
     };
 
-    /**
-     * A space this tab has just created or joined: its key reaches the engine with
-     * the catalog fetched for it, which a save into it waits for.
-     */
-    const keyReady = async (spaceId: string) => {
-        if (!engine?.isLeader || engineKeys.epochOf(spaceId) === undefined) await catalogApplied;
-    };
-
     /** The operation id of each submit attempt, until it succeeds. */
     const submitAttempts = new SubmitAttempts();
 
@@ -1206,11 +1208,9 @@
         // One per opening of the editor: a submit again after any failure repeats the
         // first call, which the engine answers with what it wrote, if it wrote it.
         const attempt = `save:${editorAttempt ?? crypto.randomUUID()}`;
-        const clientOpId = submitAttempts.idFor(attempt);
         setLoading("pim-save");
         try {
             requireWritable(spaceId);
-            await inWorkspace(keyReady(spaceId));
             const fields = item
                 ? Object.fromEntries(
                       Object.entries(requestedFields).filter(
@@ -1224,8 +1224,10 @@
                     value: dateToIcalendarUtc(new Date()),
                 };
             }
-            await writeThenShow(spaceId, () => engineCall("upsertItem", [
-                spaceId,
+            // A resubmit repeats the first call; fields changed since go on top of it.
+            await writeThenShow(spaceId, () => saveAttempt(
+                submitAttempts,
+                attempt,
                 {
                     itemId: item?.resourceId,
                     kind,
@@ -1233,8 +1235,8 @@
                     expectedHeadOperationId: item?.headOperationId,
                     fields,
                 },
-                clientOpId,
-            ]));
+                (edit, clientOpId) => engineCall("upsertItem", [spaceId, edit, clientOpId]),
+            ));
         } catch (error) {
             const message = engineErrorText(error, $locale);
             setNotice(message, { kind: "error", source: localized("Editor", "Редактор") });
@@ -1426,6 +1428,7 @@
                 "Space restored. Syncing its encrypted history...",
                 "Пространство восстановлено. Синхронизируем зашифрованную историю…",
             ));
+            spacesVersion += 1;
             markCatalogStale();
             engine?.catalogChanged();
             await inWorkspace(syncNow());
@@ -1835,7 +1838,8 @@
      * trashed spaces and the members of owned spaces. Keys come from this device's
      * package or the account's recovery package, as before.
      */
-    const refreshCatalog = async (): Promise<EngineCatalog> => {
+    const refreshCatalog = async (): Promise<EngineCatalog | null> => {
+        const version = spacesVersion;
         const response = await inWorkspace(withAccessRetry((accessToken) =>
             cloudApi.listSpaces($appState.cloudBaseUrl, accessToken),
         ));
@@ -1978,6 +1982,8 @@
                 syncedItems: 0,
             });
         }
+        // This tab changed its spaces meanwhile: the list may lack the change.
+        if (version !== spacesVersion) return null;
         trashedCollections = trash;
         spaceMembers = nextSpaceMembers;
         const previous = new Map($appState.collections.map((collection) => [collection.id, collection.syncedItems]));
@@ -2051,8 +2057,6 @@
         showLoading?: boolean;
         /** Also sync in a tab that does not own the engine (the owner runs it). */
         evenAsFollower?: boolean;
-        /** Called once the fetched catalog is in the engine (or this tab does not own it). */
-        onCatalogApplied?: () => void;
     }
 
     /**
@@ -2063,16 +2067,20 @@
     const fullSyncNow = async (options: FullSyncOptions = {}): Promise<boolean> => {
         if (!navigator.onLine) {
             markSyncFailure(localized("You are offline.", "Нет подключения к сети."), true);
+            withoutCatalog();
             return false;
         }
+        catalogTriedAt = Date.now();
         if (options.showLoading) setLoading("sync-now");
         markSyncing();
         try {
             const catalog = await refreshCatalog();
             const client = engine;
             let reports: Record<string, SpaceSyncReport> = {};
-            const applied = client ? await inWorkspace(applyCatalog(client, engineKeys, catalog)) : false;
-            options.onCatalogApplied?.();
+            // A catalog fetched while this tab changed its spaces is not given to the
+            // engine: it may lack a space just registered. The pass that change queued
+            // fetches a newer one.
+            const applied = client && catalog ? await inWorkspace(applyCatalog(client, engineKeys, catalog)) : false;
             if (client && applied) {
                 reports = await engineCall("syncSpaces", []);
             } else if (client && options.evenAsFollower) {
@@ -2094,6 +2102,7 @@
             if (!isWorkspaceCurrent()) return false;
             const message = engineErrorText(error, $locale);
             markSyncFailure(message, !navigator.onLine);
+            withoutCatalog();
             if (options.announce) {
                 notify(`${localized("Sync failed", "Ошибка синхронизации")}: ${message}`, {
                     kind: "error",
@@ -2138,23 +2147,91 @@
         catalogFetchedAt = 0;
     };
 
-    /**
-     * Resolved once the catalog asked for by the last change of spaces in this tab
-     * has been fetched and, in the owner, given to the engine.
-     */
-    let catalogApplied: Promise<void> = Promise.resolve();
+    /** Until a catalog comes, the spaces the engine's cache remembers are the list. */
+    const showCachedSpaces = (spaces: CachedSpace[]) => {
+        if (engineCatalog) return;
+        appState.update((state) => ({
+            ...state,
+            collections: spaces.map((space) => ({
+                id: space.spaceId,
+                name: space.name,
+                keyAvailable: true,
+                keyEpoch: space.keyEpoch,
+                // The cache keeps no role: owner actions wait for the catalog.
+                role: space.readOnly ? "reader" : "editor",
+                syncedItems: 0,
+            })),
+        }));
+        void loadView().catch(() => {});
+    };
+
+    /** When this tab last started to fetch the catalog. */
+    let catalogTriedAt = 0;
+    let catalogRetry: ReturnType<typeof setTimeout> | null = null;
 
     /**
-     * This tab created, joined or trashed a space: it fetches its catalog again and
-     * tells the account's other tabs to do so. No key goes to another tab: the owner
-     * registers keys only from a catalog it fetched itself.
+     * The catalog could not be fetched and this tab has none: it shows the spaces the
+     * engine's cache remembers (read through the owner, with no key), and a follower
+     * tries the catalog again; the owner's automatic cycle does that in the owner.
+     */
+    const withoutCatalog = () => {
+        const client = engine;
+        if (engineCatalog || !client || !isWorkspaceCurrent()) return;
+        void engineCall("rememberedSpaces", [])
+            .then((spaces) => {
+                if (isWorkspaceCurrent()) showCachedSpaces(spaces);
+            })
+            .catch(() => {});
+        if (client.isLeader || catalogRetry) return;
+        catalogRetry = setTimeout(() => {
+            catalogRetry = null;
+            if (!engineCatalog && isWorkspaceCurrent() && !engine?.isLeader) void fullSync();
+        }, AUTO_SYNC_INTERVAL_MS);
+    };
+
+    /**
+     * A follower with no catalog tries it again when the network or the owner's sync
+     * says something changed, no more often than the owner's cycle.
+     */
+    const retryCatalogSoon = () => {
+        if (engineCatalog || !engine || engine.isLeader || !isWorkspaceCurrent()) return;
+        if (Date.now() - catalogTriedAt < AUTO_SYNC_INTERVAL_MS) return;
+        void fullSync();
+    };
+
+    /** Counts this tab's changes of spaces: a catalog fetched across one is outdated. */
+    let spacesVersion = 0;
+
+    /**
+     * This tab created, joined, trashed or restored a space: it fetches its catalog
+     * again and tells the account's other tabs to do so. No key goes to another tab.
      */
     const spacesChangedHere = () => {
+        spacesVersion += 1;
         markCatalogStale();
         engine?.catalogChanged();
-        catalogApplied = new Promise((resolve) => {
-            void fullSync({ onCatalogApplied: resolve }).finally(resolve);
-        });
+        void fullSync();
+    };
+
+    /**
+     * A space this tab has just created or joined: in the owner tab, the engine gets
+     * its key at once, so that a save into it waits for no catalog or sync. A
+     * follower gives no key: the owner registers it from the catalog it fetches
+     * again, and a save before that is refused (`missing_key`) and can be repeated.
+     */
+    const registerNewSpace = async (space: RememberedSpace) => {
+        const client = engine;
+        if (!client?.isLeader) return;
+        if (engineKeys.epochOf(space.spaceId) === space.keyEpoch) return;
+        try {
+            await callAgain(() =>
+                client.call("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]),
+            );
+            engineKeys.registered(space.spaceId, space.keyEpoch);
+        } catch (error) {
+            // The space exists on the server: the catalog fetched next registers it.
+            console.warn("Kamori could not give the engine the new space's key", error);
+        }
     };
 
     /** The session ended (Kamori's 401 on a refresh): the page signs in again. */
@@ -2236,21 +2313,7 @@
                     catalog: null,
                     keys: engineKeys,
                     onRemembered: (spaces) => {
-                        // Until a catalog comes, the spaces the cache remembers are the list.
-                        if (!isCurrent() || engineCatalog) return;
-                        appState.update((state) => ({
-                            ...state,
-                            collections: spaces.map((space) => ({
-                                id: space.spaceId,
-                                name: space.name,
-                                keyAvailable: true,
-                                keyEpoch: space.keyEpoch,
-                                // The cache keeps no role: owner actions wait for the catalog.
-                                role: space.readOnly ? "reader" : "editor",
-                                syncedItems: 0,
-                            })),
-                        }));
-                        void loadView().catch(() => {});
+                        if (isCurrent()) showCachedSpaces(spaces);
                     },
                     onSetAside: () => setNotice(localized(
                         "The local copy of your data could not be read. It was set aside and is being rebuilt from the server.",
@@ -2272,9 +2335,14 @@
         engine = client;
         setCurrentEngine(client);
         client.on("changed", ({ spaceIds }) => {
-            if (isCurrent()) void loadView(spaceIds).catch(() => {});
+            if (!isCurrent()) return;
+            void loadView(spaceIds).catch(() => {});
+            retryCatalogSoon();
         });
-        client.on("status", ({ statuses }) => showStatuses(statuses));
+        client.on("status", ({ statuses }) => {
+            showStatuses(statuses);
+            if (isCurrent()) retryCatalogSoon();
+        });
         client.on("unresponsive", ({ waiting }) => {
             engineUnresponsive = waiting;
         });
@@ -2335,6 +2403,7 @@
     /** Back online: the owner sends what waited. */
     const onOnline = () => {
         if (engine?.isLeader) void engineCall("sendPending", []).catch(() => {});
+        else retryCatalogSoon();
     };
 
     const accountRecoveryPublicKey = (
@@ -2709,6 +2778,15 @@
                 code,
             ));
             await inWorkspace(storeSpaceKey(redeemed.space_id, redeemed.key_epoch, collectionKey));
+            spacesVersion += 1;
+            await inWorkspace(registerNewSpace({
+                spaceId: redeemed.space_id,
+                name: `Shared ${redeemed.space_id.slice(0, 8)}`,
+                keyEpoch: redeemed.key_epoch,
+                key: collectionKey,
+                syncStartSeq: String(Math.max(redeemed.history_start_seq, redeemed.current_state_start_seq)),
+                readOnly: redeemed.role === "reader",
+            }));
             const device = getActiveWebDevice();
             const devicePackage = encode(
                 await inWorkspace(wrapSpaceKeyForDevice(
@@ -2798,8 +2876,7 @@
 
             inviteCodeToRedeem = "";
             inviteRedeemedNote = decryptedInviteNote;
-            // The catalog gives the joined space its key and log start; the owner tab
-            // registers them from a catalog fetched again.
+            // The other tabs, and the catalog of this one, learn of the space.
             spacesChangedHere();
         } catch (error) {
             const message =
@@ -2866,6 +2943,7 @@
 
     onDestroy(() => {
         workspaceDestroyed = true;
+        if (catalogRetry) clearTimeout(catalogRetry);
         stopManualSyncRegistration();
         if (typeof window !== "undefined") {
             window.removeEventListener("online", onOnline);

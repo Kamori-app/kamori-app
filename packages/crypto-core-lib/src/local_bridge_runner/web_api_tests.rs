@@ -626,3 +626,56 @@ async fn forgetting_a_key_that_is_not_registered_says_so() {
     assert!(malformed.downcast_ref::<KeyNotRegistered>().is_none());
     remove(runner, path);
 }
+
+#[tokio::test]
+async fn a_saved_edit_is_known_by_its_operation_id() {
+    let (runner, path) = web_runner("saved-edit").await;
+    let op = Uuid::new_v4();
+    assert!(!runner.has_saved_edit(SPACE, op).await.unwrap());
+
+    runner
+        .upsert_pim_branch_as(
+            SPACE,
+            Uuid::new_v4(),
+            None,
+            None,
+            PimResourceKind::Task,
+            title("First"),
+            op,
+        )
+        .await
+        .unwrap();
+
+    assert!(runner.has_saved_edit(SPACE, op).await.unwrap());
+    assert!(!runner.has_saved_edit(SPACE, Uuid::new_v4()).await.unwrap());
+    remove(runner, path);
+}
+
+#[tokio::test]
+async fn remembered_spaces_are_read_without_registering_a_key() {
+    let (runner, path) = web_runner("remembered-read").await;
+    runner.start_web_session("alice").await.unwrap();
+    let other = SpaceRecord {
+        space_id: Uuid::from_u128(0x77),
+        name: "Office".into(),
+        key_epoch: 3,
+        cmk: [5; 32],
+        sync_start_seq: 0,
+        read_only: false,
+    };
+    runner.remember_spaces(vec![other.clone()]).await.unwrap();
+    drop(runner);
+
+    // A follower's read through the owner, after a restart: no key is registered yet.
+    let runner = restarted(&path);
+    runner.start_web_session("alice").await.unwrap();
+    assert_eq!(
+        runner.remembered_spaces().await.unwrap(),
+        vec![other.clone()]
+    );
+    assert!(
+        runner.state.collection_keys.read().await.is_empty(),
+        "reading registers nothing"
+    );
+    remove(runner, path);
+}

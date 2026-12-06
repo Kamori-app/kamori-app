@@ -9,6 +9,7 @@ import {
   catalogIsStale,
   engineErrorText,
   replaceSpaces,
+  saveAttempt,
   saveThenShow,
   trashEntry,
   viewItem,
@@ -196,6 +197,99 @@ describe("an edit that is submitted again", () => {
       () => {},
     )).rejects.toMatchObject({ code: "missing_key" });
     expect(read).toBe(0);
+  });
+});
+
+describe("a resubmit with other fields", () => {
+  const edit = (title, base = {}) => ({ kind: "task", ...base, fields: { title: { type: "text", value: title } } });
+  /** An engine that keeps what each operation id wrote, as the core does. */
+  const engine = () => {
+    const written = new Map();
+    const calls = [];
+    let lose = 0;
+    return {
+      calls,
+      written,
+      loseNextAnswer() {
+        lose += 1;
+      },
+      async upsert(spaceEdit, clientOpId) {
+        calls.push({ edit: spaceEdit, clientOpId });
+        const earlier = written.get(clientOpId);
+        const saved = earlier ?? { operationId: clientOpId, itemId: spaceEdit.itemId ?? `item-${clientOpId}`, projectionId: "p" };
+        if (!earlier) written.set(clientOpId, { ...saved, edit: spaceEdit });
+        if (lose > 0) {
+          lose -= 1;
+          throw { code: "handover_failed", message: "answer lost" };
+        }
+        return { operationId: saved.operationId, itemId: saved.itemId, projectionId: saved.projectionId, repeated: Boolean(earlier) };
+      },
+    };
+  };
+
+  test("saves the current fields on top of the edit an earlier submit wrote", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    core.loseNextAnswer();
+    await expect(saveAttempt(attempts, "editor-1", edit("First"), core.upsert)).rejects.toMatchObject({ code: "handover_failed" });
+
+    const saved = await saveAttempt(attempts, "editor-1", edit("Second"), core.upsert);
+
+    // The repeat answers the first write; the second fields go on top of it, once.
+    expect(core.calls[1].clientOpId).toBe(core.calls[0].clientOpId);
+    expect(core.calls).toHaveLength(3);
+    const first = core.written.get(core.calls[0].clientOpId);
+    expect(core.calls[2].clientOpId).not.toBe(core.calls[0].clientOpId);
+    expect(core.calls[2].edit).toEqual(edit("Second", { itemId: first.itemId, projectionId: "p", expectedHeadOperationId: first.operationId }));
+    expect(saved).toMatchObject({ itemId: first.itemId, repeated: false });
+    expect(new Set([...core.written.values()].map((entry) => entry.itemId)).size).toBe(1);
+  });
+
+  test("a resubmit of the same fields repeats the first call only, whatever its time stamp", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    core.loseNextAnswer();
+    const stamped = (stamp) => {
+      const sameEdit = edit("Same");
+      sameEdit.fields.dtstamp = { type: "text", value: stamp };
+      return sameEdit;
+    };
+    // The time stamp of each submit is not a change of the user's.
+    await expect(saveAttempt(attempts, "editor-1", stamped("20261206T100000Z"), core.upsert)).rejects.toBeDefined();
+    const saved = await saveAttempt(attempts, "editor-1", stamped("20261206T100005Z"), core.upsert);
+    expect(core.calls.map((call) => call.clientOpId)).toEqual([core.calls[0].clientOpId, core.calls[0].clientOpId]);
+    expect(saved.repeated).toBe(true);
+  });
+
+  test("a first submit that wrote nothing is written with the current fields", async () => {
+    const attempts = new SubmitAttempts();
+    const failing = async () => {
+      throw { code: "missing_key", message: "no key" };
+    };
+    await expect(saveAttempt(attempts, "editor-1", edit("First"), failing)).rejects.toBeDefined();
+    const core = engine();
+    await saveAttempt(attempts, "editor-1", edit("Second"), core.upsert);
+    expect(core.calls).toHaveLength(1);
+    expect(core.calls[0].edit).toEqual(edit("Second"));
+  });
+
+  test("a follow-up whose answer is lost is repeated, and later fields go on top again", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    core.loseNextAnswer();
+    await expect(saveAttempt(attempts, "editor-1", edit("First"), core.upsert)).rejects.toBeDefined();
+    // The repeat answers; the follow-up writes "Second" but its answer is lost.
+    const upsert = async (spaceEdit, clientOpId) => {
+      if (core.calls.length === 2) core.loseNextAnswer();
+      return core.upsert(spaceEdit, clientOpId);
+    };
+    await expect(saveAttempt(attempts, "editor-1", edit("Second"), upsert)).rejects.toBeDefined();
+    await saveAttempt(attempts, "editor-1", edit("Third"), core.upsert);
+    const titles = [...core.written.values()].map((entry) => entry.edit.fields.title.value);
+    expect(titles).toEqual(["First", "Second", "Third"]);
+    expect(new Set([...core.written.values()].map((entry) => entry.itemId)).size).toBe(1);
+    attempts.settled("editor-1");
+    expect(attempts.idFor("editor-1")).not.toBe(core.calls[0].clientOpId);
   });
 });
 

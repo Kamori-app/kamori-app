@@ -100,6 +100,14 @@ export interface SavedEdit {
   projectionId: string;
 }
 
+/**
+ * A saved edit. `repeated`: the operation id was saved before, and the answer is
+ * that earlier edit, whatever fields the repeat carried.
+ */
+export interface SavedUpsert extends SavedEdit {
+  repeated: boolean;
+}
+
 /** Deletes one branch of an item: its main one without a `projectionId`. */
 export interface ItemDeletion {
   itemId: string;
@@ -240,10 +248,12 @@ export interface EngineMethods {
    * start without the server's list. Answers what the cache holds of them, without keys.
    */
   registerRememberedSpaces: { args: []; result: CachedSpace[] };
+  /** The same spaces, with nothing registered: what a tab without a catalog shows. */
+  rememberedSpaces: { args: []; result: CachedSpace[] };
   /** Holds this device's unsent edits of the spaces the server's list does not name. */
   holdEditsOfMissingSpaces: { args: [listedIds: string[]]; result: null };
   /** A repeat with the same `clientOpId` changes nothing and answers as the first time. */
-  upsertItem: { args: [spaceId: string, edit: ItemEdit, clientOpId: string]; result: SavedEdit };
+  upsertItem: { args: [spaceId: string, edit: ItemEdit, clientOpId: string]; result: SavedUpsert };
   /** A repeat with the same `clientOpId` changes nothing and answers as the first time. */
   deleteItem: { args: [spaceId: string, deletion: ItemDeletion, clientOpId: string]; result: SavedEdit };
   listItems: { args: [spaceId?: string]; result: ItemBranch[] };
@@ -387,6 +397,7 @@ export const ENGINE_ACCOUNTS_CHANNEL = "kamori-web-engine";
  */
 export const FORWARDED_METHODS = [
   "version",
+  "rememberedSpaces",
   "unregisterSpaceKey",
   "holdEditsOfMissingSpaces",
   "upsertItem",

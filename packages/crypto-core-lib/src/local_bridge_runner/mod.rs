@@ -507,6 +507,21 @@ impl LocalBridgeRunner {
         Ok(spaces)
     }
 
+    /// Whether the space's cache holds the operation `client_op_id`: a save repeated
+    /// under that id answers it and writes nothing.
+    pub async fn has_saved_edit(&self, space_id: Uuid, client_op_id: Uuid) -> Result<bool> {
+        let cache = self.state.cache.clone();
+        rt::spawn_blocking(move || {
+            cache.read(|conn| {
+                Ok(
+                    cache::load_operation_state(conn, &space_id.to_string(), client_op_id)?
+                        .is_some(),
+                )
+            })
+        })
+        .await?
+    }
+
     /// Deletes the remembered spaces of the signed-in account. The queue stays.
     pub async fn forget_spaces(&self) -> Result<()> {
         let cache = self.state.cache.clone();

@@ -11,9 +11,11 @@ import type {
   EngineMethod,
   EngineMethods,
   ItemBranch,
+  ItemEdit,
   ItemKind,
   OpenOptions,
   RememberedSpace,
+  SavedUpsert,
   SpaceSyncReport,
 } from "../engine/protocol";
 import type { MaterializedPimItem } from "../pim";
@@ -170,19 +172,65 @@ const text = (fields: ItemBranch["fields"], name: string): string => {
  * engine answers with what it wrote, if it wrote it.
  */
 export class SubmitAttempts {
-  readonly #ids = new Map<string, string>();
+  readonly #attempts = new Map<string, { id: string; sent?: string }>();
 
-  idFor(attempt: string): string {
-    let id = this.#ids.get(attempt);
-    if (!id) {
-      id = crypto.randomUUID();
-      this.#ids.set(attempt, id);
+  #attempt(attempt: string): { id: string; sent?: string } {
+    let entry = this.#attempts.get(attempt);
+    if (!entry) {
+      entry = { id: crypto.randomUUID() };
+      this.#attempts.set(attempt, entry);
     }
-    return id;
+    return entry;
   }
 
+  idFor(attempt: string): string {
+    return this.#attempt(attempt).id;
+  }
+
+  /** Records what the attempt sends the first time, and answers it. */
+  sent(attempt: string, payload: string): string {
+    const entry = this.#attempt(attempt);
+    entry.sent ??= payload;
+    return entry.sent;
+  }
+
+  /** The attempt succeeded: it and the edits saved on top of it are done. */
   settled(attempt: string): void {
-    this.#ids.delete(attempt);
+    for (const key of [...this.#attempts.keys()]) {
+      if (key === attempt || key.startsWith(`${attempt}>`)) this.#attempts.delete(key);
+    }
+  }
+}
+
+/**
+ * Saves `edit` under the attempt's operation id. A resubmit repeats that id, so the
+ * engine answers the edit an earlier submit wrote, if one did: when that edit carried
+ * other fields, the current ones are saved on top of it under an id of their own,
+ * which a later resubmit repeats in turn. One item, holding the latest fields.
+ */
+export async function saveAttempt(
+  attempts: SubmitAttempts,
+  attempt: string,
+  edit: ItemEdit,
+  upsert: (edit: ItemEdit, clientOpId: string) => Promise<SavedUpsert>,
+): Promise<SavedUpsert> {
+  // The time stamp of each submit is not a change of the user's.
+  const { dtstamp: _stamp, ...compared } = edit.fields;
+  const fields = JSON.stringify(compared);
+  let key = attempt;
+  let next = edit;
+  for (;;) {
+    const first = attempts.sent(key, fields);
+    const saved = await upsert(next, attempts.idFor(key));
+    if (!saved.repeated || first === fields) return saved;
+    key = `${key}>${saved.operationId}`;
+    next = {
+      itemId: saved.itemId,
+      kind: edit.kind,
+      projectionId: saved.projectionId,
+      expectedHeadOperationId: saved.operationId,
+      fields: edit.fields,
+    };
   }
 }
 

@@ -228,6 +228,17 @@ struct SavedEdit {
     projection_id: String,
 }
 
+/// A saved edit, and whether the operation id was saved before: the answer is then
+/// that earlier edit, whatever fields the repeat carried.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedUpsert {
+    operation_id: Uuid,
+    item_id: Uuid,
+    projection_id: String,
+    repeated: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemDeletion {
@@ -304,6 +315,18 @@ struct CachedSpace {
     name: String,
     key_epoch: u32,
     read_only: bool,
+}
+
+fn cached_spaces(spaces: &[SpaceRecord]) -> Vec<CachedSpace> {
+    spaces
+        .iter()
+        .map(|space| CachedSpace {
+            space_id: space.space_id,
+            name: space.name.clone(),
+            key_epoch: space.key_epoch,
+            read_only: space.read_only,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -498,7 +521,7 @@ impl WebEngine {
     }
 
     /// Saves an edit under `client_op_id`. A repeat with the same id changes nothing
-    /// and answers what the first save wrote.
+    /// and answers what the first save wrote, with `repeated` set.
     #[wasm_bindgen(js_name = upsertItem)]
     pub async fn upsert_item(
         &self,
@@ -513,6 +536,10 @@ impl WebEngine {
         let item_id = edit
             .item_id
             .unwrap_or_else(|| Uuid::new_v5(&client_op_id, NEW_ITEM));
+        let repeated = runner
+            .has_saved_edit(space_id, client_op_id)
+            .await
+            .map_err(engine_error)?;
         let saved = runner
             .upsert_pim_branch_as(
                 space_id,
@@ -525,10 +552,11 @@ impl WebEngine {
             )
             .await
             .map_err(engine_error)?;
-        to_js(&SavedEdit {
+        to_js(&SavedUpsert {
             operation_id: saved.operation_id,
             item_id: saved.item_id,
             projection_id: saved.projection_id,
+            repeated,
         })
     }
 
@@ -736,19 +764,20 @@ impl WebEngine {
     #[wasm_bindgen(js_name = registerRememberedSpaces)]
     pub async fn register_remembered_spaces(&self) -> Result<JsValue, JsValue> {
         let runner = self.runner()?;
-        let spaces: Vec<CachedSpace> = runner
+        let spaces = runner
             .register_remembered_spaces()
             .await
-            .map_err(engine_error)?
-            .iter()
-            .map(|space| CachedSpace {
-                space_id: space.space_id,
-                name: space.name.clone(),
-                key_epoch: space.key_epoch,
-                read_only: space.read_only,
-            })
-            .collect();
-        to_js(&spaces)
+            .map_err(engine_error)?;
+        to_js(&cached_spaces(&spaces))
+    }
+
+    /// The spaces the cache remembers, as [`Self::register_remembered_spaces`] answers
+    /// them, without registering anything: a tab without the server's list shows them.
+    #[wasm_bindgen(js_name = rememberedSpaces)]
+    pub async fn remembered_spaces(&self) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let spaces = runner.remembered_spaces().await.map_err(engine_error)?;
+        to_js(&cached_spaces(&spaces))
     }
 
     /// Holds this device's unsent edits of the spaces the server's list does not

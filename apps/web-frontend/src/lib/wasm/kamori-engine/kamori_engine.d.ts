@@ -75,6 +75,11 @@ export class WebEngine {
      */
     rememberSpaces(records: any): Promise<void>;
     /**
+     * The spaces the cache remembers, as [`Self::register_remembered_spaces`] answers
+     * them, without registering anything: a tab without the server's list shows them.
+     */
+    rememberedSpaces(): Promise<any>;
+    /**
      * Brings a deleted branch back under `client_op_id`. A repeat changes nothing and
      * answers what the first one wrote.
      */
@@ -125,7 +130,7 @@ export class WebEngine {
     unregisterSpaceKey(space_id: string): Promise<void>;
     /**
      * Saves an edit under `client_op_id`. A repeat with the same id changes nothing
-     * and answers what the first save wrote.
+     * and answers what the first save wrote, with `repeated` set.
      */
     upsertItem(space_id: string, edit: any, client_op_id: string): Promise<any>;
 }
@@ -231,6 +236,7 @@ export interface InitOutput {
     readonly webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly webengine_releaseBlockedEdits: (a: number, b: number, c: number) => any;
     readonly webengine_rememberSpaces: (a: number, b: any) => any;
+    readonly webengine_rememberedSpaces: (a: number) => any;
     readonly webengine_restoreItem: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
     readonly webengine_rotationInputs: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly webengine_sendPending: (a: number) => any;

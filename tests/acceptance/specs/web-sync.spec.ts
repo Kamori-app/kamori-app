@@ -473,6 +473,50 @@ test("an_unsent_edit_and_a_foreign_rotation_show_both_versions", async ({ browse
   await expectEngineRequests(member.page, member.proxy, true);
 });
 
+/**
+ * In the pages of the context: fail the engine worker's `listItems` replies for a
+ * while, or lose the next `upsertItem` reply after the worker has done the write.
+ */
+async function controlEngineReplies(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    const control = { failReadsUntil: 0, failedReads: 0, loseUpsertReplies: 0 };
+    (window as unknown as { kamoriTest: typeof control }).kamoriTest = control;
+    const lost = new Set<number>();
+    const refusal = (id: number, message: string) => ({ type: "reply", id, ok: false, error: { code: "internal", message } });
+    const add = Worker.prototype.addEventListener;
+    Worker.prototype.addEventListener = function (this: Worker, type: string, listener: unknown, options?: unknown) {
+      if (type !== "message" || typeof listener !== "function") return add.call(this, type, listener as EventListener, options as boolean);
+      const wrapped = (event: MessageEvent) => {
+        const data = event.data as { type?: string; id?: number };
+        if (data?.type === "reply" && typeof data.id === "number" && lost.delete(data.id)) {
+          listener.call(this, new MessageEvent("message", { data: refusal(data.id, "the acceptance test lost this answer") }));
+          return;
+        }
+        listener.call(this, event);
+      };
+      return add.call(this, type, wrapped as EventListener, options as boolean);
+    } as typeof Worker.prototype.addEventListener;
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, message: { type?: string; id?: number; method?: string }, ...rest: unknown[]) {
+      if (message?.type === "call" && typeof message.id === "number") {
+        const id = message.id;
+        if (message.method === "listItems" && Date.now() < control.failReadsUntil) {
+          control.failedReads += 1;
+          setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: refusal(id, "the acceptance test failed this read") })), 0);
+          return;
+        }
+        if (message.method === "upsertItem" && control.loseUpsertReplies > 0) {
+          control.loseUpsertReplies -= 1;
+          lost.add(id);
+        }
+      }
+      return (post as (...args: unknown[]) => void).call(this, message, ...rest);
+    } as typeof Worker.prototype.postMessage;
+  });
+}
+
+type Control = { kamoriTest: { failReadsUntil: number; failedReads: number; loseUpsertReplies: number } };
+
 // --- Fix round 1: the catalog the owner acts on, a start without it, and saves ---
 
 test("trashing_a_space_does_not_fail_the_next_automatic_cycle", async ({ browser }) => {
@@ -562,48 +606,11 @@ test("cached_spaces_stay_usable_when_the_catalog_cannot_be_fetched", async ({ br
 test("a_save_whose_view_read_fails_succeeds_and_a_resubmit_repeats_it", async ({ browser }) => {
   test.setTimeout(120_000);
   const { context, page, proxy } = await device(browser);
-  // In the page: fail the engine worker's `listItems` replies for a while, or lose
-  // the next `upsertItem` reply after the worker has done the write.
-  await context.addInitScript(() => {
-    const control = { failReadsUntil: 0, failedReads: 0, loseUpsertReplies: 0 };
-    (window as unknown as { kamoriTest: typeof control }).kamoriTest = control;
-    const lost = new Set<number>();
-    const refusal = (id: number, message: string) => ({ type: "reply", id, ok: false, error: { code: "internal", message } });
-    const add = Worker.prototype.addEventListener;
-    Worker.prototype.addEventListener = function (this: Worker, type: string, listener: unknown, options?: unknown) {
-      if (type !== "message" || typeof listener !== "function") return add.call(this, type, listener as EventListener, options as boolean);
-      const wrapped = (event: MessageEvent) => {
-        const data = event.data as { type?: string; id?: number };
-        if (data?.type === "reply" && typeof data.id === "number" && lost.delete(data.id)) {
-          listener.call(this, new MessageEvent("message", { data: refusal(data.id, "the acceptance test lost this answer") }));
-          return;
-        }
-        listener.call(this, event);
-      };
-      return add.call(this, type, wrapped as EventListener, options as boolean);
-    } as typeof Worker.prototype.addEventListener;
-    const post = Worker.prototype.postMessage;
-    Worker.prototype.postMessage = function (this: Worker, message: { type?: string; id?: number; method?: string }, ...rest: unknown[]) {
-      if (message?.type === "call" && typeof message.id === "number") {
-        const id = message.id;
-        if (message.method === "listItems" && Date.now() < control.failReadsUntil) {
-          control.failedReads += 1;
-          setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: refusal(id, "the acceptance test failed this read") })), 0);
-          return;
-        }
-        if (message.method === "upsertItem" && control.loseUpsertReplies > 0) {
-          control.loseUpsertReplies -= 1;
-          lost.add(id);
-        }
-      }
-      return (post as (...args: unknown[]) => void).call(this, message, ...rest);
-    } as typeof Worker.prototype.postMessage;
-  });
+  await controlEngineReplies(context);
   await signupAndSignIn(page, uniqueAccount("reread"));
   const spaceId = await createCollection(page, "Space of the failed read");
   await openAppSection(page, "Tasks");
 
-  type Control = { kamoriTest: { failReadsUntil: number; failedReads: number; loseUpsertReplies: number } };
   // The write succeeds and every read of the view fails for 2 s: the save has succeeded.
   await page.getByRole("button", { name: "New task", exact: true }).click();
   let editor = page.getByRole("dialog", { name: "New task" });
@@ -631,4 +638,102 @@ test("a_save_whose_view_read_fails_succeeds_and_a_resubmit_repeats_it", async ({
   // Three tasks, each sent once.
   await expect.poll(() => new Set(okAppends(proxy, spaceId).map((request) => request.envelope?.clientOpId)).size).toBe(3);
   expect(okAppends(proxy, spaceId).length).toBe(3);
+});
+
+// --- Fix round 2: a follower without the catalog, saves that wait for nothing, a
+// resubmit with other fields ---
+
+test("a_follower_without_the_catalog_shows_the_cache_and_loads_the_catalog_when_it_returns", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { context, page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("followernocat"));
+  await createCollection(page, "Space of the follower");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task of the follower");
+
+  // The second tab opens while the server's list of spaces does not answer.
+  const refusal = proxy.refuse((request) => request.method === "GET" && request.path === "/spaces", 503);
+  const follower = await context.newPage();
+  await signIn(follower, account);
+  await openAppSection(follower, "Tasks");
+  await expect(follower.getByRole("heading", { name: "Task of the follower", exact: true })).toBeVisible();
+
+  // From the cache the space has no role: the owner's Delete waits for the catalog.
+  await openAppSection(follower, "Spaces");
+  const space = follower.locator("[data-space-id]").filter({ has: follower.getByText("Space of the follower", { exact: true }) });
+  await expect(space).toBeVisible();
+  await expect(space.getByRole("button", { name: "Delete" })).toHaveCount(0);
+
+  // The list answers again: the follower loads it by itself, without a Sync.
+  refusal.allow();
+  await expect(space.getByRole("button", { name: "Delete" })).toBeVisible({ timeout: 45_000 });
+});
+
+test("a_space_created_in_the_owner_while_a_sync_hangs_takes_a_save_at_once", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("newhang"));
+  const hanging = await createCollection(page, "Space whose sync hangs");
+  const hold = proxy.hold(logReads(hanging));
+  await syncButton(page).click();
+  await expect.poll(() => hold.count).toBeGreaterThan(0);
+
+  const created = await createCollection(page, "Space created during the hang");
+  await openAppSection(page, "Tasks");
+  await showSpace(page, created);
+  expect(await timedCreate(page, "Saved into the new space")).toBeLessThan(1_000);
+  expect(hold.count).toBeGreaterThan(0);
+
+  hold.release();
+  await syncNow(page);
+  await expect.poll(() => okAppends(proxy, created).length).toBe(1);
+});
+
+test("a_follower_save_after_a_space_change_does_not_wait_for_a_hanging_sync", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("followerhang"));
+  const existing = await createCollection(page, "Space the follower saves into");
+  await openAppSection(page, "Tasks");
+
+  const follower = await context.newPage();
+  await signIn(follower, account);
+  const hold = proxy.hold(logReads(existing));
+  await syncButton(follower).click();
+  await expect.poll(() => hold.count).toBeGreaterThan(0);
+
+  // A change of spaces in the follower queues a catalog fetch behind its hanging sync.
+  await createCollection(follower, "Space created in the follower");
+  await openAppSection(follower, "Tasks");
+  await showSpace(follower, existing);
+  expect(await timedCreate(follower, "Saved by the follower")).toBeLessThan(1_000);
+  expect(hold.count).toBeGreaterThan(0);
+
+  hold.release();
+  await syncNow(follower);
+  await expect.poll(() => okAppends(proxy, existing).length).toBe(1);
+});
+
+test("a_resubmit_with_other_fields_keeps_the_latest_fields_in_one_item", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  await controlEngineReplies(context);
+  await signupAndSignIn(page, uniqueAccount("refields"));
+  const spaceId = await createCollection(page, "Space of the changed resubmit");
+  await openAppSection(page, "Tasks");
+
+  // The first write lands but its answer is lost; the user changes the title and submits again.
+  await page.evaluate(() => ((window as unknown as Control).kamoriTest.loseUpsertReplies = 1));
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Title before the lost answer");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor.getByRole("alert")).toContainText("internal");
+  await editor.getByRole("textbox", { name: "Title" }).fill("Title after the lost answer");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor).toBeHidden();
+
+  await syncNow(page);
+  await expect(page.getByRole("heading", { name: "Title after the lost answer", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: "Title before the lost answer", exact: true })).toHaveCount(0);
+  await expect(page.locator("article")).toHaveCount(1);
+  // Two versions of one item: the first write and the edit on top of it.
+  await expect.poll(() => okAppends(proxy, spaceId).length).toBe(2);
 });
