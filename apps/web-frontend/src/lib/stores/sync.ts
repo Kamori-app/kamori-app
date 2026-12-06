@@ -2,17 +2,26 @@ import { writable } from "svelte/store";
 
 export type SyncPhase = "idle" | "syncing" | "offline" | "error";
 
+/** A failure in both languages: the page shows it in the one chosen now. */
+export interface SyncError {
+  en: string;
+  ru: string;
+}
+
 export interface SyncState {
   phase: SyncPhase;
   lastSuccessAt: number | null;
   pendingOperations: number;
-  error: string | null;
+  /** Edits that are not being sent: refused by the server, or waiting for keys. */
+  heldOperations: number;
+  error: SyncError | null;
 }
 
 const initialState: SyncState = {
   phase: "idle",
   lastSuccessAt: null,
   pendingOperations: 0,
+  heldOperations: 0,
   error: null,
 };
 
@@ -36,15 +45,16 @@ export function markSyncing(): void {
 }
 
 export function markSyncSuccess(pendingOperations = 0): void {
-  syncState.set({
+  syncState.update((state) => ({
     phase: "idle",
     lastSuccessAt: Date.now(),
     pendingOperations,
+    heldOperations: state.heldOperations,
     error: null,
-  });
+  }));
 }
 
-export function markSyncFailure(message: string, offline: boolean): void {
+export function markSyncFailure(message: SyncError, offline: boolean): void {
   syncState.update((state) => ({
     ...state,
     phase: offline ? "offline" : "error",
@@ -54,6 +64,10 @@ export function markSyncFailure(message: string, offline: boolean): void {
 
 export function setPendingOperations(pendingOperations: number): void {
   syncState.update((state) => ({ ...state, pendingOperations }));
+}
+
+export function setHeldOperations(heldOperations: number): void {
+  syncState.update((state) => ({ ...state, heldOperations }));
 }
 
 export function resetSyncState(): void {

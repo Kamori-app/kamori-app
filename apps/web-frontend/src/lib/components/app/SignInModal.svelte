@@ -1,5 +1,6 @@
 <script lang="ts">
     import { cloudApi } from "#lib/api/cloud.ts";
+    import { dismissLogoutNotice } from "#lib/auth/logoutNotice.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
     import { appState } from "#lib/stores/app.ts";
     import Button from "#lib/components/ui/Button.svelte";
@@ -11,7 +12,10 @@
         unwrapAccountMasterKey,
         encryptVaultBytes,
     } from "#lib/opaqueClient.ts";
+    import { announceSignIn } from "#lib/engine/client.ts";
+    import { forgetPendingRemoval } from "#lib/engine/files.ts";
     import {
+        accountScope,
         forgetMasterKeyForLocalUnlock,
         lockWebVault,
         rememberMasterKeyForLocalUnlock,
@@ -208,6 +212,17 @@
         }
     };
 
+    /**
+     * Tells every tab that this one has signed in to `username`. Engine files that
+     * an earlier deletion of the username left are the account's own again.
+     */
+    const announceAccount = async (username: string) => {
+        const scope = await accountScope($appState.cloudBaseUrl, username);
+        forgetPendingRemoval(scope);
+        announceSignIn(scope);
+        dismissLogoutNotice();
+    };
+
     const completePasswordSignin = async (
         username: string,
         response: Awaited<ReturnType<typeof cloudApi.signinFinish>>,
@@ -216,6 +231,9 @@
         if (!response.access_token) {
             throw new Error(copy.passwordFailed);
         }
+        // The session cookie belongs to this account now: the engines of other
+        // accounts stop in every tab before any of them asks for a token.
+        await announceAccount(username);
         if (!response.device_enrollment_token) {
             throw new Error("Device enrollment capability is missing.");
         }
@@ -327,6 +345,8 @@
                 payload,
                 start.flow_id,
             );
+            // A passkey names the account only now, after the cookie changed.
+            await announceAccount(finish.username);
 
             const localDevice = await unlockWebVaultFromLocalUnlock(
                 $appState.cloudBaseUrl,

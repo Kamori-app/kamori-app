@@ -1,28 +1,37 @@
 import { browser } from "$app/env";
 import { decode, encode } from "@msgpack/msgpack";
+import { get } from "svelte/store";
 
+import { announceSignOut, RELOAD_TEXT } from "#lib/engine/client.ts";
+import { rememberPendingRemoval, removeEngineFiles } from "#lib/engine/files.ts";
+import { locale } from "#lib/i18n.ts";
 import {
   decryptVaultBytes,
   encryptVaultBytes,
   generateWebDeviceIdentity,
   type WebDeviceIdentity,
 } from "#lib/opaqueClient.ts";
-import type { OperationEnvelopeV1 } from "#lib/opaqueClient.ts";
-import type {
-  MaterializedOperationState,
-  MaterializedPimItem,
-  MaterializedPimState,
-} from "#lib/pim.ts";
+import { dismissNotification, notify } from "#lib/stores/notifications.ts";
+import { signOutEngine } from "#lib/sync/engineSession.ts";
+import { dismissSetAside } from "#lib/sync/setAside.ts";
 
 const DATABASE_NAME = "kamori-web-vault";
-const DATABASE_VERSION = 7;
+const DATABASE_VERSION = 8;
 const DEVICE_STORE = "devices";
 const SPACE_KEY_STORE = "space-keys";
-const OUTBOX_STORE = "outbox";
 const LOCAL_UNLOCK_STORE = "local-unlock";
-const PIM_STATE_STORE = "pim-state";
-const QUARANTINE_STORE = "quarantine";
-const META_STORE = "meta";
+/**
+ * The stores of the TypeScript sync engine, which version 8 deletes: the engine's
+ * cache in OPFS holds the account's data now. There is no migration (no real data
+ * before the release).
+ */
+const REMOVED_STORES = ["outbox", "pim-state", "quarantine", "meta"];
+
+/** What a tab shows while a tab of an older Kamori keeps the vault open at its version. */
+export const OLD_TAB_TEXT = {
+  en: "Kamori is open in another tab with an older version. Reload that tab to continue.",
+  ru: "Kamori открыт в другой вкладке в старой версии. Перезагрузите ту вкладку, чтобы продолжить.",
+} as const;
 
 interface StoredDevice {
   deviceId: string;
@@ -33,11 +42,6 @@ interface StoredLocalUnlock {
   key: CryptoKey;
   nonce: ArrayBuffer;
   ciphertext: ArrayBuffer;
-}
-
-interface QueuedEnvelopeRecord {
-  envelope: OperationEnvelopeV1;
-  queueOrder: number;
 }
 
 let activeAccountScope = "";
@@ -58,7 +62,7 @@ const legacyAccountScope = (cloudBaseUrl: string, username: string): string =>
     username.trim().toLowerCase(),
   ]);
 
-const accountScope = async (
+export const accountScope = async (
   cloudBaseUrl: string,
   username: string,
 ): Promise<string> => {
@@ -88,6 +92,28 @@ export const deriveDataRecoveryVerifier = async (
   return new Uint8Array(await crypto.subtle.digest("SHA-256", input));
 };
 
+/** The notice of an upgrade that a tab of an older version blocks, while it does. */
+let blockedNotice: string | null = null;
+/** Whether this page has said that a newer Kamori took the vault and it must reload. */
+let reloadAsked = false;
+
+const dismissBlockedNotice = () => {
+  if (blockedNotice) {
+    dismissNotification(blockedNotice);
+    blockedNotice = null;
+  }
+};
+
+/**
+ * A newer Kamori in another tab has upgraded the vault: this page's code no longer
+ * fits it, so it asks once, and for good, to be reloaded.
+ */
+const askToReload = () => {
+  if (reloadAsked) return;
+  reloadAsked = true;
+  notify(RELOAD_TEXT[get(locale)], { kind: "error", source: "Kamori", persistent: true });
+};
+
 const openDatabase = (): Promise<IDBDatabase> => {
   if (!browser || !window.indexedDB) {
     return Promise.reject(new Error("Encrypted browser storage is unavailable."));
@@ -102,20 +128,11 @@ const openDatabase = (): Promise<IDBDatabase> => {
       if (!database.objectStoreNames.contains(SPACE_KEY_STORE)) {
         database.createObjectStore(SPACE_KEY_STORE);
       }
-      if (!database.objectStoreNames.contains(OUTBOX_STORE)) {
-        database.createObjectStore(OUTBOX_STORE);
-      }
       if (!database.objectStoreNames.contains(LOCAL_UNLOCK_STORE)) {
         database.createObjectStore(LOCAL_UNLOCK_STORE);
       }
-      if (!database.objectStoreNames.contains(PIM_STATE_STORE)) {
-        database.createObjectStore(PIM_STATE_STORE);
-      }
-      if (!database.objectStoreNames.contains(QUARANTINE_STORE)) {
-        database.createObjectStore(QUARANTINE_STORE);
-      }
-      if (!database.objectStoreNames.contains(META_STORE)) {
-        database.createObjectStore(META_STORE);
+      for (const name of REMOVED_STORES) {
+        if (database.objectStoreNames.contains(name)) database.deleteObjectStore(name);
       }
       // Earlier builds persisted local unlock material automatically after a
       // password login. Revoke that implicit grant; v7+ only stores it after
@@ -124,8 +141,32 @@ const openDatabase = (): Promise<IDBDatabase> => {
         request.transaction?.objectStore(LOCAL_UNLOCK_STORE).clear();
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("Failed to open encrypted storage."));
+    // A tab of an older version holds the vault open and does not let go: the
+    // upgrade waits for it, and the page says to reload that tab.
+    request.onblocked = () => {
+      blockedNotice ??= notify(OLD_TAB_TEXT[get(locale)], {
+        kind: "warning",
+        source: "Kamori",
+        persistent: true,
+      });
+    };
+    request.onsuccess = () => {
+      dismissBlockedNotice();
+      const database = request.result;
+      // A newer version upgrades the vault: this connection does not block it,
+      // and this page is now the old tab, which asks to be reloaded.
+      database.onversionchange = () => {
+        database.close();
+        askToReload();
+      };
+      resolve(database);
+    };
+    request.onerror = () => {
+      dismissBlockedNotice();
+      // The vault is at a newer version than this page's code.
+      if (request.error?.name === "VersionError") askToReload();
+      reject(request.error ?? new Error("Failed to open encrypted storage."));
+    };
   });
 };
 
@@ -191,18 +232,10 @@ const migrateLegacyAccountScope = async (
   const database = await openDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
-      const stores = [
-        DEVICE_STORE,
-        SPACE_KEY_STORE,
-        OUTBOX_STORE,
-        LOCAL_UNLOCK_STORE,
-        PIM_STATE_STORE,
-        QUARANTINE_STORE,
-        META_STORE,
-      ];
+      const stores = [DEVICE_STORE, SPACE_KEY_STORE, LOCAL_UNLOCK_STORE];
       const transaction = database.transaction(stores, "readwrite");
 
-      for (const storeName of [DEVICE_STORE, LOCAL_UNLOCK_STORE, PIM_STATE_STORE]) {
+      for (const storeName of [DEVICE_STORE, LOCAL_UNLOCK_STORE]) {
         const store = transaction.objectStore(storeName);
         const request = store.get(legacyScope);
         request.onsuccess = () => {
@@ -213,33 +246,21 @@ const migrateLegacyAccountScope = async (
         };
       }
 
-      const meta = transaction.objectStore(META_STORE);
-      const oldCounterKey = `outbox-order:${legacyScope}`;
-      const counterRequest = meta.get(oldCounterKey);
-      counterRequest.onsuccess = () => {
-        if (counterRequest.result !== undefined) {
-          meta.put(counterRequest.result, `outbox-order:${nextScope}`);
-          meta.delete(oldCounterKey);
+      const store = transaction.objectStore(SPACE_KEY_STORE);
+      const cursorRequest = store.openCursor();
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        if (!cursor) return;
+        if (
+          typeof cursor.key === "string" &&
+          cursor.key.startsWith(`${legacyScope}:`)
+        ) {
+          const suffix = cursor.key.slice(legacyScope.length);
+          store.put(cursor.value, `${nextScope}${suffix}`);
+          cursor.delete();
         }
+        cursor.continue();
       };
-
-      for (const storeName of [SPACE_KEY_STORE, OUTBOX_STORE, QUARANTINE_STORE]) {
-        const store = transaction.objectStore(storeName);
-        const cursorRequest = store.openCursor();
-        cursorRequest.onsuccess = () => {
-          const cursor = cursorRequest.result;
-          if (!cursor) return;
-          if (
-            typeof cursor.key === "string" &&
-            cursor.key.startsWith(`${legacyScope}:`)
-          ) {
-            const suffix = cursor.key.slice(legacyScope.length);
-            store.put(cursor.value, `${nextScope}${suffix}`);
-            cursor.delete();
-          }
-          cursor.continue();
-        };
-      }
 
       transaction.oncomplete = () => resolve();
       transaction.onerror = () =>
@@ -265,6 +286,9 @@ export const captureWebVaultLifetime = (): (() => boolean) => {
   const scope = activeAccountScope;
   return () => activeMasterKey === masterKey && activeAccountScope === scope;
 };
+
+/** The account scope of the unlocked vault, or an empty string while it is locked. */
+export const activeWebVaultScope = (): string => (activeMasterKey ? activeAccountScope : "");
 
 /** Keep lookup scope and key paired across encryption and database awaits. */
 const captureVaultAccess = () => {
@@ -495,403 +519,6 @@ export const loadSpaceKey = async (
   return key;
 };
 
-export const queueOperationEnvelope = async (
-  envelope: OperationEnvelopeV1,
-): Promise<void> => {
-  const { scope, requireCurrent } = captureVaultAccess();
-  const database = await openDatabase();
-  try {
-    requireCurrent();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(
-        [OUTBOX_STORE, META_STORE],
-        "readwrite",
-      );
-      const outbox = transaction.objectStore(OUTBOX_STORE);
-      const meta = transaction.objectStore(META_STORE);
-      const counterKey = `outbox-order:${scope}`;
-      const outboxKey = `${scope}:${envelope.space_id}:${envelope.client_op_id}`;
-      const counterRequest = meta.get(counterKey);
-      counterRequest.onsuccess = () => {
-        try { requireCurrent(); } catch { transaction.abort(); return; }
-        const current = counterRequest.result;
-        const existingRequest = outbox.get(outboxKey);
-        existingRequest.onsuccess = () => {
-          try { requireCurrent(); } catch { transaction.abort(); return; }
-          const existing = existingRequest.result as
-            | QueuedEnvelopeRecord
-            | undefined;
-          const existingOrder = existing?.queueOrder;
-          const queueOrder =
-            typeof existingOrder === "number" &&
-            Number.isSafeInteger(existingOrder) &&
-            existingOrder > 0
-              ? existingOrder
-              : typeof current === "number" &&
-                  Number.isSafeInteger(current) &&
-                  current >= 0
-                ? current + 1
-                : 1;
-          if (!Number.isSafeInteger(queueOrder)) {
-            transaction.abort();
-            return;
-          }
-          if (queueOrder !== existingOrder) {
-            meta.put(queueOrder, counterKey);
-          }
-          outbox.put(
-            { envelope, queueOrder } satisfies QueuedEnvelopeRecord,
-            outboxKey,
-          );
-          // Remove the pre-space-scoping key after the replacement is queued in
-          // the same transaction. This upgrades existing offline outboxes safely.
-          outbox.delete(`${scope}:${envelope.client_op_id}`);
-        };
-        existingRequest.onerror = () => transaction.abort();
-      };
-      counterRequest.onerror = () => transaction.abort();
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () =>
-        reject(transaction.error ?? new Error("Outbox write failed."));
-      transaction.onabort = () =>
-        reject(transaction.error ?? new Error("Outbox write aborted."));
-    });
-    requireCurrent();
-  } finally {
-    database.close();
-  }
-};
-
-/** Atomically persists one local operation and the materialized state it produced. */
-export const commitLocalPimOperation = async (
-  envelope: OperationEnvelopeV1,
-  items: MaterializedPimItem[],
-  operations: MaterializedOperationState[],
-  cursors: Record<string, number>,
-): Promise<void> => {
-  const { masterKey, scope, requireCurrent } = captureVaultAccess();
-  const state: MaterializedPimState = { version: 5, items, operations, cursors };
-  const encryptedState = await encryptVaultBytes(masterKey, encode(state));
-  const database = await openDatabase();
-  try {
-    requireCurrent();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(
-        [OUTBOX_STORE, META_STORE, PIM_STATE_STORE],
-        "readwrite",
-      );
-      const outbox = transaction.objectStore(OUTBOX_STORE);
-      const meta = transaction.objectStore(META_STORE);
-      const counterKey = `outbox-order:${scope}`;
-      const outboxKey = `${scope}:${envelope.space_id}:${envelope.client_op_id}`;
-      const counterRequest = meta.get(counterKey);
-      counterRequest.onsuccess = () => {
-        try { requireCurrent(); } catch { transaction.abort(); return; }
-        const current = counterRequest.result;
-        const existingRequest = outbox.get(outboxKey);
-        existingRequest.onsuccess = () => {
-          try { requireCurrent(); } catch { transaction.abort(); return; }
-          const existing = existingRequest.result as QueuedEnvelopeRecord | undefined;
-          const existingOrder = existing?.queueOrder;
-          const queueOrder =
-            typeof existingOrder === "number" &&
-            Number.isSafeInteger(existingOrder) &&
-            existingOrder > 0
-              ? existingOrder
-              : typeof current === "number" &&
-                  Number.isSafeInteger(current) &&
-                  current >= 0
-                ? current + 1
-                : 1;
-          if (!Number.isSafeInteger(queueOrder)) {
-            transaction.abort();
-            return;
-          }
-          if (queueOrder !== existingOrder) meta.put(queueOrder, counterKey);
-          outbox.put(
-            { envelope, queueOrder } satisfies QueuedEnvelopeRecord,
-            outboxKey,
-          );
-          outbox.delete(`${scope}:${envelope.client_op_id}`);
-          transaction.objectStore(PIM_STATE_STORE).put(encryptedState, scope);
-        };
-        existingRequest.onerror = () => transaction.abort();
-      };
-      counterRequest.onerror = () => transaction.abort();
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () =>
-        reject(transaction.error ?? new Error("Local PIM commit failed."));
-      transaction.onabort = () =>
-        reject(transaction.error ?? new Error("Local PIM commit aborted."));
-    });
-    requireCurrent();
-  } finally {
-    database.close();
-  }
-};
-
-export const listQueuedOperationEnvelopes = async (): Promise<OperationEnvelopeV1[]> => {
-  const { scope, requireCurrent } = captureVaultAccess();
-  const database = await openDatabase();
-  try {
-    requireCurrent();
-    const result = await new Promise<OperationEnvelopeV1[]>((resolve, reject) => {
-      const request = database
-        .transaction(OUTBOX_STORE, "readonly")
-        .objectStore(OUTBOX_STORE)
-        .openCursor();
-      const operations: Array<{
-        envelope: OperationEnvelopeV1;
-        queueOrder: number;
-        legacyOrder: number;
-      }> = [];
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) {
-          operations.sort(
-            (left, right) =>
-              left.queueOrder - right.queueOrder ||
-              left.legacyOrder - right.legacyOrder,
-          );
-          resolve(operations.map((record) => record.envelope));
-          return;
-        }
-        if (
-          typeof cursor.key === "string" &&
-          cursor.key.startsWith(`${scope}:`)
-        ) {
-          const value = cursor.value as
-            | QueuedEnvelopeRecord
-            | OperationEnvelopeV1;
-          const record = value as QueuedEnvelopeRecord;
-          operations.push({
-            envelope:
-              record.envelope && typeof record.queueOrder === "number"
-                ? record.envelope
-                : (value as OperationEnvelopeV1),
-            queueOrder:
-              Number.isSafeInteger(record.queueOrder) && record.queueOrder > 0
-                ? record.queueOrder
-                : 0,
-            legacyOrder: operations.length,
-          });
-        }
-        cursor.continue();
-      };
-      request.onerror = () => reject(request.error ?? new Error("Outbox read failed."));
-    });
-    requireCurrent();
-    return result;
-  } finally {
-    database.close();
-  }
-};
-
-export const removeQueuedOperationEnvelope = async (
-  spaceId: string,
-  clientOpId: string,
-): Promise<void> => {
-  const { scope, requireCurrent } = captureVaultAccess();
-  const database = await openDatabase();
-  try {
-    requireCurrent();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(OUTBOX_STORE, "readwrite");
-      const store = transaction.objectStore(OUTBOX_STORE);
-      store.delete(`${scope}:${spaceId}:${clientOpId}`);
-      // A queued operation written by version 2 used the unscoped key.
-      store.delete(`${scope}:${clientOpId}`);
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error ?? new Error("Outbox delete failed."));
-    });
-    requireCurrent();
-  } finally {
-    database.close();
-  }
-};
-
-/**
- * Retains a signed but unusable remote envelope for diagnostics/reprocessing.
- * The record is master-key encrypted and intentionally stores only a stable
- * reason code, never decrypted content or exception text.
- */
-export const quarantineOperationEnvelope = async (
-  envelope: OperationEnvelopeV1,
-  spaceSeq: number,
-  reasonCode: string,
-): Promise<void> => {
-  const { masterKey, scope, requireCurrent } = captureVaultAccess();
-  const encrypted = await encryptVaultBytes(
-    masterKey,
-    encode({ version: 1, envelope, space_seq: spaceSeq, reason_code: reasonCode }),
-  );
-  requireCurrent();
-  await writeValue(
-    QUARANTINE_STORE,
-    `${scope}:${envelope.space_id}:${envelope.client_op_id}`,
-    encrypted,
-    requireCurrent,
-  );
-};
-
-export interface QuarantinedOperationRecord {
-  envelope: OperationEnvelopeV1;
-  space_seq: number;
-  reason_code: string;
-}
-
-/** Lists encrypted quarantine records for a space without exposing other accounts. */
-export const listQuarantinedOperationRecords = async (
-  spaceId: string,
-): Promise<QuarantinedOperationRecord[]> => {
-  const { masterKey, scope, requireCurrent } = captureVaultAccess();
-  const database = await openDatabase();
-  let encryptedRecords: Uint8Array[];
-  try {
-    requireCurrent();
-    encryptedRecords = await new Promise<Uint8Array[]>((resolve, reject) => {
-      const records: Uint8Array[] = [];
-      const request = database
-        .transaction(QUARANTINE_STORE, "readonly")
-        .objectStore(QUARANTINE_STORE)
-        .openCursor();
-      const prefix = `${scope}:${spaceId}:`;
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) {
-          resolve(records);
-          return;
-        }
-        if (typeof cursor.key === "string" && cursor.key.startsWith(prefix)) {
-          records.push(cursor.value as Uint8Array);
-        }
-        cursor.continue();
-      };
-      request.onerror = () =>
-        reject(request.error ?? new Error("Quarantine read failed."));
-    });
-    requireCurrent();
-  } finally {
-    database.close();
-  }
-  const records: QuarantinedOperationRecord[] = [];
-  for (const encrypted of encryptedRecords) {
-    const decoded = decode(await decryptVaultBytes(masterKey, encrypted)) as {
-      version?: number;
-      envelope?: OperationEnvelopeV1;
-      space_seq?: number;
-      reason_code?: string;
-    };
-    requireCurrent();
-    if (
-      decoded.version !== 1 ||
-      !decoded.envelope ||
-      decoded.envelope.space_id !== spaceId ||
-      typeof decoded.space_seq !== "number" ||
-      !Number.isSafeInteger(decoded.space_seq) ||
-      decoded.space_seq <= 0 ||
-      typeof decoded.reason_code !== "string" ||
-      decoded.reason_code.length === 0
-    ) {
-      throw new Error("Stored quarantine record is invalid.");
-    }
-    records.push(decoded as QuarantinedOperationRecord);
-  }
-  return records;
-};
-
-export const removeQuarantinedOperationEnvelope = async (
-  spaceId: string,
-  clientOpId: string,
-): Promise<void> => {
-  const { scope, requireCurrent } = captureVaultAccess();
-  await deleteValue(
-    QUARANTINE_STORE,
-    `${scope}:${spaceId}:${clientOpId}`,
-    requireCurrent,
-  );
-};
-
-/** Persists the decrypted PIM projection only as master-key-encrypted bytes. */
-export const storeMaterializedPimState = async (
-  items: MaterializedPimItem[],
-  operations: MaterializedOperationState[],
-  cursors: Record<string, number>,
-): Promise<void> => {
-  const { masterKey, scope, requireCurrent } = captureVaultAccess();
-  const state: MaterializedPimState = { version: 5, items, operations, cursors };
-  const encrypted = await encryptVaultBytes(masterKey, encode(state));
-  requireCurrent();
-  await writeValue(PIM_STATE_STORE, scope, encrypted, requireCurrent);
-};
-
-/** Restores the encrypted PIM projection for the active account. */
-export const loadMaterializedPimState = async (): Promise<MaterializedPimState> => {
-  const { masterKey, scope, requireCurrent } = captureVaultAccess();
-  const encrypted = await readValue<Uint8Array>(PIM_STATE_STORE, scope, requireCurrent);
-  if (!encrypted) {
-    return { version: 5, items: [], operations: [], cursors: {} };
-  }
-  const decoded = decode(await decryptVaultBytes(masterKey, encrypted));
-  requireCurrent();
-  if (Array.isArray(decoded)) {
-    return {
-      version: 5,
-      items: [],
-      operations: [],
-      cursors: {},
-    };
-  }
-  const state = decoded as {
-    version?: number;
-    items?: MaterializedPimItem[];
-    operations?: Array<Partial<MaterializedOperationState>>;
-    cursors?: Record<string, number>;
-  };
-  if (
-    ![2, 3, 4, 5].includes(state.version ?? 0) ||
-    !Array.isArray(state.items) ||
-    !Array.isArray(state.operations)
-  ) {
-    throw new Error("Stored PIM projection is invalid.");
-  }
-  // Versions before v5 did not retain the complete version graph. Replaying
-  // the encrypted oplog is the only safe migration: synthesizing projections
-  // from selected fields would silently discard unknown iCalendar/vCard data.
-  if (state.version !== 5) {
-    return { version: 5, items: [], operations: [], cursors: {} };
-  }
-  return {
-    version: 5,
-    items: state.items,
-    operations: state.operations.map((operation) => {
-      const spaceSeq = operation.spaceSeq;
-      if (typeof operation.materializedProjection !== "string") {
-        throw new Error("Stored PIM projection is incomplete.");
-      }
-      return {
-        ...(operation as MaterializedOperationState),
-        spaceSeq:
-          typeof spaceSeq === "number" && Number.isSafeInteger(spaceSeq) && spaceSeq >= 0
-            ? spaceSeq
-            : 0,
-      };
-    }),
-    cursors:
-      state.cursors && typeof state.cursors === "object"
-        ? Object.fromEntries(
-            Object.entries(state.cursors).filter(
-              ([spaceId, cursor]) =>
-                spaceId.length > 0 &&
-                typeof cursor === "number" &&
-                Number.isSafeInteger(cursor) &&
-                cursor >= 0,
-            ),
-          )
-        : {},
-  };
-};
-
 export const lockWebVault = (): void => {
   activeMasterKey?.fill(0);
   activeMasterKey = null;
@@ -899,81 +526,64 @@ export const lockWebVault = (): void => {
   activeDevice = null;
 };
 
-/** Permanently removes this account's encrypted browser material after deletion. */
+/**
+ * Permanently removes this account's local data: its vault records and the
+ * engine's files (`kamori-web/<scope>`, every generation). The user asks for it
+ * explicitly. The account's engine stops first, in every tab, because a worker
+ * that holds the files open makes their removal fail.
+ */
 export const deleteWebVaultAccount = async (
   cloudBaseUrl: string,
   username: string,
 ): Promise<void> => {
   const scope = await accountScope(cloudBaseUrl, username);
-  const database = await openDatabase();
   try {
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(
-        [
-          DEVICE_STORE,
-          SPACE_KEY_STORE,
-          OUTBOX_STORE,
-          LOCAL_UNLOCK_STORE,
-          PIM_STATE_STORE,
-          QUARANTINE_STORE,
-          META_STORE,
-        ],
-        "readwrite",
-      );
-      transaction.objectStore(DEVICE_STORE).delete(scope);
-      transaction.objectStore(LOCAL_UNLOCK_STORE).delete(scope);
-      transaction.objectStore(PIM_STATE_STORE).delete(scope);
-      transaction.objectStore(META_STORE).delete(`outbox-order:${scope}`);
+    // The page's engine is the unlocked vault's account; without it, the
+    // account's tabs are told all the same, so that its owner lets go of the files.
+    if (activeMasterKey && activeAccountScope === scope) await signOutEngine(scope);
+    else announceSignOut(scope);
+    const database = await openDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(
+          [DEVICE_STORE, SPACE_KEY_STORE, LOCAL_UNLOCK_STORE],
+          "readwrite",
+        );
+        transaction.objectStore(DEVICE_STORE).delete(scope);
+        transaction.objectStore(LOCAL_UNLOCK_STORE).delete(scope);
 
-      const outbox = transaction.objectStore(OUTBOX_STORE);
-      const outboxCursor = outbox.openKeyCursor();
-      outboxCursor.onsuccess = () => {
-        const current = outboxCursor.result;
-        if (!current) return;
-        if (
-          typeof current.key === "string" &&
-          current.key.startsWith(`${scope}:`)
-        ) {
-          outbox.delete(current.key);
-        }
-        current.continue();
-      };
-
-      const spaceKeys = transaction.objectStore(SPACE_KEY_STORE);
-      const cursor = spaceKeys.openKeyCursor();
-      cursor.onsuccess = () => {
-        const current = cursor.result;
-        if (!current) return;
-        if (
-          typeof current.key === "string" &&
-          current.key.startsWith(`${scope}:`)
-        ) {
-          spaceKeys.delete(current.key);
-        }
-        current.continue();
-      };
-
-      const quarantine = transaction.objectStore(QUARANTINE_STORE);
-      const quarantineCursor = quarantine.openKeyCursor();
-      quarantineCursor.onsuccess = () => {
-        const current = quarantineCursor.result;
-        if (!current) return;
-        if (
-          typeof current.key === "string" &&
-          current.key.startsWith(`${scope}:`)
-        ) {
-          quarantine.delete(current.key);
-        }
-        current.continue();
-      };
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () =>
-        reject(transaction.error ?? new Error("Encrypted storage deletion failed."));
-      transaction.onabort = () =>
-        reject(transaction.error ?? new Error("Encrypted storage deletion aborted."));
-    });
+        const spaceKeys = transaction.objectStore(SPACE_KEY_STORE);
+        const cursor = spaceKeys.openKeyCursor();
+        cursor.onsuccess = () => {
+          const current = cursor.result;
+          if (!current) return;
+          if (
+            typeof current.key === "string" &&
+            current.key.startsWith(`${scope}:`)
+          ) {
+            spaceKeys.delete(current.key);
+          }
+          current.continue();
+        };
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () =>
+          reject(transaction.error ?? new Error("Encrypted storage deletion failed."));
+        transaction.onabort = () =>
+          reject(transaction.error ?? new Error("Encrypted storage deletion aborted."));
+      });
+    } finally {
+      database.close();
+    }
+    // The notice of a set-aside cache goes with the files it speaks of.
+    dismissSetAside(scope);
+    try {
+      await removeEngineFiles(scope);
+    } catch (error) {
+      // The next start of the app removes them.
+      rememberPendingRemoval(scope);
+      throw error;
+    }
   } finally {
-    database.close();
     lockWebVault();
   }
 };

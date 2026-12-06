@@ -12,10 +12,7 @@ use sha2_opaque::Sha512;
 use std::{cell::RefCell, collections::HashMap};
 use wasm_bindgen::prelude::*;
 
-use crate::{
-    operation_envelope::{EnvelopeKind, OperationEnvelopeV1},
-    pim::{PimBranchNodeV1, PimOperationV1, assign_pim_branches, materialize_projection},
-};
+use crate::operation_envelope::{EnvelopeKind, OperationEnvelopeV1};
 
 pub struct WebOpaqueSuite;
 
@@ -280,6 +277,8 @@ pub fn recovery_phrase_to_master_key(phrase: String) -> Result<Vec<u8>, JsValue>
         .map_err(|_| js_error("recovery kit is invalid"))
 }
 
+/// Seals an operation envelope. The web app's engine seals its own; the web
+/// engine stand uses this to seal an operation as another device would.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn seal_operation_envelope(
@@ -324,60 +323,6 @@ pub fn seal_operation_envelope(
     .map_err(|error| js_error(format!("seal operation envelope failed: {error}")))?;
     serde_wasm_bindgen::to_value(&envelope)
         .map_err(|error| js_error(format!("serialize operation envelope failed: {error}")))
-}
-
-#[wasm_bindgen]
-pub fn open_operation_envelope(envelope: JsValue, space_key: Vec<u8>) -> Result<Vec<u8>, JsValue> {
-    let envelope: OperationEnvelopeV1 = serde_wasm_bindgen::from_value(envelope)
-        .map_err(|error| js_error(format!("decode operation envelope failed: {error}")))?;
-    let space_key: [u8; 32] = space_key
-        .try_into()
-        .map_err(|_| js_error("space key must be 32 bytes"))?;
-    envelope
-        .open(&space_key)
-        .map_err(|error| js_error(format!("open operation envelope failed: {error}")))
-}
-
-#[wasm_bindgen]
-pub fn verify_operation_envelope(
-    envelope: JsValue,
-    signing_public_key: Vec<u8>,
-) -> Result<(), JsValue> {
-    let envelope: OperationEnvelopeV1 = serde_wasm_bindgen::from_value(envelope)
-        .map_err(|error| js_error(format!("decode operation envelope failed: {error}")))?;
-    envelope
-        .verify(&signing_public_key)
-        .map_err(|_| js_error("operation envelope signature is invalid"))
-}
-
-#[wasm_bindgen]
-pub fn materialize_pim_operation(
-    operation: JsValue,
-    existing_projection: Option<String>,
-) -> Result<String, JsValue> {
-    let operation: PimOperationV1 = serde_wasm_bindgen::from_value(operation)
-        .map_err(|error| js_error(format!("decode PIM operation failed: {error}")))?;
-    operation
-        .validate()
-        .map_err(|error| js_error(format!("validate PIM operation failed: {error}")))?;
-    let PimOperationV1::Upsert(upsert) = operation else {
-        return Err(js_error("only PIM upserts have a materialized projection"));
-    };
-    materialize_projection(&upsert, existing_projection.as_deref())
-        .map_err(|error| js_error(format!("materialize PIM projection failed: {error}")))
-}
-
-#[wasm_bindgen]
-pub fn assign_pim_branch_graph(
-    default_projection_resource_id: String,
-    nodes: JsValue,
-) -> Result<JsValue, JsValue> {
-    let nodes: Vec<PimBranchNodeV1> = serde_wasm_bindgen::from_value(nodes)
-        .map_err(|error| js_error(format!("decode PIM branch graph failed: {error}")))?;
-    let assignments = assign_pim_branches(&default_projection_resource_id, &nodes)
-        .map_err(|error| js_error(format!("assign PIM branches failed: {error}")))?;
-    serde_wasm_bindgen::to_value(&assignments)
-        .map_err(|error| js_error(format!("serialize PIM branch graph failed: {error}")))
 }
 
 #[wasm_bindgen]

@@ -26,6 +26,11 @@ test("@smoke infrastructure and encrypted offline PIM round-trip", async ({
   );
   await expect((await request.get(adminUrl)).status()).toBe(200);
 
+  const cspViolations: string[] = [];
+  page.on("console", (message) => {
+    if (message.text().includes("Content Security Policy"))
+      cspViolations.push(message.text());
+  });
   const account = await signupAndSignIn(page, uniqueAccount("smoke"));
   await createCollection(page, "Acceptance PIM");
 
@@ -51,6 +56,23 @@ test("@smoke infrastructure and encrypted offline PIM round-trip", async ({
 
   await context.setOffline(false);
   await syncNow(page);
+
+  // Under the real CSP the sync engine runs: its worker started, loaded the
+  // engine module, and read the log from the API itself.
+  expect(cspViolations).toEqual([]);
+  const engineWorker = page
+    .workers()
+    .find((worker) => worker.url().includes("/_app/immutable/workers/"));
+  expect(engineWorker, "the engine worker runs").toBeTruthy();
+  const workerFetches = await engineWorker!.evaluate(() =>
+    performance.getEntriesByType("resource").map((entry) => entry.name),
+  );
+  expect(
+    workerFetches.some((name) => /\/kamori_engine_bg-[^/]+\.wasm$/.test(name)),
+  ).toBe(true);
+  expect(
+    workerFetches.some((name) => name.startsWith(`${apiUrl}/operations?`)),
+  ).toBe(true);
 
   await openAppSection(page, "Calendar");
   await page.getByRole("button", { name: "New event", exact: true }).click();

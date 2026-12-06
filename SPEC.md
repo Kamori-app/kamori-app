@@ -230,8 +230,70 @@ without changing this envelope or tying durable history to MLS messages.
 
 ## 6. Offline state and conflicts
 
-- Web persists account-scoped encrypted keys, materialized PIM state, and an
-  encrypted-operation outbox in IndexedDB. A service worker caches the shell.
+- Web runs the same Rust sync engine as the other clients, compiled to
+  WebAssembly, in a dedicated worker. Its encrypted SQLCipher cache (items,
+  history and the queue of unsent edits) lives in the origin's private file
+  system (OPFS) under `kamori-web/<scope>/<generation>/cache.sqlite3`, where
+  `<scope>` is a hash of the account, not its username. The cache key is
+  derived from the account's master key, so the file is readable only after
+  that account signs in. Device and space keys stay in the encrypted IndexedDB
+  vault. A cache that cannot be read is set aside, not deleted: only when its
+  files refuse two reads (a fault of the storage itself, such as a full disk
+  or an I/O error, is `storage_unavailable` and sets nothing aside), the
+  account moves to a new generation, the old files stay as they were, and
+  every tab of the account shows a notice, kept in `localStorage` until the
+  user hides it, that edits not sent yet may stay in the set-aside copy. A
+  storage fault shows its own message in place of the data, and the page asks
+  the engine again every 5 s until the storage works. A service worker
+  caches the shell; it does not precache the engine module, which the browser
+  caches when it first loads it.
+- Web asks the browser for persistent storage. While the browser refuses it,
+  the page warns that the browser may delete Kamori data, including edits not
+  sent yet, when it runs short of space; the warning stays after a save (the
+  user can hide it for that page). A window that gives the engine no
+  storage, such as some private windows, shows a message instead of the data
+  and does not fall back to memory. A private window that does give storage
+  keeps the data only until it closes.
+- One tab per account owns the engine; the account's other tabs forward their
+  calls to it and receive its change events. When the owner tab closes, is
+  frozen or goes into the back-forward cache, another tab of the account takes
+  the engine over, and a call left without an answer is sent again to the new
+  owner without creating a second edit. A tab whose calls the owner has not
+  taken for 10 s says so and asks for the engine. Keys never travel between
+  tabs: the owner tab registers keys from its own list of spaces, and a key
+  change started in another tab first moves the engine to that tab. Tabs of
+  different accounts never share an engine, a cache or a request. Signing out
+  in any tab stops the account's engine in every tab.
+- Saving in web ends after the local write in the engine; nothing a tab saves
+  waits for a network request, its own or another tab's. Sending and receiving
+  run in the background, with a 20 s timeout on every request, both in the
+  engine and in the page's own requests for the list of spaces.
+- Web works without a network only while a page is open: edits are saved and
+  wait in the queue. Starting Kamori without a network after a reload is not
+  supported yet.
+- The worker opens the engine only for the API origin of its build (a build
+  for a loopback API also accepts loopback origins, for development and the
+  test stands); any other `cloudBaseUrl` is refused with `api_origin_refused`.
+- A sign-out is kept in `localStorage` (`kamori-web-engine:signed-out`: the
+  scope and an id), announced on the account's channel whatever the state of
+  the page's engine client, and cleared by the next sign-in. A tab that misses
+  the message stops on the storage event; no page restores a session from the
+  cookie while it is set. A page going into the back-forward cache ends its
+  engine client and locks its vault; brought back, it restores the session
+  only through the cookie and local unlock. Log out forgets the local-unlock
+  record and says that the next sign-in needs the password or the Data
+  Recovery Kit, and whether unsent edits stay on the device. A logout the
+  server does not confirm signs out locally, says so, and is sent again
+  (`kamori-web-engine:logout-pending`) for the same account only, without
+  keeping the refreshed token.
+- Signing out keeps the account's encrypted cache and its unsent edits for the
+  next sign-in. Before an own sign-out ends, the page waits up to 5 s for saves
+  already under way; if an edit might not have reached the cache because the
+  session ended, the page says so ("An edit may not have been saved because the
+  session ended"). Deleting the account in Settings also removes the account's
+  engine files in this browser. A removal that fails (for example, because
+  another tab still holds the files) is retried at the next start of Kamori,
+  and never for an account that is signed in.
 - Mobile persists its SQLCipher cache, runtime hydration data, and durable
   outbox at `.kamori/mobile-cache.sqlite3`; background sync reconstructs that
   state before work.
@@ -263,14 +325,14 @@ without changing this envelope or tying durable history to MLS messages.
   is unavailable, nothing is offered or changed. Otherwise the user can confirm
   a reset, which sets the cache file, its `-wal` and `-shm` files and its key
   aside as `<name>.unreadable-<unix ms>`; Kamori does not delete them.
-- The desktop shows the state of every space (receiving, waiting for keys,
-  stopped and why) and the edits that are stuck, with retry and delete for
-  blocked edits; an edit that waits for new keys cannot be deleted.
+- The desktop and web show the state of every space (receiving, waiting for
+  keys, stopped and why) and the edits that are stuck, with retry and delete
+  for blocked edits; an edit that waits for new keys cannot be deleted.
 
 Local writes are materialized immediately and queued before upload. On the
-phone and in the DAV bridge saving ends after the local write, and the edits
-are sent afterwards without making the caller wait; on the phone a save still
-waits while a full sync holds the session. A cloud ack of the same operation
+phone, in web and in the DAV bridge saving ends after the local write, and the
+edits are sent afterwards without making the caller wait; on the phone a save
+still waits while a full sync holds the session. A cloud ack of the same operation
 is idempotent. Causally valid cloud operations
 replace local provisional projections even though wall-clock time and server
 sequence are different units. Concurrent upserts with an unobserved head are
@@ -330,11 +392,13 @@ space and a raised limit need no separate detection. The pause counts from
 the attempt; a clock set back by more than a minute ends it, so a wrong clock
 cannot delay a retry for long.
 
-On the phone the user can delete a blocked edit, which also deletes the edits
-made from it, and retry a space, which releases all its blocked edits at once
-(not offered for a space without a key on this device). An edit that waits for
-new keys cannot be deleted: a later release re-encrypts it with the current
-key and sends it, so that the user does not lose data.
+On the phone and in web the user can delete a blocked edit, which also deletes
+the edits made from it, and retry a space, which releases all its blocked edits
+at once (not offered for a space without a key on this device). In web the
+confirmation names how many edits made from it go with it; if that number has
+changed when the user confirms, nothing is deleted and web asks again. An edit
+that waits for new keys cannot be deleted: a later release re-encrypts it with
+the current key and sends it, so that the user does not lose data.
 
 A sending pass is repeated at once only if it was stopped because the runner
 was replaced, a new key arrived during it, or the access token had to be
@@ -381,7 +445,8 @@ than a raw resource list:
 
 The version-2 PIM field schema has typed date, UTC-instant, and zoned local-time
 records plus multi-value records. A shared Rust parser/materializer is the
-canonical iCalendar/vCard boundary used by native clients and the DAV bridge.
+canonical iCalendar/vCard boundary used by native clients, the web client
+(through its engine) and the DAV bridge.
 First-party partial edits replace only fields they explicitly manage, preserve
 unknown properties and recurrence exceptions, and replace only Kamori-marked
 alarms. Imported custom RRULE values, labels, priorities, and reminder offsets

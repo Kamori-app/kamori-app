@@ -115,11 +115,15 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            clang \
+            llvm
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.100.0
           components: rustfmt, clippy
+      - name: Add the browser target
+        run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-targets: false
@@ -129,6 +133,12 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Strict lint
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Strict lint of the browser sync engine
+        # SQLCipher is C: it needs a clang that can target wasm32 and llvm-ar.
+        env:
+          CC_wasm32_unknown_unknown: clang
+          AR_wasm32_unknown_unknown: llvm-ar
+        run: cargo clippy -p crypto-core-lib --no-default-features --features web-runner --target wasm32-unknown-unknown -- -D warnings
       - name: Workspace tests
         run: cargo test --workspace
       - name: Flutter bridge feature tests
@@ -163,15 +173,18 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Test browser crypto artifact freshness guard
         run: node --test scripts/web-crypto-wasm.test.mjs
-      - name: Install Chromium for frontend UI gates
+      - name: Install browsers for frontend UI gates and the web engine stand
         # Use the acceptance workspace's pinned Playwright and Linux dependencies.
-        run: bun run --cwd tests/acceptance playwright install --with-deps chromium
+        run: bun run --cwd tests/acceptance playwright install --with-deps chromium firefox webkit
       - name: Test frontends
         run: >-
           bunx turbo run test
           --filter=web-frontend
           --filter=admin-frontend
           --filter=kamori-desktop
+      - name: Test the web engine in Chromium, Firefox and WebKit
+        # Runs the committed engine module, so this job needs no clang.
+        run: bun run --cwd tests/acceptance engine
       - name: Build frontends
         run: >-
           bunx turbo run build

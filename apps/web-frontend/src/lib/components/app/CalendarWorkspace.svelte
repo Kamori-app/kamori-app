@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue, PimCalendarOccurrence } from "#lib/pim.ts";
-    import { localDateTimeToTemporal, calendarOccurrencesOnDay, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
+    import { calendarDayKey, dateTimeFormat, localDateTimeToTemporal, keepUntouched, occurrencesInRange, temporalToDate, temporalToInputValue, touchedFields } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     export let spaces: { id: string; name: string }[] = [];
@@ -10,14 +10,18 @@
     export let canWrite = false;
     export let items: MaterializedPimItem[] = [];
     export let busy = "";
-    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => Promise<void>;
+    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => Promise<void>;
     export let onDelete: (item: MaterializedPimItem) => Promise<void>;
 
     type CalendarMode = "month" | "week" | "list";
     let mode: CalendarMode = "month";
     let anchor = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
     let editorOpen = false;
+    /** One per opening of the editor: a submit again after a failure repeats the first one. */
+    let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
+    /** The inputs as the editor opened the stored version; a field whose inputs are still so is not the user's change. */
+    let opened: Record<string, unknown> | undefined;
     let title = "";
     let allDay = false;
     let start = "";
@@ -34,7 +38,11 @@
     let categories = "";
     let formError = "";
 
-    const tr = (english: string, russian: string) => $locale === "ru" ? russian : english;
+    /** The viewer's zone: the view lays out its days and shows its times in it. */
+    const viewZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    // Reactive, so that the texts follow a language switch: the template re-reads what
+    // it names, and a plain function names no store.
+    $: tr = (english: string, russian: string) => $locale === "ru" ? russian : english;
     const textField = (item: MaterializedPimItem, field: string) => {
         const value = item.fields[field];
         return value?.type === "text" ? value.value : "";
@@ -53,14 +61,11 @@
     };
     const eventStart = (item: MaterializedPimItem) => temporalToDate(item.fields.starts_at);
     const explicitEventEnd = (item: MaterializedPimItem) => temporalToDate(item.fields.ends_at);
-    const occurrencesOn = (day: Date) => visible.flatMap(item =>
-        calendarOccurrencesOnDay(item.fields, day).map(occurrence => ({ item, occurrence })))
-        .sort((a, b) => a.occurrence.startsAt.getTime() - b.occurrence.startsAt.getTime());
-    const occurrenceTime = (occurrence: PimCalendarOccurrence) => occurrence.allDay
+    $: occurrenceTime = (occurrence: PimCalendarOccurrence) => occurrence.allDay
         ? tr("All day", "Весь день")
-        : `${new Intl.DateTimeFormat($locale, { dateStyle: "medium", timeStyle: "short" }).format(occurrence.startsAt)}–${new Intl.DateTimeFormat($locale, { timeStyle: "short" }).format(occurrence.endsAt)}`;
-    const isSeries = (item: MaterializedPimItem) => Boolean(textField(item, "recurrence_rule") || item.fields.recurrence_rdates || item.fields.recurrence_overrides);
-    const editLabel = (item: MaterializedPimItem) => isSeries(item) ? tr("Edit series", "Изменить серию") : tr("Edit event", "Изменить событие");
+        : `${dateTimeFormat($locale, viewZone, { dateStyle: "medium", timeStyle: "short" }).format(occurrence.startsAt)}–${dateTimeFormat($locale, viewZone, { timeStyle: "short" }).format(occurrence.endsAt)}`;
+    const isSeries = (item: MaterializedPimItem) => Boolean(textField(item, "recurrence_rule") || item.fields.recurrence_rdates || item.fields.recurrence_overrides || listField(item, "recurrence_unsupported").length);
+    $: editLabel = (item: MaterializedPimItem) => isSeries(item) ? tr("Edit series", "Изменить серию") : tr("Edit event", "Изменить событие");
     const calendarDays = (month: Date) => {
         const first = new Date(month.getFullYear(), month.getMonth(), 1);
         const mondayOffset = (first.getDay() + 6) % 7;
@@ -79,6 +84,7 @@
     };
     const reset = () => {
         editing = undefined;
+        opened = undefined;
         title = "";
         allDay = false;
         start = "";
@@ -102,7 +108,7 @@
             startDate = isoDate(day);
             endDate = startDate;
         }
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
     const openEdit = (item: MaterializedPimItem) => {
         editing = item;
@@ -118,7 +124,8 @@
             const startsAt = eventStart(item);
             const endsAt = explicitEventEnd(item);
             startDate = startsAt ? isoDate(startsAt) : "";
-            endDate = endsAt ? isoDate(addDays(endsAt, -1)) : startDate;
+            // An event that ends when it starts (other clients write them) shows its start day.
+            endDate = endsAt && startDate && isoDate(addDays(endsAt, -1)) > startDate ? isoDate(addDays(endsAt, -1)) : startDate;
         } else {
             start = temporalToInputValue(item.fields.starts_at);
             end = temporalToInputValue(item.fields.ends_at);
@@ -130,7 +137,89 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
-        editorOpen = true;
+        opened = formInputs();
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
+    };
+    /** The inputs the fields are made of, as plain values. */
+    const formInputs = (): Record<string, unknown> => ({
+        title, allDay, start, end, startDate, endDate, timezone, location, notes, recurrence, reminderMinutes, categories,
+    });
+    const fieldInputs: Record<string, readonly string[]> = {
+        title: ["title"],
+        starts_at: ["allDay", "start", "startDate", "timezone"],
+        ends_at: ["allDay", "end", "endDate", "timezone"],
+        location: ["location"],
+        notes: ["notes"],
+        recurrence_rule: ["recurrence"],
+        reminder_minutes: ["reminderMinutes"],
+        categories: ["categories"],
+    };
+    const endTimeError = () => new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
+    /** Throws for times that do not make an event. */
+    const checkTimes = () => {
+        if (allDay) {
+            if (!startDate || !endDate || endDate < startDate) throw new Error(tr("Choose a valid date range.", "Выберите корректный диапазон дат."));
+        } else if (!start || (!end && !(editing && endWasMissing && !endTouched))) {
+            throw endTimeError();
+        }
+    };
+    /**
+     * Throws when a timed end is not after its start. It compares instants: the end
+     * may be stored in another zone than the start (a flight), and shown in its own.
+     * When an instant cannot be read (a zone this browser does not know, such as
+     * Outlook's "Eastern Standard Time", or a time a clock change skips), it compares
+     * the wall-clock times the form shows: an order it cannot verify never passes.
+     */
+    const checkOrder = (startsAt: PimValue, endsAt: PimValue) => {
+        if (allDay || endsAt.type === "null") return;
+        const startInstant = temporalToDate(startsAt);
+        const endInstant = temporalToDate(endsAt);
+        const inverted = startInstant && endInstant ? endInstant <= startInstant : !end || end <= start;
+        if (inverted) throw endTimeError();
+    };
+    /** Whether the end's inputs are as the editor opened them: the stored end keeps its meaning. */
+    const endUntouched = () => !!opened && opened.end === end && opened.timezone === timezone && opened.allDay === allDay;
+    /**
+     * The fields of the form. The times are made only when `withTimes`: when they are
+     * not the user's change, they are left as stored, whatever the form could make of them.
+     */
+    const formFields = (withTimes: boolean): Record<string, PimValue> => {
+        let startsAt: PimValue = { type: "null" };
+        let endsAt: PimValue = { type: "null" };
+        if (!withTimes) {
+            // Placeholders: an untouched field is saved as stored.
+        } else if (allDay) {
+            startsAt = { type: "record", value: { kind: "date", date: startDate } };
+            endsAt = editing && endWasMissing && !endTouched
+                ? { type: "null" }
+                : { type: "record", value: { kind: "date", date: isoDate(addDays(parseIsoDate(endDate), 1)) } };
+        } else {
+            const originalStart = editing?.fields.starts_at;
+            const originalEnd = editing?.fields.ends_at;
+            startsAt = editing && temporalToInputValue(originalStart) === start &&
+                    (!(originalStart?.type === "record") || originalStart.value.kind !== "zoned_datetime" || originalStart.value.timezone === timezone)
+                ? originalStart ?? { type: "record", value: localDateTimeToTemporal(start, timezone) }
+                : { type: "record", value: localDateTimeToTemporal(start, timezone) };
+            endsAt = editing && endWasMissing && !endTouched
+                ? { type: "null" }
+                // The stored end, in its own zone, when the user did not touch it.
+                : editing && originalEnd && endUntouched()
+                ? originalEnd
+                : editing && temporalToInputValue(originalEnd) === end &&
+                        (!(originalEnd?.type === "record") || originalEnd.value.kind !== "zoned_datetime" || originalEnd.value.timezone === timezone)
+                    ? originalEnd ?? { type: "record", value: localDateTimeToTemporal(end, timezone) }
+                    : { type: "record", value: localDateTimeToTemporal(end, timezone) };
+        }
+        return {
+            title: { type: "text", value: title.trim() },
+            starts_at: startsAt,
+            ends_at: endsAt,
+            location: location.trim() ? { type: "text", value: location.trim() } : { type: "null" },
+            notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
+            recurrence_rule: recurrence ? { type: "text", value: recurrence } : { type: "null" },
+            reminder_minutes: reminderMinutes ? { type: "integer", value: Number(reminderMinutes) } : { type: "null" },
+            categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
+        };
     };
     const save = async () => {
         if (!title.trim()) {
@@ -138,39 +227,20 @@
             return;
         }
         try {
-            let startsAt: PimValue;
-            let endsAt: PimValue;
-            if (allDay) {
-                if (!startDate || !endDate || endDate < startDate) throw new Error(tr("Choose a valid date range.", "Выберите корректный диапазон дат."));
-                startsAt = { type: "record", value: { kind: "date", date: startDate } };
-                endsAt = editing && endWasMissing && !endTouched
-                    ? { type: "null" }
-                    : { type: "record", value: { kind: "date", date: isoDate(addDays(parseIsoDate(endDate), 1)) } };
-            } else {
-                if (!start || (!end && !(editing && endWasMissing && !endTouched)) || (end && end <= start)) throw new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
-                const originalStart = editing?.fields.starts_at;
-                const originalEnd = editing?.fields.ends_at;
-                startsAt = editing && temporalToInputValue(originalStart) === start &&
-                        (!(originalStart?.type === "record") || originalStart.value.kind !== "zoned_datetime" || originalStart.value.timezone === timezone)
-                    ? originalStart ?? { type: "record", value: localDateTimeToTemporal(start, timezone) }
-                    : { type: "record", value: localDateTimeToTemporal(start, timezone) };
-                endsAt = editing && endWasMissing && !endTouched
-                    ? { type: "null" }
-                    : editing && temporalToInputValue(originalEnd) === end &&
-                            (!(originalEnd?.type === "record") || originalEnd.value.kind !== "zoned_datetime" || originalEnd.value.timezone === timezone)
-                        ? originalEnd ?? { type: "record", value: localDateTimeToTemporal(end, timezone) }
-                        : { type: "record", value: localDateTimeToTemporal(end, timezone) };
+            // A field is the user's change only when the user edited one of its inputs.
+            const touched = touchedFields(fieldInputs, opened, formInputs());
+            const withTimes = !editing || touched.has("starts_at") || touched.has("ends_at");
+            // What the form shows is what is saved: the start and the end make one interval,
+            // so a moved start saves the end the form shows. (An end that equals the stored
+            // one is not named: the edit names only what differs from the stored version.)
+            if (editing && withTimes) {
+                touched.add("starts_at");
+                touched.add("ends_at");
             }
-            await onSave(editing, {
-                title: { type: "text", value: title.trim() },
-                starts_at: startsAt,
-                ends_at: endsAt,
-                location: location.trim() ? { type: "text", value: location.trim() } : { type: "null" },
-                notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
-                recurrence_rule: recurrence ? { type: "text", value: recurrence } : { type: "null" },
-                reminder_minutes: reminderMinutes ? { type: "integer", value: Number(reminderMinutes) } : { type: "null" },
-                categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
-            });
+            if (withTimes) checkTimes();
+            const fields = formFields(withTimes);
+            if (withTimes) checkOrder(fields.starts_at, fields.ends_at);
+            await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {
@@ -178,18 +248,27 @@
         }
     };
 
+    // Each event's start is read once, not at every comparison of the sort.
     $: visible = items
         .filter((item) => item.kind === "calendar_event" && item.spaceId === selectedSpaceId)
-        .sort((left, right) => (eventStart(left)?.getTime() ?? 0) - (eventStart(right)?.getTime() ?? 0));
+        .map((item) => ({ item, at: eventStart(item)?.getTime() ?? 0 }))
+        .sort((left, right) => left.at - right.at)
+        .map(({ item }) => item);
     $: monthDays = calendarDays(anchor);
     $: visibleWeekDays = weekDays(anchor);
-    $: agendaOccurrences = [...new Map(visibleWeekDays.flatMap(day => visible.flatMap(item =>
-        calendarOccurrencesOnDay(item.fields, day).map(occurrence => ({ item, occurrence }))))
+    // Only the open mode's days are computed, once per range: the week and the agenda share
+    // theirs. The bounds are numbers, so a mode or an anchor with the same days computes nothing.
+    $: openDays = mode === "month" ? monthDays : visibleWeekDays;
+    $: rangeFrom = openDays[0].getTime();
+    $: rangeTo = addDays(openDays[openDays.length - 1], 1).getTime();
+    $: occurrencesByDay = occurrencesInRange(visible, new Date(rangeFrom), new Date(rangeTo), viewZone);
+    $: occurrencesOn = (day: Date) => occurrencesByDay.get(calendarDayKey(day)) ?? [];
+    $: agendaOccurrences = mode !== "list" ? [] : [...new Map(visibleWeekDays.flatMap(occurrencesOn)
         .map(row => [`${row.item.headOperationId}:${row.occurrence.recurrenceId}`, row] as const)).values()]
         .sort((a, b) => a.occurrence.startsAt.getTime() - b.occurrence.startsAt.getTime());
     $: calendarHeading = mode !== "month"
-        ? `${new Intl.DateTimeFormat($locale, { month: "short", day: "numeric" }).format(visibleWeekDays[0])} – ${new Intl.DateTimeFormat($locale, { month: "short", day: "numeric", year: "numeric" }).format(visibleWeekDays[6])}`
-        : new Intl.DateTimeFormat($locale, { month: "long", year: "numeric" }).format(anchor);
+        ? `${dateTimeFormat($locale, viewZone, { month: "short", day: "numeric" }).format(visibleWeekDays[0])} – ${dateTimeFormat($locale, viewZone, { month: "short", day: "numeric", year: "numeric" }).format(visibleWeekDays[6])}`
+        : dateTimeFormat($locale, viewZone, { month: "long", year: "numeric" }).format(anchor);
     $: recurrenceOptions = ["", "FREQ=DAILY", "FREQ=WEEKLY", "FREQ=MONTHLY", "FREQ=YEARLY"].includes(recurrence)
         ? ["", "FREQ=DAILY", "FREQ=WEEKLY", "FREQ=MONTHLY", "FREQ=YEARLY"]
         : ["", "FREQ=DAILY", "FREQ=WEEKLY", "FREQ=MONTHLY", "FREQ=YEARLY", recurrence];
@@ -214,8 +293,9 @@
     </div>
     {#if !canWrite}<p class="border-l-4 border-gold bg-sand/45 p-3 text-sm text-slate">{tr("This space is read-only or its key is unavailable on this device.", "Пространство доступно только для чтения или его ключ недоступен на устройстве.")}</p>{/if}
 
+    <!-- A series the calendar cannot lay out is not in the views; as on the phone, it is listed with its mark and can be edited and deleted. -->
     {#each visible.filter(item => listField(item, "recurrence_unsupported").length) as item}
-        <p role="status" class="border border-slate/20 p-3 text-sm">{item.title}: {tr("This imported recurrence cannot be displayed here. Its original calendar data is preserved for DAV clients.", "Это импортированное повторение пока не отображается здесь. Исходные данные сохранены для DAV-клиентов.")}</p>
+        <div role="status" class="flex flex-wrap items-center gap-2 border border-slate/20 p-3 text-sm"><p class="min-w-0 flex-1">{item.title}: {tr("This imported recurrence cannot be displayed here. Its original calendar data is preserved for DAV clients.", "Это импортированное повторение пока не отображается здесь. Исходные данные сохранены для DAV-клиентов.")}</p><Button variant="ghost" on:click={() => openEdit(item)} disabled={!canWrite}>{editLabel(item)}</Button><Button variant="danger" on:click={() => onDelete(item)} disabled={!canWrite}>{tr("Delete series", "Удалить серию")}</Button></div>
     {/each}
     {#if mode === "month"}
         <div class="border border-slate/15 bg-white/60">
@@ -227,7 +307,7 @@
                         <button class="day-number text-xs font-semibold" aria-label={`${tr("Create event on", "Создать событие на")} ${isoDate(day)}`} disabled={!canWrite} on:click={() => openCreate(day)}>{day.getDate()}</button>
                         <span class="mt-1 block space-y-1">
                             {#each occurrencesOn(day).slice(0, 3) as { item, occurrence }}
-                                <button class="block w-full truncate bg-mint/15 px-1.5 py-1 text-left text-xs text-moss" title={editLabel(item)} on:click={() => openEdit(item)}>{occurrence.allDay ? "" : new Intl.DateTimeFormat($locale, { timeStyle: "short" }).format(occurrence.startsAt)} {occurrence.title ?? item.title}</button>
+                                <button class="block w-full truncate bg-mint/15 px-1.5 py-1 text-left text-xs text-moss" title={editLabel(item)} on:click={() => openEdit(item)}>{occurrence.allDay ? "" : dateTimeFormat($locale, viewZone, { timeStyle: "short" }).format(occurrence.startsAt)} {occurrence.title ?? item.title}</button>
                             {/each}
                             {#if occurrencesOn(day).length > 3}<span class="block text-xs text-slate/55">+{occurrencesOn(day).length - 3}</span>{/if}
                         </span>
@@ -236,7 +316,7 @@
             </div>
         </div>
     {:else if mode === "week"}
-        <div class="border border-slate/15 bg-white/60"><h2 class="border-b border-slate/15 px-4 py-3 font-heading text-lg font-semibold text-slate">{calendarHeading}</h2><div class="calendar-grid">{#each visibleWeekDays as day}<div class:today={sameDay(day, new Date())} class="min-h-64 border-r border-slate/10 p-2"><button class="mb-2 text-sm font-semibold text-slate" on:click={() => canWrite && openCreate(day)}>{new Intl.DateTimeFormat($locale, { weekday: "short", day: "numeric" }).format(day)}</button>{#each occurrencesOn(day) as { item, occurrence }}<button class="mb-1 block w-full bg-mint/15 p-2 text-left text-xs text-moss" title={editLabel(item)} on:click={() => openEdit(item)}><strong class="block">{occurrence.title ?? item.title}</strong>{occurrenceTime(occurrence)}{#if occurrence.location ?? textField(item, "location")}<span class="block">{occurrence.location ?? textField(item, "location")}</span>{/if}{#if occurrence.notes ?? textField(item, "notes")}<span class="block">{occurrence.notes ?? textField(item, "notes")}</span>{/if}</button>{/each}</div>{/each}</div></div>
+        <div class="border border-slate/15 bg-white/60"><h2 class="border-b border-slate/15 px-4 py-3 font-heading text-lg font-semibold text-slate">{calendarHeading}</h2><div class="calendar-grid">{#each visibleWeekDays as day}<div class:today={sameDay(day, new Date())} class="min-h-64 border-r border-slate/10 p-2"><button class="mb-2 text-sm font-semibold text-slate" on:click={() => canWrite && openCreate(day)}>{dateTimeFormat($locale, viewZone, { weekday: "short", day: "numeric" }).format(day)}</button>{#each occurrencesOn(day) as { item, occurrence }}<button class="mb-1 block w-full bg-mint/15 p-2 text-left text-xs text-moss" title={editLabel(item)} on:click={() => openEdit(item)}><strong class="block">{occurrence.title ?? item.title}</strong>{occurrenceTime(occurrence)}{#if occurrence.location ?? textField(item, "location")}<span class="block">{occurrence.location ?? textField(item, "location")}</span>{/if}{#if occurrence.notes ?? textField(item, "notes")}<span class="block">{occurrence.notes ?? textField(item, "notes")}</span>{/if}</button>{/each}</div>{/each}</div></div>
     {:else}
         <div class="space-y-2"><h2 class="font-heading text-lg font-semibold">{calendarHeading}</h2>{#each agendaOccurrences as { item, occurrence }}<article class="flex flex-wrap items-center gap-3 border border-slate/15 bg-white/70 p-4"><div class="min-w-0 flex-1"><h2 class="font-semibold text-slate">{occurrence.title ?? item.title}</h2><p class="text-sm text-slate/65">{occurrenceTime(occurrence)}{(occurrence.location ?? textField(item, "location")) ? ` · ${occurrence.location ?? textField(item, "location")}` : ""}</p>{#if occurrence.notes ?? textField(item, "notes")}<p class="mt-1 line-clamp-2 text-sm text-slate/60">{occurrence.notes ?? textField(item, "notes")}</p>{/if}</div><Button variant="ghost" on:click={() => openEdit(item)} disabled={!canWrite}>{editLabel(item)}</Button><Button variant="danger" on:click={() => onDelete(item)} disabled={!canWrite}>{isSeries(item) ? tr("Delete series", "Удалить серию") : tr("Delete", "Удалить")}</Button></article>{:else}<div class="border border-dashed border-slate/25 p-8 text-center text-sm text-slate/65">{tr("No events this week.", "На этой неделе нет событий.")}</div>{/each}</div>
     {/if}

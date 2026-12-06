@@ -1,12 +1,13 @@
 <script lang="ts">
-    import { onMount } from "svelte";
+    import { onDestroy, onMount } from "svelte";
     import { browser } from "$app/env";
     import { goto } from "$app/navigation";
     import { page as pageState } from "$app/state";
-    import { toStore } from "svelte/store";
+    import { get, toStore } from "svelte/store";
     const page = toStore(() => ({ url: pageState.url }));
     import { cloudApi } from "#lib/api/cloud.ts";
-    import { bestEffortLogoutWithRefresh } from "#lib/auth/session-flow.js";
+    import { logOutPendingSession, signOutOfAccount } from "#lib/auth/accountSignOut.ts";
+    import { automaticRestoreAllowed } from "#lib/auth/pendingLogout.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
     import BrandMark from "#lib/components/BrandMark.svelte";
     import LocaleSwitch from "#lib/components/LocaleSwitch.svelte";
@@ -19,13 +20,15 @@
     import Badge from "#lib/components/ui/Badge.svelte";
     import Button from "#lib/components/ui/Button.svelte";
     import {
-        lockWebVault,
+        accountScope,
+        activeWebVaultScope,
         unlockWebVaultFromLocalUnlock,
     } from "#lib/cryptoVault.ts";
     import { locale } from "#lib/i18n.ts";
     import { appState } from "#lib/stores/app.ts";
     import { notify } from "#lib/stores/notifications.ts";
     import { requestManualSync, resetSyncState } from "#lib/stores/sync.ts";
+    import { retryPendingRemovals } from "#lib/engine/files.ts";
 
     const copy = {
         en: {
@@ -44,7 +47,6 @@
             signedOut: "Not signed in",
             locked: "Your server session is available, but sign in again to unlock encrypted browser data.",
             restored: "Session restored.",
-            loggedOut: "Logged out.",
             general: "General",
             security: "Security",
             devices: "Devices & sessions",
@@ -68,7 +70,6 @@
             signedOut: "Вход не выполнен",
             locked: "Серверная сессия доступна, но для расшифровки данных браузера нужно войти ещё раз.",
             restored: "Сессия восстановлена.",
-            loggedOut: "Вы вышли из аккаунта.",
             general: "Общие",
             security: "Безопасность",
             devices: "Устройства и сессии",
@@ -173,66 +174,81 @@
 
     const logout = async () => {
         mobileMenuOpen = false;
-        await bestEffortLogoutWithRefresh({
-            accessToken: tokenStore.getAccessToken(),
-            logout: (accessToken: string) =>
-                cloudApi.logout($appState.cloudBaseUrl, accessToken),
-            refresh: () => cloudApi.refresh($appState.cloudBaseUrl),
-            onAccessTokenRotated: (accessToken: string) =>
-                tokenStore.setAccessToken(accessToken),
-        });
-        tokenStore.clear();
-        lockWebVault();
-        resetSyncState();
-        appState.update((state) => ({
-            ...state,
-            currentUsername: "",
-            accessToken: null,
-            totpContinuationToken: null,
-            collections: [],
-        }));
-        notify(text.loggedOut, { kind: "success", source: "Kamori" });
+        await signOutOfAccount();
         await goto("/app/sign-in");
     };
 
-    onMount(() => {
-        if (!$appState.accessToken) {
-            void (async () => {
-                try {
-                    const rotated = await cloudApi.refresh($appState.cloudBaseUrl);
-                    const username = rotated.username.trim();
-                    const unlocked = username
-                        ? await unlockWebVaultFromLocalUnlock(
-                              $appState.cloudBaseUrl,
-                              username,
-                          )
-                        : null;
-                    if (!unlocked) {
-                        appState.update((state) => ({
-                            ...state,
-                            currentUsername: username,
-                            accessToken: null,
-                        }));
-                        notify(text.locked, { kind: "warning", source: "Kamori" });
-                        return;
-                    }
-                    tokenStore.setAccessToken(rotated.access_token);
-                    appState.update((state) => ({
-                        ...state,
-                        currentUsername: username,
-                        accessToken: rotated.access_token,
-                    }));
-                    notify(text.restored, { kind: "success", source: "Kamori" });
-                    if (firstSegment === "sign-in") await goto("/app");
-                } catch {
-                    // No active cookie-backed session.
-                }
-            })();
+    /**
+     * Restores the session from the cookie, and unlocks the vault if this browser keeps
+     * the key for it. Never after a sign-out on this device (until the next sign-in):
+     * the cookie of a logout the server did not confirm can still work.
+     */
+    const restoreSession = async () => {
+        if ($appState.accessToken || !automaticRestoreAllowed()) return;
+        try {
+            const rotated = await cloudApi.refresh($appState.cloudBaseUrl);
+            const username = rotated.username.trim();
+            const unlocked = username
+                ? await unlockWebVaultFromLocalUnlock(
+                      $appState.cloudBaseUrl,
+                      username,
+                  )
+                : null;
+            if (!unlocked) {
+                appState.update((state) => ({
+                    ...state,
+                    currentUsername: username,
+                    accessToken: null,
+                }));
+                notify(text.locked, { kind: "warning", source: "Kamori" });
+                return;
+            }
+            tokenStore.setAccessToken(rotated.access_token);
+            appState.update((state) => ({
+                ...state,
+                currentUsername: username,
+                accessToken: rotated.access_token,
+            }));
+            notify(text.restored, { kind: "success", source: "Kamori" });
+            if (firstSegment === "sign-in") await goto("/app");
+        } catch {
+            // No active cookie-backed session.
         }
+    };
+
+    /** A page back from the back-forward cache comes back locked (AppWorkspace's `pagehide`). */
+    const onPageShow = (event: PageTransitionEvent) => {
+        if (event.persisted) void restoreSession();
+    };
+
+    // A logout the server did not confirm is sent again: now, when the device is back
+    // online, and every half minute while this page is open.
+    const PENDING_LOGOUT_RETRY_MS = 30_000;
+    let pendingLogoutTimer: ReturnType<typeof setInterval> | undefined;
+    const retryPendingLogout = () => void logOutPendingSession($appState.cloudBaseUrl);
+
+    onMount(() => {
+        // Engine files that an account deletion could not remove go now, in the
+        // background: never those of the account signed in here, nor any whose
+        // engine runs in another tab.
+        void retryPendingRemovals({
+            inUse: async (scope) => {
+                const { cloudBaseUrl, currentUsername } = get(appState);
+                return scope === activeWebVaultScope()
+                    || (!!currentUsername && scope === await accountScope(cloudBaseUrl, currentUsername));
+            },
+        }).catch(() => {});
+        void restoreSession();
+        retryPendingLogout();
+        pendingLogoutTimer = setInterval(retryPendingLogout, PENDING_LOGOUT_RETRY_MS);
 
         if ($page.url.searchParams.get("start") === "signup") {
             void goto("/app/sign-up", { replaceState: true });
         }
+    });
+
+    onDestroy(() => {
+        if (pendingLogoutTimer) clearInterval(pendingLogoutTimer);
     });
 </script>
 
@@ -240,6 +256,8 @@
     on:keydown={(event) => {
         if (event.key === "Escape") mobileMenuOpen = false;
     }}
+    on:pageshow={onPageShow}
+    on:online={retryPendingLogout}
 />
 
 {#if !$appState.accessToken}

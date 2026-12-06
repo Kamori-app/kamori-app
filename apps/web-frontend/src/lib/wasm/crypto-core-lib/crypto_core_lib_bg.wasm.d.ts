@@ -1,7 +1,6 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
-export const assign_pim_branch_graph: (a: number, b: number, c: any) => [number, number, number];
 export const decrypt_group_key_from_peer: (a: any, b: number, c: number) => [number, number, number, number];
 export const decrypt_payload: (a: any, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const decrypt_vault_bytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -14,16 +13,13 @@ export const generate_qr_svg: (a: number, b: number) => [number, number, number,
 export const generate_web_device_identity: () => [number, number, number];
 export const generate_x25519_keypair: () => [number, number, number];
 export const master_key_to_recovery_phrase: (a: number, b: number) => [number, number, number, number];
-export const materialize_pim_operation: (a: any, b: number, c: number) => [number, number, number, number];
 export const opaque_signin_finish: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const opaque_signin_start: (a: number, b: number) => [number, number, number];
 export const opaque_signup_finish: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const opaque_signup_start: (a: number, b: number) => [number, number, number];
-export const open_operation_envelope: (a: any, b: number, c: number) => [number, number, number, number];
 export const recovery_phrase_to_master_key: (a: number, b: number) => [number, number, number, number];
 export const seal_operation_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => [number, number, number];
 export const unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-export const verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
 export const wrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

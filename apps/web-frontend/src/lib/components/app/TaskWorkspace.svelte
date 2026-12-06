@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue } from "#lib/pim.ts";
-    import { localDateTimeToTemporal, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
+    import { keepUntouched, localDateTimeToTemporal, temporalToDate, temporalToInputValue, touchedFields } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     export let spaces: { id: string; name: string }[] = [];
@@ -13,12 +13,17 @@
     export let onSave: (
         item: MaterializedPimItem | undefined,
         fields: Record<string, PimValue>,
+        attempt?: string,
     ) => Promise<void>;
     export let onToggle: (item: MaterializedPimItem, completed: boolean) => Promise<void>;
     export let onDelete: (item: MaterializedPimItem) => Promise<void>;
 
     let editorOpen = false;
+    /** One per opening of the editor: a submit again after a failure repeats the first one. */
+    let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
+    /** The inputs as the editor opened the stored version; a field whose inputs are still so is not the user's change. */
+    let opened: Record<string, unknown> | undefined;
     let title = "";
     let notes = "";
     let dueAt = "";
@@ -64,6 +69,7 @@
 
     const reset = () => {
         editing = undefined;
+        opened = undefined;
         title = "";
         notes = "";
         dueAt = "";
@@ -75,7 +81,7 @@
 
     const openCreate = () => {
         reset();
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
 
     const openEdit = (item: MaterializedPimItem) => {
@@ -88,7 +94,47 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
-        editorOpen = true;
+        opened = formInputs();
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
+    };
+
+    /** The inputs the fields are made of, as plain values. */
+    const formInputs = (): Record<string, unknown> => ({ title, notes, dueAt, priority, reminderMinutes, categories });
+    const fieldInputs: Record<string, readonly string[]> = {
+        title: ["title"],
+        notes: ["notes"],
+        due_at: ["dueAt"],
+        priority: ["priority"],
+        reminder_minutes: ["reminderMinutes"],
+        categories: ["categories"],
+    };
+
+    /**
+     * The fields of the form; throws for a due time that does not exist. The due time
+     * is made only when `withDue`: when it is not the user's change, it is left as stored.
+     */
+    const formFields = (withDue: boolean): Record<string, PimValue> => {
+        const originalDue = editing?.fields.due_at;
+        const originalZone = originalDue?.type === "record" && originalDue.value.kind === "zoned_datetime"
+            ? originalDue.value.timezone
+            : undefined;
+        return {
+            title: { type: "text", value: title.trim() },
+            notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
+            due_at: withDue && dueAt
+                ? dueAt === temporalToInputValue(originalDue)
+                    ? originalDue ?? { type: "null" }
+                    : { type: "record", value: localDateTimeToTemporal(dueAt, originalZone) }
+                : { type: "null" },
+            priority: { type: "integer", value: Number(priority) },
+            reminder_minutes: reminderMinutes
+                ? { type: "integer", value: Number(reminderMinutes) }
+                : { type: "null" },
+            categories: {
+                type: "text_list",
+                value: categories.split(",").map((value) => value.trim()).filter(Boolean),
+            },
+        };
     };
 
     const save = async () => {
@@ -98,29 +144,11 @@
             return;
         }
         try {
-            const originalDue = editing?.fields.due_at;
-            const originalZone = originalDue?.type === "record" && originalDue.value.kind === "zoned_datetime"
-                ? originalDue.value.timezone
-                : undefined;
-            const fields: Record<string, PimValue> = {
-                title: { type: "text", value: normalizedTitle },
-                notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
-                due_at: dueAt
-                    ? dueAt === temporalToInputValue(originalDue)
-                        ? originalDue ?? { type: "null" }
-                        : { type: "record", value: localDateTimeToTemporal(dueAt, originalZone) }
-                    : { type: "null" },
-                priority: { type: "integer", value: Number(priority) },
-                reminder_minutes: reminderMinutes
-                    ? { type: "integer", value: Number(reminderMinutes) }
-                    : { type: "null" },
-                categories: {
-                    type: "text_list",
-                    value: categories.split(",").map((value) => value.trim()).filter(Boolean),
-                },
-            };
+            // A field is the user's change only when the user edited one of its inputs.
+            const touched = touchedFields(fieldInputs, opened, formInputs());
+            const fields = formFields(!editing || touched.has("due_at"));
             if (!editing) fields.completed = { type: "boolean", value: false };
-            await onSave(editing, fields);
+            await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {
@@ -177,7 +205,7 @@
     {:else}
         <div class="space-y-2">
             {#each openItems as item}
-                <article class="grid gap-3 border border-slate/15 bg-white/70 p-4 sm:grid-cols-[auto_1fr_auto]">
+                <article class="grid gap-3 border border-slate/15 bg-white/70 p-4 sm:grid-cols-[auto_1fr_auto]" data-item-id={item.resourceId} data-projection-id={item.projectionId}>
                     <input class="mt-1 size-5 accent-emerald-700" type="checkbox" checked={false} aria-label={tr("Complete task", "Выполнить задачу")} disabled={!canWrite || busy === `task-${item.resourceId}`} on:change={() => onToggle(item, true)} />
                     <div class="min-w-0">
                         <h2 class="font-semibold text-slate">{item.title}</h2>
@@ -203,7 +231,7 @@
             <h2 class="font-heading text-lg font-semibold text-slate">{tr("Completed", "Выполненные")}</h2>
             <div class="mt-2 space-y-2">
                 {#each completedItems as item}
-                    <article class="flex items-center gap-3 border border-slate/10 bg-sand/35 p-3">
+                    <article class="flex items-center gap-3 border border-slate/10 bg-sand/35 p-3" data-item-id={item.resourceId} data-projection-id={item.projectionId}>
                         <input class="size-5 accent-emerald-700" type="checkbox" checked aria-label={tr("Reopen task", "Вернуть задачу")} disabled={!canWrite} on:change={() => onToggle(item, false)} />
                         <div class="min-w-0 flex-1"><p class="truncate text-slate/60 line-through">{item.title}</p></div>
                         <Button variant="ghost" on:click={() => openEdit(item)} disabled={!canWrite}>{tr("Edit", "Изменить")}</Button>

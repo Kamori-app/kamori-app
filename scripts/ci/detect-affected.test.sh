@@ -100,7 +100,16 @@ for ui_input in \
   tests/acceptance/fixtures/inviteUi.js \
   tests/acceptance/specs/pim-recurrence.spec.ts \
   tests/acceptance/fixtures/calendarCorpus.js \
-  tests/acceptance/fixtures/taskEditor.bundle.mjs; do
+  tests/acceptance/fixtures/taskEditor.bundle.mjs \
+  tests/acceptance/web-engine.config.ts \
+  tests/acceptance/specs/web-engine.spec.ts \
+  tests/acceptance/fixtures/webEngine.bundle.mjs \
+  tests/acceptance/fixtures/webEngine.html \
+  tests/acceptance/fixtures/webEngine.ts \
+  tests/acceptance/fixtures/webEnginePim.ts \
+  tests/acceptance/fixtures/webEngineTabs.ts \
+  tests/acceptance/fixtures/webEngineWorker.ts \
+  tests/acceptance/fixtures/opfsHelper.ts; do
   assert_case "frontend UI input: $ui_input" "$web" "$ui_input"
 done
 

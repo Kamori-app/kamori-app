@@ -402,12 +402,6 @@ export type ReauthAction =
   | "recovery_settings"
   | "security_settings";
 
-export interface StoredOperation {
-  space_seq: number;
-  received_at_unix_ms: number;
-  envelope: OperationEnvelopeV1;
-}
-
 export interface CreateInviteCodeRequest {
   space_id: string;
   rotation_id: string;
@@ -1102,28 +1096,6 @@ export const cloudApi = {
         key_epoch: keyEpoch,
         encrypted_key_package: encryptedKeyPackage,
       },
-      accessToken,
-    ),
-
-  appendOperation: (
-    baseUrl: string,
-    envelope: OperationEnvelopeV1,
-    accessToken: string,
-  ) =>
-    postMsgpack<
-      { envelope: OperationEnvelopeV1 },
-      { accepted: boolean; duplicate: boolean; space_seq: number }
-    >(baseUrl, "/operations", { envelope }, accessToken),
-
-  listOperations: (
-    baseUrl: string,
-    spaceId: string,
-    since: number,
-    accessToken: string,
-  ) =>
-    getMsgpack<{ operations: StoredOperation[]; next_cursor: number }>(
-      baseUrl,
-      `/operations?space_id=${encodeURIComponent(spaceId)}&since=${encodeURIComponent(String(since))}`,
       accessToken,
     ),
 

@@ -26,12 +26,15 @@
         encryptVaultBytes,
     } from "#lib/opaqueClient.ts";
     import {
+        accountScope,
+        activeWebVaultScope,
         getActiveWebDevice,
         deleteWebVaultAccount,
         loadSpaceKey,
         lockWebVault,
         withActiveMasterKey,
     } from "#lib/cryptoVault.ts";
+    import { ENGINE_IN_USE_MESSAGE } from "#lib/engine/files.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
     import { normalizeCloudBaseUrl } from "#lib/endpoint.ts";
     import { appState } from "#lib/stores/app.ts";
@@ -194,6 +197,11 @@
             operation,
             refresh: () => cloudApi.refresh($appState.cloudBaseUrl),
             onAccessTokenRotated: persistRotatedAccessToken,
+            // Another account's session (signed in in another tab) is never used here;
+            // the workspace stops on that sign-in.
+            isAccount: async (username: string) =>
+                (await accountScope($appState.cloudBaseUrl, username)) === activeWebVaultScope(),
+            onAccountChanged: () => {},
             onRefreshUnauthorized: () => {
                 tokenStore.clear();
                 appState.update((state) => ({
@@ -1250,7 +1258,20 @@
                     accessToken,
                 ),
             );
-            await deleteWebVaultAccount($appState.cloudBaseUrl, username);
+            // The server has deleted the account: from here on, this page is signed
+            // out whatever happens to the local data.
+            let localFailure = "";
+            try {
+                await deleteWebVaultAccount($appState.cloudBaseUrl, username);
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                localFailure = message === ENGINE_IN_USE_MESSAGE
+                    ? localized(
+                        "another Kamori tab still uses this account's engine",
+                        "другая вкладка Kamori ещё использует движок этого аккаунта",
+                    )
+                    : message.replace(/[.\s]+$/, "");
+            }
             tokenStore.clear();
             appState.update((state) => ({
                 ...state,
@@ -1261,10 +1282,17 @@
                 syncedItemsTotal: 0,
                 lastSyncedSeq: 0,
             }));
-            setNotice(localized(
-                "Account and local encrypted browser data deleted.",
-                "Аккаунт и локальные зашифрованные данные браузера удалены.",
-            ));
+            if (localFailure) {
+                notify(localized(
+                    `Account deleted. Local browser data could not be removed: ${localFailure}. Kamori will try again the next time it starts.`,
+                    `Аккаунт удалён. Локальные данные браузера удалить не удалось: ${localFailure}. Kamori попробует ещё раз при следующем запуске.`,
+                ), { kind: "warning", source: t("Web Settings"), persistent: true });
+            } else {
+                setNotice(localized(
+                    "Account and local encrypted browser data deleted.",
+                    "Аккаунт и локальные зашифрованные данные браузера удалены.",
+                ));
+            }
             accountDeletePassword = "";
             accountDeleteTotp = "";
             accountDeleteConfirmation = "";

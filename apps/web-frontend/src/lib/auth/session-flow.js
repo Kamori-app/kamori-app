@@ -10,7 +10,33 @@ export const isUnauthorizedError = (error) =>
   );
 
 /**
- * Runs an authenticated operation with one refresh retry on 401.
+ * True when Kamori itself refused with 401: the error carries the three fields
+ * of its body. A proxy's 401 has no such body and ends nothing.
+ */
+export const isSessionEndedError = (error) =>
+  isUnauthorizedError(error) &&
+  typeof error.code === "string" &&
+  typeof error.message === "string" &&
+  typeof error.request_id === "string";
+
+/**
+ * Why a token refresh failed, in the engine's words: only a Kamori 401 ends the
+ * session; a browser that says it has no network is offline; anything else
+ * (a proxy, a timeout, 5xx, 429) is a temporary failure.
+ */
+export const refreshFailure = (error) => {
+  if (isSessionEndedError(error)) return "session_ended";
+  if (globalThis.navigator?.onLine === false) return "offline";
+  return "unavailable";
+};
+
+/**
+ * Runs an authenticated operation with one refresh retry on 401. The session
+ * ends only when the refresh gets Kamori's 401. With `isAccount`, the refreshed
+ * session must be this page's account (as the engine's `accessTokenAnswers`
+ * checks): a refresh that names another account, or none, calls
+ * `onAccountChanged` and fails with `account_changed`; its token is never used
+ * nor kept.
  */
 export const runWithAccessRefreshRetry = async ({
   getAccessToken,
@@ -18,6 +44,8 @@ export const runWithAccessRefreshRetry = async ({
   refresh,
   onAccessTokenRotated,
   onRefreshUnauthorized,
+  isAccount,
+  onAccountChanged,
   missingAccessTokenMessage = "Sign in first.",
   refreshUnauthorizedMessage = "Session expired. Sign in again.",
 }) => {
@@ -34,29 +62,41 @@ export const runWithAccessRefreshRetry = async ({
     }
   }
 
+  let rotated;
   try {
-    const rotated = await refresh();
-    const rotatedAccessToken =
-      typeof rotated?.access_token === "string"
-        ? rotated.access_token.trim()
-        : "";
-    if (!rotatedAccessToken) {
-      throw new Error("refresh did not return access token");
-    }
-
-    onAccessTokenRotated?.(rotatedAccessToken);
-    return await operation(rotatedAccessToken);
+    rotated = await refresh();
   } catch (refreshError) {
-    if (isUnauthorizedError(refreshError)) {
+    // Only the refresh itself can end the session, and only Kamori's own 401.
+    if (isSessionEndedError(refreshError)) {
       onRefreshUnauthorized?.();
       throw new Error(refreshUnauthorizedMessage);
     }
     throw refreshError;
   }
+  const rotatedAccessToken =
+    typeof rotated?.access_token === "string"
+      ? rotated.access_token.trim()
+      : "";
+  if (!rotatedAccessToken) {
+    throw new Error("refresh did not return access token");
+  }
+  if (isAccount) {
+    const username = typeof rotated?.username === "string" ? rotated.username.trim() : "";
+    if (!username || !(await isAccount(username))) {
+      onAccountChanged?.();
+      throw Object.assign(new Error("Another account signed in in another tab."), { code: "account_changed" });
+    }
+  }
+
+  onAccessTokenRotated?.(rotatedAccessToken);
+  return await operation(rotatedAccessToken);
 };
 
 /**
  * Performs best-effort logout and retries once via refresh when logout returns 401.
+ * Answers whether the server session is over: the server took the logout, or its
+ * refresh answered Kamori's 401. Any other outcome (offline, a timeout, 5xx, no
+ * token in memory) is not a confirmed logout.
  */
 export const bestEffortLogoutWithRefresh = async ({
   accessToken,
@@ -65,31 +105,38 @@ export const bestEffortLogoutWithRefresh = async ({
   onAccessTokenRotated,
 }) => {
   if (!accessToken) {
-    return;
+    return false;
   }
 
   try {
     await logout(accessToken);
-    return;
+    return true;
   } catch (error) {
     if (!isUnauthorizedError(error)) {
-      return;
+      return false;
     }
   }
 
+  let rotated;
   try {
-    const rotated = await refresh();
-    const rotatedAccessToken =
-      typeof rotated?.access_token === "string"
-        ? rotated.access_token.trim()
-        : "";
-    if (!rotatedAccessToken) {
-      return;
-    }
+    rotated = await refresh();
+  } catch (refreshError) {
+    // The session is already over: nothing is left to end.
+    return isSessionEndedError(refreshError);
+  }
+  const rotatedAccessToken =
+    typeof rotated?.access_token === "string"
+      ? rotated.access_token.trim()
+      : "";
+  if (!rotatedAccessToken) {
+    return false;
+  }
 
-    onAccessTokenRotated?.(rotatedAccessToken);
+  onAccessTokenRotated?.(rotatedAccessToken);
+  try {
     await logout(rotatedAccessToken);
+    return true;
   } catch {
-    // best-effort: ignore follow-up logout errors
+    return false;
   }
 };

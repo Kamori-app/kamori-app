@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
 use uuid::Uuid;
 use zeroize::ZeroizeOnDrop;
 
-use super::outbox::HoldState;
+use super::{CloudError, cloud::AccessTokenSource, outbox::HoldState};
+use crate::pim::{PimResourceKind, PimValue};
 
 /// Resource kind supported by the local DAV cache.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -71,7 +73,191 @@ impl DavResourceKind {
 }
 
 /// Raw SQLCipher key. A ready key skips the passphrase derivation on every open.
-pub type CacheKey = [u8; 32];
+///
+/// Without a salt, SQLCipher keeps the random one it wrote into a new file. The
+/// browser's storage gives a new file zeros there, so the web cache passes its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CacheKey {
+    key: [u8; 32],
+    salt: Option<[u8; 16]>,
+}
+
+impl CacheKey {
+    /// A key whose salt SQLCipher chooses and keeps in the file.
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self { key, salt: None }
+    }
+
+    /// A key with the salt of a new file, which the file then keeps.
+    pub const fn with_salt(key: [u8; 32], salt: [u8; 16]) -> Self {
+        Self {
+            key,
+            salt: Some(salt),
+        }
+    }
+
+    pub fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    pub fn salt(&self) -> Option<&[u8; 16]> {
+        self.salt.as_ref()
+    }
+}
+
+impl From<[u8; 32]> for CacheKey {
+    fn from(key: [u8; 32]) -> Self {
+        Self::new(key)
+    }
+}
+
+impl TryFrom<&[u8]> for CacheKey {
+    type Error = std::array::TryFromSliceError;
+
+    fn try_from(key: &[u8]) -> Result<Self, Self::Error> {
+        Ok(Self::new(key.try_into()?))
+    }
+}
+
+impl std::fmt::Debug for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheKey")
+            .field("key", &"<redacted>")
+            .field("salt", &self.salt.map(hex::encode))
+            .finish()
+    }
+}
+
+/// The head the user edited is not the head of the branch any more: it changed since
+/// the item was loaded. Nothing was written.
+#[derive(Debug, thiserror::Error)]
+#[error("PIM branch changed since it was loaded; sync and retry")]
+pub struct BranchChanged;
+
+/// The space has no key on this device, so nothing can be written to it.
+#[derive(Debug, thiserror::Error)]
+#[error("missing current key for security space {0}")]
+pub struct MissingSpaceKey(pub Uuid);
+
+/// The space's key is not registered, so there is none to forget. The web forgets the
+/// keys of vanished spaces after a reload, when none is registered yet.
+#[derive(Debug, thiserror::Error)]
+#[error("missing key for security space {0}")]
+pub struct KeyNotRegistered(pub Uuid);
+
+/// This device has no approved identity to sign edits with.
+#[derive(Debug, thiserror::Error)]
+#[error("this device has not been approved for encrypted writes")]
+pub struct NotApproved;
+
+/// The deletion has no version before it on this device, so there is nothing to bring
+/// back: it was never seen with contents, or a snapshot has replaced its history.
+#[derive(Debug, thiserror::Error)]
+#[error("the deleted item's contents are not on this device and cannot be restored")]
+pub struct NothingToRestore;
+
+/// What a first-party client is told about an error of the runner: the code of the
+/// engine protocol, and for [`EditChanged`] its counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorCode {
+    pub code: String,
+    pub edit_changed: Option<EditChanged>,
+}
+
+/// The code of an error the runner gives, found through any `anyhow` context. `None`
+/// for a fault that has no code of its own.
+pub fn error_code(error: &anyhow::Error) -> Option<ErrorCode> {
+    fn find<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
+        error.chain().find_map(|cause| cause.downcast_ref::<T>())
+    }
+    let plain = |code: &str| {
+        Some(ErrorCode {
+            code: code.to_owned(),
+            edit_changed: None,
+        })
+    };
+    if find::<CacheOpenError>(error).is_some() {
+        plain("cache_unreadable")
+    } else if find::<BranchChanged>(error).is_some() {
+        plain("branch_changed")
+    } else if find::<MissingSpaceKey>(error).is_some() {
+        plain("missing_key")
+    } else if find::<NotApproved>(error).is_some() {
+        plain("not_approved")
+    } else if find::<NothingToRestore>(error).is_some() {
+        plain("not_restorable")
+    } else if let Some(changed) = find::<EditChanged>(error) {
+        Some(ErrorCode {
+            code: "edit_changed".to_owned(),
+            edit_changed: Some(*changed),
+        })
+    } else {
+        find::<CloudError>(error).and_then(|cloud| plain(cloud.code()))
+    }
+}
+
+/// An item branch as a first-party client shows it, with the fields the core reads
+/// from its text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PimItem {
+    pub space_id: Uuid,
+    pub item_id: Uuid,
+    pub projection_id: String,
+    pub head_operation_id: Uuid,
+    pub kind: PimResourceKind,
+    /// `None` if the core cannot read the text. The item is listed all the same.
+    pub fields: Option<BTreeMap<String, PimValue>>,
+    pub payload: Option<String>,
+    /// More than one branch of the item is not deleted.
+    pub conflict: bool,
+}
+
+/// A deleted branch, as the trash shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeletedPimItem {
+    pub space_id: Uuid,
+    pub item_id: Uuid,
+    pub projection_id: String,
+    /// The kind of the version that can be restored. Without one, a deleted calendar
+    /// entry is taken for an event.
+    pub kind: PimResourceKind,
+    /// The deletion; a restore is made from it.
+    pub tombstone_operation_id: Uuid,
+    /// False if this device has no version before the deletion.
+    pub restorable: bool,
+    /// The fields of the version a restore brings back, if the core can read it.
+    pub fields: Option<BTreeMap<String, PimValue>>,
+    /// When the deletion was made, while it waits to be sent. The server's log keeps
+    /// no time for it.
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// What a key rotation of a space sends, from one read of the cache: the log
+/// position it covers, a signed snapshot under the new key for each item known in
+/// full through it, and the items known only in part, which it names instead.
+#[derive(Clone, Debug)]
+pub struct RotationInputs {
+    pub base: u64,
+    pub snapshots: Vec<crate::operation_envelope::OperationEnvelopeV1>,
+    pub quarantined_streams: Vec<Uuid>,
+}
+
+/// How many items a space has, and how many deleted branches its trash shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemCount {
+    pub space_id: Uuid,
+    /// Items with at least one branch that is not deleted.
+    pub items: u32,
+    pub deleted: u32,
+}
+
+/// What a save or a deletion wrote, or wrote earlier under the same operation id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedEdit {
+    pub operation_id: Uuid,
+    pub item_id: Uuid,
+    pub projection_id: String,
+}
 
 /// The cache file exists but cannot be opened: the supplied key is wrong or the file
 /// is damaged. SQLCipher cannot always tell the two apart.
@@ -86,7 +272,7 @@ pub enum CacheOpenError {
 }
 
 /// Configuration for [`super::LocalBridgeRunner`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalBridgeConfig {
     /// Path to the local SQLite cache file.
     pub sqlite_path: PathBuf,
@@ -100,12 +286,37 @@ pub struct LocalBridgeConfig {
     pub access_token: String,
     /// Opaque refresh token used to rotate expired access tokens.
     pub refresh_token: Option<String>,
+    /// Where new access tokens come from instead of a refresh: the web page. With it the
+    /// access token may be empty, and the first request asks for one.
+    pub access_token_source: Option<AccessTokenSource>,
     /// Approved device identity used to sign locally-created operations.
     pub device_identity: Option<LocalDeviceIdentity>,
     /// Dedicated random Basic Auth username for localhost DAV clients.
     pub dav_username: Option<String>,
     /// Dedicated random Basic Auth password for localhost DAV clients.
     pub dav_password: Option<String>,
+}
+
+/// As derived, except for the token source, which is only named.
+impl std::fmt::Debug for LocalBridgeConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalBridgeConfig")
+            .field("sqlite_path", &self.sqlite_path)
+            .field("sqlite_key", &self.sqlite_key)
+            .field("bind_addr", &self.bind_addr)
+            .field("cloud_base_url", &self.cloud_base_url)
+            .field("access_token", &self.access_token)
+            .field("refresh_token", &self.refresh_token)
+            .field(
+                "access_token_source",
+                &self.access_token_source.as_ref().map(|_| "page"),
+            )
+            .field("device_identity", &self.device_identity)
+            .field("dav_username", &self.dav_username)
+            .field("dav_password", &self.dav_password)
+            .finish()
+    }
 }
 
 impl LocalBridgeConfig {
@@ -122,6 +333,7 @@ impl LocalBridgeConfig {
             cloud_base_url: cloud_base_url.into(),
             access_token: access_token.into(),
             refresh_token: None,
+            access_token_source: None,
             device_identity: None,
             dav_username: None,
             dav_password: None,
@@ -135,14 +347,20 @@ impl LocalBridgeConfig {
     }
 
     /// Sets SQLCipher key used for local cache encryption at rest.
-    pub fn with_sqlite_key(mut self, key: CacheKey) -> Self {
-        self.sqlite_key = Some(key);
+    pub fn with_sqlite_key(mut self, key: impl Into<CacheKey>) -> Self {
+        self.sqlite_key = Some(key.into());
         self
     }
 
     /// Sets refresh token used for access token rotation.
     pub fn with_refresh_token(mut self, refresh_token: impl Into<String>) -> Self {
         self.refresh_token = Some(refresh_token.into());
+        self
+    }
+
+    /// Gets access tokens from `source` instead of rotating a refresh token.
+    pub fn with_access_token_source(mut self, source: AccessTokenSource) -> Self {
+        self.access_token_source = Some(source);
         self
     }
 
@@ -233,6 +451,9 @@ pub enum SyncStopReason {
     /// The server answered late, with a failure of its own or not at all.
     Unavailable,
     SessionEnded,
+    /// The server refused the access token the web page has just given. The session
+    /// may still be alive; only the page knows.
+    AccessRefused,
     AccessLost,
     SpaceTrashed,
     /// The log continues with a key this device does not have.
@@ -244,11 +465,12 @@ pub enum SyncStopReason {
 }
 
 impl SyncStopReason {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Offline,
         Self::RateLimited,
         Self::Unavailable,
         Self::SessionEnded,
+        Self::AccessRefused,
         Self::AccessLost,
         Self::SpaceTrashed,
         Self::MissingKey,
@@ -268,6 +490,7 @@ impl SyncStopReason {
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::SessionEnded => "session_ended",
+            Self::AccessRefused => "access_refused",
             Self::AccessLost => "access_lost",
             Self::SpaceTrashed => "space_trashed",
             Self::MissingKey => "missing_key",

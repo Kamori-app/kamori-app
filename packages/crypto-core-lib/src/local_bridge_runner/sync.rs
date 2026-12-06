@@ -14,8 +14,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, SpaceStatus, SpaceSyncReport,
-    SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox, sync_scope,
+    CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, MaybeSend, SpaceStatus,
+    SpaceSyncReport, SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox,
+    sync_scope,
 };
 use crate::operation_envelope::OperationEnvelopeV1;
 
@@ -100,7 +101,7 @@ impl LocalBridgeRunner {
     /// its own before waiting for the end.
     pub fn send_pending(
         &self,
-    ) -> impl Future<Output = BTreeMap<Uuid, SpaceSyncReport>> + Send + use<> {
+    ) -> impl Future<Output = BTreeMap<Uuid, SpaceSyncReport>> + MaybeSend + use<> {
         let pass = self.state.begin_pass();
         async move {
             match pass {
@@ -184,16 +185,61 @@ impl LocalBridgeRunner {
         operation_id: Uuid,
         shown_dependents: Option<u32>,
     ) -> Result<u32> {
+        self.discard(space_id, operation_id, shown_dependents, None)
+            .await
+    }
+
+    /// The same under the id the caller chose for the discard, so that the caller can
+    /// repeat one whose answer it did not get. A repeat changes nothing and answers the
+    /// first count, even before the device's identity is back.
+    pub async fn discard_blocked_edit_as(
+        &self,
+        space_id: Uuid,
+        operation_id: Uuid,
+        shown_dependents: Option<u32>,
+        client_op_id: Uuid,
+    ) -> Result<u32> {
+        let earlier = self
+            .state
+            .read_cache(move |conn| {
+                outbox::earlier_discard(conn, space_id, client_op_id, operation_id)
+            })
+            .await?;
+        if let Some(discarded) = earlier {
+            return Ok(discarded);
+        }
+        self.discard(space_id, operation_id, shown_dependents, Some(client_op_id))
+            .await
+    }
+
+    async fn discard(
+        &self,
+        space_id: Uuid,
+        operation_id: Uuid,
+        shown_dependents: Option<u32>,
+        client_op_id: Option<Uuid>,
+    ) -> Result<u32> {
         let author = self.own_device_id().await.context("no device identity")?;
         // The edit must not be on its way to the server at the same time.
         let _sending = self.state.outbox_flush_lock.lock().await;
-        let discarded = self
-            .state
+        self.state
             .write_cache(move |tx| {
-                outbox::discard(tx, space_id, operation_id, Some(author), shown_dependents)
+                // A repeat that arrived meanwhile.
+                if let Some(client_op_id) = client_op_id
+                    && let Some(discarded) =
+                        outbox::earlier_discard(tx, space_id, client_op_id, operation_id)?
+                {
+                    return Ok(discarded);
+                }
+                let discarded =
+                    outbox::discard(tx, space_id, operation_id, Some(author), shown_dependents)?;
+                let discarded = u32::try_from(discarded.len())?;
+                if let Some(client_op_id) = client_op_id {
+                    outbox::remember_discard(tx, space_id, client_op_id, operation_id, discarded)?;
+                }
+                Ok(discarded)
             })
-            .await?;
-        Ok(u32::try_from(discarded.len())?)
+            .await
     }
 
     async fn own_device_id(&self) -> Option<Uuid> {
@@ -219,6 +265,7 @@ impl LocalBridgeState {
     /// Sends what was saved, without making the caller wait. However much is saved
     /// during a pass, one more pass sends it.
     #[cfg(feature = "local-bridge")]
+    #[allow(clippy::disallowed_methods)] // Only the native DAV bridge sends in the background.
     pub(super) fn send_in_background(self: &Arc<Self>) {
         use BackgroundSending::{Again, Idle, Running};
         let mut background = self.background.lock().unwrap();
@@ -351,12 +398,12 @@ impl LocalBridgeState {
         self.collection_keys.read().await.keys().copied().collect()
     }
 
-    async fn read_cache<T: Send + 'static>(
+    pub(super) async fn read_cache<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.read(f)).await?
+        super::rt::spawn_blocking(move || cache.read(f)).await?
     }
 
     /// The caller holds `sync_cycle_lock`.
@@ -557,8 +604,9 @@ impl LocalBridgeState {
 
 /// The next space would meet the same obstacle.
 fn ends_the_cycle(reason: SyncStopReason) -> bool {
-    use SyncStopReason::{Offline, RateLimited, SessionEnded};
-    matches!(reason, Offline | RateLimited | SessionEnded)
+    use SyncStopReason::{AccessRefused, Offline, RateLimited, SessionEnded};
+    // A refused token would be refused for the next space too, after another refresh.
+    matches!(reason, Offline | RateLimited | SessionEnded | AccessRefused)
 }
 
 /// Why a request or an access to the cache stopped a space.
@@ -567,6 +615,7 @@ fn stop(error: anyhow::Error) -> SyncStop {
         Some(CloudError::Offline) => SyncStopReason::Offline,
         Some(CloudError::RateLimited) => SyncStopReason::RateLimited,
         Some(CloudError::SessionEnded) => SyncStopReason::SessionEnded,
+        Some(CloudError::AccessRefused) => SyncStopReason::AccessRefused,
         Some(CloudError::Refused { status: 403, code }) if code == "space_trashed" => {
             SyncStopReason::SpaceTrashed
         }

@@ -1,7 +1,7 @@
 <script lang="ts">
     import Button from "#lib/components/ui/Button.svelte";
     import { locale } from "#lib/i18n.ts";
-    import type { DeletedPimItem } from "#lib/pimHistory.ts";
+    import type { TrashEntry } from "#lib/sync/engineSync.ts";
 
     type Space = {
         id: string;
@@ -12,9 +12,9 @@
     type KindFilter = "all" | "task" | "calendar_event" | "contact";
 
     export let spaces: Space[] = [];
-    export let items: DeletedPimItem[] = [];
+    export let items: TrashEntry[] = [];
     export let busy = "";
-    export let onRestore: (item: DeletedPimItem) => Promise<void>;
+    export let onRestore: (item: TrashEntry) => Promise<void>;
 
     let selectedSpaceId = "all";
     let kind: KindFilter = "all";
@@ -24,18 +24,18 @@
         $locale === "ru" ? russian : english;
     const spaceFor = (spaceId: string) =>
         spaces.find((space) => space.id === spaceId);
-    const kindLabel = (value: DeletedPimItem["kind"]) =>
+    const kindLabel = (value: TrashEntry["kind"]) =>
         value === "task"
             ? tr("Task", "Задача")
             : value === "calendar_event"
               ? tr("Calendar event", "Событие календаря")
               : tr("Contact", "Контакт");
-    const titleFor = (item: DeletedPimItem) =>
+    const titleFor = (item: TrashEntry) =>
         item.title || tr("Deleted item", "Удалённый элемент");
-    const canRestore = (item: DeletedPimItem) => {
+    const canRestore = (item: TrashEntry) => {
         const space = spaceFor(item.spaceId);
         return Boolean(
-            item.restorableProjection &&
+            item.restorable &&
             space?.keyAvailable &&
             space.role !== "reader",
         );
@@ -120,7 +120,7 @@
                         <p class="mt-1 text-xs text-slate/60">
                             {kindLabel(item.kind)} · {spaceFor(item.spaceId)?.name ?? tr("Unknown space", "Неизвестное пространство")}
                         </p>
-                        {#if !item.restorableProjection}
+                        {#if !item.restorable}
                             <p class="mt-2 text-xs text-coral">
                                 {tr(
                                     "The previous encrypted version is not available on this device, so this item cannot be restored here.",

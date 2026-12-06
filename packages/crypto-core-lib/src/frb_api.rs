@@ -528,6 +528,7 @@ mod session_lease_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod credential_tests {
     include!("frb_api/credential_tests.rs");
 }

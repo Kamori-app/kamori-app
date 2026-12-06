@@ -11,7 +11,27 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [features]
 default = ["native", "http-reqwest", "local-bridge"]
 native = []
-sync-runtime = ["native", "http-reqwest", "dep:tokio", "dep:rusqlite"]
+sync-runtime = [
+  "native",
+  "http-reqwest",
+  "dep:tokio",
+  "tokio/rt-multi-thread",
+  "tokio/net",
+  "tokio/time",
+  "dep:rusqlite"
+]
+# The sync runner without DAV, for a dedicated browser Worker (wasm32-unknown-unknown).
+web-runner = [
+  "wasm",
+  "dep:tokio",
+  "dep:rusqlite",
+  "dep:reqwest",
+  "dep:sqlite-wasm-rs",
+  "dep:sqlite-wasm-vfs",
+  "dep:js-sys",
+  "dep:web-sys",
+  "time/wasm-bindgen"
+]
 local-bridge = ["sync-runtime", "dep:axum", "dep:quick-xml"]
 wasm = [
   "wasm-bindgen",
@@ -23,7 +43,7 @@ wasm = [
   "dep:getrandom02"
 ]
 frb = ["flutter_rust_bridge", "native", "sync-runtime", "dep:opaque-ke"]
-http-reqwest = ["reqwest", "native", "dep:rustls", "dep:webpki-roots"]
+http-reqwest = ["dep:reqwest", "native", "dep:rustls", "dep:webpki-roots"]
 flutter_rust_bridge = ["dep:flutter_rust_bridge"]
 
 [dependencies]
@@ -70,7 +90,8 @@ uuid = { version = "1.24", features = ["v4", "v5", "serde", "rng-getrandom"] }
 axum = { version = "0.8", optional = true }
 quick-xml = { version = "0.42", optional = true }
 percent-encoding = "2.3"
-tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "net", "sync", "time"], optional = true }
+# `sync-runtime` adds the threads, sockets and timers the browser does not have.
+tokio = { version = "1.53", features = ["macros", "rt", "sync"], optional = true }
 # Keep at 0.43 or newer: the SQLCipher bundled with 0.41 still contains SQLite
 # 3.53.4, which is affected by CVE-2026-119375.
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"], optional = true }
@@ -81,6 +102,26 @@ chrono-tz = "0.10"
 qrcode = { version = "0.15", optional = true }
 hex = "0.4"
 base64 = "0.23"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# SQLite with SQLCipher for the browser; rusqlite picks it on wasm32. Its host
+# functions (clock, sleep, entropy) come from JavaScript through wasm-bindgen.
+sqlite-wasm-rs = { version = "=0.6.3", default-features = false, features = ["wasm-bindgen"], optional = true }
+# The OPFS storage of the browser cache (`opfs-sahpool`).
+sqlite-wasm-vfs = { version = "=0.3.0", features = ["sahpool"], optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", features = [
+  "DomException",
+  "FileSystemDirectoryHandle",
+  "FileSystemFileHandle",
+  "FileSystemGetDirectoryOptions",
+  "FileSystemGetFileOptions",
+  "FileSystemReadWriteOptions",
+  "FileSystemSyncAccessHandle",
+  "StorageManager",
+  "WorkerGlobalScope",
+  "WorkerNavigator",
+], optional = true }
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

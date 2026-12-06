@@ -5,8 +5,10 @@ network services, credentials, or real contact addresses. Files intentionally
 use CRLF and retain property parameters, folding, and component order.
 
 `corpus.json` contains independently authored expected canonical field subsets.
-Rust checks them through `projection_fields`; web reads the same source files;
-mobile consumes these checked typed fields at its existing model boundary.
+Rust checks them through `projection_fields`; web reads the same source files
+through the sync engine in the browser stand (`web-engine.spec.ts`), and its UI
+gates and recurrence tests start from these fields; mobile consumes these checked
+typed fields at its existing model boundary.
 
 The zoned calendar places a detached override before its master, crosses the
 2026 New York DST transition, and includes EXDATE, RDATE, folded custom values,

@@ -2,6 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue } from "#lib/pim.ts";
+    import { keepUntouched, touchedFields } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     type LabeledValue = { label: string; value: string; raw_head?: string };
@@ -13,14 +14,18 @@
     export let canWrite = false;
     export let items: MaterializedPimItem[] = [];
     export let busy = "";
-    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => Promise<void>;
+    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => Promise<void>;
     export let onDelete: (item: MaterializedPimItem) => Promise<void>;
 
     let search = "";
     let sort: SortMode = "name";
     let favoritesOnly = false;
     let editorOpen = false;
+    /** One per opening of the editor: a submit again after a failure repeats the first one. */
+    let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
+    /** The inputs as the editor opened the stored version; a field whose inputs are still so is not the user's change. */
+    let opened: Record<string, unknown> | undefined;
     let displayName = "";
     let given = "";
     let family = "";
@@ -75,6 +80,7 @@
 
     const reset = () => {
         editing = undefined;
+        opened = undefined;
         displayName = "";
         given = "";
         family = "";
@@ -93,7 +99,7 @@
         addresses = [];
         formError = "";
     };
-    const openCreate = () => { reset(); editorOpen = true; };
+    const openCreate = () => { reset(); submitAttempt = crypto.randomUUID(); editorOpen = true; };
     const openEdit = (item: MaterializedPimItem) => {
         reset();
         editing = item;
@@ -116,38 +122,66 @@
         emails = storedEmails.length > 0 ? storedEmails.map((entry) => ({ ...entry })) : [{ label: "home", value: textField(item, "email") }];
         phones = storedPhones.length > 0 ? storedPhones.map((entry) => ({ ...entry })) : [{ label: "mobile", value: textField(item, "phone") }];
         addresses = (recordsField(item, "addresses") as AddressValue[]).map((entry) => ({ ...entry }));
-        editorOpen = true;
+        opened = formInputs();
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
     const removeEmail = (index: number) => { emails = emails.filter((_, itemIndex) => itemIndex !== index); };
     const removePhone = (index: number) => { phones = phones.filter((_, itemIndex) => itemIndex !== index); };
     const removeAddress = (index: number) => { addresses = addresses.filter((_, itemIndex) => itemIndex !== index); };
 
+    /** The display name: as entered, or else made of the name's parts. */
+    const formTitle = () => displayName.trim() || [prefix, given, middle, family, suffix]
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .join(" ");
+    /** The inputs the fields are made of, as plain values (the lists copied). */
+    const formInputs = (): Record<string, unknown> => JSON.parse(JSON.stringify({
+        displayName, given, family, middle, prefix, suffix, organization, jobTitle, birthday, url, notes, categories, favorite,
+        emails, phones, addresses,
+    }));
+    const nameInputs = ["given", "family", "middle", "prefix", "suffix"];
+    const fieldInputs: Record<string, readonly string[]> = {
+        // The display name is made of the name's parts when none is entered.
+        title: ["displayName", ...nameInputs],
+        name: nameInputs,
+        emails: ["emails"],
+        phones: ["phones"],
+        addresses: ["addresses"],
+        organization: ["organization"],
+        job_title: ["jobTitle"],
+        birthday: ["birthday"],
+        url: ["url"],
+        notes: ["notes"],
+        favorite: ["favorite"],
+        categories: ["categories"],
+    };
+    const formFields = (): Record<string, PimValue> => ({
+        title: { type: "text", value: formTitle() },
+        name: { type: "record", value: { family: family.trim(), given: given.trim(), middle: middle.trim(), prefix: prefix.trim(), suffix: suffix.trim() } },
+        emails: { type: "records", value: emails.map((entry) => ({ ...entry, label: entry.label.trim(), value: entry.value.trim() })).filter((entry) => entry.value) },
+        phones: { type: "records", value: phones.map((entry) => ({ ...entry, label: entry.label.trim(), value: entry.value.trim() })).filter((entry) => entry.value) },
+        addresses: { type: "records", value: addresses
+            .map((entry) => Object.fromEntries(Object.entries(entry).map(([key, value]) => [key, value.trim()])))
+            .filter((entry) => ["po_box", "extended", "street", "locality", "region", "postal_code", "country"].some((key) => entry[key])) },
+        organization: organization.trim() ? { type: "text", value: organization.trim() } : { type: "null" },
+        job_title: jobTitle.trim() ? { type: "text", value: jobTitle.trim() } : { type: "null" },
+        birthday: birthday ? { type: "text", value: birthday } : { type: "null" },
+        url: url.trim() ? { type: "text", value: url.trim() } : { type: "null" },
+        notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
+        favorite: { type: "boolean", value: favorite },
+        categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
+    });
+
     const save = async () => {
-        const title = displayName.trim() || [prefix, given, middle, family, suffix]
-            .map((part) => part.trim())
-            .filter(Boolean)
-            .join(" ");
-        if (!title) {
+        if (!formTitle()) {
             formError = tr("Enter a display name or name parts.", "Введите отображаемое имя или части имени.");
             return;
         }
         try {
-            await onSave(editing, {
-                title: { type: "text", value: title },
-                name: { type: "record", value: { family: family.trim(), given: given.trim(), middle: middle.trim(), prefix: prefix.trim(), suffix: suffix.trim() } },
-                emails: { type: "records", value: emails.map((entry) => ({ ...entry, label: entry.label.trim(), value: entry.value.trim() })).filter((entry) => entry.value) },
-                phones: { type: "records", value: phones.map((entry) => ({ ...entry, label: entry.label.trim(), value: entry.value.trim() })).filter((entry) => entry.value) },
-                addresses: { type: "records", value: addresses
-                    .map((entry) => Object.fromEntries(Object.entries(entry).map(([key, value]) => [key, value.trim()])))
-                    .filter((entry) => ["po_box", "extended", "street", "locality", "region", "postal_code", "country"].some((key) => entry[key])) },
-                organization: organization.trim() ? { type: "text", value: organization.trim() } : { type: "null" },
-                job_title: jobTitle.trim() ? { type: "text", value: jobTitle.trim() } : { type: "null" },
-                birthday: birthday ? { type: "text", value: birthday } : { type: "null" },
-                url: url.trim() ? { type: "text", value: url.trim() } : { type: "null" },
-                notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
-                favorite: { type: "boolean", value: favorite },
-                categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
-            });
+            // A field is the user's change only when the user edited one of its inputs.
+            const touched = touchedFields(fieldInputs, opened, formInputs());
+            const fields = formFields();
+            await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

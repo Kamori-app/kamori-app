@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "smoke": "playwright test --grep @smoke",
-    "full": "playwright test"
+    "full": "playwright test",
+    "engine": "playwright test -c web-engine.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1"

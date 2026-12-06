@@ -1,4 +1,3 @@
-import { decode, encode } from "@msgpack/msgpack";
 import { RRule } from "rrule";
 
 export type PimResourceKind = "calendar_event" | "task" | "contact";
@@ -13,48 +12,10 @@ export type PimValue =
   | { type: "bytes"; value: Uint8Array }
   | { type: "null" };
 
-export const CURRENT_PIM_SCHEMA_VERSION = 2;
-
 export type PimTemporal =
   | { kind: "date"; date: string }
   | { kind: "utc"; utc: string }
   | { kind: "zoned_datetime"; local: string; timezone: string; utc: string };
-
-export interface PimUpsertV1 {
-  operation: "upsert";
-  schema_version: number;
-  resource_kind: PimResourceKind;
-  resource_id: string;
-  dependencies: string[];
-  fields: Record<string, PimValue>;
-  raw_projection: Uint8Array;
-}
-
-export interface PimDeleteV1 {
-  operation: "delete";
-  schema_version: number;
-  resource_kind: PimResourceKind;
-  resource_id: string;
-  dependencies: string[];
-  projection_resource_id?: string | null;
-}
-
-export type PimOperationV1 = PimUpsertV1 | PimDeleteV1;
-
-export interface PimSnapshotBranchV2 {
-  projection_resource_id: string;
-  head_operation_id: string;
-  deleted: boolean;
-  materialized_projection: Uint8Array;
-}
-
-export interface PimSnapshotV2 {
-  schema_version: number;
-  covers_through_space_seq: number;
-  resource_kind: PimResourceKind;
-  resource_id: string;
-  branches: PimSnapshotBranchV2[];
-}
 
 export interface MaterializedPimItem {
   spaceId: string;
@@ -66,31 +27,6 @@ export interface MaterializedPimItem {
   headOperationId: string;
   conflict: boolean;
   projectionId?: string;
-}
-
-export interface MaterializedOperationState {
-  spaceId: string;
-  clientOpId: string;
-  /** Server transport sequence; zero means the operation is still local-only. */
-  spaceSeq: number;
-  logicalResourceId: string;
-  projectionId: string;
-  parentOperationId?: string;
-  seedProjectionId?: string;
-  kind: PimResourceKind;
-  title: string;
-  completed: boolean;
-  fields: Record<string, PimValue>;
-  deleted: boolean;
-  /** Complete iCalendar/vCard projection, including properties unknown to Kamori. */
-  materializedProjection: string;
-}
-
-export interface MaterializedPimState {
-  version: 5;
-  items: MaterializedPimItem[];
-  operations: MaterializedOperationState[];
-  cursors: Record<string, number>;
 }
 
 const padDatePart = (value: number, width = 2): string =>
@@ -149,567 +85,96 @@ export const localDateTimeToIcalendarUtc = (value: string): string => {
   return dateToIcalendarUtc(instant);
 };
 
-export const encodePimOperation = (operation: PimOperationV1): Uint8Array => {
-  const bytes = encode(operation);
-  decodePimOperation(bytes);
-  return bytes;
+/**
+ * Whether a field of an edit is the value already stored. A cleared field is the
+ * same as an absent one; records compare without regard to the order of their keys.
+ */
+export const pimValuesEqual = (left: PimValue | undefined, right: PimValue): boolean => {
+  if (right.type === "null") return left === undefined || left.type === "null";
+  if (!left || left.type !== right.type) return false;
+  if (left.type === "bytes" && right.type === "bytes") {
+    return left.value.length === right.value.length &&
+      left.value.every((value, index) => value === right.value[index]);
+  }
+  if (left.type === "record" && right.type === "record") {
+    return JSON.stringify(Object.entries(left.value).sort()) ===
+      JSON.stringify(Object.entries(right.value).sort());
+  }
+  if (left.type === "records" && right.type === "records") {
+    return JSON.stringify(left.value.map((entry) => Object.entries(entry).sort())) ===
+      JSON.stringify(right.value.map((entry) => Object.entries(entry).sort()));
+  }
+  return JSON.stringify(left.value) === JSON.stringify(right.value);
 };
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isResourceKind = (value: unknown): value is PimResourceKind =>
-  value === "calendar_event" || value === "task" || value === "contact";
-
-const isUuid = (value: unknown): value is string =>
-  typeof value === "string" && UUID_PATTERN.test(value);
-
-const isPimValue = (value: unknown): value is PimValue => {
-  if (!isRecord(value) || typeof value.type !== "string") return false;
-  switch (value.type) {
-    case "text":
-      return typeof value.value === "string";
-    case "integer":
-      return typeof value.value === "number" && Number.isSafeInteger(value.value);
-    case "boolean":
-      return typeof value.value === "boolean";
-    case "text_list":
-      return (
-        Array.isArray(value.value) &&
-        value.value.every((entry) => typeof entry === "string")
-      );
-    case "record":
-      return (
-        isRecord(value.value) &&
-        Object.values(value.value).every((entry) => typeof entry === "string")
-      );
-    case "records":
-      return (
-        Array.isArray(value.value) &&
-        value.value.every(
-          (entry) =>
-            isRecord(entry) &&
-            Object.values(entry).every((part) => typeof part === "string"),
-        )
-      );
-    case "bytes":
-      return value.value instanceof Uint8Array;
-    case "null":
-      return value.value === undefined || value.value === null;
-    default:
-      return false;
-  }
-};
-
-const decodeDependencies = (value: unknown): value is string[] =>
-  Array.isArray(value) &&
-  // PIM v1 is intentionally single-parent. Multi-parent convergence is only
-  // valid once the payload is upgraded to a specified CRDT codec.
-  value.length <= 1 &&
-  value.every(isUuid) &&
-  new Set(value).size === value.length;
-
-export const decodePimOperation = (bytes: Uint8Array): PimOperationV1 => {
-  const value: unknown = decode(bytes);
-  if (
-    !isRecord(value) ||
-    !isResourceKind(value.resource_kind) ||
-    !isUuid(value.resource_id) ||
-    !decodeDependencies(value.dependencies)
-  ) {
-    throw new Error("Encrypted PIM operation has an invalid envelope.");
-  }
-  const schemaVersion = value.schema_version ?? 1;
-  if (
-    typeof schemaVersion !== "number" ||
-    !Number.isSafeInteger(schemaVersion) ||
-    schemaVersion < 1 ||
-    schemaVersion > CURRENT_PIM_SCHEMA_VERSION
-  ) {
-    throw new Error("Encrypted PIM operation has an unsupported schema version.");
-  }
-  value.schema_version = schemaVersion;
-  if (value.operation === "upsert") {
-    if (
-      !isRecord(value.fields) ||
-      !Object.values(value.fields).every(isPimValue) ||
-      !(value.raw_projection instanceof Uint8Array)
-    ) {
-      throw new Error("Encrypted PIM upsert payload is invalid.");
-    }
-    return value as unknown as PimUpsertV1;
-  }
-  if (value.operation === "delete") {
-    if (
-      value.projection_resource_id !== undefined &&
-      value.projection_resource_id !== null &&
-      (typeof value.projection_resource_id !== "string" ||
-        value.projection_resource_id.length === 0)
-    ) {
-      throw new Error("Encrypted PIM delete payload is invalid.");
-    }
-    return value as unknown as PimDeleteV1;
-  }
-  throw new Error("Encrypted PIM operation kind is unsupported.");
-};
-
-export const encodePimSnapshot = (snapshot: PimSnapshotV2): Uint8Array => {
-  const bytes = encode(snapshot);
-  decodePimSnapshot(bytes);
-  return bytes;
-};
-
-export const decodePimSnapshot = (bytes: Uint8Array): PimSnapshotV2 => {
-  const value: unknown = decode(bytes);
-  if (!isRecord(value) || value.schema_version !== 2) {
-    throw new Error("Unsupported or invalid PIM snapshot version.");
-  }
-  if (
-    typeof value.covers_through_space_seq !== "number" ||
-    !Number.isSafeInteger(value.covers_through_space_seq) ||
-    value.covers_through_space_seq < 0 ||
-    !isResourceKind(value.resource_kind) ||
-    !isUuid(value.resource_id) ||
-    !Array.isArray(value.branches) ||
-    value.branches.length === 0
-  ) {
-    throw new Error("Encrypted PIM snapshot payload is invalid.");
-  }
-  const projectionIds = new Set<string>();
-  const headIds = new Set<string>();
-  for (const branch of value.branches) {
-    if (
-      !isRecord(branch) ||
-      typeof branch.projection_resource_id !== "string" ||
-      branch.projection_resource_id.length === 0 ||
-      !isUuid(branch.head_operation_id) ||
-      typeof branch.deleted !== "boolean" ||
-      !(branch.materialized_projection instanceof Uint8Array) ||
-      projectionIds.has(branch.projection_resource_id) ||
-      headIds.has(branch.head_operation_id)
-    ) {
-      throw new Error("Encrypted PIM snapshot branch is invalid.");
-    }
-    projectionIds.add(branch.projection_resource_id);
-    headIds.add(branch.head_operation_id);
-    if (!branch.deleted && branch.materialized_projection.length === 0) {
-      throw new Error("A live PIM snapshot must contain a projection.");
-    }
-    if (!branch.deleted) {
-      new TextDecoder("utf-8", { fatal: true }).decode(branch.materialized_projection);
-    }
-  }
-  return value as unknown as PimSnapshotV2;
-};
-
-interface ProjectionLine {
-  head: string;
-  property: string;
-  value: string;
-  componentId: number | null;
-}
-
-const splitProjectionLine = (line: string): [string, string] | null => {
-  let quoted = false;
-  let escaped = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index];
-    if (escaped) {
-      escaped = false;
-    } else if (char === "\\" && quoted) {
-      escaped = true;
-    } else if (char === '"') {
-      quoted = !quoted;
-    } else if (char === ":" && !quoted) {
-      return [line.slice(0, index), line.slice(index + 1)];
-    }
-  }
-  return null;
-};
-
-const projectionPropertyName = (head: string): string =>
-  (head.split(";", 1)[0]?.split(".").at(-1) ?? "").toUpperCase();
-
-const parseProjectionLines = (
-  projection: string,
-): { lines: ProjectionLine[]; components: string[]; parents: (number | null)[] } => {
-  const unfolded: string[] = [];
-  for (const line of projection.replaceAll("\r\n", "\n").split("\n")) {
-    if ((line.startsWith(" ") || line.startsWith("\t")) && unfolded.length > 0) {
-      unfolded[unfolded.length - 1] += line.slice(1);
-    } else if (line.length > 0) {
-      unfolded.push(line);
-    }
-  }
-  const components: string[] = [];
-  const parents: (number | null)[] = [];
-  const stack: number[] = [];
-  const lines: ProjectionLine[] = [];
-  for (const logical of unfolded) {
-    const content = splitProjectionLine(logical);
-    if (!content) continue;
-    const [head, value] = content;
-    const property = projectionPropertyName(head);
-    const componentId = stack.at(-1) ?? null;
-    if (property === "BEGIN") {
-      components.push(value.trim().toUpperCase());
-      parents.push(componentId);
-      stack.push(components.length - 1);
-    } else if (property === "END") {
-      stack.pop();
-    }
-    lines.push({ head, property, value, componentId });
-  }
-  return { lines, components, parents };
-};
-
-export const unescapeProjectionText = (value: string): string => {
-  let result = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const char = value[index];
-    if (char !== "\\" || index + 1 >= value.length) {
-      result += char;
-      continue;
-    }
-    const escaped = value[(index += 1)];
-    result += escaped === "n" || escaped === "N" ? "\n" : escaped;
-  }
-  return result;
-};
-
-export const projectionProperty = (
-  projection: string,
-  kind: PimResourceKind,
-  name: string,
-): string | undefined => {
-  const parsed = parseProjectionLines(projection);
-  const componentName =
-    kind === "contact" ? "VCARD" : kind === "task" ? "VTODO" : "VEVENT";
-  const ids = parsed.components
-    .map((component, id) => (component === componentName ? id : -1))
-    .filter((id) => id >= 0);
-  const primary =
-    ids.find(
-      (id) =>
-        !parsed.lines.some(
-          (line) => line.componentId === id && line.property === "RECURRENCE-ID",
-        ),
-    ) ?? ids[0];
-  if (primary === undefined) return undefined;
-  return parsed.lines.find(
-    (line) =>
-      line.componentId === primary && line.property === name.toUpperCase(),
-  )?.value;
-};
-
-const projectionProperties = (
-  projection: string,
-  kind: PimResourceKind,
-  name: string,
-): ProjectionLine[] => {
-  const parsed = parseProjectionLines(projection);
-  const componentName =
-    kind === "contact" ? "VCARD" : kind === "task" ? "VTODO" : "VEVENT";
-  const ids = parsed.components
-    .map((component, id) => (component === componentName ? id : -1))
-    .filter((id) => id >= 0);
-  const primary =
-    ids.find(
-      (id) =>
-        !parsed.lines.some(
-          (line) => line.componentId === id && line.property === "RECURRENCE-ID",
-        ),
-    ) ?? ids[0];
-  if (primary === undefined) return [];
-  return parsed.lines.filter(
-    (line) =>
-      line.componentId === primary && line.property === name.toUpperCase(),
+/**
+ * The fields of `requested` that differ from the stored version's. The core keeps
+ * every line of the item's text that an edit does not name: what the form does not
+ * show stays as it was.
+ */
+export const changedFields = (
+  stored: Record<string, PimValue>,
+  requested: Record<string, PimValue>,
+): Record<string, PimValue> =>
+  Object.fromEntries(
+    Object.entries(requested).filter(([name, value]) => !pimValuesEqual(stored[name], value)),
   );
-};
 
-const projectionParameter = (head: string, name: string): string | undefined => {
-  const parameters: string[] = [];
-  let start = 0;
-  let quoted = false;
-  let escaped = false;
-  for (let index = 0; index < head.length; index += 1) {
-    const character = head[index];
-    if (escaped) {
-      escaped = false;
-    } else if (character === "\\" && quoted) {
-      escaped = true;
-    } else if (character === '"') {
-      quoted = !quoted;
-    } else if (character === ";" && !quoted) {
-      parameters.push(head.slice(start, index));
-      start = index + 1;
-    }
-  }
-  parameters.push(head.slice(start));
-  for (const parameter of parameters.slice(1)) {
-    const separator = parameter.indexOf("=");
-    if (separator < 0) continue;
-    if (parameter.slice(0, separator).toUpperCase() !== name.toUpperCase()) continue;
-    return parameter
-      .slice(separator + 1)
-      .replace(/^"|"$/g, "")
-      .replaceAll('\\"', '"')
-      .replaceAll("\\\\", "\\");
-  }
-  return undefined;
-};
-
-const splitEscaped = (value: string, separator: string): string[] => {
-  const parts: string[] = [];
-  let current = "";
-  let escaped = false;
-  for (const character of value) {
-    if (escaped) {
-      current += `\\${character}`;
-      escaped = false;
-    } else if (character === "\\") {
-      escaped = true;
-    } else if (character === separator) {
-      parts.push(unescapeProjectionText(current));
-      current = "";
-    } else {
-      current += character;
-    }
-  }
-  if (escaped) current += "\\";
-  parts.push(unescapeProjectionText(current));
-  return parts;
-};
-
-const compactDateToIso = (value: string): string =>
-  /^\d{8}$/.test(value)
-    ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
-    : value;
-
-const temporalFromProjection = (line: ProjectionLine): PimValue => {
-  if (projectionParameter(line.head, "VALUE")?.toUpperCase() === "DATE") {
-    return {
-      type: "record",
-      value: { kind: "date", date: compactDateToIso(line.value) },
-    };
-  }
-  const timezone = projectionParameter(line.head, "TZID");
-  if (timezone) {
-    return {
-      type: "record",
-      value: { kind: "zoned_datetime", local: line.value, timezone },
-    };
-  }
-  return { type: "record", value: { kind: "utc", utc: line.value } };
-};
-
-const labeledProjectionRecords = (lines: ProjectionLine[]): Record<string, string>[] =>
-  lines.map((line) => ({
-    label:
-      projectionParameter(line.head, "X-KAMORI-LABEL") ??
-      projectionParameter(line.head, "TYPE")?.split(",")[0]?.toLowerCase() ??
-      "",
-    value: unescapeProjectionText(line.value),
-    raw_head: line.head,
-  }));
-
-const managedAlarmMinutes = (
-  projection: string,
+/**
+ * The fields an editor's save gives the engine: those that changed from the stored
+ * version (every one for a new item), and the time stamp of an event or task.
+ */
+export const editedFields = (
   kind: PimResourceKind,
-): number | undefined => {
-  if (kind === "contact") return undefined;
-  const parsed = parseProjectionLines(projection);
-  const componentName = kind === "task" ? "VTODO" : "VEVENT";
-  const componentIds = parsed.components
-    .map((component, id) => (component === componentName ? id : -1))
-    .filter((id) => id >= 0);
-  const primary =
-    componentIds.find(
-      (id) =>
-        !parsed.lines.some(
-          (line) => line.componentId === id && line.property === "RECURRENCE-ID",
-        ),
-    ) ?? componentIds[0];
-  if (primary === undefined) return undefined;
-  const alarms = parsed.components
-    .map((component, id) =>
-      component === "VALARM" && parsed.parents[id] === primary ? id : -1,
-    )
-    .filter((id) => id >= 0);
-  for (const alarm of alarms) {
-    const managed = parsed.lines.some(
-      (line) =>
-        line.componentId === alarm &&
-        line.property === "X-KAMORI-MANAGED" &&
-        line.value.toUpperCase() === "TRUE",
-    );
-    if (!managed) continue;
-    const trigger = parsed.lines.find(
-      (line) => line.componentId === alarm && line.property === "TRIGGER",
-    )?.value;
-    const match = trigger && /^-PT(\d+)M$/i.exec(trigger);
-    if (match) return Number(match[1]);
-  }
-  return undefined;
-};
-
-export const projectionFields = (
-  projection: string,
-  kind: PimResourceKind,
+  stored: Record<string, PimValue> | undefined,
+  requested: Record<string, PimValue>,
+  now = new Date(),
 ): Record<string, PimValue> => {
-  const fields: Record<string, PimValue> = {};
-  const title = projectionProperty(
-    projection,
-    kind,
-    kind === "contact" ? "FN" : "SUMMARY",
-  );
-  if (title !== undefined) {
-    fields.title = { type: "text", value: unescapeProjectionText(title) };
-  }
-  for (const [field, property] of [
-    ["starts_at", "DTSTART"],
-    ["ends_at", "DTEND"],
-    ["due_at", "DUE"],
-  ] as const) {
-    const line = projectionProperties(projection, kind, property)[0];
-    if (line) fields[field] = temporalFromProjection(line);
-  }
-  if (kind === "task") {
-    fields.completed = {
-      type: "boolean",
-      value:
-        projectionProperty(projection, kind, "STATUS")?.toUpperCase() ===
-        "COMPLETED",
-    };
-    const completedAt = projectionProperty(projection, kind, "COMPLETED");
-    if (completedAt) fields.completed_at = { type: "text", value: completedAt };
-    const priority = Number(projectionProperty(projection, kind, "PRIORITY"));
-    if (Number.isSafeInteger(priority) && priority >= 0 && priority <= 9) {
-      fields.priority = { type: "integer", value: priority };
-    }
-  }
-  const textProperties =
-    kind === "contact"
-      ? ([
-          ["organization", "ORG"],
-          ["job_title", "TITLE"],
-          ["birthday", "BDAY"],
-          ["url", "URL"],
-          ["notes", "NOTE"],
-        ] as const)
-      : ([
-          ["location", "LOCATION"],
-          ["notes", "DESCRIPTION"],
-          ["recurrence_rule", "RRULE"],
-        ] as const);
-  for (const [field, property] of textProperties) {
-    const value = projectionProperty(projection, kind, property);
-    if (value !== undefined) {
-      fields[field] = {
-        type: "text",
-        value: property === "RRULE" ? value : unescapeProjectionText(value),
-      };
-    }
-  }
-  if (kind !== "contact") {
-    const unsupported = new Set<string>();
-    for (const [field, property] of [["recurrence_exdates", "EXDATE"], ["recurrence_rdates", "RDATE"]]) {
-      const values = projectionProperties(projection, kind, property).flatMap(line => {
-        if (property === "RDATE" && projectionParameter(line.head, "VALUE")?.toUpperCase() === "PERIOD") {
-          unsupported.add("RDATE;VALUE=PERIOD"); return [];
-        }
-        return line.value.split(",").map(value => temporalFromProjection({ ...line, value }));
-      });
-      if (values.length) fields[field] = { type: "records", value: values.flatMap(value => value.type === "record" ? [value.value] : []) };
-    }
-    const parsed = parseProjectionLines(projection);
-    const componentName = kind === "task" ? "VTODO" : "VEVENT";
-    const overrides: Record<string, string>[] = [];
-    parsed.components.forEach((name, id) => {
-      if (name !== componentName) return;
-      const lines = parsed.lines.filter(line => line.componentId === id);
-      const recurrenceId = lines.find(line => line.property === "RECURRENCE-ID");
-      if (!recurrenceId) return;
-      if (projectionParameter(recurrenceId.head, "RANGE")) { unsupported.add("RECURRENCE-ID;RANGE"); return; }
-      const record: Record<string, string> = {};
-      for (const [field, property] of [["recurrence_id", "RECURRENCE-ID"], ["starts_at", "DTSTART"], ["ends_at", "DTEND"]]) {
-        const line = lines.find(line => line.property === property);
-        if (!line) continue;
-        const temporal = temporalFromProjection(line);
-        if (temporal.type === "record") for (const [key, value] of Object.entries(temporal.value)) record[`${field}_${key}`] = value;
-      }
-      for (const [field, property] of [["title", "SUMMARY"], ["notes", "DESCRIPTION"], ["location", "LOCATION"]]) {
-        const line = lines.find(line => line.property === property);
-        if (line) record[field] = unescapeProjectionText(line.value);
-      }
-      if (lines.some(line => line.property === "STATUS" && line.value.toUpperCase() === "CANCELLED")) record.cancelled = "true";
-      overrides.push(record);
-    });
-    if (overrides.length) fields.recurrence_overrides = { type: "records", value: overrides };
-    if (unsupported.size) fields.recurrence_unsupported = { type: "text_list", value: [...unsupported] };
-  }
-  const categories = projectionProperty(projection, kind, "CATEGORIES");
-  if (categories !== undefined) {
-    fields.categories = { type: "text_list", value: splitEscaped(categories, ",") };
-  }
-  const reminder = managedAlarmMinutes(projection, kind);
-  if (reminder !== undefined) {
-    fields.reminder_minutes = { type: "integer", value: reminder };
-  }
-  if (kind === "contact") {
-    const emails = labeledProjectionRecords(projectionProperties(projection, kind, "EMAIL"));
-    const phones = labeledProjectionRecords(projectionProperties(projection, kind, "TEL"));
-    const addresses = projectionProperties(projection, kind, "ADR").map((line) => {
-      const parts = splitEscaped(line.value, ";");
-      return {
-        label:
-          projectionParameter(line.head, "X-KAMORI-LABEL") ??
-          projectionParameter(line.head, "TYPE")?.split(",")[0]?.toLowerCase() ??
-          "",
-        raw_head: line.head,
-        po_box: parts[0] ?? "",
-        extended: parts[1] ?? "",
-        street: parts[2] ?? "",
-        locality: parts[3] ?? "",
-        region: parts[4] ?? "",
-        postal_code: parts[5] ?? "",
-        country: parts[6] ?? "",
-      };
-    });
-    if (emails.length > 0) {
-      fields.emails = { type: "records", value: emails };
-      fields.email = { type: "text", value: emails[0].value };
-    }
-    if (phones.length > 0) {
-      fields.phones = { type: "records", value: phones };
-      fields.phone = { type: "text", value: phones[0].value };
-    }
-    if (addresses.length > 0) fields.addresses = { type: "records", value: addresses };
-    const structuredName = projectionProperty(projection, kind, "N");
-    if (structuredName !== undefined) {
-      const parts = splitEscaped(structuredName, ";");
-      fields.name = {
-        type: "record",
-        value: {
-          family: parts[0] ?? "",
-          given: parts[1] ?? "",
-          middle: parts[2] ?? "",
-          prefix: parts[3] ?? "",
-          suffix: parts[4] ?? "",
-        },
-      };
-    }
-    fields.favorite = {
-      type: "boolean",
-      value:
-        projectionProperty(projection, kind, "X-KAMORI-FAVORITE")?.toUpperCase() ===
-        "TRUE",
-    };
-  }
+  const fields = stored ? changedFields(stored, requested) : { ...requested };
+  if (kind !== "contact") fields.dtstamp = { type: "text", value: dateToIcalendarUtc(now) };
   return fields;
+};
+
+/**
+ * The fields the user changed: those with an input that differs from what the form
+ * opened with. `fieldInputs` names the inputs each field is made of. Without the
+ * inputs the form opened with, no field is the user's change: a field counts as
+ * changed only when the user edits it.
+ */
+export const touchedFields = (
+  fieldInputs: Record<string, readonly string[]>,
+  opened: Record<string, unknown> | undefined,
+  current: Record<string, unknown>,
+): Set<string> => {
+  const touched = new Set<string>();
+  if (!opened) return touched;
+  for (const [name, inputs] of Object.entries(fieldInputs)) {
+    if (inputs.some((input) => JSON.stringify(opened[input]) !== JSON.stringify(current[input]))) {
+      touched.add(name);
+    }
+  }
+  return touched;
+};
+
+/**
+ * The form's fields, where each one the user did not touch is its stored value. A
+ * form shows a field in its own way: it trims text, joins categories with commas and
+ * splits them again, shows a priority it cannot read as none. Saved as the form made
+ * it, such a field would change what the user did not change. An untouched field the
+ * core does not list (it could not read the line, or there is none) is left out: a
+ * cleared field would remove that line.
+ */
+export const keepUntouched = (
+  submitted: Record<string, PimValue>,
+  touched: ReadonlySet<string>,
+  stored: Record<string, PimValue>,
+): Record<string, PimValue> => {
+  const kept: Record<string, PimValue> = {};
+  for (const [name, value] of Object.entries(submitted)) {
+    if (touched.has(name)) kept[name] = value;
+    else if (stored[name] !== undefined) kept[name] = stored[name];
+  }
+  return kept;
 };
 
 export const localDateTimeToTemporal = (
@@ -756,8 +221,26 @@ export const temporalToDate = (value: PimValue | undefined): Date | undefined =>
     : undefined;
 };
 
-const zonedDateTimeFormatter = (timezone: string): Intl.DateTimeFormat => new Intl.DateTimeFormat("en-US", {
-  timeZone: timezone,
+const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * The formatter for `(locale, timeZone, options)`, made once. Making a formatter costs
+ * far more than formatting with it, and a calendar view formats thousands of times.
+ * An unknown zone throws, as `new Intl.DateTimeFormat` does.
+ */
+export const dateTimeFormat = (
+  locale: string, timeZone: string, options: Intl.DateTimeFormatOptions = {},
+): Intl.DateTimeFormat => {
+  const key = JSON.stringify([locale, timeZone, Object.entries(options).sort()]);
+  let formatter = dateTimeFormats.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone });
+    dateTimeFormats.set(key, formatter);
+  }
+  return formatter;
+};
+
+const zonedDateTimeFormatter = (timezone: string): Intl.DateTimeFormat => dateTimeFormat("en-US", timezone, {
   year: "numeric",
   month: "2-digit",
   day: "2-digit",
@@ -853,7 +336,8 @@ export const intervalOccursOnDay = (
   const effectiveEnd = endsAt ?? startsAt;
   const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate());
   const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
-  return startsAt < dayEnd && effectiveEnd > dayStart;
+  // A zero-length event is a moment: it is on the day it starts, also at midnight.
+  return startsAt < dayEnd && (effectiveEnd > dayStart || startsAt >= dayStart);
 };
 
 export interface PimCalendarOccurrence {
@@ -879,9 +363,13 @@ const recurrenceTemporal = (record: Record<string, string>, prefix = ""): PimVal
   return value.kind ? { type: "record", value } : undefined;
 };
 
-/** Read-only recurrence-set projection. Editing continues to target the series. */
-export const calendarOccurrencesOnDay = (
-  fields: Record<string, PimValue>, day: Date,
+/**
+ * The occurrences of an event that may fall on the days from `from` up to `to` (local
+ * midnights): its expansion over that range, read once, in the order a day lists them.
+ * Each one still has to be checked against a day with `intervalOccursOnDay`.
+ */
+const expandOccurrences = (
+  fields: Record<string, PimValue>, from: Date, to: Date,
 ): PimCalendarOccurrence[] => {
   if (fields.recurrence_unsupported?.type === "text_list" && fields.recurrence_unsupported.value.length) return [];
   const startsValue = fields.starts_at;
@@ -900,8 +388,8 @@ export const calendarOccurrencesOnDay = (
   const ruleStart = axis(startsValue)!;
   const ruleEnd = axis(endsValue);
   const duration = Math.max(1, (ruleEnd?.getTime() ?? (ruleStart.getTime() + (dateOnly ? 86_400_000 : 1))) - ruleStart.getTime());
-  const dayStart = dateOnly ? new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate())) : new Date(day.getFullYear(), day.getMonth(), day.getDate());
-  const dayEnd = dateOnly ? new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate() + 1)) : new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
+  const rangeStart = dateOnly ? new Date(Date.UTC(from.getFullYear(), from.getMonth(), from.getDate())) : from;
+  const rangeEnd = dateOnly ? new Date(Date.UTC(to.getFullYear(), to.getMonth(), to.getDate())) : to;
   const exclusions = new Set(recurrenceRecords(fields, "recurrence_exdates").map(value => axis(recurrenceTemporal(value))?.getTime()));
   const overrides = recurrenceRecords(fields, "recurrence_overrides");
   const replaced = new Set(overrides.map(value => axis(recurrenceTemporal(value, "recurrence_id_"))?.getTime()));
@@ -918,12 +406,12 @@ export const calendarOccurrencesOnDay = (
       const margin = timezone ? 2 * 86_400_000 : 0;
       if (untilInstant) options.until = new Date(untilInstant.getTime() + margin);
       // Preserve bounded work for expired rules while allowing later RDATEs.
-      if (!untilInstant || untilInstant.getTime() + duration > dayStart.getTime()) {
+      if (!untilInstant || untilInstant.getTime() + duration > rangeStart.getTime()) {
         // A padded SECONDLY tail can contain thousands of candidates. Reuse ICU
         // setup for this zone while resolving every candidate's own DST offset.
         const formatter = timezone ? zonedDateTimeFormatter(timezone) : undefined;
         for (const floating of new RRule(options).between(
-          new Date(dayStart.getTime() - duration - margin), new Date(dayEnd.getTime() + margin), true,
+          new Date(rangeStart.getTime() - duration - margin), new Date(rangeEnd.getTime() + margin), true,
         )) {
           const occurrence = timezone ? zonedCompactLocalToDate(dateToIcalendarUtc(floating).slice(0, -1), timezone, formatter) : floating;
           if (occurrence && (!untilInstant || occurrence <= untilInstant)) candidates.set(occurrence.getTime(), occurrence);
@@ -939,10 +427,8 @@ export const calendarOccurrencesOnDay = (
   }
   const output: PimCalendarOccurrence[] = [];
   const add = (start: Date, end: Date, allDay: boolean, identity: number, override?: Record<string, string>) => {
-    const displayedStart = displayDate(start, allDay);
-    const displayedEnd = displayDate(end, allDay);
-    if (intervalOccursOnDay(displayedStart, displayedEnd, day)) output.push({
-      recurrenceId: identity, startsAt: displayedStart, endsAt: displayedEnd, allDay,
+    output.push({
+      recurrenceId: identity, startsAt: displayDate(start, allDay), endsAt: displayDate(end, allDay), allDay,
       title: override?.title, notes: override?.notes, location: override?.location,
     });
   };
@@ -950,7 +436,7 @@ export const calendarOccurrencesOnDay = (
     if (!exclusions.has(identity) && !replaced.has(identity)) add(start, new Date(start.getTime() + duration), dateOnly, identity);
   }
   // An override is located by the original RECURRENCE-ID, even when moved
-  // outside the master rule's queried day or beyond its UNTIL/COUNT window.
+  // outside the master rule's queried range or beyond its UNTIL/COUNT window.
   const seenOverrides = new Set<number>();
   for (const override of overrides) {
     const identity = axis(recurrenceTemporal(override, "recurrence_id_"))?.getTime();
@@ -964,6 +450,72 @@ export const calendarOccurrencesOnDay = (
     add(start, end, temporal?.type === "record" && temporal.value.kind === "date", identity, override);
   }
   return output.sort((left, right) => left.startsAt.getTime() - right.startsAt.getTime());
+};
+
+const localDay = (value: Date): Date => new Date(value.getFullYear(), value.getMonth(), value.getDate());
+
+/** The key of a local calendar day in a view: `YYYY-MM-DD`. */
+export const calendarDayKey = (day: Date): string =>
+  `${padDatePart(day.getFullYear(), 4)}-${padDatePart(day.getMonth() + 1)}-${padDatePart(day.getDate())}`;
+
+/** Read-only recurrence-set projection. Editing continues to target the series. */
+export const calendarOccurrencesOnDay = (
+  fields: Record<string, PimValue>, day: Date,
+): PimCalendarOccurrence[] => {
+  const from = localDay(day);
+  return expandOccurrences(fields, from, new Date(from.getFullYear(), from.getMonth(), from.getDate() + 1))
+    .filter((occurrence) => intervalOccursOnDay(occurrence.startsAt, occurrence.endsAt, day));
+};
+
+export interface CalendarOccurrence {
+  item: MaterializedPimItem;
+  occurrence: PimCalendarOccurrence;
+}
+
+/**
+ * The calendar view of the days from the day of `from` up to, not including, the day
+ * of `to`: each day's occurrences by `calendarDayKey`, ordered by start (events in the
+ * order of `items` at the same start). A day with none has no entry. Each event is
+ * expanded once, over the whole range.
+ *
+ * `timeZone` is the viewer's zone. The days are laid out in it with `Date`'s local
+ * fields, as `intervalOccursOnDay` does, so it is this runtime's zone; the calendar
+ * passes it so that the view is a function of everything it depends on.
+ */
+export const occurrencesInRange = (
+  items: readonly MaterializedPimItem[], from: Date, to: Date, timeZone: string,
+): Map<string, CalendarOccurrence[]> => {
+  const days: Date[] = [];
+  for (let day = localDay(from); day < localDay(to); day = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)) {
+    days.push(day);
+  }
+  const view = new Map<string, CalendarOccurrence[]>();
+  if (!days.length) return view;
+  const dayStarts = days.map((day) => day.getTime());
+  const rangeEnd = new Date(days[days.length - 1].getFullYear(), days[days.length - 1].getMonth(), days[days.length - 1].getDate() + 1);
+  for (const item of items) {
+    for (const occurrence of expandOccurrences(item.fields, days[0], rangeEnd)) {
+      const start = occurrence.startsAt.getTime();
+      const end = Math.max(start, occurrence.endsAt.getTime());
+      // The last day that begins at or before the start; earlier days cannot hold it.
+      let low = 0;
+      let high = days.length - 1;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (dayStarts[middle] <= start) low = middle; else high = middle - 1;
+      }
+      for (let index = low; index < days.length && (dayStarts[index] <= start || dayStarts[index] < end); index += 1) {
+        if (!intervalOccursOnDay(occurrence.startsAt, occurrence.endsAt, days[index])) continue;
+        const key = calendarDayKey(days[index]);
+        const rows = view.get(key);
+        if (rows) rows.push({ item, occurrence }); else view.set(key, [{ item, occurrence }]);
+      }
+    }
+  }
+  for (const rows of view.values()) {
+    rows.sort((left, right) => left.occurrence.startsAt.getTime() - right.occurrence.startsAt.getTime());
+  }
+  return view;
 };
 
 export const recurringIntervalOccursOnDay = (

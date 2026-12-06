@@ -23,9 +23,23 @@ Kamori is a monorepo using Bun workspaces + Turborepo and a Rust Cargo workspace
     On the phone this is relative to Application Support (iOS) or the app's
     internal files folder (Android), resolved at runtime, and excluded from
     backups.
+  - Web: `kamori-web/<scope>/<generation>/cache.sqlite3`
+    In the origin's private file system (OPFS): `<scope>` is the account's
+    hash (`cryptoVault.accountScope`, never the username), the database lives
+    in the `opfs-sahpool` pool of that directory, and the file
+    `kamori-web/<scope>/generation` names the current generation. Its key is
+    derived from the account's master key. An unreadable cache is set aside by
+    moving to the next generation; the app never deletes the old one. Only one
+    tab per account opens it: the tab whose engine worker holds the Web Lock
+    `kamori-web-engine:<scope>`; the account's other tabs send their calls over
+    the BroadcastChannel of the same name. Only the explicit deletion of the
+    account removes `kamori-web/<scope>`.
 - Mobile target platforms are Android + iOS only.
 - Web and mobile are first-party offline PIM clients for calendars, tasks, and
-  contacts. Desktop is the CalDAV/CardDAV bridge and control center.
+  contacts. Desktop is the CalDAV/CardDAV bridge and control center. Web runs
+  the core's sync engine (`kamori_engine`) in a dedicated worker; it works
+  without a network only while a page is open, since a start without a network
+  after a reload is not supported yet (W4, stage 5).
 - Mobile clients do not run a localhost DAV server. Android/iOS system
   calendar/contact integration is explicit opt-in per collection.
 - The canonical cloud model is a signed encrypted operation log. DAV is a
@@ -60,6 +74,13 @@ Web frontend (targeted):
 - `bun run --filter web-frontend check`
 - `bun run --filter web-frontend test:unit`
 - `bun run --filter web-frontend build`
+
+Web WASM modules (generated, committed with their `manifest.json`):
+- `apps/web-frontend/src/lib/wasm/crypto-core-lib/`: crypto module of the sign-in and portal pages (`--features wasm`, profile `release`).
+- `apps/web-frontend/src/lib/wasm/kamori-engine/`: sync engine module (`kamori_engine`), loaded only by the engine worker `apps/web-frontend/src/lib/engine/worker.ts` (`--features web-runner`, profile `wasm-engine`). The service worker does not precache it.
+- `bun run wasm:check`: verify both manifests against the sources, without a compiler. It also fails if a generated file holds a home path (`/Users/`, `/home/`); the build maps the repository, Cargo home and Rust sysroot to `/kamori`, `/cargo` and `/rustc` (`--remap-path-prefix`, `-ffile-prefix-map`).
+- `bun run wasm:build`: rebuild both after any change to the core's `.rs` files, `Cargo.lock` or the toolchain, then commit the generated files and both manifests. It needs `wasm-bindgen` at the `Cargo.lock` version, and LLVM clang with the wasm32 target at the version pinned in `scripts/web-crypto-wasm.mjs` (`engineClang`, recorded in the engine manifest); Apple clang cannot target wasm32. The script takes `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`, or else `clang` from `PATH` and the `llvm-ar` beside it. On macOS: `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar bun run wasm:build`.
+- `bun run --cwd tests/acceptance engine`: the web engine stand (`tests/acceptance/web-engine.config.ts`) in Chromium, Firefox and WebKit. Install the browsers once with `bun run --cwd tests/acceptance playwright install chromium firefox webkit`.
 
 FRB codegen:
 - `flutter_rust_bridge_codegen generate` (from repo root with current config)

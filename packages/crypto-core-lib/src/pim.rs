@@ -1494,10 +1494,17 @@ pub fn projection_fields(
             fields.insert((*field).to_string(), PimValue::Text(value));
         }
     }
-    if let Some(value) = parsed.property_values(component, "CATEGORIES").first() {
+    // Every CATEGORIES line: an edit of the categories replaces all of them.
+    let categories_lines = parsed.property_values(component, "CATEGORIES");
+    if !categories_lines.is_empty() {
         fields.insert(
             "categories".to_string(),
-            PimValue::TextList(split_projection_value(value, ',')),
+            PimValue::TextList(
+                categories_lines
+                    .into_iter()
+                    .flat_map(|value| split_projection_value(value, ','))
+                    .collect(),
+            ),
         );
     }
     if kind == PimResourceKind::Contact {
@@ -2810,6 +2817,83 @@ mod tests {
             &moved("20260830T120000Z"),
         );
         assert!(marker.is_empty(), "{marker:?}");
+    }
+
+    fn categories_task(categories: Option<Vec<&str>>, title: &str) -> PimUpsertV1 {
+        let mut fields = BTreeMap::from([
+            ("title".to_string(), PimValue::Text(title.to_string())),
+            (
+                "dtstamp".to_string(),
+                PimValue::Text("20270101T000000Z".to_string()),
+            ),
+        ]);
+        if let Some(categories) = categories {
+            fields.insert(
+                "categories".to_string(),
+                PimValue::TextList(categories.into_iter().map(str::to_string).collect()),
+            );
+        }
+        PimUpsertV1 {
+            schema_version: CURRENT_PIM_SCHEMA_VERSION,
+            resource_kind: PimResourceKind::Task,
+            resource_id: Uuid::from_u128(7),
+            dependencies: Vec::new(),
+            fields,
+            raw_projection: Vec::new(),
+        }
+    }
+
+    const CATEGORIES_TASK: &str = concat!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:task-7\r\n",
+        "DTSTAMP:20260101T000000Z\r\nSUMMARY:Cats\r\n",
+        "CATEGORIES:Work\\, team,Daily\r\nX-OTHER:between\r\n",
+        "CATEGORIES;LANGUAGE=en:Second line\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+    );
+
+    #[test]
+    fn categories_are_read_from_every_line_with_escaped_commas() {
+        let fields = projection_fields(CATEGORIES_TASK, PimResourceKind::Task).unwrap();
+        assert_eq!(
+            fields.get("categories"),
+            Some(&PimValue::TextList(vec![
+                "Work, team".to_string(),
+                "Daily".to_string(),
+                "Second line".to_string(),
+            ]))
+        );
+    }
+
+    #[test]
+    fn an_edit_without_categories_keeps_every_categories_line() {
+        let edited =
+            materialize_projection(&categories_task(None, "Dogs"), Some(CATEGORIES_TASK)).unwrap();
+        assert!(edited.contains("CATEGORIES:Work\\, team,Daily\r\nX-OTHER:between\r\n"));
+        assert!(edited.contains("CATEGORIES;LANGUAGE=en:Second line\r\n"));
+    }
+
+    #[test]
+    fn categories_round_trip_through_an_edit_without_loss() {
+        let listed = projection_fields(CATEGORIES_TASK, PimResourceKind::Task).unwrap();
+        let Some(PimValue::TextList(categories)) = listed.get("categories") else {
+            panic!("categories");
+        };
+        let mut categories = categories.iter().map(String::as_str).collect::<Vec<_>>();
+        categories.push("New, with comma");
+        let edited = materialize_projection(
+            &categories_task(Some(categories.clone()), "Cats"),
+            Some(CATEGORIES_TASK),
+        )
+        .unwrap();
+        let fields = projection_fields(&edited, PimResourceKind::Task).unwrap();
+        assert_eq!(
+            fields.get("categories"),
+            Some(&PimValue::TextList(
+                categories.into_iter().map(str::to_string).collect()
+            ))
+        );
+        // No category of a later line is lost.
+        assert!(edited.contains("Second line"));
+        assert!(edited.contains("X-OTHER:between\r\n"));
     }
 
     #[test]

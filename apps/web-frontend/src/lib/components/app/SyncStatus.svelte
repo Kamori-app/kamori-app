@@ -22,6 +22,13 @@
             : $syncState.phase === "error"
                 ? ($locale === "ru" ? "Ошибка синхронизации" : "Sync failed")
                 : `${$locale === "ru" ? "Синхронизировано" : "Synced"} ${relativeTime($syncState.lastSuccessAt)}`;
+    /** Edits that are not being sent: the Spaces page lists them. */
+    $: heldLabel = $syncState.heldOperations === 0
+        ? ""
+        : $locale === "ru"
+            ? `Неотправленных правок: ${$syncState.heldOperations} (см. «Пространства»)`
+            : `Edits not sent: ${$syncState.heldOperations} (see Spaces)`;
+    $: title = [$syncState.error?.[$locale] ?? label, heldLabel].filter(Boolean).join(" · ");
     $: compactLabel = $syncState.phase === "syncing"
         ? ($locale === "ru" ? "Синхр…" : "Syncing…")
         : $syncState.phase === "offline"
@@ -35,7 +42,7 @@
     class="inline-flex min-h-9 shrink-0 items-center gap-1.5 border border-slate/20 bg-paper px-2 py-1.5 text-xs text-slate hover:bg-sand/40 sm:gap-2 sm:px-3"
     on:click={onSync}
     aria-label={$locale === "ru" ? "Синхронизировать сейчас" : "Sync now"}
-    title={$syncState.error ?? label}
+    {title}
 >
     <svg
         aria-hidden="true"
@@ -59,6 +66,12 @@
     {#if $syncState.pendingOperations > 0}
         <span class="rounded-full bg-sand px-1.5 py-0.5 font-semibold">
             {$syncState.pendingOperations > 99 ? "99+" : $syncState.pendingOperations}
+        </span>
+    {/if}
+    {#if $syncState.heldOperations > 0}
+        <!-- Held edits are not unsent ones: their own mark, which the Spaces page explains. -->
+        <span class="bg-coral/15 px-1.5 py-0.5 font-semibold text-coral" data-held-operations>
+            !{$syncState.heldOperations > 99 ? "99+" : $syncState.heldOperations}
         </span>
     {/if}
 </button>

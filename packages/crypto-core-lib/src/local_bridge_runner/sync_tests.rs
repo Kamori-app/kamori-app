@@ -2738,6 +2738,7 @@ fn codes_are_stable() {
         (SyncStopReason::RateLimited, "rate_limited"),
         (SyncStopReason::Unavailable, "unavailable"),
         (SyncStopReason::SessionEnded, "session_ended"),
+        (SyncStopReason::AccessRefused, "access_refused"),
         (SyncStopReason::AccessLost, "access_lost"),
         (SyncStopReason::SpaceTrashed, "space_trashed"),
         (SyncStopReason::MissingKey, "missing_key"),
@@ -2758,6 +2759,7 @@ fn codes_are_stable() {
         (CloudError::Unavailable, "unavailable"),
         (CloudError::RateLimited, "rate_limited"),
         (CloudError::SessionEnded, "session_ended"),
+        (CloudError::AccessRefused, "access_refused"),
         (refused, "space_read_only"),
     ];
     for (error, code) in errors {

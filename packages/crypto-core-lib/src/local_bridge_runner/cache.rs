@@ -3,7 +3,7 @@ use super::UpsertOutcome;
 use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
-use super::types::{CacheKey, CacheOpenError, SpaceRecord};
+use super::types::{CacheKey, CacheOpenError, ItemCount, SpaceRecord};
 use super::{DavResourceKind, HoldState, LocalResource, SpaceStatus, SyncStopReason, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
@@ -12,7 +12,7 @@ use rusqlite::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -55,6 +55,28 @@ fn normalize_sync_scope(scope: &str) -> &str {
     }
 }
 
+/// The key of an account's web cache: HKDF-SHA256 of its master key, with the salt
+/// of [`web_cache_salt`]. Both come from the master key, so nothing is stored.
+pub fn web_cache_key(master_key: &[u8; 32]) -> CacheKey {
+    let mut key = Zeroizing::new([0_u8; 32]);
+    hkdf_expand(master_key, b"kamori-web-cache-v1", &mut *key);
+    CacheKey::with_salt(*key, web_cache_salt(master_key))
+}
+
+/// The SQLCipher salt of an account's web cache. The browser's storage would give a
+/// new file an all-zero one.
+pub fn web_cache_salt(master_key: &[u8; 32]) -> [u8; 16] {
+    let mut salt = [0_u8; 16];
+    hkdf_expand(master_key, b"kamori-web-cache-salt-v1", &mut salt);
+    salt
+}
+
+fn hkdf_expand(master_key: &[u8; 32], label: &[u8], output: &mut [u8]) {
+    hkdf::Hkdf::<Sha256>::new(None, master_key)
+        .expand(label, output)
+        .expect("HKDF-SHA256 gives up to 8160 bytes");
+}
+
 /// Opens the database and applies the key, then proves the key by reading the
 /// schema. Nothing is written before that read succeeds, and a leftover WAL is
 /// not checkpointed when the connection closes, so a file that cannot be opened
@@ -65,6 +87,12 @@ fn normalize_sync_scope(scope: &str) -> &str {
 /// permissions or a busy file keep their own text. The returned error is not
 /// wrapped in context: callers must not hide `CacheOpenError` behind it.
 pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connection> {
+    // The browser's cache keeps a rollback journal, and the first read replays a
+    // leftover one whatever the key. Prove the key first without touching it.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(key) = key {
+        prove_key_without_writing(path, key)?;
+    }
     let conn =
         open_connection(path).with_context(|| format!("open sqlite db at {}", path.display()))?;
     // Closing a connection checkpoints a leftover WAL into the main file and
@@ -74,26 +102,62 @@ pub(super) fn open_keyed(path: &Path, key: Option<&CacheKey>) -> Result<Connecti
         .context("keep the wal untouched until the key is verified")?;
     conn.busy_timeout(busy_timeout())?;
     if let Some(key) = key {
-        // The literal form `x'<hex>'` is a ready key: SQLCipher skips PBKDF2.
-        // Every buffer holding the key is zeroized, and the pragma is sized up
-        // front so that no push reallocates and frees a copy of the key.
-        let mut encoded = Zeroizing::new([0_u8; 64]);
-        hex::encode_to_slice(key, &mut *encoded).expect("64 hex digits fit 32 bytes");
-        let mut pragma = Zeroizing::new(String::with_capacity(128));
-        pragma.push_str("PRAGMA key = \"x'");
-        pragma.push_str(std::str::from_utf8(&*encoded).expect("hex digits are ASCII"));
-        pragma.push_str("'\";");
-        conn.execute_batch(&pragma).context("apply sqlcipher key")?;
-        let _ = conn.pragma_update(None, "cipher_memory_security", 1_i64);
+        apply_key(&conn, key)?;
     }
+    read_schema(&conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .context("restore checkpoint on close")?;
+    Ok(conn)
+}
+
+/// Proves that `key` opens the file, with a connection that neither writes nor replays
+/// a rollback journal. A file that does not exist yet proves nothing and stays absent.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) fn prove_key_without_writing(path: &Path, key: &CacheKey) -> Result<()> {
+    let conn = match super::sqlite::open_immutable(path) {
+        Ok(conn) => conn,
+        Err(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.code == rusqlite::ErrorCode::CannotOpen =>
+        {
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("open sqlite db at {}", path.display()));
+        }
+    };
+    apply_key(&conn, key)?;
+    read_schema(&conn)
+}
+
+/// The literal form `x'<hex>'` is a ready key: SQLCipher skips PBKDF2. With a salt,
+/// the form `x'<key><salt>'` gives a new file that salt instead of SQLCipher's own.
+/// Every buffer holding the key is zeroized, and the pragma is sized up front so
+/// that no push reallocates and frees a copy of the key.
+fn apply_key(conn: &Connection, key: &CacheKey) -> Result<()> {
+    let mut encoded = Zeroizing::new([0_u8; 96]);
+    hex::encode_to_slice(key.key(), &mut encoded[..64]).expect("64 hex digits fit 32 bytes");
+    let length = match key.salt() {
+        Some(salt) => {
+            hex::encode_to_slice(salt, &mut encoded[64..]).expect("32 hex digits fit 16 bytes");
+            96
+        }
+        None => 64,
+    };
+    let mut pragma = Zeroizing::new(String::with_capacity(128));
+    pragma.push_str("PRAGMA key = \"x'");
+    pragma.push_str(std::str::from_utf8(&encoded[..length]).expect("hex digits are ASCII"));
+    pragma.push_str("'\";");
+    conn.execute_batch(&pragma).context("apply sqlcipher key")?;
+    let _ = conn.pragma_update(None, "cipher_memory_security", 1_i64);
+    Ok(())
+}
+
+/// Reads the schema, which proves the key.
+fn read_schema(conn: &Connection) -> Result<()> {
     match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     }) {
-        Ok(_) => {
-            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
-                .context("restore checkpoint on close")?;
-            Ok(conn)
-        }
+        Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(
                 failure.code,
@@ -239,6 +303,17 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             stopped_reason TEXT
         );
 
+        -- What a discard of a stuck edit answered, under the id the client gave it,
+        -- so that a repeat answers alike. Apart from the queue and the versions,
+        -- which the discard removes.
+        CREATE TABLE IF NOT EXISTS discarded_edits (
+            space_id TEXT NOT NULL,
+            client_op_id TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            discarded INTEGER NOT NULL,
+            PRIMARY KEY (space_id, client_op_id)
+        );
+
         CREATE TABLE IF NOT EXISTS quarantined_operations (
             space_id TEXT NOT NULL,
             client_op_id TEXT NOT NULL,
@@ -343,12 +418,7 @@ pub fn reset_unreadable_cache(path: &Path, key: Option<CacheKey>) -> Result<SetA
     // Held to the end: nobody in this process can open the file between the checks
     // and the renames.
     let caches = open_caches();
-    let suffix = format!(
-        ".unreadable-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis())
-    );
+    let suffix = format!(".unreadable-{}", super::rt::now_unix_ms());
     let exists = |extra: &str| {
         let mut file = path.as_os_str().to_owned();
         file.push(extra);
@@ -484,15 +554,46 @@ fn busy_timeout() -> Duration {
 
 fn prepare_connection(conn: &mut Connection) -> Result<()> {
     // Apple systems flush the drive's own cache only with `fullfsync`.
-    conn.execute_batch(
-        r#"
+    #[cfg(not(target_arch = "wasm32"))]
+    const SETTINGS: &str = r#"
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
         PRAGMA fullfsync = ON;
         PRAGMA foreign_keys = ON;
-        "#,
-    )?;
+        "#;
+    // The browser's storage has no shared memory for a WAL: a rollback journal,
+    // which every commit flushes.
+    #[cfg(target_arch = "wasm32")]
+    const SETTINGS: &str = r#"
+        PRAGMA journal_mode = DELETE;
+        PRAGMA synchronous = FULL;
+        PRAGMA foreign_keys = ON;
+        "#;
+    conn.execute_batch(SETTINGS)?;
     init_schema(conn)
+}
+
+/// Whether `key` does not open the cache, asked twice, as [`reset_unreadable_cache`]
+/// does, so that one failed read does not decide. A cache that opens is `false`; any
+/// other answer is an error. The cache must exist: opening creates a missing one.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn confirm_unreadable(path: &Path, key: &CacheKey) -> Result<bool> {
+    let caches = open_caches();
+    let path = registry_path(path)?;
+    anyhow::ensure!(
+        caches
+            .get(&path)
+            .is_none_or(|inner| inner.strong_count() == 0),
+        "the local cache is in use and was not set aside"
+    );
+    for _ in 0..2 {
+        match open_cache(&path, Some(key)) {
+            Ok(_) => return Ok(false),
+            Err(error) if matches!(error.downcast_ref(), Some(CacheOpenError::Unreadable)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 /// SQLite cache access layer for decrypted DAV resources.
@@ -594,6 +695,19 @@ impl LocalCache {
             // The new session is the answer to this stop. Other reasons are still true.
             tx.execute("UPDATE space_sync_status SET stopped_reason = NULL WHERE stopped_reason = 'session_ended'", [])?;
             tx.execute("INSERT INTO runtime_credentials (id, access_token, refresh_token, previous_refresh_hash) VALUES (1, ?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, refresh_token = excluded.refresh_token, previous_refresh_hash = excluded.previous_refresh_hash", params![access, refresh, Sha256::digest(refresh.as_bytes()).as_slice()])?;
+            tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
+            Ok(())
+        })
+    }
+
+    /// A session of the web app, whose page keeps the tokens: only the account is
+    /// written, so that its spaces can be remembered. As with
+    /// [`Self::start_refresh_session`], the new session answers an ended one.
+    pub(crate) fn start_web_session(&self, endpoint: &str, account: &str) -> Result<()> {
+        anyhow::ensure!(self.has_key(), "encrypted cache is required for a session");
+        anyhow::ensure!(!account.trim().is_empty(), "the account is required");
+        self.write(|tx| {
+            tx.execute("UPDATE space_sync_status SET stopped_reason = NULL WHERE stopped_reason = 'session_ended'", [])?;
             tx.execute("INSERT INTO refresh_credential_scope (id, endpoint, account) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, account = excluded.account", params![endpoint, account])?;
             Ok(())
         })
@@ -965,66 +1079,25 @@ impl LocalCache {
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<ConfirmedItem>> {
-        let collection_id = &space_id.to_string();
+        self.read(|conn| confirmed_items(conn, space_id, through_space_seq))
+    }
+
+    /// What a key rotation of a space sends, read at once in one read transaction:
+    /// how far its log has been received (`base`), its confirmed items through
+    /// `base`, and the items known only in part through `base`. Nothing written
+    /// meanwhile can give the two lists different bases.
+    pub(crate) fn rotation_inputs(
+        &self,
+        space_id: Uuid,
+        scope: &str,
+    ) -> Result<(u64, Vec<ConfirmedItem>, Vec<Uuid>)> {
         self.read(|conn| {
-            let incomplete = incomplete_streams(conn, space_id, through_space_seq)?;
-            let mut statement = conn.prepare(
-                r#"
-                SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
-                       stream_id, logical_resource_id
-                FROM operation_states
-                WHERE collection_id = ?1 AND space_seq > 0
-                ORDER BY space_seq
-                "#,
-            )?;
-            let mut rows = statement.query([collection_id])?;
-            // The name comes from the newest version, as after replaying the log.
-            let mut streams = BTreeMap::<Uuid, (String, Vec<PimBranchNodeV1>)>::new();
-            while let Some(row) = rows.next()? {
-                let node = map_branch_node(row)?;
-                let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
-                if incomplete.contains(&stream_id) {
-                    continue;
-                }
-                let (name, nodes) = streams.entry(stream_id).or_default();
-                *name = row.get(4)?;
-                nodes.push(node);
-            }
-            streams
-                .into_iter()
-                .map(|(stream_id, (name, nodes))| {
-                    let mut branches = Vec::new();
-                    for branch in assign_pim_branches(&name, &nodes)? {
-                        if !branch.head {
-                            continue;
-                        }
-                        let mut head =
-                            load_operation_state(conn, collection_id, branch.operation_id)?
-                                .context("PIM branch head operation is missing")?;
-                        head.materialized_resource_id = branch.projection_resource_id;
-                        branches.push(head);
-                    }
-                    branches.sort_by(|a, b| {
-                        a.materialized_resource_id.cmp(&b.materialized_resource_id)
-                    });
-                    let mut last_content = None;
-                    if branches.iter().all(|branch| branch.deleted) {
-                        for node in nodes.iter().rev() {
-                            let version =
-                                load_operation_state(conn, collection_id, node.operation_id)?;
-                            last_content = version.filter(|version| version.payload.is_some());
-                            if last_content.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(ConfirmedItem {
-                        stream_id,
-                        branches,
-                        last_content,
-                    })
-                })
-                .collect()
+            let read = conn.unchecked_transaction()?;
+            let base = load_last_seq(&read, scope)?;
+            let items = confirmed_items(&read, space_id, base)?;
+            let quarantined = quarantined_streams(&read, space_id, base)?;
+            read.finish()?;
+            Ok((base, items, quarantined))
         })
     }
 
@@ -1099,10 +1172,7 @@ impl LocalCache {
         space_id: Uuid,
         through_space_seq: u64,
     ) -> Result<Vec<Uuid>> {
-        let incomplete = self.read(|conn| incomplete_streams(conn, space_id, through_space_seq))?;
-        let mut streams = Vec::from_iter(incomplete);
-        streams.sort_unstable();
-        Ok(streams)
+        self.read(|conn| quarantined_streams(conn, space_id, through_space_seq))
     }
 
     #[cfg(test)]
@@ -1125,6 +1195,80 @@ impl LocalCache {
 
 // Building blocks for transactions that span several tables. They never open a
 // transaction of their own.
+
+/// See [`LocalCache::list_confirmed_items`].
+fn confirmed_items(
+    conn: &Connection,
+    space_id: Uuid,
+    through_space_seq: u64,
+) -> Result<Vec<ConfirmedItem>> {
+    let collection_id = &space_id.to_string();
+    let incomplete = incomplete_streams(conn, space_id, through_space_seq)?;
+    let mut statement = conn.prepare(
+        r#"
+            SELECT client_op_id, parent_operation_id, seed_projection_resource_id,
+                   stream_id, logical_resource_id
+            FROM operation_states
+            WHERE collection_id = ?1 AND space_seq > 0
+            ORDER BY space_seq
+            "#,
+    )?;
+    let mut rows = statement.query([collection_id])?;
+    // The name comes from the newest version, as after replaying the log.
+    let mut streams = BTreeMap::<Uuid, (String, Vec<PimBranchNodeV1>)>::new();
+    while let Some(row) = rows.next()? {
+        let node = map_branch_node(row)?;
+        let stream_id = uuid_column(3, &row.get::<_, String>(3)?)?;
+        if incomplete.contains(&stream_id) {
+            continue;
+        }
+        let (name, nodes) = streams.entry(stream_id).or_default();
+        *name = row.get(4)?;
+        nodes.push(node);
+    }
+    streams
+        .into_iter()
+        .map(|(stream_id, (name, nodes))| {
+            let mut branches = Vec::new();
+            for branch in assign_pim_branches(&name, &nodes)? {
+                if !branch.head {
+                    continue;
+                }
+                let mut head = load_operation_state(conn, collection_id, branch.operation_id)?
+                    .context("PIM branch head operation is missing")?;
+                head.materialized_resource_id = branch.projection_resource_id;
+                branches.push(head);
+            }
+            branches.sort_by(|a, b| a.materialized_resource_id.cmp(&b.materialized_resource_id));
+            let mut last_content = None;
+            if branches.iter().all(|branch| branch.deleted) {
+                for node in nodes.iter().rev() {
+                    let version = load_operation_state(conn, collection_id, node.operation_id)?;
+                    last_content = version.filter(|version| version.payload.is_some());
+                    if last_content.is_some() {
+                        break;
+                    }
+                }
+            }
+            Ok(ConfirmedItem {
+                stream_id,
+                branches,
+                last_content,
+            })
+        })
+        .collect()
+}
+
+/// See [`LocalCache::quarantined_stream_ids`].
+fn quarantined_streams(
+    conn: &Connection,
+    space_id: Uuid,
+    through_space_seq: u64,
+) -> Result<Vec<Uuid>> {
+    let mut streams = Vec::from_iter(incomplete_streams(conn, space_id, through_space_seq)?);
+    streams.sort_unstable();
+    Ok(streams)
+}
 
 /// Reads `sync_cursors.last_seq_id` for a workspace scope.
 pub(super) fn load_last_seq(conn: &Connection, scope: &str) -> Result<u64> {
@@ -1307,6 +1451,30 @@ pub(super) fn space_statuses(
     Ok(statuses.into_values().collect())
 }
 
+/// How many items of a space have a branch that is not deleted, and how many branches
+/// are deleted: what the item list and the trash show.
+pub(super) fn item_count(conn: &Connection, space_id: Uuid) -> Result<ItemCount> {
+    let (items, deleted) = conn.query_row(
+        r#"
+        SELECT count(DISTINCT CASE WHEN state.deleted = 0 THEN state.stream_id END),
+               count(CASE WHEN state.deleted = 1 THEN 1 END)
+        FROM operation_states state
+        JOIN resource_heads head
+          ON head.collection_id = state.collection_id
+         AND head.resource_id = state.materialized_resource_id
+         AND head.client_op_id = state.client_op_id
+        WHERE state.collection_id = ?1
+        "#,
+        [space_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(ItemCount {
+        space_id,
+        items,
+        deleted,
+    })
+}
+
 /// The streams whose state at `through_space_seq` this device knows only in part:
 /// something in quarantine, or a skipped part of the log, is newer than the last
 /// snapshot. Sent as the full state, they would erase versions on other devices.
@@ -1364,10 +1532,7 @@ pub(super) fn quarantine_operation(
     reason_code: &str,
 ) -> Result<()> {
     let encoded = rmp_serde::to_vec_named(envelope).context("encode quarantined envelope")?;
-    let quarantined_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
+    let quarantined_at_ms = super::rt::now_unix_ms();
     conn.execute(
         r#"
         INSERT INTO quarantined_operations (
@@ -1385,7 +1550,7 @@ pub(super) fn quarantine_operation(
             i64::try_from(space_seq).unwrap_or(i64::MAX),
             reason_code,
             encoded,
-            i64::try_from(quarantined_at_ms).unwrap_or(i64::MAX),
+            quarantined_at_ms,
         ],
     )?;
     Ok(())
@@ -2120,6 +2285,7 @@ pub(super) fn dav_enabled(conn: &Connection, server: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{
@@ -2153,7 +2319,7 @@ mod tests {
             } else {
                 "legacy-pending-scope"
             });
-            let cache = LocalCache::new(path.clone(), Some([7; 32])).unwrap();
+            let cache = LocalCache::new(path.clone(), Some(CacheKey::new([7; 32]))).unwrap();
             let attempt = cache.begin_refresh_rotation("T0").unwrap();
             if committed {
                 cache.store_rotated_credentials("T0", "A1", "T1").unwrap();
@@ -2199,7 +2365,7 @@ mod tests {
     #[test]
     fn fresh_session_replaces_credentials_atomically_and_preserves_pim_and_cursors() {
         let path = temp_db_path("fresh-session");
-        let cache = LocalCache::new(path.clone(), Some([7; 32])).unwrap();
+        let cache = LocalCache::new(path.clone(), Some(CacheKey::new([7; 32]))).unwrap();
         let resource = LocalResource {
             collection_id: "personal".into(),
             resource_id: "alice.vcf".into(),
@@ -2252,7 +2418,7 @@ mod tests {
     #[test]
     fn unattributed_frb_runtime_keeps_existing_fresh_login_and_endpoint_switch_behavior() {
         let path = temp_db_path("frb-unattributed-scope");
-        let cache = LocalCache::new(path.clone(), Some([7; 32])).unwrap();
+        let cache = LocalCache::new(path.clone(), Some(CacheKey::new([7; 32]))).unwrap();
         cache.store_rotated_credentials("T0", "A1", "T1").unwrap();
         cache
             .bind_refresh_scope("https://first.example", "T0", None)
@@ -2349,7 +2515,8 @@ mod tests {
     #[test]
     fn rotated_credentials_recover_only_from_the_current_or_previous_token() {
         let db_path = temp_db_path("rotated_credentials");
-        let cache = LocalCache::new(db_path.clone(), Some([9; 32])).expect("encrypted cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([9; 32])))
+            .expect("encrypted cache");
         cache
             .store_rotated_credentials("refresh-old", "access-new", "refresh-new")
             .expect("store rotation");
@@ -2382,7 +2549,8 @@ mod tests {
     #[test]
     fn refresh_rotation_attempt_is_random_stable_and_token_scoped() {
         let db_path = temp_db_path("refresh_rotation_attempt");
-        let cache = LocalCache::new(db_path.clone(), Some([9; 32])).expect("encrypted cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([9; 32])))
+            .expect("encrypted cache");
         let first = cache
             .begin_refresh_rotation("refresh-old")
             .expect("begin rotation");
@@ -2425,9 +2593,12 @@ mod tests {
     #[test]
     fn wrong_key_is_reported_and_leaves_the_file_unchanged() {
         let db_path = temp_db_path("wrong_key");
-        drop(LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache"));
+        drop(
+            LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32])))
+                .expect("encrypted cache"),
+        );
         let before = std::fs::read(&db_path).unwrap();
-        let error = LocalCache::new(db_path.clone(), Some([2; 32]))
+        let error = LocalCache::new(db_path.clone(), Some(CacheKey::new([2; 32])))
             .err()
             .expect("wrong key must fail");
         assert_unreadable(&error);
@@ -2439,7 +2610,10 @@ mod tests {
     #[test]
     fn encrypted_cache_without_a_key_is_reported_and_left_unchanged() {
         let db_path = temp_db_path("missing_key");
-        drop(LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache"));
+        drop(
+            LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32])))
+                .expect("encrypted cache"),
+        );
         let before = std::fs::read(&db_path).unwrap();
         let error = LocalCache::new(db_path.clone(), None)
             .err()
@@ -2454,7 +2628,7 @@ mod tests {
         let db_path = temp_db_path("plaintext_rejected");
         drop(LocalCache::new(db_path.clone(), None).expect("plaintext cache"));
         let before = std::fs::read(&db_path).unwrap();
-        let error = LocalCache::new(db_path.clone(), Some([9; 32]))
+        let error = LocalCache::new(db_path.clone(), Some(CacheKey::new([9; 32])))
             .err()
             .expect("plaintext cache must fail closed");
         assert_unreadable(&error);
@@ -2465,7 +2639,8 @@ mod tests {
 
     /// Builds what a killed process leaves behind: a main file plus a `-wal`
     /// holding committed rows that were never checkpointed.
-    fn cache_with_leftover_wal(name: &str, key: CacheKey, with_shm: bool) -> PathBuf {
+    fn cache_with_leftover_wal(name: &str, key: [u8; 32], with_shm: bool) -> PathBuf {
+        let key = CacheKey::new(key);
         let live = temp_db_path(name);
         let cache = LocalCache::new(live.clone(), Some(key)).expect("encrypted cache");
         drop(cache);
@@ -2500,7 +2675,11 @@ mod tests {
 
     #[test]
     fn rejected_key_leaves_main_file_and_wal_unchanged() {
-        for (with_shm, supplied) in [(false, Some([2; 32])), (true, Some([2; 32])), (false, None)] {
+        for (with_shm, supplied) in [
+            (false, Some(CacheKey::new([2; 32]))),
+            (true, Some(CacheKey::new([2; 32]))),
+            (false, None),
+        ] {
             let path = cache_with_leftover_wal("leftover_wal", [1; 32], with_shm);
             let wal = PathBuf::from(format!("{}-wal", path.display()));
             let main_before = std::fs::read(&path).unwrap();
@@ -2515,7 +2694,8 @@ mod tests {
             assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
 
             // The rows that only lived in the WAL are still there for the right key.
-            let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("right key");
+            let cache =
+                LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("right key");
             assert!(
                 cache
                     .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
@@ -2534,7 +2714,7 @@ mod tests {
         let db_path = temp_db_path("missing_folder")
             .join("nested")
             .join("cache.sqlite3");
-        let error = LocalCache::new(db_path, Some([9; 32]))
+        let error = LocalCache::new(db_path, Some(CacheKey::new([9; 32])))
             .err()
             .expect("missing folder must fail");
         assert!(error.downcast_ref::<CacheOpenError>().is_none());
@@ -2551,14 +2731,17 @@ mod tests {
     fn same_file_shares_one_connection() {
         let folder = std::env::temp_dir().join(format!("kamori-shared-{}", Uuid::new_v4()));
         std::fs::create_dir_all(folder.join("nested")).unwrap();
-        let first = LocalCache::new(folder.join("cache.sqlite"), Some([1; 32])).expect("open");
+        let first = LocalCache::new(folder.join("cache.sqlite"), Some(CacheKey::new([1; 32])))
+            .expect("open");
         // `Path` already ignores an inner `.`, so `..` is what proves that the
         // folder is resolved and not only compared.
         for spelling in ["./cache.sqlite", "nested/../cache.sqlite"] {
-            let second = LocalCache::new(folder.join(spelling), Some([1; 32])).expect("open again");
+            let second = LocalCache::new(folder.join(spelling), Some(CacheKey::new([1; 32])))
+                .expect("open again");
             assert!(Arc::ptr_eq(first.shared(), second.shared()), "{spelling}");
         }
-        let other = LocalCache::new(folder.join("other.sqlite"), Some([1; 32])).expect("other");
+        let other = LocalCache::new(folder.join("other.sqlite"), Some(CacheKey::new([1; 32])))
+            .expect("other");
         assert!(!Arc::ptr_eq(first.shared(), other.shared()));
         drop((first, other));
         std::fs::remove_dir_all(folder).unwrap();
@@ -2567,7 +2750,7 @@ mod tests {
     #[test]
     fn failed_write_is_rolled_back() {
         let db_path = temp_db_path("failed_write");
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("cache");
         let insert = "INSERT INTO sync_cursors (scope, last_seq_id) VALUES ('space:one', 5)";
         let error = cache
             .write(|tx| {
@@ -2610,7 +2793,7 @@ mod tests {
     #[test]
     fn writes_survive_power_loss_settings() {
         let db_path = temp_db_path("power_loss");
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("cache");
         for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("busy_timeout", 5000)] {
             let value: i64 = cache
                 .read(|conn| Ok(conn.pragma_query_value(None, pragma, |row| row.get(0))?))
@@ -2624,9 +2807,10 @@ mod tests {
     #[test]
     fn rejected_first_open_does_not_block_the_right_key() {
         let db_path = temp_db_path("rejected_first_open");
-        drop(LocalCache::new(db_path.clone(), Some([1; 32])).expect("create"));
-        assert!(LocalCache::new(db_path.clone(), Some([2; 32])).is_err());
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("right key");
+        drop(LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("create"));
+        assert!(LocalCache::new(db_path.clone(), Some(CacheKey::new([2; 32]))).is_err());
+        let cache =
+            LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("right key");
         drop(cache);
         // The last owner closed the connection, which removes the WAL files.
         assert!(sidecars(&db_path).iter().all(|file| !file.exists()));
@@ -2641,7 +2825,8 @@ mod tests {
                 let db_path = &db_path;
                 threads.spawn(move || {
                     for seq in 1..=50 {
-                        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("open");
+                        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32])))
+                            .expect("open");
                         let scope = format!("space:{owner}");
                         assert_eq!(cache.load_last_seq(&scope).unwrap(), seq - 1);
                         cache.advance_last_seq(&scope, seq).expect("store cursor");
@@ -2655,9 +2840,10 @@ mod tests {
     #[test]
     fn open_file_rejects_another_key() {
         let db_path = temp_db_path("open_other_key");
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("encrypted cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32])))
+            .expect("encrypted cache");
         cache.advance_last_seq("space:one", 1).unwrap();
-        for other in [Some([2; 32]), None] {
+        for other in [Some(CacheKey::new([2; 32])), None] {
             let error = LocalCache::new(db_path.clone(), other)
                 .err()
                 .expect("another key must fail");
@@ -2675,7 +2861,7 @@ mod tests {
     #[test]
     fn last_handle_closes_under_the_registry_lock() {
         let db_path = temp_db_path("close_under_lock");
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("cache");
         cache.advance_last_seq("space:one", 1).unwrap();
         let wal = PathBuf::from(format!("{}-wal", db_path.display()));
         assert!(wal.exists());
@@ -2706,7 +2892,7 @@ mod tests {
         let [wal, shm] = ["-wal", "-shm"].map(|end| format!("{}{end}", path.display()));
         assert!(Path::new(&wal).exists() && Path::new(&shm).exists());
 
-        let aside = reset_unreadable_cache(&path, Some([2; 32])).expect("reset");
+        let aside = reset_unreadable_cache(&path, Some(CacheKey::new([2; 32]))).expect("reset");
         for file in [path.as_path(), Path::new(&wal), Path::new(&shm)] {
             assert!(!file.exists(), "{} is still there", file.display());
         }
@@ -2714,7 +2900,7 @@ mod tests {
             assert!(Path::new(&format!("{file}{}", aside.suffix)).exists());
         }
 
-        let cache = LocalCache::new(path.clone(), Some([2; 32])).expect("new cache");
+        let cache = LocalCache::new(path.clone(), Some(CacheKey::new([2; 32]))).expect("new cache");
         assert!(
             cache
                 .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
@@ -2753,7 +2939,7 @@ mod tests {
         assert!(aside_name(&path, "-shm", &aside.suffix).exists());
 
         // The next open starts over.
-        drop(LocalCache::new(path.clone(), Some([9; 32])).expect("new cache"));
+        drop(LocalCache::new(path.clone(), Some(CacheKey::new([9; 32]))).expect("new cache"));
         remove_cache(&path);
         for extra in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(aside_name(&path, extra, &aside.suffix));
@@ -2763,7 +2949,7 @@ mod tests {
     #[test]
     fn reset_without_a_key_refuses_an_open_cache() {
         let db_path = temp_db_path("reset_no_key_open");
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("cache");
         cache.advance_last_seq("space:one", 7).unwrap();
 
         let error = reset_unreadable_cache(&db_path, None).expect_err("open file");
@@ -2777,10 +2963,12 @@ mod tests {
     #[test]
     fn reset_with_a_key_refuses_a_readable_cache() {
         let path = cache_with_leftover_wal("reset_key_readable", [1; 32], false);
-        let error = reset_unreadable_cache(&path, Some([1; 32])).expect_err("readable");
+        let error =
+            reset_unreadable_cache(&path, Some(CacheKey::new([1; 32]))).expect_err("readable");
         assert!(!format!("{error:#}").contains("cache_unreadable"));
         assert!(path.exists());
-        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("still opens");
+        let cache =
+            LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("still opens");
         assert!(
             cache
                 .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
@@ -2804,7 +2992,8 @@ mod tests {
                 Some(std::io::Error::from_raw_os_error(5).into())
             }));
         });
-        let error = reset_unreadable_cache(&path, Some([2; 32])).expect_err("I/O error");
+        let error =
+            reset_unreadable_cache(&path, Some(CacheKey::new([2; 32]))).expect_err("I/O error");
         TEST_OPEN_HOOK.with_borrow_mut(|hook| *hook = None);
         assert!(
             error.downcast_ref::<CacheOpenError>().is_none(),
@@ -2820,7 +3009,7 @@ mod tests {
     #[test]
     fn reset_without_a_key_refuses_a_wal_that_cannot_be_read() {
         let path = temp_db_path("reset_no_key_wal_eio");
-        drop(LocalCache::new(path.clone(), Some([1; 32])).expect("cache"));
+        drop(LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("cache"));
         // A folder in place of the log cannot be read as a file.
         let wal = aside_name(&path, "-wal", "");
         std::fs::create_dir(&wal).unwrap();
@@ -2839,7 +3028,7 @@ mod tests {
         let path = cache_with_leftover_wal("reset_twice", [1; 32], false);
         let readable = {
             let copy = temp_db_path("reset_twice_readable");
-            drop(LocalCache::new(copy.clone(), Some([2; 32])).expect("readable"));
+            drop(LocalCache::new(copy.clone(), Some(CacheKey::new([2; 32]))).expect("readable"));
             copy
         };
         let target = path.clone();
@@ -2855,11 +3044,12 @@ mod tests {
                 None
             }));
         });
-        let error = reset_unreadable_cache(&path, Some([2; 32])).expect_err("second open");
+        let error =
+            reset_unreadable_cache(&path, Some(CacheKey::new([2; 32]))).expect_err("second open");
         TEST_OPEN_HOOK.with_borrow_mut(|hook| *hook = None);
         assert!(error.to_string().contains("can be opened"), "{error:#}");
         assert!(path.exists());
-        drop(LocalCache::new(path.clone(), Some([2; 32])).expect("still opens"));
+        drop(LocalCache::new(path.clone(), Some(CacheKey::new([2; 32]))).expect("still opens"));
         remove_cache(&path);
         remove_cache(&readable);
     }
@@ -2867,7 +3057,8 @@ mod tests {
     #[test]
     fn reset_refuses_a_readable_cache() {
         let assert_refused = |path: &Path| {
-            let error = reset_unreadable_cache(path, Some([1; 32])).expect_err("readable");
+            let error =
+                reset_unreadable_cache(path, Some(CacheKey::new([1; 32]))).expect_err("readable");
             assert!(!format!("{error:#}").contains("cache_unreadable"));
         };
         // The contact lives only in the leftover WAL, as after a killed process.
@@ -2875,12 +3066,14 @@ mod tests {
         assert_refused(&path);
 
         let unsent = test_envelope(Uuid::new_v4(), Uuid::new_v4());
-        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("still opens");
+        let cache =
+            LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("still opens");
         cache.write(|tx| queue_operation(tx, &unsent, 1)).unwrap();
         drop(cache);
         assert_refused(&path);
 
-        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("still opens");
+        let cache =
+            LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("still opens");
         assert!(
             cache
                 .get_resource(DavResourceKind::Contact, "personal", "wal.vcf")
@@ -2899,15 +3092,17 @@ mod tests {
     #[test]
     fn reset_refuses_a_cache_that_is_open() {
         let db_path = temp_db_path("reset_open");
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("cache");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("cache");
         cache.advance_last_seq("space:one", 7).unwrap();
 
-        let error = reset_unreadable_cache(&db_path, Some([2; 32])).expect_err("open file");
+        let error =
+            reset_unreadable_cache(&db_path, Some(CacheKey::new([2; 32]))).expect_err("open file");
         assert!(!format!("{error:#}").contains("cache_unreadable"));
         assert!(db_path.exists());
 
         drop(cache);
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("still opens");
+        let cache =
+            LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("still opens");
         assert_eq!(cache.load_last_seq("space:one").unwrap(), 7);
         drop(cache);
         remove_cache(&db_path);
@@ -2921,7 +3116,8 @@ mod tests {
         let wal = PathBuf::from(format!("{}-wal", path.display()));
         std::fs::write(&wal, b"leftover").unwrap();
 
-        let error = reset_unreadable_cache(&path, Some([1; 32])).expect_err("cannot be opened");
+        let error = reset_unreadable_cache(&path, Some(CacheKey::new([1; 32])))
+            .expect_err("cannot be opened");
         assert!(error.downcast_ref::<CacheOpenError>().is_none());
         assert!(path.exists());
         assert_eq!(std::fs::read(&wal).unwrap(), b"leftover");
@@ -2935,11 +3131,12 @@ mod tests {
         TEST_BUSY_TIMEOUT.set(Duration::from_millis(50));
         let db_path = temp_db_path("reset_busy");
         // Not opened through the registry, like a connection of another process.
-        let other = open_keyed(&db_path, Some(&[1; 32])).unwrap();
+        let other = open_keyed(&db_path, Some(&CacheKey::new([1; 32]))).unwrap();
         other
             .execute_batch("CREATE TABLE probe (id INTEGER); BEGIN EXCLUSIVE;")
             .unwrap();
-        let error = reset_unreadable_cache(&db_path, Some([2; 32])).expect_err("busy file");
+        let error =
+            reset_unreadable_cache(&db_path, Some(CacheKey::new([2; 32]))).expect_err("busy file");
         let code = error
             .downcast_ref::<rusqlite::Error>()
             .and_then(rusqlite::Error::sqlite_error_code);
@@ -2961,7 +3158,8 @@ mod tests {
     /// because opening `path` to ask would already merge its WAL.
     fn damage_page(path: &Path, page_query: &str) {
         let reference = temp_db_path("page_numbers");
-        let cache = LocalCache::new(reference.clone(), Some([1; 32])).expect("reference");
+        let cache =
+            LocalCache::new(reference.clone(), Some(CacheKey::new([1; 32]))).expect("reference");
         let page: u32 = cache
             .read(|conn| Ok(conn.query_row(page_query, [], |row| row.get(0))?))
             .unwrap();
@@ -2973,10 +3171,11 @@ mod tests {
     }
 
     fn assert_reset_starts_over(path: &Path) {
-        reset_unreadable_cache(path, Some([1; 32])).expect("reset");
+        reset_unreadable_cache(path, Some(CacheKey::new([1; 32]))).expect("reset");
         assert!(!path.exists());
         assert!(sidecars(path).iter().all(|file| !file.exists()));
-        let cache = LocalCache::new(path.to_path_buf(), Some([1; 32])).expect("new cache");
+        let cache =
+            LocalCache::new(path.to_path_buf(), Some(CacheKey::new([1; 32]))).expect("new cache");
         assert!(
             cache
                 .list_resources(DavResourceKind::Contact, "personal")
@@ -3007,7 +3206,7 @@ mod tests {
             let main_before = std::fs::read(&path).unwrap();
             let wal_before = std::fs::read(&wal).unwrap();
 
-            let error = LocalCache::new(path.clone(), Some([1; 32]))
+            let error = LocalCache::new(path.clone(), Some(CacheKey::new([1; 32])))
                 .err()
                 .unwrap_or_else(|| panic!("{name}: a damaged file must fail"));
             assert_unreadable(&error);
@@ -3020,7 +3219,7 @@ mod tests {
     #[test]
     fn damage_found_by_the_schema_setup_is_unreadable_and_can_be_reset() {
         let path = temp_db_path("damaged_setup");
-        let cache = LocalCache::new(path.clone(), Some([1; 32])).expect("cache");
+        let cache = LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("cache");
         // Gives the setup something to write before it meets the damaged page.
         cache
             .write(|tx| Ok(tx.execute_batch("DROP TABLE refresh_rotation_attempt")?))
@@ -3029,7 +3228,7 @@ mod tests {
         damage_page(&path, READ_BY_THE_SCHEMA_SETUP);
         let before = std::fs::read(&path).unwrap();
 
-        let error = LocalCache::new(path.clone(), Some([1; 32]))
+        let error = LocalCache::new(path.clone(), Some(CacheKey::new([1; 32])))
             .err()
             .expect("a damaged file must fail");
         assert_unreadable(&error);
@@ -3041,14 +3240,15 @@ mod tests {
     fn reset_refuses_a_busy_damaged_cache() {
         TEST_BUSY_TIMEOUT.set(Duration::from_millis(50));
         let path = temp_db_path("damaged_busy");
-        drop(LocalCache::new(path.clone(), Some([1; 32])).expect("cache"));
+        drop(LocalCache::new(path.clone(), Some(CacheKey::new([1; 32]))).expect("cache"));
         damage_page(&path, READ_BY_THE_SCHEMA_SETUP);
         let before = std::fs::read(&path).unwrap();
         // Not opened through the registry, like a connection of another process.
-        let other = open_keyed(&path, Some(&[1; 32])).unwrap();
+        let other = open_keyed(&path, Some(&CacheKey::new([1; 32]))).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
 
-        let error = reset_unreadable_cache(&path, Some([1; 32])).expect_err("busy file");
+        let error =
+            reset_unreadable_cache(&path, Some(CacheKey::new([1; 32]))).expect_err("busy file");
         let code = error
             .downcast_ref::<rusqlite::Error>()
             .and_then(rusqlite::Error::sqlite_error_code);
@@ -3072,7 +3272,7 @@ mod tests {
             .unwrap();
         }
 
-        let aside = reset_unreadable_cache(&path, Some([2; 32])).expect("repeated");
+        let aside = reset_unreadable_cache(&path, Some(CacheKey::new([2; 32]))).expect("repeated");
         assert!(!path.exists());
         assert_eq!(
             std::fs::read(aside_name(&path, "", &aside.suffix)).unwrap(),
@@ -3092,7 +3292,11 @@ mod tests {
     #[test]
     fn reset_sets_leftover_sidecars_aside_and_the_cache_is_gone() {
         // With the key that made it, without a key, and with only the `-wal`.
-        for (key, with_shm) in [(Some([1; 32]), true), (None, true), (None, false)] {
+        for (key, with_shm) in [
+            (Some(CacheKey::new([1; 32])), true),
+            (None, true),
+            (None, false),
+        ] {
             let path = cache_with_leftover_wal("reset_leftovers", [1; 32], with_shm);
             std::fs::remove_file(&path).unwrap();
             let wal = std::fs::read(aside_name(&path, "-wal", "")).unwrap();
@@ -3128,10 +3332,12 @@ mod tests {
     #[test]
     fn reset_of_a_missing_cache_creates_nothing() {
         let folder = std::env::temp_dir().join(format!("kamori-reset-{}", Uuid::new_v4()));
-        reset_unreadable_cache(&folder.join("cache.sqlite"), Some([1; 32])).expect("no folder");
+        reset_unreadable_cache(&folder.join("cache.sqlite"), Some(CacheKey::new([1; 32])))
+            .expect("no folder");
         assert!(!folder.exists());
         std::fs::create_dir(&folder).unwrap();
-        reset_unreadable_cache(&folder.join("cache.sqlite"), Some([1; 32])).expect("no file");
+        reset_unreadable_cache(&folder.join("cache.sqlite"), Some(CacheKey::new([1; 32])))
+            .expect("no file");
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
         std::fs::remove_dir(&folder).unwrap();
     }
@@ -3146,7 +3352,8 @@ mod tests {
                 threads.spawn(move || {
                     // The first opens race too, not only the writes.
                     start.wait();
-                    let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("open");
+                    let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32])))
+                        .expect("open");
                     for seq in 1..=100 {
                         cache
                             .advance_last_seq(&format!("space:{writer}"), seq)
@@ -3155,7 +3362,7 @@ mod tests {
                 });
             }
         });
-        let cache = LocalCache::new(db_path.clone(), Some([1; 32])).expect("reopen");
+        let cache = LocalCache::new(db_path.clone(), Some(CacheKey::new([1; 32]))).expect("reopen");
         for writer in 0..8 {
             assert_eq!(
                 cache.load_last_seq(&format!("space:{writer}")).unwrap(),
@@ -3170,7 +3377,8 @@ mod tests {
     fn cache_uses_the_raw_key() {
         let db_path = temp_db_path("raw_key");
         let key = [0xab; 32];
-        let cache = LocalCache::new(db_path.clone(), Some(key)).expect("encrypted cache");
+        let cache =
+            LocalCache::new(db_path.clone(), Some(CacheKey::new(key))).expect("encrypted cache");
         cache
             .upsert_lww(&LocalResource {
                 collection_id: "personal".into(),
@@ -3503,5 +3711,106 @@ mod tests {
         assert!(changes[1].revision > changes[0].revision);
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn web_cache_key_and_salt_are_derived_and_distinct() {
+        let master = [0x42; 32];
+        // HKDF-SHA256 with an empty salt, computed independently with Node's
+        // `hkdfSync('sha256', master, Buffer.alloc(0), label, length)`.
+        let expected_key = "ddbb1f13621bdc46168bdb98ecf601cd7887c277df097ec4307a19b8997c13f5";
+        let expected_salt = "1539fdd52d32b5be161dc3693f92a9be";
+        let key = web_cache_key(&master);
+        assert_eq!(hex::encode(key.key()), expected_key);
+        assert_eq!(hex::encode(web_cache_salt(&master)), expected_salt);
+        assert_eq!(key.salt(), Some(&web_cache_salt(&master)));
+        assert_ne!(key.key(), &master);
+        assert_ne!(&key.key()[..16], web_cache_salt(&master).as_slice());
+        let other = web_cache_key(&[0x43; 32]);
+        assert_ne!(other.key(), key.key());
+        assert_ne!(other.salt(), key.salt());
+    }
+
+    #[test]
+    fn explicit_salt_is_used_by_sqlcipher() {
+        let path = temp_db_path("explicit_salt");
+        let salt = [0xa5; 16];
+        let key = CacheKey::with_salt([0x11; 32], salt);
+        let cache = LocalCache::new(path.clone(), Some(key)).unwrap();
+        let stored: String = cache
+            .read(|conn| Ok(conn.pragma_query_value(None, "cipher_salt", |row| row.get(0))?))
+            .unwrap();
+        assert_eq!(stored, hex::encode(salt));
+        drop(cache);
+        assert_eq!(&std::fs::read(&path).unwrap()[..16], salt.as_slice());
+        // The file keeps its salt: the key alone opens it as well.
+        drop(LocalCache::new(path.clone(), Some(CacheKey::new([0x11; 32]))).unwrap());
+        drop(LocalCache::new(path.clone(), Some(key)).unwrap());
+        for file in std::iter::once(path.clone()).chain(sidecars(&path)) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// The browser's cache keeps a rollback journal. A key is proven without
+    /// replaying it, so a cache that the key does not open stays as it was.
+    #[test]
+    fn a_wrong_key_is_proven_without_touching_a_hot_journal() {
+        let path = temp_db_path("hot_journal");
+        let journal = PathBuf::from(format!("{}-journal", path.display()));
+        let right = CacheKey::with_salt([0x21; 32], [0x22; 16]);
+        {
+            let conn = open_keyed(&path, Some(&right)).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE filler (value BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                 INSERT INTO filler SELECT randomblob(1000) FROM n;",
+            )
+            .unwrap();
+            // A small page cache writes changed pages before the commit, as a crash
+            // in the middle of a large write leaves them.
+            conn.execute_batch(
+                "PRAGMA cache_size = 5; BEGIN IMMEDIATE; UPDATE filler SET value = randomblob(1000);",
+            )
+            .unwrap();
+            let crashed = temp_db_path("hot_journal_crashed");
+            std::fs::copy(&path, &crashed).unwrap();
+            std::fs::copy(&journal, format!("{}-journal", crashed.display())).unwrap();
+            conn.execute_batch("ROLLBACK").unwrap();
+            drop(conn);
+            for file in [path.clone(), journal.clone()] {
+                let _ = std::fs::remove_file(file);
+            }
+            std::fs::rename(&crashed, &path).unwrap();
+            std::fs::rename(format!("{}-journal", crashed.display()), &journal).unwrap();
+        }
+        let before = (
+            std::fs::read(&path).unwrap(),
+            std::fs::read(&journal).unwrap(),
+        );
+        let wrong = CacheKey::with_salt([0x31; 32], [0x22; 16]);
+        for _ in 0..2 {
+            let error = prove_key_without_writing(&path, &wrong).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(CacheOpenError::Unreadable)
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before.0);
+            assert_eq!(std::fs::read(&journal).unwrap(), before.1);
+        }
+        prove_key_without_writing(&path, &right).unwrap();
+        assert_eq!(std::fs::read(&journal).unwrap(), before.1);
+        // The right key then replays the journal as SQLite always does.
+        let conn = open_keyed(&path, Some(&right)).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM filler", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 300);
+        drop(conn);
+        assert!(!journal.exists());
+        // A file that is not there yet is proven by nothing and stays absent.
+        let missing = temp_db_path("hot_journal_missing");
+        prove_key_without_writing(&missing, &right).unwrap();
+        assert!(!missing.exists());
+        let _ = std::fs::remove_file(path);
     }
 }

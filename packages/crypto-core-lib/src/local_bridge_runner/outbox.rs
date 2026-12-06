@@ -4,7 +4,7 @@
 //! together with every queued edit that descends from it, and independent edits
 //! still go out. Everything here runs inside the caller's transaction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use rusqlite::{
@@ -14,7 +14,7 @@ use rusqlite::{
 use uuid::Uuid;
 
 use super::{
-    EditChanged, HeldEdit,
+    DeletedPimItem, EditChanged, HeldEdit,
     cache::{
         CachedOperationState, acknowledge_operation, delete_resource, is_covered,
         load_live_version, load_operation_state, reconcile_pim_stream, stream_names, uuid_column,
@@ -660,10 +660,8 @@ fn edit_title(conn: &Connection, edit: CachedOperationState) -> Result<String> {
     let (collection_id, stream_id) = (edit.collection_id.clone(), edit.stream_id);
     let mut named = Some(edit);
     if let Some(deletion) = named.take_if(|edit| edit.deleted) {
-        if let Some(parent) = deletion.parent_operation_id {
-            named = load_operation_state(conn, &collection_id, parent)?;
-        }
-        if named.as_ref().is_none_or(|version| version.deleted) {
+        named = restorable_version(conn, &deletion)?;
+        if named.is_none() {
             named = load_live_version(conn, &collection_id, stream_id)?;
         }
     }
@@ -676,6 +674,133 @@ fn edit_title(conn: &Connection, edit: CachedOperationState) -> Result<String> {
         Some(PimValue::Text(title)) => title,
         _ => String::new(),
     })
+}
+
+/// The version a deletion removed: the nearest one before it that has contents. A
+/// deletion of a deletion looks further back. `None` if this device has no such
+/// version, as when a snapshot has replaced the history before the deletion.
+pub(super) fn restorable_version(
+    conn: &Connection,
+    deletion: &CachedOperationState,
+) -> Result<Option<CachedOperationState>> {
+    let collection_id = &deletion.collection_id;
+    let mut seen = HashSet::from([deletion.client_op_id]);
+    let mut parent = deletion.parent_operation_id;
+    while let Some(id) = parent.filter(|id| seen.insert(*id)) {
+        let Some(version) = load_operation_state(conn, collection_id, id)? else {
+            break;
+        };
+        if version.stream_id != deletion.stream_id {
+            break;
+        }
+        if !version.deleted && version.payload.is_some() {
+            return Ok(Some(version));
+        }
+        parent = version.parent_operation_id;
+    }
+    Ok(None)
+}
+
+/// The deleted branches of a space, newest first: those still waiting to be sent, then
+/// the others by their place in the log.
+pub(super) fn deleted_items(conn: &Connection, space_id: Uuid) -> Result<Vec<DeletedPimItem>> {
+    let collection_id = space_id.to_string();
+    let mut statement = conn.prepare(
+        r#"
+        SELECT state.client_op_id
+        FROM operation_states state
+        JOIN resource_heads head
+          ON head.collection_id = state.collection_id
+         AND head.resource_id = state.materialized_resource_id
+         AND head.client_op_id = state.client_op_id
+        WHERE state.collection_id = ?1 AND state.deleted = 1
+        "#,
+    )?;
+    let ids = statement
+        .query_map([&collection_id], |row| row.get::<_, String>(0))?
+        .map(|id| uuid_column(0, &id?))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut deleted = Vec::with_capacity(ids.len());
+    for id in ids {
+        let tombstone = load_operation_state(conn, &collection_id, id)?
+            .context("the deleted branch's head is missing")?;
+        let version = restorable_version(conn, &tombstone)?;
+        let kind = pim_kind_from_cached_state(version.as_ref().unwrap_or(&tombstone));
+        let fields = version
+            .as_ref()
+            .and_then(|version| projection_fields(version.payload.as_deref()?, kind).ok());
+        let queued: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT queue_order, created_at_ms FROM operation_outbox WHERE space_id = ?1 AND client_op_id = ?2",
+                params![collection_id, id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (queue_order, deleted_at_ms) = queued.unzip();
+        // Unsent deletions have no place in the log yet and are the newest.
+        let newest_first = (queue_order.is_some(), queue_order, tombstone.space_seq, id);
+        deleted.push((
+            newest_first,
+            DeletedPimItem {
+                space_id,
+                item_id: tombstone.stream_id,
+                projection_id: tombstone.materialized_resource_id,
+                kind,
+                tombstone_operation_id: id,
+                restorable: version.is_some(),
+                fields,
+                deleted_at_ms,
+            },
+        ));
+    }
+    deleted.sort_by(|(left, _), (right, _)| right.cmp(left));
+    Ok(deleted.into_iter().map(|(_, item)| item).collect())
+}
+
+/// What a discard under `client_op_id` answered before: the number of edits it lost.
+/// The id of a discard of another edit is refused.
+pub(super) fn earlier_discard(
+    conn: &Connection,
+    space_id: Uuid,
+    client_op_id: Uuid,
+    operation_id: Uuid,
+) -> Result<Option<u32>> {
+    let earlier: Option<(String, u32)> = conn
+        .query_row(
+            "SELECT operation_id, discarded FROM discarded_edits WHERE space_id = ?1 AND client_op_id = ?2",
+            params![space_id.to_string(), client_op_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((discarded_id, discarded)) = earlier else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        uuid_column(0, &discarded_id)? == operation_id,
+        "the operation id {client_op_id} belongs to the discard of another edit"
+    );
+    Ok(Some(discarded))
+}
+
+/// Keeps the answer of a discard for a repeat. The discard removes the edits and their
+/// versions, so the answer is kept apart from them.
+pub(super) fn remember_discard(
+    tx: &Connection,
+    space_id: Uuid,
+    client_op_id: Uuid,
+    operation_id: Uuid,
+    discarded: u32,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO discarded_edits (space_id, client_op_id, operation_id, discarded) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            space_id.to_string(),
+            client_op_id.to_string(),
+            operation_id.to_string(),
+            discarded
+        ],
+    )?;
+    Ok(())
 }
 
 /// The foreign key removes the edit's hold as well.
@@ -1554,7 +1679,7 @@ mod tests {
     #[test]
     fn cache_from_stage_2a_keeps_its_outbox() {
         let path = std::env::temp_dir().join(format!("kamori-outbox-{}.sqlite3", Uuid::new_v4()));
-        let key = Some([0x5a; 32]);
+        let key = Some(crate::local_bridge_runner::CacheKey::new([0x5a; 32]));
         let queued = envelope(ITEM, A);
         let conn = open_keyed(&path, key.as_ref()).unwrap();
         conn.execute_batch(STAGE_2A_SCHEMA).unwrap();
