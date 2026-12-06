@@ -108,7 +108,8 @@ for ui_input in \
   tests/acceptance/fixtures/webEngine.ts \
   tests/acceptance/fixtures/webEnginePim.ts \
   tests/acceptance/fixtures/webEngineTabs.ts \
-  tests/acceptance/fixtures/webEngineWorker.ts; do
+  tests/acceptance/fixtures/webEngineWorker.ts \
+  tests/acceptance/fixtures/opfsHelper.ts; do
   assert_case "frontend UI input: $ui_input" "$web" "$ui_input"
 done
 
