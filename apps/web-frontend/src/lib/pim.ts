@@ -221,8 +221,26 @@ export const temporalToDate = (value: PimValue | undefined): Date | undefined =>
     : undefined;
 };
 
-const zonedDateTimeFormatter = (timezone: string): Intl.DateTimeFormat => new Intl.DateTimeFormat("en-US", {
-  timeZone: timezone,
+const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * The formatter for `(locale, timeZone, options)`, made once. Making a formatter costs
+ * far more than formatting with it, and a calendar view formats thousands of times.
+ * An unknown zone throws, as `new Intl.DateTimeFormat` does.
+ */
+export const dateTimeFormat = (
+  locale: string, timeZone: string, options: Intl.DateTimeFormatOptions = {},
+): Intl.DateTimeFormat => {
+  const key = JSON.stringify([locale, timeZone, Object.entries(options).sort()]);
+  let formatter = dateTimeFormats.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone });
+    dateTimeFormats.set(key, formatter);
+  }
+  return formatter;
+};
+
+const zonedDateTimeFormatter = (timezone: string): Intl.DateTimeFormat => dateTimeFormat("en-US", timezone, {
   year: "numeric",
   month: "2-digit",
   day: "2-digit",
@@ -345,9 +363,13 @@ const recurrenceTemporal = (record: Record<string, string>, prefix = ""): PimVal
   return value.kind ? { type: "record", value } : undefined;
 };
 
-/** Read-only recurrence-set projection. Editing continues to target the series. */
-export const calendarOccurrencesOnDay = (
-  fields: Record<string, PimValue>, day: Date,
+/**
+ * The occurrences of an event that may fall on the days from `from` up to `to` (local
+ * midnights): its expansion over that range, read once, in the order a day lists them.
+ * Each one still has to be checked against a day with `intervalOccursOnDay`.
+ */
+const expandOccurrences = (
+  fields: Record<string, PimValue>, from: Date, to: Date,
 ): PimCalendarOccurrence[] => {
   if (fields.recurrence_unsupported?.type === "text_list" && fields.recurrence_unsupported.value.length) return [];
   const startsValue = fields.starts_at;
@@ -366,8 +388,8 @@ export const calendarOccurrencesOnDay = (
   const ruleStart = axis(startsValue)!;
   const ruleEnd = axis(endsValue);
   const duration = Math.max(1, (ruleEnd?.getTime() ?? (ruleStart.getTime() + (dateOnly ? 86_400_000 : 1))) - ruleStart.getTime());
-  const dayStart = dateOnly ? new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate())) : new Date(day.getFullYear(), day.getMonth(), day.getDate());
-  const dayEnd = dateOnly ? new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate() + 1)) : new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
+  const rangeStart = dateOnly ? new Date(Date.UTC(from.getFullYear(), from.getMonth(), from.getDate())) : from;
+  const rangeEnd = dateOnly ? new Date(Date.UTC(to.getFullYear(), to.getMonth(), to.getDate())) : to;
   const exclusions = new Set(recurrenceRecords(fields, "recurrence_exdates").map(value => axis(recurrenceTemporal(value))?.getTime()));
   const overrides = recurrenceRecords(fields, "recurrence_overrides");
   const replaced = new Set(overrides.map(value => axis(recurrenceTemporal(value, "recurrence_id_"))?.getTime()));
@@ -384,12 +406,12 @@ export const calendarOccurrencesOnDay = (
       const margin = timezone ? 2 * 86_400_000 : 0;
       if (untilInstant) options.until = new Date(untilInstant.getTime() + margin);
       // Preserve bounded work for expired rules while allowing later RDATEs.
-      if (!untilInstant || untilInstant.getTime() + duration > dayStart.getTime()) {
+      if (!untilInstant || untilInstant.getTime() + duration > rangeStart.getTime()) {
         // A padded SECONDLY tail can contain thousands of candidates. Reuse ICU
         // setup for this zone while resolving every candidate's own DST offset.
         const formatter = timezone ? zonedDateTimeFormatter(timezone) : undefined;
         for (const floating of new RRule(options).between(
-          new Date(dayStart.getTime() - duration - margin), new Date(dayEnd.getTime() + margin), true,
+          new Date(rangeStart.getTime() - duration - margin), new Date(rangeEnd.getTime() + margin), true,
         )) {
           const occurrence = timezone ? zonedCompactLocalToDate(dateToIcalendarUtc(floating).slice(0, -1), timezone, formatter) : floating;
           if (occurrence && (!untilInstant || occurrence <= untilInstant)) candidates.set(occurrence.getTime(), occurrence);
@@ -405,10 +427,8 @@ export const calendarOccurrencesOnDay = (
   }
   const output: PimCalendarOccurrence[] = [];
   const add = (start: Date, end: Date, allDay: boolean, identity: number, override?: Record<string, string>) => {
-    const displayedStart = displayDate(start, allDay);
-    const displayedEnd = displayDate(end, allDay);
-    if (intervalOccursOnDay(displayedStart, displayedEnd, day)) output.push({
-      recurrenceId: identity, startsAt: displayedStart, endsAt: displayedEnd, allDay,
+    output.push({
+      recurrenceId: identity, startsAt: displayDate(start, allDay), endsAt: displayDate(end, allDay), allDay,
       title: override?.title, notes: override?.notes, location: override?.location,
     });
   };
@@ -416,7 +436,7 @@ export const calendarOccurrencesOnDay = (
     if (!exclusions.has(identity) && !replaced.has(identity)) add(start, new Date(start.getTime() + duration), dateOnly, identity);
   }
   // An override is located by the original RECURRENCE-ID, even when moved
-  // outside the master rule's queried day or beyond its UNTIL/COUNT window.
+  // outside the master rule's queried range or beyond its UNTIL/COUNT window.
   const seenOverrides = new Set<number>();
   for (const override of overrides) {
     const identity = axis(recurrenceTemporal(override, "recurrence_id_"))?.getTime();
@@ -430,6 +450,72 @@ export const calendarOccurrencesOnDay = (
     add(start, end, temporal?.type === "record" && temporal.value.kind === "date", identity, override);
   }
   return output.sort((left, right) => left.startsAt.getTime() - right.startsAt.getTime());
+};
+
+const localDay = (value: Date): Date => new Date(value.getFullYear(), value.getMonth(), value.getDate());
+
+/** The key of a local calendar day in a view: `YYYY-MM-DD`. */
+export const calendarDayKey = (day: Date): string =>
+  `${padDatePart(day.getFullYear(), 4)}-${padDatePart(day.getMonth() + 1)}-${padDatePart(day.getDate())}`;
+
+/** Read-only recurrence-set projection. Editing continues to target the series. */
+export const calendarOccurrencesOnDay = (
+  fields: Record<string, PimValue>, day: Date,
+): PimCalendarOccurrence[] => {
+  const from = localDay(day);
+  return expandOccurrences(fields, from, new Date(from.getFullYear(), from.getMonth(), from.getDate() + 1))
+    .filter((occurrence) => intervalOccursOnDay(occurrence.startsAt, occurrence.endsAt, day));
+};
+
+export interface CalendarOccurrence {
+  item: MaterializedPimItem;
+  occurrence: PimCalendarOccurrence;
+}
+
+/**
+ * The calendar view of the days from the day of `from` up to, not including, the day
+ * of `to`: each day's occurrences by `calendarDayKey`, ordered by start (events in the
+ * order of `items` at the same start). A day with none has no entry. Each event is
+ * expanded once, over the whole range.
+ *
+ * `timeZone` is the viewer's zone. The days are laid out in it with `Date`'s local
+ * fields, as `intervalOccursOnDay` does, so it is this runtime's zone; the calendar
+ * passes it so that the view is a function of everything it depends on.
+ */
+export const occurrencesInRange = (
+  items: readonly MaterializedPimItem[], from: Date, to: Date, timeZone: string,
+): Map<string, CalendarOccurrence[]> => {
+  const days: Date[] = [];
+  for (let day = localDay(from); day < localDay(to); day = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)) {
+    days.push(day);
+  }
+  const view = new Map<string, CalendarOccurrence[]>();
+  if (!days.length) return view;
+  const dayStarts = days.map((day) => day.getTime());
+  const rangeEnd = new Date(days[days.length - 1].getFullYear(), days[days.length - 1].getMonth(), days[days.length - 1].getDate() + 1);
+  for (const item of items) {
+    for (const occurrence of expandOccurrences(item.fields, days[0], rangeEnd)) {
+      const start = occurrence.startsAt.getTime();
+      const end = Math.max(start, occurrence.endsAt.getTime());
+      // The last day that begins at or before the start; earlier days cannot hold it.
+      let low = 0;
+      let high = days.length - 1;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (dayStarts[middle] <= start) low = middle; else high = middle - 1;
+      }
+      for (let index = low; index < days.length && (dayStarts[index] <= start || dayStarts[index] < end); index += 1) {
+        if (!intervalOccursOnDay(occurrence.startsAt, occurrence.endsAt, days[index])) continue;
+        const key = calendarDayKey(days[index]);
+        const rows = view.get(key);
+        if (rows) rows.push({ item, occurrence }); else view.set(key, [{ item, occurrence }]);
+      }
+    }
+  }
+  for (const rows of view.values()) {
+    rows.sort((left, right) => left.occurrence.startsAt.getTime() - right.occurrence.startsAt.getTime());
+  }
+  return view;
 };
 
 export const recurringIntervalOccursOnDay = (

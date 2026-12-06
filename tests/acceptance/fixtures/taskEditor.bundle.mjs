@@ -18,6 +18,10 @@ const bundle = await Bun.build({
       build.onResolve({ filter: /^svelte$/ }, () => ({
         path: resolve(dirname(requireWeb.resolve("svelte/package.json")), "src/index-client.js"),
       }));
+      // A fixture that updates a mounted component's props uses the legacy class API.
+      build.onResolve({ filter: /^svelte\/legacy$/ }, () => ({
+        path: resolve(dirname(requireWeb.resolve("svelte/package.json")), "src/legacy/legacy-client.js"),
+      }));
       build.onResolve({ filter: /^(?:\$lib|#lib)\// }, ({ path }) => ({
         path: resolve(lib, path.slice(5)) + (extname(path) ? "" : ".ts"),
       }));
