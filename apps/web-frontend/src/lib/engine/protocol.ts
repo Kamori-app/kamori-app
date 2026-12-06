@@ -289,9 +289,12 @@ export type EngineReply =
   | { type: "reply"; id: number; ok: true; value: unknown }
   | { type: "reply"; id: number; ok: false; error: EngineError };
 
-
-/** Why the page has no access token for the engine. */
-export type AccessTokenRefusal = "session_ended" | "unavailable" | "offline";
+/**
+ * Why the page has no access token for the engine. `account_changed`: the
+ * session now belongs to another account; the client stops, and the engine
+ * takes it as `unavailable`.
+ */
+export type AccessTokenRefusal = "session_ended" | "unavailable" | "offline" | "account_changed";
 
 /**
  * The page's answer to {@link NeedAccessToken}. `session_ended` only when the

@@ -247,10 +247,13 @@ class TabEngineClient implements EngineClient {
       // An engine of an account that has stopped, or whose tab missed another
       // account's sign-in, gets no token: the session's cookie may already
       // belong to the next account.
-      accessTokens: (rejected) =>
-        this.#ended || this.#accountChanged()
-          ? Promise.resolve({ code: "unavailable" })
-          : options.accessTokens(rejected),
+      // A refresh that finds another account's session (`account_changed`) stops it too.
+      accessTokens: async (rejected) => {
+        if (this.#ended || this.#accountChanged()) return { code: "unavailable" };
+        const answer = await options.accessTokens(rejected);
+        if ("code" in answer && answer.code === "account_changed") void this.#stop("account_changed");
+        return answer;
+      },
       onOwning: () => this.#takeOwnCalls(),
       onLeading: (leading) => this.#onLeading(leading),
       onEvent: (event, data) => {

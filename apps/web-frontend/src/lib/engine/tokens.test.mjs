@@ -12,8 +12,8 @@ afterEach(() => {
   else Reflect.deleteProperty(globalThis, "navigator");
 });
 
-/** A page whose token is `token`; `refresh` is its cookie refresh. */
-function page(token, refresh) {
+/** A page whose token is `token`; `refresh` is its cookie refresh; `account` the engine's account, if checked. */
+function page(token, refresh, account) {
   const events = { refreshes: 0, rotated: [], ended: 0 };
   const session = {
     getAccessToken: () => token,
@@ -29,8 +29,11 @@ function page(token, refresh) {
       events.ended += 1;
     },
   };
-  return { answers: accessTokenAnswers(session), events };
+  return { answers: accessTokenAnswers(session, account), events };
 }
+
+/** The engine of alice's account; a scope here is `scope:` and the username. */
+const alice = { scope: "scope:alice", scopeOf: async (username) => `scope:${username}` };
 
 /** What the real refresh request throws when the server answers `response`. */
 const refreshAnswering = (response) => async () => {
@@ -174,4 +177,23 @@ test("an_answer_the_engine_does_not_know_is_unavailable", async () => {
   const emptyToken = requests.ask(null);
   requests.receive({ type: "accessToken", requestId: 2, token: "" });
   expect(await emptyToken).toEqual({ code: "unavailable" });
+});
+
+test("a_refresh_to_another_account_is_refused", async () => {
+  // The session's cookie now belongs to bob, who signed in in another tab.
+  const { answers, events } = page("current", async () => ({ access_token: "bobs", username: "bob" }), alice);
+  expect(await answers("current")).toEqual({ code: "account_changed" });
+  // The page does not keep bob's token for alice's engine either.
+  expect(events.rotated).toEqual([]);
+
+  const answer = (username) => page("current", async () => ({ access_token: "new", username }), alice).answers("current");
+  expect(await answer("alice")).toEqual({ token: "new" });
+  expect(await answer(undefined)).toEqual({ code: "account_changed" });
+});
+
+test("the_engine_knows_account_changed", async () => {
+  const requests = engineTokenRequests(() => {}, manualTimers());
+  const answer = requests.ask(null);
+  requests.receive({ type: "accessToken", requestId: 1, code: "account_changed" });
+  expect(await answer).toEqual({ code: "account_changed" });
 });

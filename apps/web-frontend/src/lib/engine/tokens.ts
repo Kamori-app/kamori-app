@@ -12,25 +12,42 @@ export interface PageSession {
   /** The access token the page holds now, if any. */
   getAccessToken(): string | null | undefined;
   /** The page's refresh through its cookies, `cloudApi.refresh`. */
-  refresh(): Promise<{ access_token?: string | null }>;
+  refresh(): Promise<{ access_token?: string | null; username?: string | null }>;
   /** Keeps the new token, so the page's own requests use it too. */
   onAccessTokenRotated?(token: string): void;
   /** The refresh got Kamori's 401: the session is over. */
   onSessionEnded?(): void;
 }
 
+/** The account an engine serves, which a refreshed session must still be. */
+export interface EngineAccount {
+  /** The engine's scope (`accountScope`). */
+  scope: string;
+  /** The scope of a username on this page's server: `accountScope(cloudBaseUrl, username)`. */
+  scopeOf(username: string): Promise<string>;
+}
+
 /**
  * Answers the engine's requests for a token. The page's current token is given
  * unless it is the one the server has just refused; only then is the session
- * refreshed, once for every request that overlaps.
+ * refreshed, once for every request that overlaps. With `account`, a refresh
+ * that finds another account's session (signed in in another tab) answers
+ * `account_changed`, and its token goes neither to the engine nor to the page.
  */
-export function accessTokenAnswers(session: PageSession): (rejected: string | null) => Promise<AccessTokenAnswer> {
+export function accessTokenAnswers(
+  session: PageSession,
+  account?: EngineAccount,
+): (rejected: string | null) => Promise<AccessTokenAnswer> {
   let refreshing: Promise<AccessTokenAnswer> | null = null;
   const refresh = async (): Promise<AccessTokenAnswer> => {
     try {
       const rotated = await session.refresh();
       const token = typeof rotated?.access_token === "string" ? rotated.access_token.trim() : "";
       if (!token) return { code: "unavailable" };
+      if (account) {
+        const username = typeof rotated?.username === "string" ? rotated.username : "";
+        if (!username || (await account.scopeOf(username)) !== account.scope) return { code: "account_changed" };
+      }
       session.onAccessTokenRotated?.(token);
       return { token };
     } catch (error) {
@@ -83,7 +100,7 @@ const workerTimers: AnswerTimers = {
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-const REFUSALS: readonly string[] = ["session_ended", "unavailable", "offline"] satisfies AccessTokenRefusal[];
+const REFUSALS: readonly string[] = ["session_ended", "unavailable", "offline", "account_changed"] satisfies AccessTokenRefusal[];
 
 /** Only a token, or a refusal the engine knows; anything else is `unavailable`. */
 function answerOf(reply: Partial<AccessTokenReply> & Record<string, unknown>): AccessTokenAnswer {

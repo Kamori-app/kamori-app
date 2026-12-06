@@ -275,7 +275,7 @@ class World {
   }
 
   /** A tab signed in to `scope`; its bootstrap opens the engine and registers the space's key. */
-  tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered, bootstrap } = {}) {
+  tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered, bootstrap, accessTokens } = {}) {
     const world = this;
     const tab = { workers: [], page: new Page(), bootstraps: 0, events: [], channels: [] };
     tab.client = engineClient({
@@ -295,7 +295,7 @@ class World {
       },
       page: { on: (type, listener) => tab.page.on(type, listener), hidden: () => tab.page.hidden },
       storage: world.storage,
-      accessTokens: async () => ({ token: "access" }),
+      accessTokens: accessTokens ?? (async () => ({ token: "access" })),
       bootstrap: async (engine) => {
         tab.bootstraps += 1;
         await engine.call("open", [{ scope }]);
@@ -733,5 +733,22 @@ describe("the engine client", () => {
     await until(() => first.bootstraps === 2, "the retry");
     await until(() => second.events.some(([name]) => name === "unresponsive"), "the unresponsive event");
     expect(second.events).toContainEqual(["unresponsive", { waiting: true }]);
+  });
+
+  test("a_token_of_another_account_stops_the_client", async () => {
+    const world = new World();
+    // The page's refresh found another account's session (see accessTokenAnswers).
+    let answer = { token: "access" };
+    const tab = world.tab({ accessTokens: async () => answer });
+    await until(() => tab.client.isLeader, "the lead");
+    answer = { code: "account_changed" };
+
+    tab.worker.askForToken();
+
+    await until(() => tab.events.some(([name]) => name === "stopped"), "the stop");
+    expect(tab.events).toContainEqual(["stopped", { reason: "account_changed" }]);
+    await until(() => tab.worker.ended, "the end of the worker");
+    expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
+    await expect(tab.client.call("listItems", [])).rejects.toMatchObject({ code: "account_changed" });
   });
 });
