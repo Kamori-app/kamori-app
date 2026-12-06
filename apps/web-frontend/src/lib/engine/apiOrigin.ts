@@ -3,6 +3,8 @@
 // own build, so a page whose stored address was changed cannot point the engine,
 // with its tokens and keys, at another server.
 
+import { normalizeCloudBaseUrl } from "../endpoint";
+
 /** The API of this build (`VITE_KAMORI_API_BASE_URL`), as the page's state starts with it. */
 export const configuredCloudBaseUrl: string =
   (import.meta.env?.VITE_KAMORI_API_BASE_URL as string | undefined)?.trim() || "http://127.0.0.1:3000";
@@ -30,4 +32,20 @@ export function engineMayReach(cloudBaseUrl: string, buildBaseUrl: string = conf
   if (!asked || !build) return false;
   if (asked.origin === build.origin) return true;
   return LOOPBACK.has(build.hostname) && asked.protocol === "http:" && LOOPBACK.has(asked.hostname);
+}
+
+/**
+ * The API address the page keeps (`localStorage`), if the engine may reach it, and
+ * otherwise the build's: a stored address that the engine would refuse never leaves
+ * the page with an engine that does not open, even after a reload.
+ */
+export function storedCloudBaseUrl(stored: unknown, buildBaseUrl: string = configuredCloudBaseUrl): string {
+  const build = normalizeCloudBaseUrl(buildBaseUrl);
+  if (typeof stored !== "string" || !stored) return build;
+  try {
+    const url = normalizeCloudBaseUrl(stored);
+    return engineMayReach(url, build) ? url : build;
+  } catch {
+    return build;
+  }
 }
