@@ -207,6 +207,8 @@ describe("what the page says when the engine cannot use the storage", () => {
       "open the cache: the browser has no storage manager",
       "the browser has no private file system",
       "open the private file system: SecurityError: The operation is insecure.",
+      // `OpfsSAHError::NotSupported`: a browser without sync access handles never gets them.
+      "open the cache storage: OPFS sync access handles require a supported dedicated worker in a secure context",
     ]) expect(storageFaultKind({ code: "storage_unavailable", message })).toBe("window");
     for (const message of [
       "grow the cache storage: QuotaExceededError: the disk is full",

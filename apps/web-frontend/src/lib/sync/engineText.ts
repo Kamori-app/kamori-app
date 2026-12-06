@@ -90,7 +90,8 @@ export const STORAGE_FAULT_TEXT: Record<TextLocale, { title: string; body: strin
  * the device's storage failed under a cache it could reach ("fault").
  */
 export function storageFaultKind(error: { message?: string }): "window" | "fault" {
-  return /no storage manager|no private file system|open the private file system/.test(error.message ?? "")
+  // `OpfsSAHError::NotSupported` names a browser without sync access handles.
+  return /no storage manager|no private file system|open the private file system|sync access handles require a supported/.test(error.message ?? "")
     ? "window"
     : "fault";
 }
