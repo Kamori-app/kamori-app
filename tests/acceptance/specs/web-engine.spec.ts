@@ -1337,6 +1337,47 @@ test("a_web_edit_of_the_end_of_a_zero_length_event_keeps_the_other_lines", async
     .toBe(without(edit.before, "SUMMARY:Moment", "DTSTAMP:20260101T000000Z", "DTEND;TZID=Europe/Berlin:20260105T090000"));
 });
 
+// What the form shows is what is saved: a moved start saves the end the form shows.
+test("a_moved_start_of_a_zero_length_all_day_event_saves_the_days_the_form_shows", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "calendar_event", source: zeroLengthEvent(
+    "DTSTART;VALUE=DATE:20260105", "DTEND;VALUE=DATE:20260105") }]);
+
+  let shown: string[] = [];
+  const edit = await editTitle(page, home, "calendar_event", "Edit series", "Title", "Moment", "Save event", async () => {
+    await page.getByLabel("Start date", { exact: true }).fill("2026-01-03");
+    shown = [await page.getByLabel("Start date", { exact: true }).inputValue(),
+      await page.getByLabel("End date (inclusive)", { exact: true }).inputValue()];
+  });
+
+  // The form showed 3 to 5 January (inclusive): DTEND is the day after the last day.
+  expect(shown).toEqual(["2026-01-03", "2026-01-05"]);
+  expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "ends_at", "starts_at"]);
+  expect(edit.after).toContain("\r\nDTSTART;VALUE=DATE:20260103\r\n");
+  expect(edit.after).toContain("\r\nDTEND;VALUE=DATE:20260106\r\n");
+  expect(without(edit.after, stampLine, "DTSTART;VALUE=DATE:20260103", "DTEND;VALUE=DATE:20260106"))
+    .toBe(without(edit.before, "DTSTAMP:20260101T000000Z", "DTSTART;VALUE=DATE:20260105", "DTEND;VALUE=DATE:20260105"));
+});
+
+test("a_moved_start_of_a_zero_length_timed_event_saves_the_times_the_form_shows", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "calendar_event", source: zeroLengthEvent(
+    "DTSTART;TZID=Europe/Berlin:20260105T090000", "DTEND;TZID=Europe/Berlin:20260105T090000") }]);
+
+  let shown: string[] = [];
+  const edit = await editTitle(page, home, "calendar_event", "Edit series", "Title", "Moment", "Save event", async () => {
+    await page.getByLabel("Starts", { exact: true }).fill("2026-01-05T08:00");
+    shown = [await page.getByLabel("Starts", { exact: true }).inputValue(),
+      await page.getByLabel("Ends", { exact: true }).inputValue()];
+  });
+
+  expect(shown).toEqual(["2026-01-05T08:00", "2026-01-05T09:00"]);
+  // The end the form shows is the stored one, so the edit does not name it.
+  expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "starts_at"]);
+  expect(without(edit.after, stampLine, "DTSTART;TZID=Europe/Berlin:20260105T080000"))
+    .toBe(without(edit.before, "DTSTAMP:20260101T000000Z", "DTSTART;TZID=Europe/Berlin:20260105T090000"));
+});
+
 test("a_web_edit_of_a_task_keeps_what_the_form_does_not_show", async ({ page }) => {
   const { home, other } = await pimStand(page);
   await importedItems(page, home, other, [{ kind: "task", source: crlf(

@@ -209,6 +209,13 @@
             // A field is the user's change only when the user edited one of its inputs.
             const touched = touchedFields(fieldInputs, opened, formInputs());
             const withTimes = !editing || touched.has("starts_at") || touched.has("ends_at");
+            // What the form shows is what is saved: the start and the end make one interval,
+            // so a moved start saves the end the form shows. (An end that equals the stored
+            // one is not named: the edit names only what differs from the stored version.)
+            if (editing && withTimes) {
+                touched.add("starts_at");
+                touched.add("ends_at");
+            }
             if (withTimes) checkTimes();
             const fields = formFields(withTimes);
             await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
