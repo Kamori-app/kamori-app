@@ -92,25 +92,36 @@ export class RegisteredKeys {
  * no longer lists. Another tab touches no key: a call with key material would take
  * the engine from its owner, so a key waits until this tab owns it. False if this
  * tab did not (or no longer) own the engine.
+ *
+ * `stillCurrent` says whether the catalog still holds every change of spaces this
+ * tab made: one it made since (a space created or joined, its key registered at
+ * once) makes it outdated, and false too, before any key is forgotten or edit held.
  */
-export async function applyCatalog(client: EngineCaller, keys: RegisteredKeys, catalog: EngineCatalog): Promise<boolean> {
-  const current = new Set(catalog.spaces.map((space) => space.spaceId));
+export async function applyCatalog(
+  client: EngineCaller,
+  keys: RegisteredKeys,
+  catalog: EngineCatalog,
+  stillCurrent: () => boolean = () => true,
+): Promise<boolean> {
+  const listed = new Set(catalog.spaces.map((space) => space.spaceId));
+  // Asked again before every call: the tab may have let go of the engine, or changed
+  // its spaces, meanwhile.
+  const mayGoOn = () => client.isLeader && stillCurrent();
   for (const space of catalog.spaces) {
     if (keys.epochOf(space.spaceId) === space.keyEpoch) continue;
-    // Asked again before every call: the tab may have let go of the engine meanwhile.
-    if (!client.isLeader) return false;
+    if (!mayGoOn()) return false;
     await callAgain(() =>
       client.call("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]),
     );
     keys.registered(space.spaceId, space.keyEpoch);
   }
   for (const spaceId of keys.spaceIds()) {
-    if (current.has(spaceId)) continue;
-    if (!client.isLeader) return false;
+    if (listed.has(spaceId)) continue;
+    if (!mayGoOn()) return false;
     await callAgain(() => client.call("unregisterSpaceKey", [spaceId]));
     keys.forgotten(spaceId);
   }
-  if (!client.isLeader) return false;
+  if (!mayGoOn()) return false;
   await callAgain(() => client.call("rememberSpaces", [catalog.spaces]));
   await callAgain(() => client.call("holdEditsOfMissingSpaces", [catalog.listedIds]));
   return true;
@@ -194,6 +205,12 @@ export class SubmitAttempts {
     return entry.sent;
   }
 
+  /** The attempt's call was refused before any write: its id carries nothing yet. */
+  unsent(attempt: string): void {
+    const entry = this.#attempts.get(attempt);
+    if (entry) delete entry.sent;
+  }
+
   /** The attempt succeeded: it and the edits saved on top of it are done. */
   settled(attempt: string): void {
     for (const key of [...this.#attempts.keys()]) {
@@ -201,6 +218,21 @@ export class SubmitAttempts {
     }
   }
 }
+
+/**
+ * The engine's refusals of a save that come before its write: the core checks
+ * them before its transaction, or inside it, which then writes nothing. Any other
+ * failure (a restarted engine, a lost answer, a timeout) may come after the write.
+ */
+const REFUSED_BEFORE_WRITE = new Set([
+  "missing_key",
+  "branch_changed",
+  "read_only",
+  "not_approved",
+  "edit_changed",
+  "not_restorable",
+  "cache_unreadable",
+]);
 
 /**
  * Saves `edit` under the attempt's operation id. A resubmit repeats that id, so the
@@ -212,6 +244,7 @@ export class SubmitAttempts {
  * only what changed from the version the editor opened; the edit on top of a stored
  * version carries the whole form, so that a change taken back is taken back there too.
  */
+
 export async function saveAttempt(
   attempts: SubmitAttempts,
   attempt: string,
@@ -226,7 +259,14 @@ export async function saveAttempt(
   let next = edit;
   for (;;) {
     const first = attempts.sent(key, fields);
-    const saved = await upsert(next, attempts.idFor(key));
+    let saved: SavedUpsert;
+    try {
+      saved = await upsert(next, attempts.idFor(key));
+    } catch (error) {
+      // Refused before any write: the next submit under this id is its first write.
+      if (isEngineError(error) && REFUSED_BEFORE_WRITE.has(error.code)) attempts.unsent(key);
+      throw error;
+    }
     if (!saved.repeated || first === fields) return saved;
     key = `${key}>${saved.operationId}`;
     next = {

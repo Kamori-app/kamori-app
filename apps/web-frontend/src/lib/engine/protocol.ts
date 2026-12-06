@@ -252,7 +252,10 @@ export interface EngineMethods {
   rememberedSpaces: { args: []; result: CachedSpace[] };
   /** Holds this device's unsent edits of the spaces the server's list does not name. */
   holdEditsOfMissingSpaces: { args: [listedIds: string[]]; result: null };
-  /** A repeat with the same `clientOpId` changes nothing and answers as the first time. */
+  /**
+   * A repeat with the same `clientOpId` changes nothing and answers what the first
+   * time wrote, with `repeated: true`.
+   */
   upsertItem: { args: [spaceId: string, edit: ItemEdit, clientOpId: string]; result: SavedUpsert };
   /** A repeat with the same `clientOpId` changes nothing and answers as the first time. */
   deleteItem: { args: [spaceId: string, deletion: ItemDeletion, clientOpId: string]; result: SavedEdit };
@@ -393,7 +396,8 @@ export const ENGINE_ACCOUNTS_CHANNEL = "kamori-web-engine";
  * `rotationInputs` do; `registerRememberedSpaces` registers keys from the cache,
  * which only the owner's bootstrap may do), and none ends the engine. Each one is safe to
  * send again to a new owner: it reads, syncs, is idempotent, or carries a
- * `clientOpId` whose repeat answers the first time.
+ * `clientOpId` whose repeat answers what the first time wrote (`upsertItem` adds
+ * `repeated: true`).
  */
 export const FORWARDED_METHODS = [
   "version",

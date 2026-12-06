@@ -451,6 +451,7 @@
             ));
             await inWorkspace(storeSpaceKey(spaceId, 1, spaceKey));
             spacesVersion += 1;
+            markCatalogStale();
             await inWorkspace(registerNewSpace({
                 spaceId,
                 name,
@@ -1985,6 +1986,7 @@
         }
         // This tab changed its spaces meanwhile: the list may lack the change.
         if (version !== spacesVersion) return null;
+        catalogVersion = version;
         trashedCollections = trash;
         spaceMembers = nextSpaceMembers;
         const previous = new Map($appState.collections.map((collection) => [collection.id, collection.syncedItems]));
@@ -2081,7 +2083,9 @@
             // A catalog fetched while this tab changed its spaces is not given to the
             // engine: it may lack a space just registered. The pass that change queued
             // fetches a newer one.
-            const applied = client && catalog ? await inWorkspace(applyCatalog(client, engineKeys, catalog)) : false;
+            const applied = client && catalog
+                ? await inWorkspace(applyCatalog(client, engineKeys, catalog, catalogIsCurrent))
+                : false;
             if (client && applied) {
                 reports = await engineCall("syncSpaces", []);
             } else if (client && options.evenAsFollower) {
@@ -2128,13 +2132,15 @@
      * has not registered yet, then every space.
      */
     const automaticCycle = (): Promise<boolean> => serialized(async () => {
-        if (!engineCatalog || Date.now() - catalogFetchedAt >= CATALOG_MAX_AGE_MS) {
+        if (!engineCatalog || !catalogIsCurrent() || Date.now() - catalogFetchedAt >= CATALOG_MAX_AGE_MS) {
             return fullSyncNow();
         }
         const client = engine;
         if (!client || !navigator.onLine) return false;
         try {
-            if (!(await inWorkspace(applyCatalog(client, engineKeys, engineCatalog)))) return false;
+            // A space this tab creates or joins meanwhile stops it before it forgets
+            // that space's new key or holds its edits; the next cycle fetches again.
+            if (!(await inWorkspace(applyCatalog(client, engineKeys, engineCatalog, catalogIsCurrent)))) return false;
             markSyncing();
             return await finishPass(await engineCall("syncSpaces", []));
         } catch (error) {
@@ -2202,6 +2208,10 @@
 
     /** Counts this tab's changes of spaces: a catalog fetched across one is outdated. */
     let spacesVersion = 0;
+    /** The `spacesVersion` the held catalog was fetched at. */
+    let catalogVersion = 0;
+    /** Whether the held catalog was fetched after this tab's last change of spaces. */
+    const catalogIsCurrent = () => catalogVersion === spacesVersion;
 
     /**
      * This tab created, joined, trashed or restored a space: it fetches its catalog
@@ -2783,6 +2793,7 @@
             ));
             await inWorkspace(storeSpaceKey(redeemed.space_id, redeemed.key_epoch, collectionKey));
             spacesVersion += 1;
+            markCatalogStale();
             await inWorkspace(registerNewSpace({
                 spaceId: redeemed.space_id,
                 name: `Shared ${redeemed.space_id.slice(0, 8)}`,

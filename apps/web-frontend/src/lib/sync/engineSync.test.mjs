@@ -67,6 +67,20 @@ describe("the catalog in the engine", () => {
     expect(calls[3][1]).toEqual([[SPACE_A, SPACE_C]]);
   });
 
+  test("a catalog this tab changed its spaces since touches no key and holds nothing", async () => {
+    const keys = new RegisteredKeys();
+    const { client, methods } = fakeClient();
+    const old = { spaces: [space(SPACE_A)], listedIds: [SPACE_A] };
+    await applyCatalog(client, keys, old);
+    // The tab joins B and registers its key at once; the catalog it holds does not list B.
+    keys.registered(SPACE_B, 1);
+    const calls = methods().length;
+    const applied = await applyCatalog(client, keys, old, () => false);
+    expect(applied).toBe(false);
+    expect(methods().slice(calls)).toEqual([]);
+    expect(keys.epochOf(SPACE_B)).toBe(1);
+  });
+
   test("an unchanged key is not registered again", async () => {
     const keys = new RegisteredKeys();
     const { client, methods, calls } = fakeClient();
@@ -295,6 +309,35 @@ describe("a resubmit with other fields", () => {
     expect(core.calls).toHaveLength(3);
     expect(core.calls[2].edit.fields).toEqual({ title: field("A"), notes: field("X") });
     expect(core.calls[2].edit.expectedHeadOperationId).toBe(core.calls[0].clientOpId);
+  });
+
+  test("a submit refused before its write does not count as what its id carries", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    const field = (value) => ({ type: "text", value });
+    const form = (title) => ({ kind: "task", fields: { title: field(title) } });
+    // 1: refused before any write (the owner has no key yet).
+    await expect(saveAttempt(attempts, "editor-1", form("First"), async () => {
+      throw { code: "missing_key", message: "no key" };
+    })).rejects.toMatchObject({ code: "missing_key" });
+    // 2: other fields, written under the same id, and the answer is lost.
+    core.loseNextAnswer();
+    await expect(saveAttempt(attempts, "editor-1", form("Second"), core.upsert)).rejects.toBeDefined();
+    // 3: back to the first fields: the stored version is "Second", so they go on top.
+    await saveAttempt(attempts, "editor-1", form("First"), core.upsert);
+
+    const stored = [...core.written.values()].map((entry) => entry.edit.fields.title.value);
+    expect(stored).toEqual(["Second", "First"]);
+    expect(new Set([...core.written.values()].map((entry) => entry.itemId)).size).toBe(1);
+  });
+
+  test("a failure that may come after the write keeps what the id carries", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    core.loseNextAnswer();
+    const field = (value) => ({ type: "text", value });
+    await expect(saveAttempt(attempts, "editor-1", { kind: "task", fields: { title: field("Kept") } }, core.upsert)).rejects.toBeDefined();
+    expect(attempts.sent("editor-1", "anything")).toBe(JSON.stringify({ title: field("Kept") }));
   });
 
   test("a follow-up whose answer is lost is repeated, and later fields go on top again", async () => {

@@ -737,3 +737,68 @@ test("a_resubmit_with_other_fields_keeps_the_latest_fields_in_one_item", async (
   // Two versions of one item: the first write and the edit on top of it.
   await expect.poll(() => okAppends(proxy, spaceId).length).toBe(2);
 });
+
+// --- Fix round 3: an automatic cycle during a join ---
+
+test("a_space_joined_while_an_automatic_cycle_runs_takes_a_save_at_once", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const sharer = await device(browser);
+  await signupAndSignIn(sharer.page, uniqueAccount("joinsharer"));
+  const shared = await createCollection(sharer.page, "Space joined during a cycle");
+  await openAppSection(sharer.page, "Spaces");
+  await sharer.page
+    .locator("[data-space-id]")
+    .filter({ has: sharer.page.getByText("Space joined during a cycle", { exact: true }) })
+    .getByRole("link", { name: "Members and access" })
+    .click();
+  await sharer.page.getByLabel("Invite role").selectOption("editor");
+  await sharer.page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect(sharer.page.getByText("Invite code generated.")).toBeVisible();
+  const code = (await sharer.page.getByText(inviteCodePattern, { exact: true }).textContent())?.trim() ?? "";
+
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("joincycle"));
+  const own = await createCollection(page, "Space the member had");
+  await syncNow(page);
+
+  // The automatic cycle runs 30 s after the last one ends: the next read of the
+  // member's own log after this sync is one, and the following one comes 30 s later.
+  const settledAt = proxy.log.length;
+  await expect
+    .poll(() => proxy.log.slice(settledAt).filter(logReads(own)).length, { timeout: 45_000, intervals: [500] })
+    .toBeGreaterThan(0);
+  const cycledAt = Date.now();
+  // From now on the member's own sync hangs.
+  const syncHold = proxy.hold(logReads(own));
+  await page.waitForTimeout(Math.max(0, 22_000 - (Date.now() - cycledAt)));
+
+  // The join waits on its device key package (for less than the 20 s request timeout)
+  // while the next cycle starts.
+  const joinHold = proxy.hold((request) => request.method === "POST" && request.path === `/spaces/${shared}/device-key-packages`);
+  await openAppSection(page, "Spaces");
+  await page.getByRole("link", { name: "Redeem invite code" }).click();
+  await page.getByPlaceholder("ABCD-EFGH-JKLM-NPQR").fill(code);
+  await page.getByRole("button", { name: "Redeem Code" }).click();
+  await expect.poll(() => joinHold.count).toBeGreaterThan(0);
+  const joinedAt = proxy.log.length;
+  // On the catalog it holds, the cycle goes straight to the sync, which hangs; on a
+  // catalog fetched again, the fetch starts (and waits on the same device key package).
+  await expect
+    .poll(() => syncHold.count > 0 || proxy.log.slice(joinedAt).some((request) => request.method === "GET" && request.path === "/spaces"), {
+      timeout: 15_000,
+      intervals: [250],
+    })
+    .toBe(true);
+  joinHold.release();
+  await expect(page.getByText(/Invite redeemed for space/)).toBeVisible({ timeout: 15_000 });
+  await expect.poll(() => syncHold.count).toBeGreaterThan(0);
+  await openAppSection(page, "Tasks");
+  await showSpace(page, shared);
+  // The owner registered the joined key at once, and the cycle did not take it back.
+  expect(await timedCreate(page, "Saved into the joined space")).toBeLessThan(1_000);
+  expect(syncHold.count).toBeGreaterThan(0);
+
+  syncHold.release();
+  await syncNow(page);
+  await expect.poll(() => okAppends(proxy, shared).length).toBe(1);
+});
