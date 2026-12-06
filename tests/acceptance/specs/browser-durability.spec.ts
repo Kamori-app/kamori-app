@@ -841,8 +841,9 @@ test("a confirmed logout forgets the local unlock and keeps the engine's cache",
   const before = await notifications(page);
   expect(await page.evaluate(() => (window as any).durability.signOut())).toEqual({ confirmed: true });
   // The edit was never sent (no network): the message says it stays on this device.
-  expect(added(before, await notifications(page)).map(notice => notice.message))
-    .toContain(`Logged out. ${NEXT_SIGN_IN_SAYS} ${UNSENT_SAYS}`);
+  // It stays until the user hides it: the next sign-in needs the password.
+  expect(added(before, await notifications(page)))
+    .toContainEqual(expect.objectContaining({ message: `Logged out. ${NEXT_SIGN_IN_SAYS} ${UNSENT_SAYS}`, persistent: true }));
   expect(await page.evaluate(() => (window as any).durability.device.logoutPending())).toBeNull();
   expect(await page.evaluate(base => (window as any).durability.vault.unlockWebVaultFromLocalUnlock(base, "alice"), origin)).toBeNull();
   expect(await opfs(page, "exists", `kamori-web/${scope}`)).toBe(true);

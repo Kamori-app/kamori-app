@@ -67,7 +67,8 @@ export async function signOutOfAccount(): Promise<{ confirmed: boolean }> {
   notify(logoutText(confirmed, unsent, language), {
     kind: confirmed ? "success" : "warning",
     source: "Kamori",
-    persistent: !confirmed,
+    // Kept until the user hides it: it says what the next sign-in here needs.
+    persistent: true,
   });
   return { confirmed };
 }
