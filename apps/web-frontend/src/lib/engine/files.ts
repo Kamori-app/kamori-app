@@ -34,19 +34,23 @@ async function removeDirectory(storage: StorageManager, scope: string): Promise<
   }
 }
 
+/** The error of a removal whose account's engine another tab still runs. */
+export const ENGINE_IN_USE_MESSAGE = "another Kamori tab still uses this account's engine";
+
 /**
- * Removes the account's engine files. The caller stops the account's engine
- * first (`signOutEngine`): a worker that holds the files open makes the removal
- * fail. The removal runs under the account's lock, which the owner's worker
- * holds while it lives, so it starts once that worker has ended, and no tab
- * opens the engine again meanwhile. If the lock does not come within
- * {@link RELEASE_TIMEOUT_MS}, the files are removed without it, if they can be.
+ * Removes the account's engine files, for an explicit deletion. The caller stops
+ * the account's engine first (`signOutEngine`): a worker that holds the files open
+ * makes the removal fail. The removal runs only under the account's lock, which
+ * the owner's worker holds while it lives, so it starts once that worker has
+ * ended, and no tab opens the engine meanwhile. If the lock does not come within
+ * {@link RELEASE_TIMEOUT_MS}, nothing is removed and the removal fails.
  */
 export async function removeEngineFiles(scope: string): Promise<void> {
   const storage = globalThis.navigator?.storage;
   // Without OPFS the engine never ran here.
   if (!storage?.getDirectory) return;
   const locks = globalThis.navigator.locks;
+  // Without Web Locks no engine runs either: its worker needs the lock.
   if (!locks) return removeDirectory(storage, scope);
   let entered = false;
   try {
@@ -56,9 +60,26 @@ export async function removeEngineFiles(scope: string): Promise<void> {
     });
   } catch (error) {
     const name = (error as DOMException | null)?.name;
-    if (entered || (name !== "TimeoutError" && name !== "AbortError")) throw error;
-    await removeDirectory(storage, scope);
+    if (!entered && (name === "TimeoutError" || name === "AbortError")) throw new Error(ENGINE_IN_USE_MESSAGE);
+    throw error;
   }
+}
+
+/**
+ * Removes the account's engine files if no tab holds the account's lock now, and
+ * if `stillPending` says so once the lock is held. Answers whether they are gone;
+ * false leaves them for a later start. It never waits for the lock.
+ */
+export async function removeIdleEngineFiles(scope: string, stillPending: () => Promise<boolean>): Promise<boolean> {
+  const storage = globalThis.navigator?.storage;
+  if (!storage?.getDirectory) return true;
+  const locks = globalThis.navigator.locks;
+  if (!locks) return false;
+  return locks.request(engineChannelName(scope), { ifAvailable: true }, async (lock) => {
+    if (!lock || !(await stillPending())) return false;
+    await removeDirectory(storage, scope);
+    return true;
+  });
 }
 
 // --- Files a removal left behind ----------------------------------------------------
@@ -104,7 +125,7 @@ function keepPendingScopes(storage: RemovalStorage, scopes: string[]): void {
   else storage.setItem(PENDING_REMOVALS_KEY, JSON.stringify(scopes));
 }
 
-/** Records that `scope`'s engine files are still there, for the next start to remove. */
+/** Records that `scope`'s engine files are still there, for a later start to remove. */
 export function rememberPendingRemoval(scope: string, storage: RemovalStorage | null = browserStorage()): void {
   if (!storage) return;
   try {
@@ -116,13 +137,37 @@ export function rememberPendingRemoval(scope: string, storage: RemovalStorage | 
 }
 
 /**
- * Removes the engine files a removal left behind, one account after another, and
- * forgets each one it removed; the others wait for the next start.
+ * Forgets that `scope`'s files are pending: the account is signed in again, and
+ * its engine uses them. Called where a sign-in or a registration names the scope.
  */
-export async function retryPendingRemovals(
-  remove: (scope: string) => Promise<void> = removeEngineFiles,
-  storage: RemovalStorage | null = browserStorage(),
-): Promise<void> {
+export function forgetPendingRemoval(scope: string, storage: RemovalStorage | null = browserStorage()): void {
+  if (!storage) return;
+  try {
+    const scopes = pendingScopes(storage);
+    if (scopes.includes(scope)) keepPendingScopes(storage, scopes.filter((pending) => pending !== scope));
+  } catch {
+    // Storage is blocked: nothing was recorded either.
+  }
+}
+
+export interface RetryOptions {
+  /** Removes a scope's files unless its lock is taken or it is no longer pending; answers whether they are gone. */
+  remove?: (scope: string, stillPending: () => Promise<boolean>) => Promise<boolean>;
+  storage?: RemovalStorage | null;
+  /** Whether `scope` is the account of this page's session or unlocked vault: its files are left alone. */
+  inUse?: (scope: string) => Promise<boolean>;
+}
+
+/**
+ * Removes the engine files that a deletion left behind, one account after another,
+ * and forgets each one it removed. A scope in use here, one signed in again, or one
+ * whose lock another tab holds stays for a later start. Nothing waits for it.
+ */
+export async function retryPendingRemovals({
+  remove = removeIdleEngineFiles,
+  storage = browserStorage(),
+  inUse = async () => false,
+}: RetryOptions = {}): Promise<void> {
   if (!storage) return;
   let scopes: string[];
   try {
@@ -132,24 +177,22 @@ export async function retryPendingRemovals(
   } catch {
     return;
   }
+  // Checked again under the lock: a sign-in may have come meanwhile.
+  const stillPending = (scope: string) => async () =>
+    !(await inUse(scope)) && pendingScopes(storage).includes(scope);
   for (const scope of scopes) {
+    let removed: boolean;
     try {
-      await remove(scope);
+      if (await inUse(scope)) continue;
+      removed = await remove(scope, stillPending(scope));
     } catch {
       continue;
     }
+    if (!removed) continue;
     try {
       keepPendingScopes(storage, pendingScopes(storage).filter((pending) => pending !== scope));
     } catch {
       return;
     }
   }
-}
-
-let retried: Promise<void> | null = null;
-
-/** The removal of what an earlier removal left, once per page: the app's start runs it before any engine. */
-export function retryPendingRemovalsOnce(): Promise<void> {
-  retried ??= retryPendingRemovals().catch(() => {});
-  return retried;
 }

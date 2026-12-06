@@ -11,7 +11,8 @@
         opaqueSignupStart,
     } from "#lib/opaqueClient.ts";
     import { encode } from "@msgpack/msgpack";
-    import { deriveDataRecoveryVerifier } from "#lib/cryptoVault.ts";
+    import { accountScope, deriveDataRecoveryVerifier } from "#lib/cryptoVault.ts";
+    import { forgetPendingRemoval } from "#lib/engine/files.ts";
     import { wrapAccountMasterKey } from "#lib/opaqueClient.ts";
     import { locale } from "#lib/i18n.ts";
     import { notify } from "#lib/stores/notifications.ts";
@@ -221,6 +222,8 @@
                 public_key_bundle: pendingSignup.publicKeyBundle,
                 recovery_verifier: pendingSignup.recoveryVerifier,
             });
+            // A username registered anew keeps whatever engine files it gets from now on.
+            forgetPendingRemoval(await accountScope($appState.cloudBaseUrl, pendingSignup.username));
             signupUsername = "";
             recoveryConfirmation = "";
             pendingSignup = undefined;

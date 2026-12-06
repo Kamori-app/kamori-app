@@ -12,6 +12,7 @@
         encryptVaultBytes,
     } from "#lib/opaqueClient.ts";
     import { announceSignIn } from "#lib/engine/client.ts";
+    import { forgetPendingRemoval } from "#lib/engine/files.ts";
     import {
         accountScope,
         forgetMasterKeyForLocalUnlock,
@@ -210,9 +211,14 @@
         }
     };
 
-    /** Tells every tab that this one has signed in to `username`. */
+    /**
+     * Tells every tab that this one has signed in to `username`. Engine files that
+     * an earlier deletion of the username left are the account's own again.
+     */
     const announceAccount = async (username: string) => {
-        announceSignIn(await accountScope($appState.cloudBaseUrl, username));
+        const scope = await accountScope($appState.cloudBaseUrl, username);
+        forgetPendingRemoval(scope);
+        announceSignIn(scope);
     };
 
     const completePasswordSignin = async (

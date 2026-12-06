@@ -958,6 +958,70 @@ test("a_failed_local_removal_signs_out_and_a_later_start_removes_the_files", asy
   await expect.poll(() => pendingRemovals(page)).toBeNull();
 });
 
+/** Sets the pending removals as an earlier failed deletion would have left them. */
+const setPendingRemovals = (page: Page, scopes: string[]) =>
+  page.evaluate((scopes) => localStorage.setItem("kamori-web-engine:pending-removals", JSON.stringify(scopes)), scopes);
+
+test("signing_in_again_keeps_the_files_of_a_scope_left_pending", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("pendingagain"));
+  await createCollection(page, "Space signed in again");
+  const scope = accountScope(proxy.origin, account.username);
+  await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
+
+  // An earlier deletion of this username left its files pending; the username is
+  // signed in again (as after registering it anew).
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  await setPendingRemovals(page, [scope]);
+  await seedFile(page, `kamori-web/${scope}/marker`);
+  await signIn(page, account);
+  await expect.poll(() => pendingRemovals(page)).toBeNull();
+
+  // The next start removes nothing of that account.
+  await page.reload();
+  await signIn(page, account);
+  await expect(syncButton(page)).toHaveAttribute("title", /^Synced/);
+  expect(await engineFiles(page, scope)).toContain("marker");
+  await openAppSection(page, "Spaces");
+  await expect(page.getByText("Space signed in again").first()).toBeVisible();
+});
+
+test("a_pending_scope_whose_lock_another_tab_holds_is_skipped_at_once_and_stays_pending", async ({ browser }) => {
+  const { context, page } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("pendingheld"));
+  const left = "d".repeat(64);
+  await seedFile(page, `kamori-web/${left}/x`);
+  await setPendingRemovals(page, [left]);
+
+  // Another tab holds that account's engine lock, as a running engine does.
+  const holder = await context.newPage();
+  await holder.goto("/site.webmanifest");
+  await holder.evaluate((left) => new Promise<void>((resolve) => {
+    void navigator.locks.request(`kamori-web-engine:${left}`, () => {
+      resolve();
+      return new Promise(() => {});
+    });
+  }), left);
+
+  // The app starts, and its engine syncs, without waiting for that lock.
+  await page.reload();
+  const started = Date.now();
+  await signIn(page, account);
+  await expect(syncButton(page)).toHaveAttribute("title", /^Synced/);
+  expect(Date.now() - started).toBeLessThan(8_000);
+  // Well past any wait for the lock, that account's files and record are as they were.
+  await page.waitForTimeout(11_000);
+  expect(await engineFiles(page, left)).toEqual(["x"]);
+  expect(JSON.parse((await pendingRemovals(page)) ?? "[]")).toEqual([left]);
+
+  // Once that tab has gone, the next start removes them.
+  await holder.close();
+  await page.reload();
+  await expect.poll(() => engineFiles(page, left), { timeout: 30_000 }).toBeNull();
+  await expect.poll(() => pendingRemovals(page)).toBeNull();
+});
+
 /** Opens the vault in `page` as a tab of another version would, at `version`, with `stores`. */
 function openVaultAt(page: Page, version: number, stores: string[], seed: Record<string, string> = {}): Promise<void> {
   return page.evaluate(([version, stores, seed]) => new Promise<void>((resolve, reject) => {

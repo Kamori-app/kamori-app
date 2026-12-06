@@ -32,6 +32,7 @@
         lockWebVault,
         withActiveMasterKey,
     } from "#lib/cryptoVault.ts";
+    import { ENGINE_IN_USE_MESSAGE } from "#lib/engine/files.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
     import { normalizeCloudBaseUrl } from "#lib/endpoint.ts";
     import { appState } from "#lib/stores/app.ts";
@@ -1256,7 +1257,13 @@
             try {
                 await deleteWebVaultAccount($appState.cloudBaseUrl, username);
             } catch (error) {
-                localFailure = (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, "");
+                const message = error instanceof Error ? error.message : String(error);
+                localFailure = message === ENGINE_IN_USE_MESSAGE
+                    ? localized(
+                        "another Kamori tab still uses this account's engine",
+                        "другая вкладка Kamori ещё использует движок этого аккаунта",
+                    )
+                    : message.replace(/[.\s]+$/, "");
             }
             tokenStore.clear();
             appState.update((state) => ({

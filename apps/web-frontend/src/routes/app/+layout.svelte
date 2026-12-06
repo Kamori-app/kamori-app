@@ -3,7 +3,7 @@
     import { browser } from "$app/env";
     import { goto } from "$app/navigation";
     import { page as pageState } from "$app/state";
-    import { toStore } from "svelte/store";
+    import { get, toStore } from "svelte/store";
     const page = toStore(() => ({ url: pageState.url }));
     import { cloudApi } from "#lib/api/cloud.ts";
     import { bestEffortLogoutWithRefresh } from "#lib/auth/session-flow.js";
@@ -19,6 +19,8 @@
     import Badge from "#lib/components/ui/Badge.svelte";
     import Button from "#lib/components/ui/Button.svelte";
     import {
+        accountScope,
+        activeWebVaultScope,
         lockWebVault,
         unlockWebVaultFromLocalUnlock,
     } from "#lib/cryptoVault.ts";
@@ -27,7 +29,7 @@
     import { notify } from "#lib/stores/notifications.ts";
     import { requestManualSync, resetSyncState } from "#lib/stores/sync.ts";
     import { signOutEngine } from "#lib/sync/engineSession.ts";
-    import { retryPendingRemovalsOnce } from "#lib/engine/files.ts";
+    import { retryPendingRemovals } from "#lib/engine/files.ts";
 
     const copy = {
         en: {
@@ -200,8 +202,16 @@
     };
 
     onMount(() => {
-        // Engine files that an account deletion could not remove go now.
-        void retryPendingRemovalsOnce();
+        // Engine files that an account deletion could not remove go now, in the
+        // background: never those of the account signed in here, nor any whose
+        // engine runs in another tab.
+        void retryPendingRemovals({
+            inUse: async (scope) => {
+                const { cloudBaseUrl, currentUsername } = get(appState);
+                return scope === activeWebVaultScope()
+                    || (!!currentUsername && scope === await accountScope(cloudBaseUrl, currentUsername));
+            },
+        }).catch(() => {});
         if (!$appState.accessToken) {
             void (async () => {
                 try {
