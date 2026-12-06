@@ -1151,6 +1151,12 @@ async function chooseLanguage(page: Page, language: "EN" | "RU"): Promise<void> 
 
 const heading = (page: Page, title: string) => page.getByRole("heading", { name: title, exact: true });
 
+/**
+ * The invite button in either language: this section's labels follow a language
+ * switch only when the page renders again for another reason.
+ */
+const generateButton = (page: Page) => page.getByRole("button", { name: /^(Generate Invite Code|Создать код приглашения)$/ });
+
 /** The streams of the first `count` accepted appends into the space, once they are sent. */
 async function streamsOf(proxy: ApiProxy, spaceId: string, count: number): Promise<string[]> {
   await expect.poll(() => okAppends(proxy, spaceId).length).toBeGreaterThanOrEqual(count);
@@ -1350,13 +1356,12 @@ test("rotation_refuses_while_own_edits_are_unsent", async ({ browser }) => {
   await expect.poll(() => pendingCount(page)).toBe(1);
 
   await openMembers(page, "Space with an unsent edit");
-  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await generateButton(page).click();
   await expect(page.getByText(`Invite generation failed: ${UNSENT_EN}`)).toBeVisible();
 
-  // The notice follows the language at once; this section's labels change only
-  // after a reload, so the button is found in either language.
+  // The notice follows the language at once; the button is found in either language.
   await chooseLanguage(page, "RU");
-  await page.getByRole("button", { name: /^(Generate Invite Code|Создать код приглашения)$/ }).click();
+  await generateButton(page).click();
   await expect(page.getByText(`Не удалось создать приглашение: ${UNSENT_RU}`)).toBeVisible();
   expect(proxy.seen(rotations(spaceId))).toEqual([]);
 
@@ -1366,7 +1371,7 @@ test("rotation_refuses_while_own_edits_are_unsent", async ({ browser }) => {
   await syncNow(page);
   await expect.poll(() => pendingCount(page)).toBe(0);
   await openMembers(page, "Space with an unsent edit");
-  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await generateButton(page).click();
   await expect(page.getByText("Invite code generated.")).toBeVisible();
   expect(proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
 });
@@ -1412,7 +1417,7 @@ test("an_edit_saved_while_a_rotation_prepares_stops_it", async ({ browser }) => 
     control.holding = true;
   });
   await openMembers(page, "Space edited during a rotation");
-  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await generateButton(page).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as Devices).kamoriDevices.held)).toBe(1);
 
   // Meanwhile the other tab saves an edit, which the server does not take yet.
@@ -1432,7 +1437,77 @@ test("an_edit_saved_while_a_rotation_prepares_stops_it", async ({ browser }) => 
   refusal.allow();
   await syncNow(page);
   await expect.poll(() => pendingCount(page)).toBe(0);
-  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await generateButton(page).click();
   await expect(page.getByText("Invite code generated.")).toBeVisible();
   expect(proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
 });
+
+// --- Task 8, fix round 1: a refused sync, and an edit that lands after the server rotates ---
+
+const SYNC_REQUIRED_EN = "A complete sync is required before key rotation.";
+const SYNC_REQUIRED_RU = "Перед сменой ключа нужна полная синхронизация.";
+const WAITING_EN = "An edit made during the key change is waiting for the new keys. Kamori will send it automatically.";
+const WAITING_RU = "Правка, сделанная во время смены ключей, ждёт новых ключей. Kamori отправит её сама.";
+
+test("rotation_refuses_without_a_complete_sync", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("nosync"));
+  const spaceId = await createCollection(page, "Space whose log does not answer");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task before the refused sync");
+
+  // The space's log does not answer: nothing is unsent, but the space was not synced.
+  const refusal = proxy.refuse(logReads(spaceId), 503);
+  await openMembers(page, "Space whose log does not answer");
+  await generateButton(page).click();
+  await expect(page.getByText(`Invite generation failed: ${SYNC_REQUIRED_EN}`)).toBeVisible();
+  await chooseLanguage(page, "RU");
+  await generateButton(page).click();
+  await expect(page.getByText(`Не удалось создать приглашение: ${SYNC_REQUIRED_RU}`)).toBeVisible();
+  expect(proxy.seen(rotations(spaceId))).toEqual([]);
+
+  refusal.allow();
+  await chooseLanguage(page, "EN");
+  await generateButton(page).click();
+  await expect(page.getByText("Invite code generated.")).toBeVisible();
+  expect(proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
+});
+
+for (const language of ["EN", "RU"] as const) {
+  test(`an_edit_saved_while_the_server_rotates_is_reported_as_waiting_for_keys (${language})`, async ({ browser }) => {
+    const { context, page, proxy } = await device(browser);
+    const account = await signupAndSignIn(page, uniqueAccount("lateedit"));
+    const spaceId = await createCollection(page, "Space edited while it rotates");
+    await openAppSection(page, "Tasks");
+    await createTask(page, "Task edited while the key changes");
+    const [stream] = await streamsOf(proxy, spaceId, 1);
+    const other = await context.newPage();
+    await signIn(other, account);
+    await openAppSection(other, "Tasks");
+
+    // The rotation has passed its checks and waits for the server.
+    const rotation = proxy.hold(rotations(spaceId));
+    await openMembers(page, "Space edited while it rotates");
+    if (language === "RU") await chooseLanguage(page, "RU");
+    await generateButton(page).click();
+    await expect.poll(() => rotation.count).toBe(1);
+
+    // The other tab saves an edit; it reaches the server only after the server rotated.
+    const append = proxy.hold(appendsOf(spaceId, stream));
+    await editTask(other, "Task edited while the key changes", "Edit made while the key changes");
+    await expect.poll(() => append.count).toBe(1);
+    rotation.release();
+    await expect.poll(() => proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
+    append.release();
+
+    // The server refuses its old key, so the edit waits for keys; the owner tab says so once.
+    await expect(page.getByText(language === "RU" ? "Код приглашения создан." : "Invite code generated.")).toBeVisible();
+    await expect.poll(() => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 409]);
+    const notice = page.getByText(language === "RU" ? WAITING_RU : WAITING_EN, { exact: true });
+    await expect(notice).toHaveCount(1);
+    expect(await pendingCount(page)).toBe(0);
+    // It stays, unlike a passing notice (gone after at most 7 s).
+    await page.waitForTimeout(8_000);
+    await expect(notice).toHaveCount(1);
+  });
+}

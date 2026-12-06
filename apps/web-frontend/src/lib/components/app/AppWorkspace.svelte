@@ -1479,10 +1479,12 @@
             version?: number;
             account_recovery_public_key?: unknown;
         };
+        const invalid = () => new Error(localized(
+            `Member ${member.username} has an invalid recovery public key.`,
+            `У участника ${member.username} неверный открытый ключ восстановления.`,
+        ));
         if (bundle.version !== 2) {
-            throw new Error(
-                `Member ${member.username} has an invalid recovery public key.`,
-            );
+            throw invalid();
         }
         try {
             return normalizeByteArray(
@@ -1491,9 +1493,7 @@
                 `Member ${member.username} recovery public key`,
             );
         } catch {
-            throw new Error(
-                `Member ${member.username} has an invalid recovery public key.`,
-            );
+            throw invalid();
         }
     };
 
@@ -1503,13 +1503,18 @@
             "Перед сменой ключа нужна полная синхронизация.",
         ));
 
+    /** How many of this device's edits of the space wait for keys. */
+    const editsWaitingForKeys = async (spaceId: string): Promise<number> =>
+        (await engineCall("spaceStatuses", [])).find((entry) => entry.spaceId === spaceId)
+            ?.waitingForKeys ?? 0;
+
     /**
      * Refuses a rotation while this device has edits of the space that wait to be
      * sent: the server takes only the new key afterwards, so they would be stuck. Held
      * edits (blocked, or waiting for keys) are stuck already; the engine does not count
-     * them as pending, and they stay as they are.
+     * them as pending, and they stay as they are. Answers how many wait for keys.
      */
-    const refuseWhileEditsAreUnsent = async (spaceId: string) => {
+    const refuseWhileEditsAreUnsent = async (spaceId: string): Promise<number> => {
         const status = (await engineCall("spaceStatuses", [])).find(
             (entry) => entry.spaceId === spaceId,
         );
@@ -1519,6 +1524,7 @@
                 "Некоторые правки в этом пространстве ещё не отправлены. Синхронизируйте и повторите попытку.",
             ));
         }
+        return status?.waitingForKeys ?? 0;
     };
 
     const rotateSpaceKeyForMembershipChange = async (
@@ -1534,7 +1540,10 @@
             (item) => item.id === collection.id,
         );
         if (!refreshedCollection || refreshedCollection.role !== "owner") {
-            throw new Error("Only the current space owner can rotate membership keys.");
+            throw new Error(localized(
+                "Only the current space owner can rotate membership keys.",
+                "Сменить ключи пространства может только его текущий владелец.",
+            ));
         }
         const synced = await engineCall("syncSpace", [collection.id]);
         // Unsent edits first: a sync that could not send them stops too, and the user
@@ -1566,7 +1575,10 @@
                     member.user_id === target.user_id && member.role !== "owner",
             )
         ) {
-            throw new Error("The member is no longer active in this space.");
+            throw new Error(localized(
+                "The member is no longer active in this space.",
+                "Этот участник больше не состоит в пространстве.",
+            ));
         }
         const newKeyEpoch = refreshedCollection.keyEpoch + 1;
         const newSpaceKey = crypto.getRandomValues(new Uint8Array(32));
@@ -1603,7 +1615,7 @@
         ));
         // Again right before the cache is read: another tab may have saved an edit
         // while the members and devices were fetched and the key was wrapped.
-        await refuseWhileEditsAreUnsent(collection.id);
+        const waitingBefore = await refuseWhileEditsAreUnsent(collection.id);
         // One read of the engine's cache: how far the log was received, a signed
         // snapshot of each item known in full through it, and the items known in part.
         // It carries the new key, so it runs in the tab that owns the engine.
@@ -1652,10 +1664,20 @@
         engineKeys.registered(collection.id, newKeyEpoch);
         const fetchedAfterRotation = catalogFetchedAt;
         await inWorkspace(fullSync());
+        // An edit saved in another tab after the check above went out with the old key
+        // once the server had the new one: the server refused it, and it waits for keys.
+        // The user is told, without the edit's content.
+        if ((await editsWaitingForKeys(collection.id)) > waitingBefore) {
+            setNotice(localized(
+                "An edit made during the key change is waiting for the new keys. Kamori will send it automatically.",
+                "Правка, сделанная во время смены ключей, ждёт новых ключей. Kamori отправит её сама.",
+            ), { kind: "warning", source: "Kamori", persistent: true });
+        }
         if (catalogFetchedAt === fetchedAfterRotation) {
-            throw new Error(
+            throw new Error(localized(
                 "The key rotated successfully, but refreshing local state failed. Sync again to recover it.",
-            );
+                "Ключ сменён, но обновить локальные данные не удалось. Синхронизируйте ещё раз.",
+            ));
         }
         return { keyEpoch: newKeyEpoch, rotationId, spaceKey: newSpaceKey };
     };
