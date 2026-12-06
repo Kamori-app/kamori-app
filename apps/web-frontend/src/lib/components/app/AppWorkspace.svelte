@@ -35,7 +35,7 @@
         type EngineCatalog,
         type TrashEntry,
         EDIT_NOT_SAVED_TEXT,
-        editEndedWithSession,
+        editCutOffByEnd,
     } from "#lib/sync/engineSync.ts";
     import {
         currentEngine,
@@ -170,8 +170,6 @@
      * ends there, before the vault is locked, and what it was still doing shows nothing.
      */
     let signedOutHere = false;
-    /** A page back from the back-forward cache found its session ended and closed its engine client. */
-    let sessionEndedOnShow = false;
 
     let deleteModalOpen = false;
     let pendingDeleteCollectionId = "";
@@ -784,12 +782,15 @@
     ]);
 
     /**
-     * An edit that the end of the session stopped before it was written. The notice
-     * names nothing of the edit, and stays after the workspace has gone: it is the
-     * signed-out page's, whoever signs in next.
+     * An edit that the end of the workspace cut off, whatever ended it: a sign-out
+     * here or in another tab, another account, a newer Kamori, the server's end of
+     * the session, a refresh refused, the check of a page back from the cache, or
+     * the unmount (each closes or stops the client, and its calls fail with that).
+     * The notice names nothing of the edit, and stays after the workspace has gone:
+     * it is the signed-out page's, whoever signs in next.
      */
     const reportUnsavedEdit = (error: unknown) => {
-        if (!editEndedWithSession(error) && !(sessionEndedOnShow && closedClient(error))) return;
+        if (!editCutOffByEnd(error) && !closedClient(error)) return;
         notify(EDIT_NOT_SAVED_TEXT[$locale], { kind: "error", source: "Kamori", persistent: true });
     };
 
@@ -1445,7 +1446,6 @@
                 const scope = await accountScope(cloudBaseUrl, $appState.currentUsername);
                 if (!username || (await accountScope(cloudBaseUrl, username)) !== scope) {
                     setCurrentEngine(null);
-                    sessionEndedOnShow = true;
                     await client.close();
                     if (isWorkspaceCurrent()) showSignedOut(localized(
                         "Another account signed in in another tab.",
@@ -1457,7 +1457,6 @@
             } catch (error) {
                 if (refreshFailure(error) !== "session_ended") return;
                 setCurrentEngine(null);
-                sessionEndedOnShow = true;
                 await client.close();
                 if (isWorkspaceCurrent()) showSignedOut(localized(
                     "Your session ended. Sign in again.",

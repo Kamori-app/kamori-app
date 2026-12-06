@@ -354,18 +354,26 @@ export function replaceSpaces<T extends { spaceId: string }>(current: T[], space
   return [...current.filter((entry) => !changed.has(entry.spaceId)), ...fresh];
 }
 
-/** Says that a sign-out ended an edit before it was written. It names nothing of the edit. */
+/**
+ * Says that the end of the session may have cut an edit off. It names nothing of
+ * the edit. "May": a tab whose engine client stopped cannot tell whether the owner
+ * tab wrote what it had already taken.
+ */
 export const EDIT_NOT_SAVED_TEXT = {
-  en: "An edit was not saved because the session ended.",
-  ru: "Изменение не сохранено, потому что сеанс завершился.",
+  en: "An edit may not have been saved because the session ended. Check it after you sign in again.",
+  ru: "Изменение могло не сохраниться, потому что сеанс завершился. Проверьте его после повторного входа.",
 } as const;
 
 /**
- * Whether an edit failed because its account's session ended: the engine client
- * stopped for a sign-out, or for another account's sign-in, before it was written.
+ * Whether an edit failed because the engine client stopped for good: a sign-out,
+ * another account's sign-in, or a newer Kamori in another tab. A client the page
+ * closed (`closedClient`) is the other end of a workspace.
  */
-export function editEndedWithSession(error: unknown): boolean {
-  return isEngineError(error) && (error.code === "session_ended" || error.code === "account_changed");
+export function editCutOffByEnd(error: unknown): boolean {
+  return (
+    isEngineError(error) &&
+    (error.code === "session_ended" || error.code === "account_changed" || error.code === "protocol_mismatch")
+  );
 }
 
 /** An engine error, or any other failure, as the page says it. Task 9 adds the per-space phrases. */
