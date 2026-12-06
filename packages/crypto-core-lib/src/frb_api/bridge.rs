@@ -700,6 +700,17 @@ pub(super) async fn mobile_list_pim_items_impl() -> Result<Vec<MobilePimItem>, S
     Ok(items)
 }
 
+/// The categories as the phone's form shows them (joined with ", ") and reads them
+/// back: split at every comma, trimmed, the empty ones dropped.
+fn phone_form_categories(values: &[String]) -> Vec<String> {
+    values
+        .join(", ")
+        .split(',')
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
 pub(super) async fn mobile_upsert_pim_item_impl(
     draft: MobilePimDraft,
 ) -> Result<MobilePimItem, String> {
@@ -774,6 +785,13 @@ pub(super) async fn mobile_upsert_pim_item_impl(
         fields.retain(|name, value| {
             name == "dtstamp"
                 || match existing_fields.get(name) {
+                    // The form shows the stored categories joined and splits them again:
+                    // when they come back as the form made them, the user did not touch
+                    // them, and every CATEGORIES line stays as it was.
+                    Some(PimValue::TextList(existing)) if name == "categories" => {
+                        PimValue::TextList(existing.clone()) != *value
+                            && PimValue::TextList(phone_form_categories(existing)) != *value
+                    }
                     Some(existing) => existing != value,
                     None => !matches!(value, PimValue::Null),
                 }

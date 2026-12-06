@@ -1990,6 +1990,82 @@ async fn configure_writable_space(
     space
 }
 
+/// What the phone editor sends when the user changes only the title of a task: the
+/// categories as its form shows them (joined with ", ") and splits them again.
+fn renamed_in_the_form(item: &MobilePimItem, title: &str) -> MobilePimDraft {
+    MobilePimDraft {
+        categories: item
+            .categories
+            .join(", ")
+            .split(',')
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect(),
+        ..renamed(item, title)
+    }
+}
+
+#[tokio::test]
+async fn native_title_only_edit_keeps_every_categories_line() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = configure_writable_space(&lease, &server, &path).await;
+    let lines = "CATEGORIES:A\r\nCATEGORIES;LANGUAGE=en:B\\, C\r\n";
+    let item = item_from_another_client(
+        &lease,
+        &path,
+        MobilePimDraft {
+            categories: vec!["X".into()],
+            ..task(&space, "Taxes")
+        },
+        "CATEGORIES:X\r\n",
+        lines,
+    )
+    .await;
+    assert_eq!(item.categories, ["A", "B, C"]);
+
+    mobile_upsert_pim_item(lease.clone(), renamed_in_the_form(&item, "File taxes"))
+        .await
+        .unwrap();
+
+    let (stored, _) = stored_calendar(&path);
+    assert!(stored.contains("SUMMARY:File taxes\r\n"), "{stored}");
+    assert!(stored.contains(lines), "{stored}");
+}
+
+#[tokio::test]
+async fn native_title_only_edit_of_more_than_fifty_categories_is_saved_and_keeps_the_lines() {
+    let lease = session().await;
+    let server = Server::new();
+    let path = path();
+    let space = configure_writable_space(&lease, &server, &path).await;
+    let first = (1..=30).map(|n| format!("c{n}")).collect::<Vec<_>>().join(",");
+    let second = (31..=60).map(|n| format!("c{n}")).collect::<Vec<_>>().join(",");
+    // A category with a comma: the phone form shows it split in two.
+    let lines = format!("CATEGORIES:Work\\, team,{first}\r\nCATEGORIES:{second}\r\n");
+    let item = item_from_another_client(
+        &lease,
+        &path,
+        MobilePimDraft {
+            categories: vec!["X".into()],
+            ..task(&space, "Taxes")
+        },
+        "CATEGORIES:X\r\n",
+        &lines,
+    )
+    .await;
+    assert_eq!(item.categories.len(), 61);
+
+    mobile_upsert_pim_item(lease.clone(), renamed_in_the_form(&item, "File taxes"))
+        .await
+        .unwrap();
+
+    let (stored, _) = stored_calendar(&path);
+    assert!(stored.contains("SUMMARY:File taxes\r\n"), "{stored}");
+    assert!(stored.contains(&lines), "{stored}");
+}
+
 #[tokio::test]
 async fn native_moving_an_event_with_an_unreadable_end_asks_for_the_end() {
     let lease = session().await;

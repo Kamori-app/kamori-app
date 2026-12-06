@@ -153,14 +153,27 @@
         reminder_minutes: ["reminderMinutes"],
         categories: ["categories"],
     };
+    const endTimeError = () => new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
     /** Throws for times that do not make an event. */
     const checkTimes = () => {
         if (allDay) {
             if (!startDate || !endDate || endDate < startDate) throw new Error(tr("Choose a valid date range.", "Выберите корректный диапазон дат."));
-        } else if (!start || (!end && !(editing && endWasMissing && !endTouched)) || (end && end <= start)) {
-            throw new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
+        } else if (!start || (!end && !(editing && endWasMissing && !endTouched))) {
+            throw endTimeError();
         }
     };
+    /**
+     * Throws when a timed end is not after its start. It compares instants: the end
+     * may be stored in another zone than the start (a flight), and shown in its own.
+     */
+    const checkOrder = (startsAt: PimValue, endsAt: PimValue) => {
+        if (allDay || endsAt.type === "null") return;
+        const startInstant = temporalToDate(startsAt);
+        const endInstant = temporalToDate(endsAt);
+        if (startInstant && endInstant && endInstant <= startInstant) throw endTimeError();
+    };
+    /** Whether the end's inputs are as the editor opened them: the stored end keeps its meaning. */
+    const endUntouched = () => !!opened && opened.end === end && opened.timezone === timezone && opened.allDay === allDay;
     /**
      * The fields of the form. The times are made only when `withTimes`: when they are
      * not the user's change, they are left as stored, whatever the form could make of them.
@@ -184,6 +197,9 @@
                 : { type: "record", value: localDateTimeToTemporal(start, timezone) };
             endsAt = editing && endWasMissing && !endTouched
                 ? { type: "null" }
+                // The stored end, in its own zone, when the user did not touch it.
+                : editing && originalEnd && endUntouched()
+                ? originalEnd
                 : editing && temporalToInputValue(originalEnd) === end &&
                         (!(originalEnd?.type === "record") || originalEnd.value.kind !== "zoned_datetime" || originalEnd.value.timezone === timezone)
                     ? originalEnd ?? { type: "record", value: localDateTimeToTemporal(end, timezone) }
@@ -218,6 +234,7 @@
             }
             if (withTimes) checkTimes();
             const fields = formFields(withTimes);
+            if (withTimes) checkOrder(fields.starts_at, fields.ends_at);
             await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
