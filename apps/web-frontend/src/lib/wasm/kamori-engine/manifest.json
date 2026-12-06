@@ -90,7 +90,7 @@
     "packages/crypto-core-lib/src/wasm_bindings.rs": "8e06db834bd2ecd478c1ed3dc49695adae5e09ac683c6fa7bfefc829d9ec8491",
     "packages/crypto-core-lib/src/web_api.rs": "7b32a0f0d2b4e1c726ac24a9a47a01dcdb76e9901637317aa0d8c29e84555f33",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
-    "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
+    "scripts/web-crypto-wasm.mjs": "3bb6c5ee561ecae240422dbd02f18be8dacafcbaab679a569a21059aae113d83"
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "a01c4d7f81011fa73309a8c21a98115eee2aeeb16859dc29fd26a3e86d4be3ff",

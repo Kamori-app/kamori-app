@@ -106,6 +106,42 @@ for (const home of ['/Users/someone/.cargo/registry/src/x.rs', '/home/someone/.r
   });
 }
 
+// Every absolute path of a source file in a module must sit under a mapped prefix.
+for (const leaked of [
+  '/root/.cargo/registry/src/index/x-1.0/src/lib.rs',
+  '/private/var/folders/ab/cd/T/build/sqlite3.c',
+  '/Volumes/Build/kamori/packages/crypto-core-lib/src/web_api.rs',
+  '/opt/build/kamori/packages/crypto-core-lib/src/cache.rs',
+  '/tmp/kamori/target/wasm32-unknown-unknown/release/build/x/out/sqlite3.h',
+  'C:\\Users\\someone\\kamori\\src\\lib.rs',
+]) {
+  test(`rejects an output that holds a machine path outside the mapped prefixes (${leaked.slice(0, 12)})`, t => {
+    for (const artifact of Object.values(artifacts)) {
+      const f = fixture(t);
+      f.put(`${artifact.directory}/${artifact.name}_bg.wasm`, `panic location \u0000${leaked}:1:1`);
+      f.put(`${artifact.directory}/manifest.json`, manifestFor(f, artifact));
+      assert.throws(() => check(f.root), /Output holds a machine path/);
+    }
+  });
+}
+
+test('accepts source paths under /kamori, /cargo and /rustc, relative paths and API paths', t => {
+  for (const artifact of Object.values(artifacts)) {
+    const f = fixture(t);
+    f.put(`${artifact.directory}/${artifact.name}_bg.wasm`, [
+      '/kamori/packages/crypto-core-lib/src/web_api.rs',
+      '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.0/src/de.rs',
+      '/rustc/0123456789abcdef/library/core/src/panicking.rs',
+      'packages/crypto-core-lib/src/cache.rs',
+      'sqlite3.c',
+      '/auth/refresh',
+      '/spaces/',
+    ].join('\u0000'));
+    f.put(`${artifact.directory}/manifest.json`, manifestFor(f, artifact));
+    check(f.root);
+  }
+});
+
 test('the committed web WASM outputs hold no home path', () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   const modules = join(root, 'apps/web-frontend/src/lib/wasm');

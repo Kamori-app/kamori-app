@@ -34,6 +34,23 @@ const pathPrefixes = [['<repository-root>', '/kamori'], ['<cargo-home>', '/cargo
 const rustflags = prefixes => prefixes.flatMap(([from, to]) => ['--remap-path-prefix', `${from}=${to}`]);
 const cflags = prefixes => prefixes.map(([from, to]) => `-ffile-prefix-map=${from}=${to}`);
 const machinePaths = ['/Users/', '/home/'];
+// Compilers write the paths of source files (Rust panic locations, C file names).
+// Every absolute one must sit under a mapped prefix: any other (/root, /private/var,
+// /Volumes, /opt, /tmp, a Windows drive) names the machine that built the module.
+// A relative path (a workspace file, `sqlite3.c`) or an API path (`/auth/refresh`,
+// which names no source file) is no machine path.
+const mappedPrefixes = pathPrefixes.map(([, to]) => `${to}/`);
+const pathCharacters = String.raw`A-Za-z0-9_.@+~%=,\-`;
+const absoluteSourcePath = new RegExp(String.raw`(?<![${pathCharacters}/\\:])(?:[A-Za-z]:\\|/)[${pathCharacters}/\\:]*?\.(?:rs|c|h|cc|cpp|cxx|hpp|inc|s|S)(?![A-Za-z0-9_])`, 'g');
+
+/** The machine paths in a module's bytes: home directories, and source paths outside the mapped prefixes. */
+export function machinePathsIn(bytes) {
+  const text = Buffer.from(bytes).toString('latin1');
+  return [
+    ...machinePaths.filter(prefix => text.includes(prefix)),
+    ...[...text.matchAll(absoluteSourcePath)].map(([path]) => path).filter(path => !mappedPrefixes.some(prefix => path.startsWith(prefix))),
+  ];
+}
 
 function walk(root, path) {
   return readdirSync(join(root, path), { withFileTypes: true }).flatMap(entry => {
@@ -91,7 +108,8 @@ function checkArtifact(root, artifact) {
     }
     for (const path of Object.keys(inventory(root, 'outputs', artifact))) {
       const bytes = readFileSync(join(root, path));
-      if (machinePaths.some(prefix => bytes.includes(prefix))) throw new Error(`Output holds a machine path: ${path}`);
+      const found = machinePathsIn(bytes);
+      if (found.length) throw new Error(`Output holds a machine path: ${path} (${found.slice(0, 3).join(', ')})`);
     }
   } catch (error) {
     throw new Error(`${artifact.label} is stale or unverifiable: ${error.message}. ${guidance}`);
