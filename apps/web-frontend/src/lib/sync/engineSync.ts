@@ -128,8 +128,8 @@ export interface BootstrapOptions {
   /** This tab's catalog, if it has fetched one in this unlock lifetime. */
   catalog: EngineCatalog | null;
   keys: RegisteredKeys;
-  /** The cache could not be read and was set aside; the engine starts an empty one. */
-  onSetAside(): void;
+  /** The cache could not be read and was set aside; the engine starts an empty one in `generation`. */
+  onSetAside(generation: string): void;
   /**
    * Without a catalog: the spaces the cache remembers, whose keys the engine has
    * registered from the cache itself. Only their ids and names reach the page.
@@ -151,8 +151,10 @@ export async function bootstrapEngine(engine: LocalEngine, options: BootstrapOpt
     await engine.call("open", [options.open]);
   } catch (error) {
     if (!isEngineError(error) || error.code !== "cache_unreadable") throw error;
-    await engine.call("setAsideUnreadable", [{ scope: options.open.scope, masterKey: options.open.masterKey }]);
-    options.onSetAside();
+    const { generation } = await engine.call("setAsideUnreadable", [
+      { scope: options.open.scope, masterKey: options.open.masterKey },
+    ]);
+    options.onSetAside(generation);
     await engine.call("open", [options.open]);
   }
   if (!options.catalog) {

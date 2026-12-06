@@ -13,6 +13,7 @@ import {
 } from "#lib/opaqueClient.ts";
 import { dismissNotification, notify } from "#lib/stores/notifications.ts";
 import { signOutEngine } from "#lib/sync/engineSession.ts";
+import { dismissSetAside } from "#lib/sync/setAside.ts";
 
 const DATABASE_NAME = "kamori-web-vault";
 const DATABASE_VERSION = 8;
@@ -573,6 +574,8 @@ export const deleteWebVaultAccount = async (
     } finally {
       database.close();
     }
+    // The notice of a set-aside cache goes with the files it speaks of.
+    dismissSetAside(scope);
     try {
       await removeEngineFiles(scope);
     } catch (error) {

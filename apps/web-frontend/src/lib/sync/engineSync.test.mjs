@@ -153,7 +153,7 @@ describe("the bootstrap", () => {
   test("an unreadable cache is set aside and opened again, and the page is told", async () => {
     const keys = new RegisteredKeys();
     let opens = 0;
-    let told = 0;
+    const told = [];
     const { client: engine, methods, calls } = fakeClient({
       answers: {
         open: () => {
@@ -165,10 +165,10 @@ describe("the bootstrap", () => {
         registerRememberedSpaces: () => [],
       },
     });
-    await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside: () => (told += 1) });
+    await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside: (generation) => (told.push(generation)) });
     expect(methods()).toEqual(["open", "setAsideUnreadable", "open", "registerRememberedSpaces"]);
     expect(calls[1][1]).toEqual([{ scope: "scope", masterKey: openOptions.masterKey }]);
-    expect(told).toBe(1);
+    expect(told).toEqual(["1"]);
   });
 
   test("another failure to open is the bootstrap's failure", async () => {

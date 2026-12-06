@@ -91,6 +91,14 @@
     import SpaceStates from "#lib/components/app/SpaceStates.svelte";
     import HeldEdits from "#lib/components/app/HeldEdits.svelte";
     import StorageNotice from "#lib/components/app/StorageNotice.svelte";
+    import SetAsideNotice from "#lib/components/app/SetAsideNotice.svelte";
+    import {
+        dismissSetAside,
+        recordSetAside,
+        setAsideKey,
+        setAsideRecord,
+        type SetAsideRecord,
+    } from "#lib/sync/setAside.ts";
     import { locale } from "#lib/i18n.ts";
     import { clearNotifications, notify } from "#lib/stores/notifications.ts";
     import {
@@ -171,6 +179,10 @@
     let storageUnavailable = false;
     /** The engine has answered a call of this page: its storage exists. */
     let engineServed = false;
+    /** The account whose set-aside cache this tab tells of, once its engine client starts. */
+    let setAsideScope = "";
+    /** The account's cache was set aside and the user has not hidden the notice yet. */
+    let setAside: SetAsideRecord | null = null;
     let syncTail: Promise<unknown> = Promise.resolve();
     let viewTail: Promise<unknown> = Promise.resolve();
     /** How often the owner tab syncs, and how old the catalog may get before it is fetched again. */
@@ -1429,6 +1441,8 @@
             ), { kind: "error" });
             return;
         }
+        setAsideScope = scope;
+        setAside = setAsideRecord(scope);
         const client = engineClient({
             scope,
             lifetime: nextEngineLifetime(),
@@ -1455,10 +1469,12 @@
                     onRemembered: (spaces) => {
                         if (isCurrent()) showCachedSpaces(spaces);
                     },
-                    onSetAside: () => setNotice(localized(
-                        "The local copy of your data could not be read. It was set aside and is being rebuilt from the server.",
-                        "Локальную копию данных не удалось прочитать. Она отложена, данные заново загружаются с сервера.",
-                    ), { kind: "warning" }),
+                    // Kept until the user hides it, and told to the account's other
+                    // tabs through `storage` events (`onStorage`).
+                    onSetAside: (generation) => {
+                        const record = recordSetAside(scope, generation);
+                        if (isCurrent()) setAside = record;
+                    },
                 }));
             },
             accessTokens: accessTokenAnswers({
@@ -1540,6 +1556,17 @@
                 ));
             }
         })();
+    };
+
+    /** Another tab of the account set its cache aside, or the user hid that notice there. */
+    const onStorage = (event: StorageEvent) => {
+        if (!setAsideScope || (event.key !== null && event.key !== setAsideKey(setAsideScope))) return;
+        setAside = setAsideRecord(setAsideScope);
+    };
+
+    const hideSetAside = () => {
+        if (setAsideScope) dismissSetAside(setAsideScope);
+        setAside = null;
     };
 
     /** Back online: the owner sends what waited. */
@@ -2047,6 +2074,7 @@
         });
         window.addEventListener("online", onOnline);
         window.addEventListener("pageshow", onPageShow);
+        window.addEventListener("storage", onStorage);
         void startEngine().catch((error) => {
             if (isCurrent() && !storageGone(error)) setNotice(engineErrorText(error, $locale), { kind: "error" });
         });
@@ -2059,6 +2087,7 @@
         if (typeof window !== "undefined") {
             window.removeEventListener("online", onOnline);
             window.removeEventListener("pageshow", onPageShow);
+            window.removeEventListener("storage", onStorage);
         }
         const client = engine;
         engine = null;
@@ -2075,6 +2104,8 @@
         {UNRESPONSIVE_TEXT[$locale]}
     </p>
 {/if}
+
+<SetAsideNotice record={setAside} onDismiss={hideSetAside} />
 
 <StorageNotice unavailable={storageUnavailable} />
 

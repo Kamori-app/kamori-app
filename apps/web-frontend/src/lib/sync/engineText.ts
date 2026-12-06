@@ -51,6 +51,24 @@ export const STORAGE_UNAVAILABLE_TEXT: Phrase = {
   ru: "Это окно браузера не может хранить данные Kamori — как приватное окно. Без этого Kamori здесь не работает: откройте Kamori в обычном окне.",
 };
 
+/**
+ * The notice of a cache that was set aside, in every tab of the account until the
+ * user hides it. The engine cannot read a set-aside cache, so it cannot tell whether
+ * edits waited in it: "may".
+ */
+export const SET_ASIDE_TEXT: Record<TextLocale, { title: string; body: string; dismiss: string }> = {
+  en: {
+    title: "The local copy of your data was set aside",
+    body: "Kamori could not read the copy of your data in this browser, so it set the copy aside and is loading your data from the server again. Edits made in this browser that had not been sent yet may not have been sent: they could not be read and stay in the set-aside copy on this device.",
+    dismiss: "Hide this notice",
+  },
+  ru: {
+    title: "Локальная копия данных отложена",
+    body: "Kamori не удалось прочитать копию ваших данных в этом браузере, поэтому она отложена, а данные заново загружаются с сервера. Правки из этого браузера, которые ещё не были отправлены, могли не отправиться: их не удалось прочитать, и они остаются в отложенной копии на этом устройстве.",
+    dismiss: "Скрыть уведомление",
+  },
+};
+
 /** Every code of the engine protocol, as an error of a call says it: one sentence each. */
 export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
   // No promise of a retry: these also answer one-shot actions (a space created, an invite).

@@ -99,6 +99,8 @@ test.beforeAll(async () => {
   const files: Record<string, { type: string; body: string | Buffer }> = {
     "/fixture.js": { type: "text/javascript", body: bundle },
     "/worker.ts": { type: "text/javascript", body: engineWorker },
+    // Reads and writes the engine's files in OPFS for the tests (`opfsHelper.ts`).
+    "/opfs-helper.js": { type: "text/javascript", body: build("webEngine.bundle.mjs", "helper") },
     "/crypto_core_lib_bg.wasm": { type: "application/wasm", body: readFileSync(new URL("crypto-core-lib/crypto_core_lib_bg.wasm", wasm)) },
     "/kamori_engine_bg.wasm": { type: "application/wasm", body: readFileSync(new URL("kamori-engine/kamori_engine_bg.wasm", wasm)) },
     "/": { type: "text/html", body: '<!doctype html><html><body><script type="module" src="/fixture.js"></script></body></html>' },
@@ -686,6 +688,65 @@ test("a save waiting for the engine in a tab that another tab signs out is repor
   await lock.release();
   await open(page); await start(page);
   expect(await snapshot(page)).toEqual({ items: [], pending: 0 });
+});
+
+/** Runs an operation of the OPFS helper worker in `page`. */
+async function opfs(page: Page, op: string, ...args: unknown[]) {
+  return page.evaluate(([op, args]) => new Promise((resolve, reject) => {
+    const helper = new Worker("/opfs-helper.js", { type: "module" });
+    helper.onmessage = (event) => {
+      helper.terminate();
+      if (event.data.ok) resolve(event.data.value); else reject(new Error(event.data.error));
+    };
+    helper.postMessage({ id: 1, op, args });
+  }), [op, args] as const);
+}
+/** The notice of a set-aside cache, in `page`. */
+const setAsideNotice = (page: Page) => page.locator("[data-set-aside-notice]");
+const SET_ASIDE_SAYS = "Edits made in this browser that had not been sent yet may not have been sent";
+
+test("a set-aside cache is told in every tab of the account until it is dismissed", async ({ page, context }) => {
+  await open(page);
+  const { scope } = await start(page);
+  // An edit that is never sent: the network is down.
+  await save(page, "Kept in the set-aside copy");
+  // No tab runs the engine while its first page is damaged.
+  await page.evaluate(() => (window as any).durability.signOut());
+  await opfs(page, "damageSlotHeader", `kamori-web/${scope}/0`, "cache.sqlite3");
+  const blocker = await context.newPage();
+  await open(blocker);
+  const lock = await holdEngineLock(blocker, scope);
+  const second = await context.newPage();
+  await open(second);
+  await start(page, "alice", origin, 7, { ready: false });
+  await start(second, "alice", origin, 7, { ready: false });
+  await expect(setAsideNotice(page)).toHaveCount(0);
+  await expect(setAsideNotice(second)).toHaveCount(0);
+
+  // One tab becomes the owner, finds the cache unreadable and sets it aside.
+  await lock.release();
+  for (const tab of [page, second]) {
+    await expect(setAsideNotice(tab)).toBeVisible();
+    await expect(setAsideNotice(tab)).toContainText(SET_ASIDE_SAYS);
+  }
+  expect(await opfs(page, "read", `kamori-web/${scope}/generation`)).toBe("00000000000000000001");
+  // The notice is no toast: it is still there later, and after a reload.
+  await page.waitForTimeout(8_000);
+  await expect(setAsideNotice(page)).toBeVisible();
+  await second.reload();
+  await open(second);
+  await start(second, "alice", origin, 7, { ready: false });
+  await expect(setAsideNotice(second)).toContainText(SET_ASIDE_SAYS);
+
+  // Dismissed in one tab, it is gone in every tab, and stays gone.
+  await setAsideNotice(second).getByRole("button", { name: "Hide this notice" }).click();
+  await expect(setAsideNotice(second)).toHaveCount(0);
+  await expect(setAsideNotice(page)).toHaveCount(0);
+  await page.reload();
+  await open(page);
+  await start(page, "alice", origin, 7, { ready: false });
+  await expect(page.getByRole("button", { name: "New task", exact: true })).toBeVisible();
+  await expect(setAsideNotice(page)).toHaveCount(0);
 });
 
 test("a lost acknowledgement is sent again under the same id and stored once", async ({ page }) => {
