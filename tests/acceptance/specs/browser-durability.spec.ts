@@ -953,7 +953,8 @@ test("a current local save failure still notifies and rejects without closing th
   // The engine loses the space's key while the page still shows the space as writable.
   await page.evaluate(space => (window as any).durability.engine("unregisterSpaceKey", [space]), space);
   const editor = await submit(page, "Current editor failure");
-  const message = "Kamori could not finish this (missing_key).";
+  // The engine's code in words (Task 9), not the general phrase with the code.
+  const message = "This device does not have the key of the space yet. Sync and try again.";
   await expect(editor.getByText(message, { exact: true })).toBeVisible();
   await expect(editor.getByRole("button", { name: "Save task", exact: true })).toBeEnabled();
   expect((await notifications(page)).map(({ message, source, kind, persistent }) => ({ message, source, kind, persistent })))

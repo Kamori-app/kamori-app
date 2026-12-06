@@ -2,7 +2,6 @@
 // opens the engine when its tab becomes the owner, and how the engine's items,
 // trash and errors reach the view. The catalog (spaces, roles, key packages and
 // names) stays in TypeScript; the engine gets the keys, as desktop's does.
-import { RELOAD_TEXT } from "../engine/client";
 import type { LocalEngine } from "../engine/leader";
 import type {
   CachedSpace,
@@ -365,6 +364,22 @@ export const EDIT_NOT_SAVED_TEXT = {
 } as const;
 
 /**
+ * Says that a newer Kamori in another tab may have cut an edit off
+ * (`protocol_mismatch`): the session did not end, the page must be reloaded.
+ */
+export const EDIT_NOT_SAVED_UPDATE_TEXT = {
+  en: "An edit may not have been saved because Kamori was updated in another tab. Reload this page and check it.",
+  ru: "Изменение могло не сохраниться, потому что Kamori обновился в другой вкладке. Обновите страницу и проверьте его.",
+} as const;
+
+/** The notice for an edit that the end of the workspace cut off, by the end's cause. */
+export function editNotSavedText(error: unknown, locale: "en" | "ru"): string {
+  return isEngineError(error) && error.code === "protocol_mismatch"
+    ? EDIT_NOT_SAVED_UPDATE_TEXT[locale]
+    : EDIT_NOT_SAVED_TEXT[locale];
+}
+
+/**
  * Whether an edit failed because the engine client stopped for good: a sign-out,
  * another account's sign-in, or a newer Kamori in another tab. A client the page
  * closed (`closedClient`) is the other end of a workspace.
@@ -376,13 +391,4 @@ export function editCutOffByEnd(error: unknown): boolean {
   );
 }
 
-/** An engine error, or any other failure, as the page says it. Task 9 adds the per-space phrases. */
-export function engineErrorText(error: unknown, locale: "en" | "ru"): string {
-  if (isEngineError(error)) {
-    if (error.code === "protocol_mismatch") return RELOAD_TEXT[locale];
-    return locale === "ru"
-      ? `Kamori не удалось выполнить это действие (${error.code}).`
-      : `Kamori could not finish this (${error.code}).`;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
+export { engineErrorText } from "./engineText";

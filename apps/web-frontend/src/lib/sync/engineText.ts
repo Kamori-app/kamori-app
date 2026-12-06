@@ -1,0 +1,193 @@
+// What the page says for the engine's codes, in English and Russian: the error
+// codes of the engine protocol, the reasons a space stopped syncing, and the
+// server's reasons for refusing an edit. The meaning follows the desktop app's
+// dictionary. An unknown code gets the general phrase with the code.
+import { RELOAD_TEXT } from "../engine/client";
+import type { EngineError, EngineErrorCode } from "../engine/protocol";
+
+export type TextLocale = "en" | "ru";
+
+/** A phrase in both languages. */
+export interface Phrase {
+  en: string;
+  ru: string;
+}
+
+/** Why a space stopped syncing (`SyncStopReason::code()`). */
+export type StopReasonCode =
+  | "offline"
+  | "rate_limited"
+  | "unavailable"
+  | "session_ended"
+  | "access_refused"
+  | "access_lost"
+  | "space_trashed"
+  | "missing_key"
+  | "invalid_history"
+  | "storage";
+
+/** The reason a space stopped, as its state says it. */
+export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
+  offline: { en: "No connection", ru: "Нет соединения" },
+  rate_limited: { en: "The server asks to wait", ru: "Сервер просит подождать" },
+  unavailable: { en: "The server is not responding", ru: "Сервер не отвечает" },
+  session_ended: { en: "The session ended, sign in again", ru: "Сеанс закончился, войдите снова" },
+  access_refused: { en: "The server refused access", ru: "Сервер отказал в доступе" },
+  access_lost: { en: "Access to the space was removed", ru: "Доступ к пространству закрыт" },
+  space_trashed: { en: "The space is in the trash", ru: "Пространство в корзине" },
+  missing_key: { en: "The key of the space is missing", ru: "Нет ключа пространства" },
+  invalid_history: { en: "The history of the space cannot be verified", ru: "Историю пространства не удаётся проверить" },
+  storage: { en: "Local data could not be read or written", ru: "Не удалось прочитать или записать локальные данные" },
+};
+
+/** What a page shows when this window cannot keep Kamori's data (`storage_unavailable`). */
+export const STORAGE_UNAVAILABLE_TEXT: Phrase = {
+  en: "This browser window cannot keep Kamori data, as in a private window. Kamori does not work without it here: open Kamori in a normal window.",
+  ru: "Это окно браузера не может хранить данные Kamori — как приватное окно. Без этого Kamori здесь не работает: откройте Kamori в обычном окне.",
+};
+
+/** Every code of the engine protocol, as an error of a call says it: one sentence each. */
+export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
+  offline: { en: "There is no connection. Kamori will try again.", ru: "Нет соединения. Kamori попробует снова." },
+  rate_limited: { en: "The server asks to wait. Kamori will try again.", ru: "Сервер просит подождать. Kamori попробует снова." },
+  unavailable: { en: "The server is not responding. Kamori will try again.", ru: "Сервер не отвечает. Kamori попробует снова." },
+  session_ended: { en: "Your session has ended. Sign in again.", ru: "Сеанс завершён. Войдите снова." },
+  access_refused: {
+    en: "The server refused access. Kamori will try again; sign in again if this repeats.",
+    ru: "Сервер отказал в доступе. Kamori попробует снова; если это повторится, войдите снова.",
+  },
+  access_lost: { en: "Access to the space was removed.", ru: "Доступ к пространству закрыт." },
+  space_trashed: { en: "The space is in the trash.", ru: "Пространство в корзине." },
+  missing_key: {
+    en: "This device does not have the key of the space yet. Sync and try again.",
+    ru: "У этого устройства ещё нет ключа пространства. Синхронизируйте и повторите попытку.",
+  },
+  invalid_history: { en: "The history of the space cannot be verified.", ru: "Историю пространства не удаётся проверить." },
+  storage: {
+    en: "Kamori could not read or write the data on this device.",
+    ru: "Kamori не удалось прочитать или записать данные на этом устройстве.",
+  },
+  cache_unreadable: {
+    en: "The local copy of your data could not be read. Reload the page: Kamori sets it aside and loads the data from the server again.",
+    ru: "Локальную копию данных не удалось прочитать. Обновите страницу: Kamori отложит её и заново загрузит данные с сервера.",
+  },
+  storage_unavailable: STORAGE_UNAVAILABLE_TEXT,
+  account_changed: {
+    en: "Another account signed in in another tab.",
+    ru: "В другой вкладке выполнен вход в другой аккаунт.",
+  },
+  protocol_mismatch: RELOAD_TEXT,
+  not_approved: {
+    en: "This device is not approved for encrypted changes yet.",
+    ru: "Это устройство ещё не подтверждено для зашифрованных изменений.",
+  },
+  branch_changed: {
+    en: "The item changed since you opened it. Open it again and repeat your change.",
+    ru: "Элемент изменился, пока он был открыт. Откройте его снова и повторите изменение.",
+  },
+  edit_changed: {
+    en: "The edit changed while you were deciding. Check what will be deleted and confirm again.",
+    ru: "Правка изменилась, пока вы решали. Проверьте, что будет удалено, и подтвердите снова.",
+  },
+  not_restorable: {
+    en: "This item cannot be restored: its contents are not on this device.",
+    ru: "Этот элемент нельзя восстановить: его содержимого нет на этом устройстве.",
+  },
+  engine_restarted: {
+    en: "Kamori restarted while doing this. Try again.",
+    ru: "Kamori перезапустился во время этого действия. Повторите попытку.",
+  },
+  handover_failed: {
+    en: "Another Kamori tab did not let go of the data in time. Try again, or close the other tab.",
+    ru: "Другая вкладка Kamori не освободила данные вовремя. Повторите попытку или закройте другую вкладку.",
+  },
+  internal: {
+    en: "Kamori could not finish this because of an internal error.",
+    ru: "Kamori не удалось выполнить это действие из-за внутренней ошибки.",
+  },
+};
+
+/** The server's reasons for refusing an edit, as a held edit says them. */
+export const HELD_REASON_TEXT: Record<string, Phrase> = {
+  space_read_only: { en: "You can only read this space", ru: "Вам разрешено только читать это пространство" },
+  space_membership_ended: { en: "You are no longer a member of this space", ru: "Вы больше не участник этого пространства" },
+  space_trashed: { en: "The space is in the trash", ru: "Пространство в корзине" },
+  forbidden: { en: "You are not allowed to change this space", ru: "Вам нельзя менять это пространство" },
+  quota_exceeded: { en: "The limit of the space was reached", ru: "Достигнут лимит пространства" },
+  conflict: { en: "The server found the edit in conflict", ru: "Сервер счёл правку конфликтующей" },
+  device_revoked: { en: "This device was removed from the account", ru: "Это устройство отключено от аккаунта" },
+  operation_id_conflict: {
+    en: "The server already holds another edit with the same id",
+    ru: "Сервер уже хранит другую правку с таким же номером",
+  },
+  invalid_request: { en: "The server did not accept the request", ru: "Сервер не принял запрос" },
+  invalid_operation: { en: "The server did not accept the edit", ru: "Сервер не принял правку" },
+  payload_too_large: { en: "The edit is too large", ru: "Правка слишком большая" },
+};
+
+const has = <K extends string>(table: Record<K, Phrase>, code: string): code is K =>
+  Object.prototype.hasOwnProperty.call(table, code);
+
+/** The general phrase for a code the page does not know. */
+export const generalText = (code: string, locale: TextLocale): string =>
+  locale === "ru"
+    ? `Kamori не удалось выполнить это действие (${code}).`
+    : `Kamori could not finish this (${code}).`;
+
+/** Why a space stopped syncing, in words. */
+export function stopReasonText(code: string, locale: TextLocale): string {
+  return has(STOP_REASON_TEXT, code) ? STOP_REASON_TEXT[code][locale] : generalText(code, locale);
+}
+
+/** Why the server refused a held edit, in words. */
+export function heldReasonText(code: string, locale: TextLocale): string {
+  if (has(HELD_REASON_TEXT, code)) return HELD_REASON_TEXT[code][locale];
+  return locale === "ru" ? `Сервер отклонил правку (код: ${code})` : `The server refused the edit (code: ${code})`;
+}
+
+/** The phrase of an engine error's code. */
+export function engineCodeText(code: string, locale: TextLocale): string {
+  return has(ENGINE_ERROR_TEXT, code) ? ENGINE_ERROR_TEXT[code][locale] : generalText(code, locale);
+}
+
+const isEngineErrorObject = (error: unknown): error is EngineError =>
+  typeof error === "object" &&
+  error !== null &&
+  !(error instanceof Error) &&
+  typeof (error as EngineError).code === "string";
+
+/**
+ * The server refused a request of the page (an `HttpStatusError` with Kamori's body,
+ * or any error with an HTTP status), such as a 401 for a token just refreshed.
+ */
+const httpStatusOf = (error: unknown): number | null => {
+  if (!(error instanceof Error) || !("status" in error)) return null;
+  const status = Number((error as { status: unknown }).status);
+  return Number.isFinite(status) ? status : null;
+};
+
+/** The page's own refusals of a request to the server, by status. */
+const HTTP_STATUS_TEXT: Record<number, Phrase> = {
+  401: ENGINE_ERROR_TEXT.access_refused,
+  429: ENGINE_ERROR_TEXT.rate_limited,
+};
+
+/**
+ * An engine error, a refusal of the server, or any other failure, as the page says
+ * it. A known code gets its phrase; an unknown one the general phrase with the code.
+ * Another error says its own message, which the page writes in the user's language.
+ */
+export function engineErrorText(error: unknown, locale: TextLocale): string {
+  if (isEngineErrorObject(error)) return engineCodeText(error.code, locale);
+  const status = httpStatusOf(error);
+  if (status !== null) {
+    if (status in HTTP_STATUS_TEXT) return HTTP_STATUS_TEXT[status][locale];
+    if (status >= 500) return ENGINE_ERROR_TEXT.unavailable[locale];
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The same text in both languages, for a store that the page shows later. */
+export function bothLanguages(text: (locale: TextLocale) => string): Phrase {
+  return { en: text("en"), ru: text("ru") };
+}

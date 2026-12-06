@@ -8,7 +8,9 @@ import {
   callAgain,
   catalogIsStale,
   EDIT_NOT_SAVED_TEXT,
+  EDIT_NOT_SAVED_UPDATE_TEXT,
   editCutOffByEnd,
+  editNotSavedText,
   engineErrorText,
   replaceSpaces,
   saveAttempt,
@@ -469,9 +471,9 @@ describe("engine errors on the page", () => {
     expect(engineErrorText({ code: "protocol_mismatch", message: "x" }, "ru")).toBe("Kamori обновился в другой вкладке. Обновите страницу.");
   });
 
-  test("another code gets a general phrase that names it", () => {
-    expect(engineErrorText({ code: "branch_changed", message: "moved" }, "en")).toBe("Kamori could not finish this (branch_changed).");
-    expect(engineErrorText({ code: "branch_changed", message: "moved" }, "ru")).toBe("Kamori не удалось выполнить это действие (branch_changed).");
+  test("an unknown code gets a general phrase that names it", () => {
+    expect(engineErrorText({ code: "something_new", message: "moved" }, "en")).toBe("Kamori could not finish this (something_new).");
+    expect(engineErrorText({ code: "something_new", message: "moved" }, "ru")).toBe("Kamori не удалось выполнить это действие (something_new).");
   });
 
   test("a plain error keeps its message", () => {
@@ -484,6 +486,15 @@ describe("an edit the end of a session stops", () => {
     expect(editCutOffByEnd({ code: "session_ended", message: "the account signed out" })).toBe(true);
     expect(editCutOffByEnd({ code: "account_changed", message: "another account signed in" })).toBe(true);
     expect(editCutOffByEnd({ code: "protocol_mismatch", message: "a newer Kamori runs in another tab" })).toBe(true);
+  });
+
+  test("a_newer_kamori_says_it_was_an_update_not_the_session", () => {
+    expect(editNotSavedText({ code: "protocol_mismatch", message: "newer" }, "en")).toBe(EDIT_NOT_SAVED_UPDATE_TEXT.en);
+    expect(editNotSavedText({ code: "protocol_mismatch", message: "newer" }, "ru")).toBe(EDIT_NOT_SAVED_UPDATE_TEXT.ru);
+    expect(EDIT_NOT_SAVED_UPDATE_TEXT.en).not.toContain("session");
+    expect(editNotSavedText({ code: "session_ended", message: "ended" }, "en")).toBe(EDIT_NOT_SAVED_TEXT.en);
+    expect(editNotSavedText({ code: "account_changed", message: "other" }, "ru")).toBe(EDIT_NOT_SAVED_TEXT.ru);
+    expect(editNotSavedText(new Error("closed"), "en")).toBe(EDIT_NOT_SAVED_TEXT.en);
   });
 
   test("other_failures_do_not_cut_an_edit_off", () => {

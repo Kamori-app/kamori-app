@@ -14,6 +14,7 @@
         CachedSpace,
         EngineMethod,
         EngineMethods,
+        HeldEdit,
         RememberedSpace,
         SpaceStatus,
         SpaceSyncReport,
@@ -34,9 +35,11 @@
         viewItem,
         type EngineCatalog,
         type TrashEntry,
-        EDIT_NOT_SAVED_TEXT,
         editCutOffByEnd,
+        editNotSavedText,
+        isEngineError,
     } from "#lib/sync/engineSync.ts";
+    import { bothLanguages, stopReasonText } from "#lib/sync/engineText.ts";
     import {
         currentEngine,
         nextEngineLifetime,
@@ -85,6 +88,9 @@
     import CalendarWorkspace from "#lib/components/app/CalendarWorkspace.svelte";
     import ContactsWorkspace from "#lib/components/app/ContactsWorkspace.svelte";
     import TrashWorkspace from "#lib/components/app/TrashWorkspace.svelte";
+    import SpaceStates from "#lib/components/app/SpaceStates.svelte";
+    import HeldEdits from "#lib/components/app/HeldEdits.svelte";
+    import StorageNotice from "#lib/components/app/StorageNotice.svelte";
     import { locale } from "#lib/i18n.ts";
     import { clearNotifications, notify } from "#lib/stores/notifications.ts";
     import {
@@ -93,6 +99,7 @@
         markSyncing,
         registerManualSync,
         resetSyncState,
+        setHeldOperations,
         setPendingOperations,
         syncState,
     } from "#lib/stores/sync.ts";
@@ -114,8 +121,12 @@
         "Redeem": "Принять", "Redeeming...": "Принимаем…", "Redeem Code": "Принять код", "Invite Note": "Заметка приглашения",
         "Delete Space": "Удалить пространство", "Cancel": "Отмена", "Move to Trash": "Переместить в корзину",
     };
-    const t = (english: string) => $locale === "ru" ? (ruCopy[english] ?? english) : english;
-    const localized = (english: string, russian: string) =>
+    // Assigned again when the language changes, so that the template's `t(…)` and
+    // `localized(…)` follow a switch without a reload.
+    let t: (english: string) => string;
+    let localized: (english: string, russian: string) => string;
+    $: t = (english: string) => $locale === "ru" ? (ruCopy[english] ?? english) : english;
+    $: localized = (english: string, russian: string) =>
         $locale === "ru" ? russian : english;
 
     export let view:
@@ -149,6 +160,14 @@
     let visibleDeletedItems: TrashEntry[] = [];
     /** Another tab owns the engine and has not taken this tab's calls for 10 s. */
     let engineUnresponsive = false;
+    /** The engine's state of every space it knows, as of its last statuses. */
+    let spaceStatuses: SpaceStatus[] = [];
+    /** This device's edits that are not being sent: refused, or waiting for keys. */
+    let heldEdits: HeldEdit[] = [];
+    /** This window has no storage the engine can use: no data screen, nothing in memory. */
+    let storageUnavailable = false;
+    /** This page has saved an edit (the storage warning was seen before it). */
+    let savedHere = false;
     let syncTail: Promise<unknown> = Promise.resolve();
     let viewTail: Promise<unknown> = Promise.resolve();
     /** How often the owner tab syncs, and how old the catalog may get before it is fetched again. */
@@ -239,7 +258,8 @@
         notice: string,
         options: Parameters<typeof notify>[1] = {},
     ) => {
-        if (!isWorkspaceCurrent()) return;
+        // Without storage the page says that alone, in place of the data screen.
+        if (!isWorkspaceCurrent() || storageUnavailable) return;
         notify(notice, { source: localized("Web app", "Веб-приложение"), ...options });
     };
 
@@ -288,7 +308,7 @@
             ));
             clearDeviceAuthorizationQuery();
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(`${localized("Desktop authorization failed", "Не удалось подтвердить вход на компьютере")}: ${message}`);
         } finally {
             clearLoading();
@@ -317,6 +337,8 @@
     ): Promise<T> {
         requireWorkspaceCurrent();
         return runWithAccessRefreshRetry({
+            missingAccessTokenMessage: localized("Sign in first.", "Сначала войдите."),
+            refreshUnauthorizedMessage: localized("Session expired. Sign in again.", "Сеанс истёк. Войдите снова."),
             getAccessToken: withAccessToken,
             operation: (accessToken: string) => inWorkspace(operation(accessToken)),
             refresh: () => {
@@ -424,7 +446,7 @@
             collectionName = "";
             spacesChangedHere();
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             collectionFormError = `${localized("Space creation failed", "Не удалось создать пространство")}: ${message}`;
             setNotice(collectionFormError, {
                 kind: "error",
@@ -470,7 +492,10 @@
             ));
         }
         if (!collection.keyAvailable) {
-            throw new Error("This device has no key for the selected collection.");
+            throw new Error(localized(
+                "This device has no key for the selected space yet. Sync and try again.",
+                "У этого устройства ещё нет ключа выбранного пространства. Синхронизируйте и повторите попытку.",
+            ));
         }
         return collection;
     };
@@ -578,6 +603,7 @@
         // The save is its local write: from here on it has succeeded, and an error of
         // an earlier attempt of it no longer holds.
         submitAttempts.settled(attempt);
+        savedHere = true;
         clearNotifications(localized("Editor", "Редактор"));
         sendInBackground(spaceId, true);
     };
@@ -611,6 +637,7 @@
                 clientOpId,
             ]));
             submitAttempts.settled(attempt);
+            savedHere = true;
             sendInBackground(item.spaceId, false);
             setNotice(completed
                 ? localized("Task completed.", "Задача выполнена.")
@@ -640,6 +667,7 @@
                 clientOpId,
             ]));
             submitAttempts.settled(attempt);
+            savedHere = true;
             sendInBackground(item.spaceId, false);
             setNotice(localized(
                 "Item moved to Trash. You can restore it from the Trash section.",
@@ -663,6 +691,7 @@
                 engineCall("restoreItem", [item.spaceId, item.tombstoneOperationId, clientOpId]),
             );
             submitAttempts.settled(attempt);
+            savedHere = true;
             sendInBackground(item.spaceId, false);
             notify(
                 localized(
@@ -734,7 +763,7 @@
             pendingDeleteCollectionId = "";
             deleteModalOpen = false;
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(`${localized("Space deletion failed", "Не удалось удалить пространство")}: ${message}`);
         } finally {
             clearLoading();
@@ -763,7 +792,7 @@
             engine?.catalogChanged();
             await inWorkspace(syncNow());
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(`${localized("Space restore failed", "Не удалось восстановить пространство")}: ${message}`);
         } finally {
             clearLoading();
@@ -791,7 +820,7 @@
      */
     const reportUnsavedEdit = (error: unknown) => {
         if (!editCutOffByEnd(error) && !closedClient(error)) return;
-        notify(EDIT_NOT_SAVED_TEXT[$locale], { kind: "error", source: "Kamori", persistent: true });
+        notify(editNotSavedText(error, $locale), { kind: "error", source: "Kamori", persistent: true });
     };
 
     /**
@@ -807,12 +836,25 @@
         if (!client) {
             return Promise.reject(new Error(localized("Sign in first.", "Сначала войдите.")));
         }
-        const call = callAgain(() => client.call(method, args));
+        const call = callAgain(() => client.call(method, args)).catch((error: unknown) => {
+            storageGone(error);
+            throw error;
+        });
         if (!EDITS.has(method)) return inWorkspace(call);
         return inWorkspace(trackEdit(call.catch((error: unknown) => {
             reportUnsavedEdit(error);
             throw error;
         })));
+    };
+
+    /**
+     * Whether the engine said this window has no storage it can use. From then on the
+     * page shows that in place of its data screen, and nothing else.
+     */
+    const storageGone = (error: unknown): boolean => {
+        if (!isEngineError(error) || error.code !== "storage_unavailable") return false;
+        if (isWorkspaceCurrent()) storageUnavailable = true;
+        return true;
     };
 
     /** Runs syncs one after another, so that two never fetch the catalog at once. */
@@ -825,9 +867,22 @@
     /** The spaces whose keys the engine has, as of its last statuses. */
     let availableSpaces = "";
 
+    /** The held counts of the last statuses: the held edits are read again when they change. */
+    let heldCounts = "";
+
     const showStatuses = (statuses: SpaceStatus[]) => {
         if (!isWorkspaceCurrent()) return;
+        spaceStatuses = statuses;
         setPendingOperations(statuses.reduce((sum, status) => sum + status.pending, 0));
+        setHeldOperations(statuses.reduce((sum, status) => sum + status.blocked + status.waitingForKeys, 0));
+        const held = statuses
+            .filter((status) => status.blocked + status.waitingForKeys > 0)
+            .map((status) => `${status.spaceId}:${status.blocked}:${status.waitingForKeys}`)
+            .join(",");
+        if (held !== heldCounts) {
+            heldCounts = held;
+            void readHeldEdits().catch(() => {});
+        }
         // The engine lists the items of the spaces it knows: when the owner tab has
         // registered or forgotten a key, every tab reads its items again.
         const available = statuses
@@ -838,6 +893,50 @@
         if (available !== availableSpaces) {
             availableSpaces = available;
             void loadView().catch(() => {});
+        }
+    };
+
+    /** Reads the held edits again; one read at a time, so an older answer never replaces a newer one. */
+    let heldTail: Promise<unknown> = Promise.resolve();
+    const readHeldEdits = (): Promise<HeldEdit[]> => {
+        const run = async () => {
+            const held = await engineCall("heldEdits", []);
+            if (isWorkspaceCurrent()) heldEdits = held;
+            return held;
+        };
+        const next = heldTail.then(run, run);
+        heldTail = next.catch(() => {});
+        return next;
+    };
+
+    /** Reads the statuses and the held edits again, after the user acted on a held edit. */
+    const readStates = async () => {
+        showStatuses(await engineCall("spaceStatuses", []));
+        await readHeldEdits();
+    };
+
+    /**
+     * "Retry": the space's blocked edits go back in the queue and the space syncs at
+     * once. An edit the server refuses again is blocked again.
+     */
+    const retryHeldEdits = async (spaceId: string) => {
+        try {
+            await engineCall("releaseBlockedEdits", [spaceId]);
+            await engineCall("syncSpace", [spaceId]);
+        } finally {
+            await readStates().catch(() => {});
+        }
+    };
+
+    /**
+     * "Delete edit", confirmed by the user for the edit and the `shown` edits made from
+     * it. Another number of them now is `edit_changed`, and nothing is deleted.
+     */
+    const discardHeldEdit = async (edit: HeldEdit, shown: number, clientOpId: string) => {
+        try {
+            await engineCall("discardBlockedEdit", [edit.spaceId, edit.operationId, shown, clientOpId]);
+        } finally {
+            await readStates().catch(() => {});
         }
     };
 
@@ -1069,12 +1168,13 @@
         }
     };
 
-    /** The spaces a sync pass stopped in, with the reason, as the sync status says it. */
-    const stoppedText = (reports: Record<string, SpaceSyncReport>): string => {
+    /** The spaces a sync pass stopped in, with the reason in words, as the sync status says it. */
+    const stoppedText = (reports: Record<string, SpaceSyncReport>, language: "en" | "ru"): string => {
         const names = new Map($appState.collections.map((collection) => [collection.id, collection.name]));
         return Object.entries(reports)
             .filter(([, report]) => report.stopped)
-            .map(([spaceId, report]) => `${names.get(spaceId) ?? spaceId.slice(0, 8)}: ${report.stopped?.reason}`)
+            .map(([spaceId, report]) =>
+                `${names.get(spaceId) ?? spaceId.slice(0, 8)}: ${stopReasonText(report.stopped?.reason ?? "", language)}`)
             .join("; ");
     };
 
@@ -1088,12 +1188,11 @@
         const statuses = await engineCall("spaceStatuses", []);
         showStatuses(statuses);
         const pending = statuses.reduce((sum, status) => sum + status.pending, 0);
-        const stopped = stoppedText(reports);
-        if (stopped) {
-            markSyncFailure(
-                `${localized("Some spaces did not sync", "Некоторые пространства не синхронизировались")}: ${stopped}`,
-                !navigator.onLine,
-            );
+        if (stoppedText(reports, "en")) {
+            markSyncFailure({
+                en: `Some spaces did not sync: ${stoppedText(reports, "en")}`,
+                ru: `Некоторые пространства не синхронизировались: ${stoppedText(reports, "ru")}`,
+            }, !navigator.onLine);
             setPendingOperations(pending);
             return false;
         }
@@ -1115,7 +1214,7 @@
      */
     const fullSyncNow = async (options: FullSyncOptions = {}): Promise<boolean> => {
         if (!navigator.onLine) {
-            markSyncFailure(localized("You are offline.", "Нет подключения к сети."), true);
+            markSyncFailure({ en: "You are offline.", ru: "Нет подключения к сети." }, true);
             withoutCatalog();
             return false;
         }
@@ -1139,7 +1238,7 @@
             }
             const synced = await finishPass(reports);
             if (options.announce) {
-                const stopped = stoppedText(reports);
+                const stopped = stoppedText(reports, $locale);
                 notify(
                     localized(
                         `Sync completed: ${appliedCount(reports)} operations received.${stopped ? ` Not synced: ${stopped}.` : ""}`,
@@ -1150,9 +1249,9 @@
             }
             return synced;
         } catch (error) {
-            if (!isWorkspaceCurrent()) return false;
+            if (!isWorkspaceCurrent() || storageGone(error)) return false;
             const message = engineErrorText(error, $locale);
-            markSyncFailure(message, !navigator.onLine);
+            markSyncFailure(bothLanguages((language) => engineErrorText(error, language)), !navigator.onLine);
             withoutCatalog();
             if (options.announce) {
                 notify(`${localized("Sync failed", "Ошибка синхронизации")}: ${message}`, {
@@ -1190,7 +1289,9 @@
             markSyncing();
             return await finishPass(await engineCall("syncSpaces", []));
         } catch (error) {
-            if (isWorkspaceCurrent()) markSyncFailure(engineErrorText(error, $locale), !navigator.onLine);
+            if (isWorkspaceCurrent() && !storageGone(error)) {
+                markSyncFailure(bothLanguages((language) => engineErrorText(error, language)), !navigator.onLine);
+            }
             return false;
         }
     });
@@ -1427,6 +1528,8 @@
             void fullSync();
         });
         client.startAutoSync(AUTO_SYNC_INTERVAL_MS, () => automaticCycle());
+        // Events come only when the statuses change: a tab reads them once at its start.
+        void readStates().catch(() => {});
         void loadView().catch((error) => {
             if (isCurrent()) setNotice(engineErrorText(error, $locale), { kind: "error" });
         });
@@ -1706,7 +1809,7 @@
                 ),
             );
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(`${localized("Member removal failed", "Не удалось удалить участника")}: ${message}`);
         } finally {
             clearLoading();
@@ -1780,8 +1883,7 @@
             inviteNotePlaintext = "";
             setNotice(localized("Invite code generated.", "Код приглашения создан."));
         } catch (error) {
-            const message =
-                error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(`${localized("Invite generation failed", "Не удалось создать приглашение")}: ${message}`);
         } finally {
             clearLoading();
@@ -1916,8 +2018,7 @@
             // The other tabs, and the catalog of this one, learn of the space.
             spacesChangedHere();
         } catch (error) {
-            const message =
-                error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(`${localized("Invite redemption failed", "Не удалось принять приглашение")}: ${message}`);
         } finally {
             clearLoading();
@@ -1974,7 +2075,7 @@
         window.addEventListener("online", onOnline);
         window.addEventListener("pageshow", onPageShow);
         void startEngine().catch((error) => {
-            if (isCurrent()) setNotice(engineErrorText(error, $locale), { kind: "error" });
+            if (isCurrent() && !storageGone(error)) setNotice(engineErrorText(error, $locale), { kind: "error" });
         });
     });
 
@@ -2002,6 +2103,8 @@
     </p>
 {/if}
 
+<StorageNotice unavailable={storageUnavailable} saved={savedHere} />
+
 {#if deviceAuthorizationCode}
     <Card>
         <h2 class="font-heading text-xl font-semibold text-slate">
@@ -2027,7 +2130,9 @@
     </Card>
 {/if}
 
-{#if $appState.collections.length === 0 && $syncState.lastSuccessAt === null}
+{#if storageUnavailable}
+    <!-- StorageNotice says why: no data screen, and nothing kept in memory instead. -->
+{:else if $appState.collections.length === 0 && $syncState.lastSuccessAt === null}
     <Card>
         <p class="text-xs font-semibold uppercase tracking-[0.18em] text-moss">
             {$locale === "ru" ? "Зашифрованные данные" : "Encrypted data"}
@@ -2040,7 +2145,7 @@
                     : ($locale === "ru" ? "Загружаем пространства…" : "Loading your spaces…")}
         </h1>
         {#if $syncState.error}
-            <p class="mt-3 text-sm text-coral" role="alert">{$syncState.error}</p>
+            <p class="mt-3 text-sm text-coral" role="alert">{$syncState.error[$locale]}</p>
         {/if}
         {#if $syncState.phase === "offline" || $syncState.phase === "error"}
             <div class="mt-4">
@@ -2182,6 +2287,15 @@
             </div>
         {/if}
     </Card>
+    <SpaceStates spaces={$appState.collections} statuses={spaceStatuses} />
+    <HeldEdits
+        edits={heldEdits}
+        spaces={$appState.collections}
+        available={spaceStatuses.filter((status) => status.available).map((status) => status.spaceId)}
+        retry={retryHeldEdits}
+        discard={discardHeldEdit}
+        readAgain={readHeldEdits}
+    />
     {/if}
 
     {#if view === "tasks"}

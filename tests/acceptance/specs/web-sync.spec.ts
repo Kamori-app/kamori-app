@@ -1511,3 +1511,296 @@ for (const language of ["EN", "RU"] as const) {
     await expect(notice).toHaveCount(1);
   });
 }
+
+// --- Task 9: the state of every space, the edits that are stuck, and the storage ---
+
+/** The state of one space on the Spaces page, as the page shows it. */
+const spaceState = (page: Page, spaceId: string) => page.locator(`[data-space-state="${spaceId}"]`);
+/** One edit that is not being sent, by the title it gives its item. */
+const heldEdit = (page: Page, title: string) =>
+  page.locator("[data-held-edit]").filter({ has: page.getByText(title, { exact: true }) });
+const deleteDialog = (page: Page) => page.getByRole("dialog", { name: /^(Delete this edit\?|Удалить правку\?)$/ });
+
+test("space_states_show_each_reason", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const owner = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("states"));
+  const synced = await createCollection(owner.page, "Synced space");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task in the synced space");
+  const unsent = await createCollection(owner.page, "Space with an unsent edit");
+  await openAppSection(owner.page, "Tasks");
+  await owner.page.getByRole("combobox", { name: "Space" }).selectOption(unsent);
+  await createTask(owner.page, "Task edited offline");
+  const silent = await createCollection(owner.page, "Space whose server does not answer");
+  const busy = await createCollection(owner.page, "Space whose server asks to wait");
+
+  // A reader's space says so.
+  const reader = await device(browser);
+  await signupAndSignIn(reader.page, uniqueAccount("statereader"));
+  await invite(owner.page, reader.page, "Synced space", "reader");
+  await openAppSection(reader.page, "Spaces");
+  await expect(spaceState(reader.page, synced)).toContainText("Read only");
+  await expect(spaceState(reader.page, synced)).toContainText("Synced");
+
+  // One edit is not taken, one log does not answer.
+  owner.proxy.refuse(appends(unsent), 503);
+  await openAppSection(owner.page, "Tasks");
+  await owner.page.getByRole("combobox", { name: "Space" }).selectOption(unsent);
+  await editTask(owner.page, "Task edited offline", "Unsent edit");
+  owner.proxy.refuse(logReads(silent), 503);
+  await syncNow(owner.page);
+
+  await openAppSection(owner.page, "Spaces");
+  await expect(spaceState(owner.page, synced)).toContainText("Synced");
+  await expect(spaceState(owner.page, synced)).not.toContainText("Read only");
+  await expect(spaceState(owner.page, unsent)).toContainText("Not sent: 1");
+  await expect(spaceState(owner.page, silent)).toContainText("Stopped: The server is not responding");
+
+  // The same states follow a switch of the language at once, without a reload.
+  await chooseLanguage(owner.page, "RU");
+  await expect(spaceState(owner.page, synced)).toContainText("Синхронизировано");
+  await expect(spaceState(owner.page, unsent)).toContainText("Не отправлено: 1");
+  await expect(spaceState(owner.page, silent)).toContainText("Остановлено: Сервер не отвечает");
+  // No code is shown raw.
+  await expect(spaceState(owner.page, silent)).not.toContainText("unavailable");
+  await chooseLanguage(reader.page, "RU");
+  await expect(spaceState(reader.page, synced)).toContainText("Только чтение");
+  await expect(spaceState(reader.page, synced)).toContainText("Синхронизировано");
+
+  // A server that asks to wait stops the pass: the spaces after it wait too.
+  await chooseLanguage(owner.page, "EN");
+  owner.proxy.refuse(logReads(busy), 429, "rate_limited");
+  await syncNow(owner.page);
+  await openAppSection(owner.page, "Spaces");
+  await expect(spaceState(owner.page, busy)).toContainText("Stopped: The server asks to wait");
+  await chooseLanguage(owner.page, "RU");
+  await expect(spaceState(owner.page, busy)).toContainText("Остановлено: Сервер просит подождать");
+  await expect(spaceState(owner.page, busy)).not.toContainText("rate_limited");
+});
+
+test("waiting_for_keys_has_no_delete", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("nodelete"));
+  const spaceId = await createCollection(first.page, "Space with an edit waiting for keys");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Task waiting for keys");
+  await createTask(first.page, "Task with a refused edit");
+  const [waiting, refused] = await streamsOf(first.proxy, spaceId, 2);
+
+  first.proxy.refuse(appendsOf(spaceId, refused), 403, "forbidden");
+  await editTask(first.page, "Task with a refused edit", "Edit refused as forbidden");
+  await expect.poll(() => first.proxy.seen(appendsOf(spaceId, refused)).map((request) => request.outcome)).toEqual([200, 403]);
+
+  // An edit not sent before another browser of the account rotates the key waits for keys.
+  const queued = first.proxy.refuse(appendsOf(spaceId, waiting), 503);
+  await editTask(first.page, "Task waiting for keys", "Edit made with the old key");
+  await expect.poll(() => pendingCount(first.page)).toBe(1);
+  const second = await device(browser);
+  await signIn(second.page, account);
+  await rotate(second.page, "Space with an edit waiting for keys");
+  queued.allow();
+  await syncNow(first.page);
+  await expect
+    .poll(() => first.proxy.seen(appendsOf(spaceId, waiting)).filter((request) => request.outcome !== 503).map((request) => request.outcome))
+    .toEqual([200, 409]);
+
+  // The space says how many wait for keys: such an edit is not silent.
+  await openAppSection(first.page, "Spaces");
+  await expect(spaceState(first.page, spaceId)).toContainText("Waiting for new keys: 1");
+  await expect(spaceState(first.page, spaceId)).toContainText("Blocked: 1");
+
+  // The edit that waits for keys has no way to be deleted, nor sent again by hand.
+  const waitingEdit = heldEdit(first.page, "Edit made with the old key");
+  await expect(waitingEdit).toContainText("The keys of the space changed before this edit was sent. It stays on this device.");
+  await expect(waitingEdit.getByRole("button")).toHaveCount(0);
+  // The refused one has both, with the server's reason in words.
+  const refusedEdit = heldEdit(first.page, "Edit refused as forbidden");
+  await expect(refusedEdit).toContainText("You are not allowed to change this space");
+  await expect(refusedEdit.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+  await expect(refusedEdit.getByRole("button", { name: "Delete edit", exact: true })).toBeVisible();
+
+  await chooseLanguage(first.page, "RU");
+  await expect(spaceState(first.page, spaceId)).toContainText("Ждут новых ключей: 1");
+  await expect(waitingEdit).toContainText("Ключи пространства сменились, пока правка не была отправлена. Она остаётся на этом устройстве.");
+  await expect(waitingEdit.getByRole("button")).toHaveCount(0);
+  await expect(refusedEdit.getByRole("button", { name: "Удалить правку", exact: true })).toBeVisible();
+});
+
+/** A task whose edit the server refuses (422), with an edit made on top of it. */
+async function stuckChain(
+  page: Page,
+  proxy: ApiProxy,
+  prefix: string,
+): Promise<{ account: AcceptanceAccount; spaceId: string; stream: string }> {
+  const account = await signupAndSignIn(page, uniqueAccount(prefix));
+  const spaceId = await createCollection(page, "Space with a stuck chain");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Confirmed task");
+  const [stream] = await streamsOf(proxy, spaceId, 1);
+  proxy.refuse(appendsOf(spaceId, stream), 422, "invalid_operation");
+  await editTask(page, "Confirmed task", "Stuck edit");
+  await expect.poll(() => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 422]);
+  await editTask(page, "Stuck edit", "Edit on the stuck edit");
+  return { account, spaceId, stream };
+}
+
+test("delete_asks_with_the_dependants_count", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const { spaceId, stream } = await stuckChain(page, proxy, "dependants");
+
+  await openAppSection(page, "Spaces");
+  const stuck = heldEdit(page, "Stuck edit");
+  await expect(stuck).toBeVisible();
+  // Only the first refused edit is listed; the one on top of it goes with it.
+  await expect(page.locator("[data-held-edit]")).toHaveCount(1);
+  await expect(spaceState(page, spaceId)).toContainText("Blocked: 2");
+
+  // "Retry" sends it again at once; the server refuses it again, and it stays.
+  await stuck.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect.poll(() => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 422, 422]);
+  await expect(stuck).toBeVisible();
+  await expect(spaceState(page, spaceId)).toContainText("Blocked: 2");
+
+  // Cancelling keeps the edit.
+  await stuck.getByRole("button", { name: "Delete edit", exact: true }).click();
+  const dialog = deleteDialog(page);
+  await expect(dialog).toContainText("One more edit made from it will be deleted too.");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(stuck).toBeVisible();
+
+  // Confirming deletes it and the edit made from it: the confirmed version is back.
+  await stuck.getByRole("button", { name: "Delete edit", exact: true }).click();
+  await expect(dialog).toContainText("One more edit made from it will be deleted too.");
+  await dialog.getByRole("button", { name: "Delete edit", exact: true }).click();
+  await expect(page.locator("[data-held-edit]")).toHaveCount(0);
+  await expect(spaceState(page, spaceId)).toContainText("Synced");
+  await openAppSection(page, "Tasks");
+  await expect(heading(page, "Confirmed task")).toBeVisible();
+  await expect(heading(page, "Edit on the stuck edit")).toHaveCount(0);
+  // Nothing was sent again after the deletion.
+  await syncNow(page);
+  expect(proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 422, 422]);
+});
+
+test("changed_chain_asks_again", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  const { account, spaceId, stream } = await stuckChain(page, proxy, "changedchain");
+
+  await openAppSection(page, "Spaces");
+  const stuck = heldEdit(page, "Stuck edit");
+  await stuck.getByRole("button", { name: "Delete edit", exact: true }).click();
+  const dialog = deleteDialog(page);
+  await expect(dialog).toContainText("One more edit made from it will be deleted too.");
+
+  // Meanwhile another tab of the account makes one more edit on top of the chain.
+  const other = await context.newPage();
+  await signIn(other, account);
+  await openAppSection(other, "Tasks");
+  await editTask(other, "Edit on the stuck edit", "Second edit on the stuck edit");
+  await expect(spaceState(page, spaceId)).toContainText("Blocked: 3");
+  // The open confirmation still names what the user saw.
+  await expect(dialog).toContainText("One more edit made from it will be deleted too.");
+
+  // The engine deletes nothing and the confirmation asks again with the new count.
+  await dialog.getByRole("button", { name: "Delete edit", exact: true }).click();
+  await expect(dialog).toContainText("The edit changed while you were deciding. Check what will be deleted and confirm again.");
+  await expect(dialog).toContainText("2 more edits made from it will be deleted too.");
+  await openAppSection(other, "Tasks");
+  await expect(heading(other, "Second edit on the stuck edit")).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Delete edit", exact: true }).click();
+  await expect(page.locator("[data-held-edit]")).toHaveCount(0);
+  await expect(heading(other, "Confirmed task")).toBeVisible();
+  await expect(heading(other, "Second edit on the stuck edit")).toHaveCount(0);
+  expect(proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 422]);
+});
+
+const PERSIST_DENIED_EN = "This browser may delete Kamori data on this device when it runs short of space. Edits not yet sent to the server could be lost.";
+const PERSIST_DENIED_RU = "Браузер может удалить данные Kamori на этом устройстве, когда ему не хватит места. Правки, ещё не отправленные на сервер, могут потеряться.";
+
+/** The browser answers `persist()` (and `persisted()`) with `granted`. */
+const answerPersist = (context: BrowserContext, granted: boolean) =>
+  context.addInitScript((value) => {
+    const answer = async () => value;
+    Object.defineProperty(StorageManager.prototype, "persist", { configurable: true, value: answer });
+    Object.defineProperty(StorageManager.prototype, "persisted", { configurable: true, value: answer });
+  }, granted);
+
+test("persist_denied_shows_the_warning", async ({ browser }) => {
+  const denied = await device(browser);
+  await answerPersist(denied.context, false);
+  await signupAndSignIn(denied.page, uniqueAccount("persistdenied"));
+  // Before anything is saved, the user is warned, in the page's language.
+  const warning = denied.page.getByText(PERSIST_DENIED_EN, { exact: true });
+  await expect(warning).toBeVisible();
+  await chooseLanguage(denied.page, "RU");
+  await expect(denied.page.getByText(PERSIST_DENIED_RU, { exact: true })).toBeVisible();
+  await chooseLanguage(denied.page, "EN");
+  await expect(warning).toBeVisible();
+  // It stays until the first save.
+  await createCollection(denied.page, "Space after the warning");
+  await openAppSection(denied.page, "Tasks");
+  await expect(warning).toBeVisible();
+  await createTask(denied.page, "First saved task");
+  await expect(warning).toHaveCount(0);
+
+  // A browser that keeps the data says nothing.
+  const granted = await device(browser);
+  await answerPersist(granted.context, true);
+  await signupAndSignIn(granted.page, uniqueAccount("persistgranted"));
+  await expect(granted.page.getByRole("heading", { name: /Create your first space|Loading your spaces/ })).toBeVisible();
+  await expect(granted.page.getByText(PERSIST_DENIED_EN, { exact: true })).toHaveCount(0);
+});
+
+const STORAGE_UNAVAILABLE_EN = "This browser window cannot keep Kamori data, as in a private window. Kamori does not work without it here: open Kamori in a normal window.";
+const STORAGE_UNAVAILABLE_RU = "Это окно браузера не может хранить данные Kamori — как приватное окно. Без этого Kamori здесь не работает: откройте Kamori в обычном окне.";
+
+test("storage_unavailable_shows_the_message_and_no_data_screen", async ({ browser }) => {
+  // A browser without a private file system: the engine's worker gets no OPFS, as in
+  // a private Safari window. Served by the page's own origin, so `route` sees it.
+  const proxy = await ApiProxy.start();
+  proxies.push(proxy);
+  const context = await browser.newContext({ baseURL: webUrl, bypassCSP: true, serviceWorkers: "block" });
+  contexts.push(context);
+  await context.addInitScript((origin) => {
+    const key = "kamori.web-frontend.app-state.v1";
+    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key) ?? "{}"), cloudBaseUrl: origin }));
+  }, proxy.origin);
+  let stubbed = 0;
+  await context.route(/\/_app\/immutable\/workers\/worker-[^/]+\.js$/, async (route) => {
+    const response = await route.fetch();
+    const headers = { ...response.headers() };
+    delete headers["content-encoding"];
+    delete headers["content-length"];
+    stubbed += 1;
+    await route.fulfill({
+      status: response.status(),
+      headers,
+      body: `delete StorageManager.prototype.getDirectory;\n${await response.text()}`,
+    });
+  });
+  const page = await context.newPage();
+  await signupAndSignIn(page, uniqueAccount("nostorage"));
+  expect(stubbed).toBeGreaterThan(0);
+
+  const message = page.getByText(STORAGE_UNAVAILABLE_EN, { exact: true });
+  await expect(message).toBeVisible();
+  await chooseLanguage(page, "RU");
+  await expect(page.getByText(STORAGE_UNAVAILABLE_RU, { exact: true })).toBeVisible();
+  await chooseLanguage(page, "EN");
+
+  // No data screen: nothing to create, edit or list, so nothing is kept in memory.
+  for (const section of ["Today", "Tasks", "Spaces", "Trash"] as const) {
+    await openAppSection(page, section);
+    await expect(message).toBeVisible();
+    await expect(page.getByRole("button", { name: "New task", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Create Space", exact: true })).toHaveCount(0);
+    await expect(page.locator("[data-space-id]")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: /Create your first space|Loading your spaces/ })).toHaveCount(0);
+  }
+  // The engine never wrote anything to the server for this account.
+  expect(proxy.seen(appends())).toEqual([]);
+});
