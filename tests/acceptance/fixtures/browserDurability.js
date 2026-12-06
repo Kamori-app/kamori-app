@@ -12,9 +12,10 @@ import { appState } from "../../../apps/web-frontend/src/lib/stores/app";
 import { tokenStore } from "../../../apps/web-frontend/src/lib/auth/tokenStore";
 import { requestManualSync, resetSyncState, syncState } from "../../../apps/web-frontend/src/lib/stores/sync";
 import { notificationStore } from "../../../apps/web-frontend/src/lib/stores/notifications";
-import { currentEngine, signOutEngine } from "../../../apps/web-frontend/src/lib/sync/engineSession";
-import { announceSignIn } from "../../../apps/web-frontend/src/lib/engine/client";
-import { bestEffortLogoutWithRefresh } from "../../../apps/web-frontend/src/lib/auth/session-flow.js";
+import { currentEngine } from "../../../apps/web-frontend/src/lib/sync/engineSession";
+import { announceSignIn, logoutPendingScope, signedOutScope } from "../../../apps/web-frontend/src/lib/engine/client";
+import { logOutPendingSession, signOutOfAccount } from "../../../apps/web-frontend/src/lib/auth/accountSignOut";
+import { automaticRestoreAllowed } from "../../../apps/web-frontend/src/lib/auth/pendingLogout";
 let component;
 let sessionState;
 const unmountWorkspace = () => {
@@ -26,33 +27,33 @@ appState.subscribe(state => {
   sessionState = state;
   if (component && !state.accessToken) queueMicrotask(() => { if (!sessionState.accessToken) unmountWorkspace(); });
 });
-// The layout's `logout`, in its order. `signingOut` is true from its start to its end.
+// The layout's `logout` (the same function). `signingOut` is true from its start to its end.
 const signOut = async () => {
   window.durability.signingOut = true;
   try {
-    await signOutAsTheLayoutDoes();
+    return await signOutAsTheLayoutDoes();
   } finally {
     window.durability.signingOut = false;
   }
 };
 const signOutAsTheLayoutDoes = async () => {
-  await signOutEngine();
-  await bestEffortLogoutWithRefresh({
-    accessToken: tokenStore.getAccessToken(),
-    logout: accessToken => cloudApi.logout(sessionState.cloudBaseUrl, accessToken),
-    refresh: () => cloudApi.refresh(sessionState.cloudBaseUrl),
-    onAccessTokenRotated: accessToken => tokenStore.setAccessToken(accessToken),
-  });
-  tokenStore.clear();
-  vault.lockWebVault();
-  resetSyncState();
-  appState.update(state => ({ ...state, currentUsername: "", accessToken: null, totpContinuationToken: null, collections: [] }));
+  const outcome = await signOutOfAccount();
   unmountWorkspace();
+  return outcome;
 };
 window.durability = {
   cloudApi, vault, requestManualSync, signOut, signingOut: false,
+  /** What the device keeps of a sign-out, and the layout's automatic restore and logout retry. */
+  device: {
+    signedOut: () => signedOutScope(),
+    logoutPending: () => logoutPendingScope(),
+    restoreAllowed: () => automaticRestoreAllowed(),
+    finishLogout: endpoint => logOutPendingSession(endpoint),
+  },
   session: () => ({ username: sessionState.currentUsername, accessToken: sessionState.accessToken, token: tokenStore.getAccessToken() }),
   mounted: () => Boolean(component),
+  /** Ends this page's engine client and leaves it the page's, as a stop for a protocol mismatch does. */
+  endEngineClient: () => currentEngine()?.close(),
   /** Calls this page's engine client, for what the engine itself holds. */
   engine(method, args = []) {
     const client = currentEngine();

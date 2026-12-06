@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test";
 
-import { announceSignIn, announceSignOut, closedClient, engineClient } from "./client.ts";
+import {
+  LOGOUT_PENDING_KEY,
+  SIGNED_OUT_KEY,
+  announceSignIn,
+  announceSignOut,
+  closedClient,
+  engineClient,
+  logoutPendingScope,
+  recordLogoutPending,
+  recordSignOut,
+  signedOutScope,
+} from "./client.ts";
 import { ENGINE_ACCOUNTS_CHANNEL, ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
 
 // The tabs of one browser, in one process: a BroadcastChannel bus, a lock
@@ -260,6 +271,9 @@ class Storage {
   }
   setItem(key, value) {
     this.items.set(key, String(value));
+  }
+  removeItem(key) {
+    this.items.delete(key);
   }
 }
 
@@ -715,6 +729,76 @@ describe("the engine client", () => {
     expect(first.worker.ended).toBe(true);
     expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
     await expect(first.client.call("listItems", [])).rejects.toMatchObject({ code: "account_changed" });
+  });
+
+  test("a_restored_tab_whose_account_signed_out_stops_without_the_network", async () => {
+    const world = new World();
+    world.signIn(SCOPE);
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+
+    // The tab goes into the back-forward cache and misses the account's sign-out,
+    // which the device keeps.
+    first.page.fire("pagehide");
+    for (const channel of first.channels) channel.muted = true;
+    recordSignOut(SCOPE, world.storage);
+    announceSignOut(SCOPE, (name) => world.bus.open(name));
+    await pause(5);
+    for (const channel of first.channels) {
+      channel.held.length = 0;
+      channel.unmute();
+    }
+    first.page.fire("pageshow", true);
+
+    await until(() => first.events.some(([name]) => name === "stopped"), "the stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "signed_out" }]);
+    expect(first.workers).toHaveLength(1);
+    expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
+  });
+
+  test("a_tab_that_missed_the_sign_out_stops_when_the_device_records_it", async () => {
+    const world = new World();
+    world.signIn(SCOPE);
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    // The channel loses the message; the record reaches the tab as a storage event.
+    for (const channel of first.channels) channel.muted = true;
+    recordSignOut(SCOPE, world.storage);
+    first.page.fire("storage");
+
+    await until(() => first.events.some(([name]) => name === "stopped"), "the stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "signed_out" }]);
+    first.worker.askForToken();
+    await pause(5);
+    expect(first.worker.tokens.every((answer) => answer.token === undefined)).toBe(true);
+  });
+
+  test("a_sign_out_of_another_account_does_not_stop_this_tab", async () => {
+    const world = new World();
+    world.signIn(SCOPE);
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    recordSignOut(OTHER_SCOPE, world.storage);
+    first.page.fire("storage");
+    first.page.fire("pagehide");
+    first.page.fire("pageshow", true);
+    await until(() => first.workers.length === 2 && first.client.isLeader, "the lead after the return");
+    expect(first.events.filter(([name]) => name === "stopped")).toEqual([]);
+  });
+
+  test("a_sign_in_clears_the_sign_out_and_the_pending_logout", async () => {
+    const world = new World();
+    recordSignOut(SCOPE, world.storage);
+    recordLogoutPending(SCOPE, world.storage);
+    expect(signedOutScope(world.storage)).toBe(SCOPE);
+    expect(logoutPendingScope(world.storage)).toBe(SCOPE);
+    // The records hold the scope and an id, nothing else.
+    expect(world.storage.getItem(SIGNED_OUT_KEY)).toMatch(new RegExp(`^${SCOPE} [0-9a-f-]{36}$`));
+    expect(world.storage.getItem(LOGOUT_PENDING_KEY)).toBe(SCOPE);
+
+    world.signIn(OTHER_SCOPE);
+    expect(signedOutScope(world.storage)).toBe(null);
+    expect(logoutPendingScope(world.storage)).toBe(null);
   });
 
   test("an_engine_gets_no_token_once_another_account_signed_in", async () => {

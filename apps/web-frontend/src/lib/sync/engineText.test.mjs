@@ -8,6 +8,7 @@ import {
   engineErrorText,
   heldReasonText,
   inviteRedeemErrorText,
+  logoutText,
   stopReasonText,
 } from "./engineText.ts";
 
@@ -168,5 +169,32 @@ describe("inviteRedeemErrorText", () => {
     const tooMany = refusal(429, "rate_limited");
     expect(inviteRedeemErrorText(tooMany, "ru")).toBe(engineErrorText(tooMany, "ru"));
     expect(inviteRedeemErrorText(new RequestTimeoutError(), "en")).toBe(engineErrorText(new RequestTimeoutError(), "en"));
+  });
+});
+
+describe("what a log out says", () => {
+  test("every_log_out_says_the_next_sign_in_needs_the_password_or_the_recovery_kit", () => {
+    for (const confirmed of [true, false]) {
+      expect(logoutText(confirmed, "none", "en")).toContain("the next sign-in here needs your password or your Data Recovery Kit");
+      expect(logoutText(confirmed, "none", "ru")).toContain("для следующего входа здесь понадобится пароль или Data Recovery Kit");
+    }
+    expect(logoutText(true, "none", "en")).toBe(
+      "Logged out. This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.",
+    );
+  });
+
+  test("a_log_out_the_server_did_not_confirm_says_so", () => {
+    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device. The server could not be reached");
+    expect(logoutText(false, "none", "ru")).toStartWith("Вы вышли из аккаунта на этом устройстве. Сервер недоступен");
+    expect(logoutText(false, "none", "en")).not.toContain("Logged out.");
+  });
+
+  test("unsent_edits_are_said_to_stay_on_this_device", () => {
+    expect(logoutText(true, "some", "en")).toEndWith("Edits not sent yet stay on this device and are sent after your next sign-in in this browser.");
+    expect(logoutText(true, "some", "ru")).toEndWith("Ещё не отправленные правки остаются на этом устройстве и будут отправлены после следующего входа в этом браузере.");
+    expect(logoutText(true, "none", "en")).not.toContain("Edits not sent");
+    // When the engine could not say, the page says that some may stay.
+    expect(logoutText(true, "unknown", "en")).toContain("if there are any, stay on this device");
+    expect(logoutText(true, "unknown", "ru")).toContain("если они есть, остаются на этом устройстве");
   });
 });

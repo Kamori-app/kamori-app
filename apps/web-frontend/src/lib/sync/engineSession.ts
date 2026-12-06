@@ -1,6 +1,6 @@
 // The engine client of this page, so that signing out reaches it from the
 // layout. The workspace makes one client per unlock lifetime and sets it here.
-import { announceSignOut, type EngineClient, type TabChannel } from "../engine/client";
+import { announceSignOut, recordSignOut, type EngineClient, type SignInStorage, type TabChannel } from "../engine/client";
 
 let current: Pick<EngineClient, "signOut"> | null = null;
 let lifetime = 0;
@@ -47,14 +47,23 @@ export function currentEngine(): Pick<EngineClient, "signOut"> | null {
  * its next sign-in. The session has not changed yet. An edit still unwritten then
  * fails with the sign-out, and the page says so.
  *
- * A page without a client signs out all the same; with the account's `scope`, it
- * tells that account's tabs, so that the owner's engine stops and lets go of its
- * lock and files.
+ * With the account's `scope`, the sign-out is also kept on the device (after the
+ * edits settled, so that no tab stops the owner before it wrote them), for the tabs
+ * that miss the message, and it is told to the account's tabs whether or not this
+ * page has a client, or one that has ended: the owner's engine stops and lets go of
+ * its lock and files.
+ *
+ * `beforeEnd` runs once the edits settled, while this page still has its client
+ * (or `null`): the log out asks it what stays unsent.
  */
 export async function signOutEngine(
   scope?: string,
   openChannel?: (name: string) => TabChannel,
-  options: { settleMs?: number } = {},
+  options: {
+    settleMs?: number;
+    storage?: SignInStorage | null;
+    beforeEnd?: (client: Pick<EngineClient, "signOut"> | null) => Promise<void>;
+  } = {},
 ): Promise<void> {
   if (edits.size) {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,8 +75,10 @@ export async function signOutEngine(
     // What is still under way belongs to the session that ends here.
     edits.clear();
   }
+  await options.beforeEnd?.(current).catch(() => {});
   const client = current;
   current = null;
+  if (scope) recordSignOut(scope, options.storage);
   if (client) await client.signOut();
-  else if (scope) announceSignOut(scope, openChannel);
+  if (scope) announceSignOut(scope, openChannel);
 }

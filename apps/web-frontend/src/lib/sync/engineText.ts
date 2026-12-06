@@ -86,6 +86,42 @@ export const SET_ASIDE_TEXT: Record<TextLocale, { title: string; body: string; d
   },
 };
 
+/** What the engine said at log out about the edits not sent yet. */
+export type UnsentAtLogout = "none" | "some" | "unknown";
+
+/**
+ * What a log out says, in parts: whether the server confirmed it (without that, the
+ * page has signed out on this device and logs out on the server when it answers),
+ * that this browser no longer unlocks the data by itself, and what stays unsent.
+ */
+export const LOGOUT_TEXT: Record<"confirmed" | "pending" | "nextSignIn" | "unsent" | "maybeUnsent", Phrase> = {
+  confirmed: { en: "Logged out.", ru: "Вы вышли из аккаунта." },
+  pending: {
+    en: "Logged out on this device. The server could not be reached: Kamori ends the session there when this device is online again.",
+    ru: "Вы вышли из аккаунта на этом устройстве. Сервер недоступен: Kamori завершит на нём сеанс, когда устройство снова будет в сети.",
+  },
+  nextSignIn: {
+    en: "This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.",
+    ru: "Этот браузер больше не открывает ваши данные сам: для следующего входа здесь понадобится пароль или Data Recovery Kit.",
+  },
+  unsent: {
+    en: "Edits not sent yet stay on this device and are sent after your next sign-in in this browser.",
+    ru: "Ещё не отправленные правки остаются на этом устройстве и будут отправлены после следующего входа в этом браузере.",
+  },
+  maybeUnsent: {
+    en: "Edits not sent yet, if there are any, stay on this device and are sent after your next sign-in in this browser.",
+    ru: "Неотправленные правки, если они есть, остаются на этом устройстве и будут отправлены после следующего входа в этом браузере.",
+  },
+};
+
+/** The whole message of a log out. */
+export function logoutText(confirmed: boolean, unsent: UnsentAtLogout, locale: TextLocale): string {
+  const parts = [LOGOUT_TEXT[confirmed ? "confirmed" : "pending"], LOGOUT_TEXT.nextSignIn];
+  if (unsent === "some") parts.push(LOGOUT_TEXT.unsent);
+  else if (unsent === "unknown") parts.push(LOGOUT_TEXT.maybeUnsent);
+  return parts.map((phrase) => phrase[locale]).join(" ");
+}
+
 /** Every code of the engine protocol, as an error of a call says it: one sentence each. */
 export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
   // No promise of a retry: these also answer one-shot actions (a space created, an invite).

@@ -40,13 +40,66 @@ describe("the engine client of this page", () => {
     ]]);
   });
 
-  test("a_page_with_an_engine_signs_out_through_it", async () => {
-    const signedOut = [];
+  test("a_page_with_an_engine_signs_out_through_it_and_tells_the_accounts_tabs", async () => {
+    const steps = [];
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    await signOutEngine("c".repeat(64), () => ({ postMessage: (message) => steps.push(message.kind), addEventListener() {}, close() {} }));
+    expect(steps).toEqual(["signOut", "signOut"]);
+  });
+
+  test("a_page_whose_engine_client_has_ended_still_tells_the_accounts_tabs", async () => {
     const posted = [];
-    setCurrentEngine({ signOut: async () => signedOut.push("signOut") });
-    await signOutEngine("c".repeat(64), () => ({ postMessage: (message) => posted.push(message), addEventListener() {}, close() {} }));
-    expect(signedOut).toEqual(["signOut"]);
-    expect(posted).toEqual([]);
+    // An ended client signs out without a word to the other tabs.
+    setCurrentEngine({ signOut: async () => {} });
+    await signOutEngine("c".repeat(64), (name) => ({ postMessage: (message) => posted.push([name, message.kind]), addEventListener() {}, close() {} }));
+    expect(posted).toEqual([[`kamori-web-engine:${"c".repeat(64)}`, "signOut"]]);
+  });
+
+  test("the_sign_out_is_kept_on_the_device_once_the_edits_under_way_settled", async () => {
+    const steps = [];
+    const storage = {
+      getItem: () => null,
+      setItem: (key, value) => steps.push(["record", key, value.split(" ")[0]]),
+      removeItem() {},
+    };
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    let write;
+    trackEdit(new Promise((resolve) => { write = resolve; }).then(() => steps.push("written")));
+    const signingOut = signOutEngine("d".repeat(64), () => ({ postMessage() {}, addEventListener() {}, close() {} }), { storage });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(steps).toEqual([]);
+    write();
+    await signingOut;
+    expect(steps).toEqual(["written", ["record", "kamori-web-engine:signed-out", "d".repeat(64)], "signOut"]);
+  });
+
+  test("before_the_engine_goes_the_sign_out_asks_it_once_the_edits_settled", async () => {
+    const steps = [];
+    const client = { signOut: async () => steps.push("signOut") };
+    setCurrentEngine(client);
+    let write;
+    trackEdit(new Promise((resolve) => { write = resolve; }).then(() => steps.push("written")));
+    const signingOut = signOutEngine(undefined, undefined, {
+      beforeEnd: async (asked) => steps.push(asked === client ? "asked" : "asked another"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    write();
+    await signingOut;
+    expect(steps).toEqual(["written", "asked", "signOut"]);
+  });
+
+  test("a_question_that_fails_does_not_hold_up_the_sign_out", async () => {
+    const steps = [];
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    await signOutEngine(undefined, undefined, { beforeEnd: async () => { throw new Error("no answer"); } });
+    expect(steps).toEqual(["signOut"]);
+  });
+
+  test("a_sign_out_without_an_account_keeps_nothing", async () => {
+    const kept = [];
+    setCurrentEngine(null);
+    await signOutEngine(undefined, undefined, { storage: { getItem: () => null, setItem: (key) => kept.push(key) } });
+    expect(kept).toEqual([]);
   });
 
   test("a_sign_out_waits_for_the_edits_under_way_before_the_engine_goes", async () => {

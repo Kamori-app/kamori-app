@@ -8,8 +8,15 @@
     import { decode, encode } from "@msgpack/msgpack";
     import { normalizeByteArray } from "#lib/binary.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
-    import { refreshFailure, runWithAccessRefreshRetry } from "#lib/auth/session-flow.js";
-    import { closedClient, engineClient, RELOAD_TEXT, UNRESPONSIVE_TEXT, type EngineClient } from "#lib/engine/client.ts";
+    import { runWithAccessRefreshRetry } from "#lib/auth/session-flow.js";
+    import {
+        closedClient,
+        engineClient,
+        RELOAD_TEXT,
+        SIGNED_OUT_KEY,
+        UNRESPONSIVE_TEXT,
+        type EngineClient,
+    } from "#lib/engine/client.ts";
     import { accessTokenAnswers } from "#lib/engine/tokens.ts";
     import type {
         CachedSpace,
@@ -188,7 +195,7 @@
     let storageUnavailable = false;
     /** The engine has answered a call of this page: its storage exists. */
     let engineServed = false;
-    /** The account whose set-aside cache this tab tells of, once its engine client starts. */
+    /** This workspace's account (its scope), once its engine client starts: its set-aside and sign-out. */
     let setAsideScope = "";
     /** The account's cache was set aside and the user has not hidden the notice yet. */
     let setAside: SetAsideRecord | null = null;
@@ -1492,9 +1499,10 @@
         }
     };
 
-    /** The session ended (Kamori's 401 on a refresh): the page signs in again. */
+    /** The session ended (Kamori's 401 on a refresh): the page signs in again, locked. */
     const endSession = () => {
         tokenStore.clear();
+        lockWebVault();
         appState.update((state) => ({
             ...state,
             accessToken: null,
@@ -1639,41 +1647,56 @@
     };
 
     /** A page back from the back-forward cache may have missed a sign-out: ask the server. */
-    const onPageShow = (event: PageTransitionEvent) => {
+    /**
+     * The page goes into the back-forward cache: it keeps no key there. Its engine
+     * client ends and its vault locks, so that a page brought back, even without a
+     * network, shows the sign-in; the layout restores the session from there if the
+     * account has not signed out on this device.
+     */
+    const onPageHide = (event: PageTransitionEvent) => {
+        if (!event.persisted) return;
         const client = engine;
-        if (!event.persisted || !client) return;
-        const cloudBaseUrl = $appState.cloudBaseUrl;
-        void (async () => {
-            try {
-                const rotated = await cloudApi.refresh(cloudBaseUrl);
-                const username = rotated.username?.trim() ?? "";
-                const scope = await accountScope(cloudBaseUrl, $appState.currentUsername);
-                if (!username || (await accountScope(cloudBaseUrl, username)) !== scope) {
-                    setCurrentEngine(null);
-                    await client.close();
-                    if (isWorkspaceCurrent()) showSignedOut(localized(
-                        "Another account signed in in another tab.",
-                        "В другой вкладке выполнен вход в другой аккаунт.",
-                    ));
-                    return;
-                }
-                if (isWorkspaceCurrent()) persistRotatedAccessToken(rotated.access_token);
-            } catch (error) {
-                if (refreshFailure(error) !== "session_ended") return;
-                setCurrentEngine(null);
-                await client.close();
-                if (isWorkspaceCurrent()) showSignedOut(localized(
-                    "Your session ended. Sign in again.",
-                    "Сеанс завершён. Войдите снова.",
-                ));
-            }
-        })();
+        engine = null;
+        if (client) {
+            if (currentEngine() === client) setCurrentEngine(null);
+            void client.close();
+        }
+        tokenStore.clear();
+        lockWebVault();
+        resetSyncState();
+        appState.update((state) => ({
+            ...state,
+            currentUsername: "",
+            accessToken: null,
+            totpContinuationToken: null,
+            collections: [],
+        }));
     };
 
     /** Another tab of the account set its cache aside, or the user hid that notice there. */
     const onStorage = (event: StorageEvent) => {
+        if (event.key === SIGNED_OUT_KEY) {
+            onSignedOutOnDevice(event.newValue);
+            return;
+        }
         if (!setAsideScope || (event.key !== null && event.key !== setAsideKey(setAsideScope))) return;
         setAside = setAsideRecord(setAsideScope);
+    };
+
+    /**
+     * Another tab kept a sign-out of this account. A running engine client stops on
+     * it by itself (and `onEngineStopped` signs the page out); a page whose client
+     * has ended, or that has none, signs out here. No server is asked.
+     */
+    const onSignedOutOnDevice = (signedOut: string | null) => {
+        if (!setAsideScope || signedOut?.split(" ")[0] !== setAsideScope) return;
+        setTimeout(() => {
+            if (!isWorkspaceCurrent() || !tokenStore.getAccessToken()) return;
+            const client = engine;
+            if (client && currentEngine() === client) setCurrentEngine(null);
+            if (client) void client.close();
+            showSignedOut(localized("You signed out in another tab.", "Вы вышли из аккаунта в другой вкладке."));
+        }, 0);
     };
 
     const hideSetAside = () => {
@@ -2185,7 +2208,7 @@
             void syncNow();
         });
         window.addEventListener("online", onOnline);
-        window.addEventListener("pageshow", onPageShow);
+        window.addEventListener("pagehide", onPageHide);
         window.addEventListener("storage", onStorage);
         void startEngine().catch((error) => {
             if (isCurrent() && !storageGone(error)) setNotice(engineErrorText(error, $locale), { kind: "error" });
@@ -2198,7 +2221,7 @@
         stopManualSyncRegistration();
         if (typeof window !== "undefined") {
             window.removeEventListener("online", onOnline);
-            window.removeEventListener("pageshow", onPageShow);
+            window.removeEventListener("pagehide", onPageHide);
             window.removeEventListener("storage", onStorage);
         }
         const client = engine;

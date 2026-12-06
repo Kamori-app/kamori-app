@@ -248,3 +248,31 @@ test("bestEffortLogoutWithRefresh does not refresh on non-401 logout error", asy
 
   assert.equal(refreshCalls, 0);
 });
+
+test("bestEffortLogoutWithRefresh_says_whether_the_server_ended_the_session", async () => {
+  const logout = (outcomes) => {
+    let call = 0;
+    return async () => {
+      const outcome = outcomes[call++];
+      if (outcome) throw outcome;
+    };
+  };
+  const refresh = (outcome) => async () => {
+    if (outcome instanceof Error || outcome?.status) throw outcome;
+    return outcome;
+  };
+  // The server took the logout.
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([]), refresh: refresh({}) }), true);
+  // Offline, or the server failed: not confirmed.
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([new TypeError("Failed to fetch")]), refresh: refresh({}) }), false);
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([{ status: 503 }]), refresh: refresh({}) }), false);
+  // The token expired and the refresh says the session is over: nothing is left to end.
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([{ status: 401 }]), refresh: refresh(kamori401) }), true);
+  // The token expired, the refresh works, and the second logout is taken.
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([{ status: 401 }]), refresh: refresh({ access_token: "b" }) }), true);
+  // The token expired and the refresh fails on the way: not confirmed.
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([{ status: 401 }]), refresh: refresh(new TypeError("Failed to fetch")) }), false);
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: "a", logout: logout([{ status: 401 }, { status: 503 }]), refresh: refresh({ access_token: "b" }) }), false);
+  // Without a token in memory the page cannot end it now.
+  assert.equal(await bestEffortLogoutWithRefresh({ accessToken: null, logout: logout([]), refresh: refresh({}) }), false);
+});

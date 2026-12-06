@@ -81,6 +81,9 @@ export const runWithAccessRefreshRetry = async ({
 
 /**
  * Performs best-effort logout and retries once via refresh when logout returns 401.
+ * Answers whether the server session is over: the server took the logout, or its
+ * refresh answered Kamori's 401. Any other outcome (offline, a timeout, 5xx, no
+ * token in memory) is not a confirmed logout.
  */
 export const bestEffortLogoutWithRefresh = async ({
   accessToken,
@@ -89,31 +92,38 @@ export const bestEffortLogoutWithRefresh = async ({
   onAccessTokenRotated,
 }) => {
   if (!accessToken) {
-    return;
+    return false;
   }
 
   try {
     await logout(accessToken);
-    return;
+    return true;
   } catch (error) {
     if (!isUnauthorizedError(error)) {
-      return;
+      return false;
     }
   }
 
+  let rotated;
   try {
-    const rotated = await refresh();
-    const rotatedAccessToken =
-      typeof rotated?.access_token === "string"
-        ? rotated.access_token.trim()
-        : "";
-    if (!rotatedAccessToken) {
-      return;
-    }
+    rotated = await refresh();
+  } catch (refreshError) {
+    // The session is already over: nothing is left to end.
+    return isSessionEndedError(refreshError);
+  }
+  const rotatedAccessToken =
+    typeof rotated?.access_token === "string"
+      ? rotated.access_token.trim()
+      : "";
+  if (!rotatedAccessToken) {
+    return false;
+  }
 
-    onAccessTokenRotated?.(rotatedAccessToken);
+  onAccessTokenRotated?.(rotatedAccessToken);
+  try {
     await logout(rotatedAccessToken);
+    return true;
   } catch {
-    // best-effort: ignore follow-up logout errors
+    return false;
   }
 };

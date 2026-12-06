@@ -262,6 +262,76 @@ test("a_catalog_that_cannot_be_fetched_still_lets_the_spaces_sync", async ({ bro
   refusal.allow();
 });
 
+test("a_logout_the_server_does_not_confirm_blocks_the_restore_until_the_next_sign_in", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("logoutpending"));
+  const logout = (request: ProxiedRequest) => request.method === "POST" && request.path === "/auth/logout";
+  const refusal = proxy.refuse(logout, 503);
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("region", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByText(/^Logged out on this device\. The server could not be reached/)).toBeVisible();
+  await expect(page.getByText(/the next sign-in here needs your password or your Data Recovery Kit/)).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("kamori-web-engine:logout-pending"))).not.toBeNull();
+
+  // The cookie still works, but no page restores the session from it.
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Sign in" })).toBeVisible();
+  await page.waitForTimeout(2_000);
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  await expect(page.getByText("Session restored.")).toHaveCount(0);
+
+  // The server answers again: the logout goes out in the background.
+  refusal.allow();
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await expect.poll(() => proxy.seen((request) => logout(request) && request.outcome === 200).length).toBe(1);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("kamori-web-engine:logout-pending"))).toBeNull();
+
+  // The next sign-in clears the sign-out: a reload restores the session again.
+  await signIn(page, account, { allowLocalUnlock: true });
+  expect(await page.evaluate(() => localStorage.getItem("kamori-web-engine:signed-out"))).toBeNull();
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
+});
+
+test("a_page_back_from_the_back_forward_cache_comes_back_locked_and_unlocks_by_itself", async ({ playwright }) => {
+  // Playwright turns the back-forward cache off, and its headless shell has none.
+  const cached = await playwright.chromium.launch({ channel: "chromium", ignoreDefaultArgs: ["--disable-back-forward-cache"] });
+  try {
+    const { context, page, proxy } = await device(cached);
+    const account = await signup(page, uniqueAccount("bfcache"));
+    await signIn(page, account, { allowLocalUnlock: true });
+    await createCollection(page, "Space across the cache");
+    await openAppSection(page, "Tasks");
+    await createTask(page, "Kept across the cache");
+    const back = async () => {
+      await page.evaluate(() => {
+        (window as any).restoredFromCache = false;
+        addEventListener("pageshow", (event) => { if (event.persisted) (window as any).restoredFromCache = true; });
+      });
+      await page.goto("/");
+      await page.goBack({ waitUntil: "commit" });
+      await expect.poll(() => page.evaluate(() => (window as any).restoredFromCache)).toBe(true);
+    };
+
+    // With the session and this browser's local unlock, it unlocks again by itself.
+    const refreshes = () => proxy.seen((request) => request.path === "/auth/refresh").length;
+    const before = refreshes();
+    await back();
+    await expect.poll(refreshes).toBeGreaterThan(before);
+    await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Kept across the cache", exact: true })).toBeVisible();
+
+    // Without a network nothing can unlock it: it shows the sign-in, not the data.
+    await context.setOffline(true);
+    await back();
+    await expect(page.getByRole("region", { name: "Sign in" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Kept across the cache", exact: true })).toHaveCount(0);
+    await context.setOffline(false);
+  } finally {
+    await cached.close();
+  }
+});
+
 /** Saves a new task and answers how long the editor took to close with the task shown. */
 async function timedCreate(page: Page, title: string): Promise<number> {
   await page.getByRole("button", { name: "New task", exact: true }).click();

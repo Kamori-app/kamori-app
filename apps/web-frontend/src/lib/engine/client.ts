@@ -55,9 +55,12 @@ export interface TabChannel {
   close(): void;
 }
 
-type PageEvent = "freeze" | "resume" | "pagehide" | "pageshow";
+type PageEvent = "freeze" | "resume" | "pagehide" | "pageshow" | "storage";
 
-/** The page's lifecycle: `persisted` is a `pagehide`/`pageshow` of the back-forward cache. */
+/**
+ * The page's lifecycle: `persisted` is a `pagehide`/`pageshow` of the back-forward
+ * cache. `storage` is another tab's change of the origin's `localStorage`.
+ */
 export interface PageLifecycle {
   on(type: PageEvent, listener: (persisted: boolean) => void): () => void;
   hidden(): boolean;
@@ -90,10 +93,11 @@ export interface EngineClientOptions {
   protocolVersion?: number;
 }
 
-/** The part of `localStorage` that keeps the account signed in last. */
+/** The part of `localStorage` that keeps the account signed in and signed out last. */
 export interface SignInStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 /**
@@ -101,6 +105,21 @@ export interface SignInStorage {
  * (a hash, never an address), a space, and an id of that announcement.
  */
 export const SIGNED_IN_KEY = "kamori-web-engine:signed-in";
+
+/**
+ * The `localStorage` key of the account signed out last on this origin: its scope
+ * and an id of that sign-out, nothing of its data. A page that finds its own
+ * account there stops its engine and locks its vault without asking the server,
+ * and no page restores a session automatically while it is set. The next sign-in
+ * clears it.
+ */
+export const SIGNED_OUT_KEY = "kamori-web-engine:signed-out";
+
+/**
+ * The `localStorage` key of the account whose server logout has not been confirmed:
+ * its scope only. The page logs out again when the server answers; a sign-in clears it.
+ */
+export const LOGOUT_PENDING_KEY = "kamori-web-engine:logout-pending";
 
 export interface EngineClient {
   /** Whether this tab owns the engine and has bootstrapped it. */
@@ -155,12 +174,60 @@ export function announceSignIn(
 ): void {
   try {
     storage?.setItem(SIGNED_IN_KEY, `${scope} ${crypto.randomUUID()}`);
+    // A sign-in ends what the last sign-out left: the cookie is the new session's now.
+    storage?.removeItem?.(SIGNED_OUT_KEY);
+    storage?.removeItem?.(LOGOUT_PENDING_KEY);
   } catch {
     // Storage is full or blocked: the tabs that hear the message still stop.
   }
   const channel = openChannel(ENGINE_ACCOUNTS_CHANNEL);
   channel.postMessage({ kind: "signIn", scope, lifetime: 0, protocolVersion: ENGINE_PROTOCOL_VERSION, from: "sign-in" });
   channel.close();
+}
+
+/** Keeps on the device that `scope` signed out, for the tabs that miss the message. */
+export function recordSignOut(scope: string, storage: SignInStorage | null = browserStorage()): void {
+  try {
+    storage?.setItem(SIGNED_OUT_KEY, `${scope} ${crypto.randomUUID()}`);
+  } catch {
+    // Storage is full or blocked: the tabs that hear the message still stop.
+  }
+}
+
+/** The account signed out last on this origin, if no sign-in came after it. */
+export function signedOutScope(storage: SignInStorage | null = browserStorage()): string | null {
+  try {
+    return storage?.getItem(SIGNED_OUT_KEY)?.split(" ")[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps that the server has not confirmed the logout of `scope` yet. */
+export function recordLogoutPending(scope: string, storage: SignInStorage | null = browserStorage()): void {
+  try {
+    storage?.setItem(LOGOUT_PENDING_KEY, scope);
+  } catch {
+    // Storage is blocked: the server session runs out on its own.
+  }
+}
+
+/** The account whose server logout waits, if any. */
+export function logoutPendingScope(storage: SignInStorage | null = browserStorage()): string | null {
+  try {
+    return storage?.getItem(LOGOUT_PENDING_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The server confirmed the logout, or the session is over anyway. */
+export function clearLogoutPending(storage: SignInStorage | null = browserStorage()): void {
+  try {
+    storage?.removeItem?.(LOGOUT_PENDING_KEY);
+  } catch {
+    // Storage is blocked: nothing was kept either.
+  }
 }
 
 /**
@@ -176,7 +243,7 @@ export function announceSignOut(scope: string, openChannel: (name: string) => Ta
 
 const browserPage = (): PageLifecycle => ({
   on(type, listener) {
-    const target: EventTarget = type === "pagehide" || type === "pageshow" ? window : document;
+    const target: EventTarget = type === "pagehide" || type === "pageshow" || type === "storage" ? window : document;
     const handler = (event: Event) => listener((event as PageTransitionEvent).persisted === true);
     target.addEventListener(type, handler);
     return () => target.removeEventListener(type, handler);
@@ -229,6 +296,8 @@ class TabEngineClient implements EngineClient {
   readonly #storage: SignInStorage | null;
   /** The sign-in announced last when this client started: only a later one can stop it. */
   readonly #signInAtStart: string | null;
+  /** The sign-out kept last when this client started: only a later one can stop it. */
+  readonly #signOutAtStart: string | null;
   readonly #handlers: Handlers = {
     changed: new Set(),
     status: new Set(),
@@ -261,6 +330,7 @@ class TabEngineClient implements EngineClient {
     this.#page = options.page ?? browserPage();
     this.#storage = options.storage ?? browserStorage();
     this.#signInAtStart = this.#lastSignIn();
+    this.#signOutAtStart = this.#stored(SIGNED_OUT_KEY);
     const open = options.openChannel ?? defaultChannel;
     this.#channel = open(engineChannelName(options.scope));
     this.#accounts = open(ENGINE_ACCOUNTS_CHANNEL);
@@ -274,7 +344,7 @@ class TabEngineClient implements EngineClient {
       // belong to the next account.
       // A refresh that finds another account's session (`account_changed`) stops it too.
       accessTokens: async (rejected) => {
-        if (this.#ended || this.#accountChanged()) return { code: "unavailable" };
+        if (this.#ended || this.#accountChanged() || this.#signedOut()) return { code: "unavailable" };
         const answer = await options.accessTokens(rejected);
         if ("code" in answer && answer.code === "account_changed") void this.#stop("account_changed");
         return answer;
@@ -301,6 +371,10 @@ class TabEngineClient implements EngineClient {
       this.#page.on("pagehide", () => this.#owner.end()),
       this.#page.on("pageshow", (persisted) => {
         if (persisted) this.#rejoin();
+      }),
+      // Another tab signed out or in: a tab that missed its message learns it here.
+      this.#page.on("storage", () => {
+        if (!this.#ended && !this.#accountChanged()) this.#signedOut();
       }),
     );
     this.#post({ kind: "signIn" }, this.#accounts);
@@ -485,18 +559,34 @@ class TabEngineClient implements EngineClient {
    * unless another account signed in meanwhile.
    */
   #rejoin(): void {
-    if (this.#ended || this.#accountChanged()) return;
+    if (this.#ended || this.#accountChanged() || this.#signedOut()) return;
     this.#owner.start();
     this.#post({ kind: "hello" });
   }
 
   #lastSignIn(): string | null {
+    return this.#stored(SIGNED_IN_KEY);
+  }
+
+  #stored(key: string): string | null {
     try {
-      return this.#storage?.getItem(SIGNED_IN_KEY) ?? null;
+      return this.#storage?.getItem(key) ?? null;
     } catch {
-      // Storage is blocked: only the sign-in message stops this client.
+      // Storage is blocked: only the messages stop this client.
       return null;
     }
+  }
+
+  /**
+   * Whether this account signed out on this device after this client started, as
+   * kept in `localStorage`; if so, it stops. No server is asked.
+   */
+  #signedOut(): boolean {
+    const signedOut = this.#stored(SIGNED_OUT_KEY);
+    if (signedOut === null || signedOut === this.#signOutAtStart) return false;
+    if (signedOut.split(" ")[0] !== this.#scope) return false;
+    void this.#stop("signed_out");
+    return true;
   }
 
   /**

@@ -749,6 +749,105 @@ test("a set-aside cache is told in every tab of the account until it is dismisse
   await expect(setAsideNotice(page)).toHaveCount(0);
 });
 
+test("a tab that missed the sign-out signs out from the device's record of it, without the network", async ({ page, context }) => {
+  const second = await context.newPage();
+  // The second tab hears no sign-out on the channel, as a frozen tab, or one whose
+  // engine client has ended, may not.
+  await second.addInitScript(() => {
+    const add = BroadcastChannel.prototype.addEventListener;
+    BroadcastChannel.prototype.addEventListener = function (this: BroadcastChannel, type: string, listener: any, options?: any) {
+      if (type !== "message") return add.call(this, type, listener, options);
+      return add.call(this, type, (event: Event) => {
+        if ((event as MessageEvent).data?.kind !== "signOut") listener.call(this, event);
+      }, options);
+    } as typeof add;
+  });
+  await open(page); await start(page);
+  await open(second); await start(second, "alice", origin, 7, { ready: false });
+  await save(second, "Saved before the sign-out elsewhere");
+  const before = await notifications(second);
+  // No network for the second tab: it must not need one to sign out.
+  await second.route("**/*", route => route.abort());
+  const refreshesBefore = refreshes.length;
+  await page.evaluate(() => (window as any).durability.signOut());
+
+  await expect.poll(() => session(second)).toEqual(signedOut);
+  expect(await second.evaluate(() => (window as any).durability.vault.activeWebVaultScope())).toBe("");
+  expect(await second.evaluate(() => (window as any).durability.mounted())).toBe(false);
+  expect(added(before, await notifications(second)).map(notice => notice.message)).toContain("You signed out in another tab.");
+  expect(refreshes.slice(refreshesBefore)).toEqual([]);
+  await second.unroute("**/*");
+  // The edit is still Alice's when she signs in again.
+  await open(second); await start(second);
+  expect(titles(await snapshot(second))).toEqual(["Saved before the sign-out elsewhere"]);
+});
+
+test("a sign-out with an ended engine client still signs out the account's other tabs", async ({ page, context }) => {
+  await open(page); await start(page);
+  const second = await context.newPage(); await open(second); await start(second, "alice", origin, 7, { ready: false });
+  // This page's client has ended (as after a protocol mismatch), and is still the page's.
+  await page.evaluate(() => (window as any).durability.endEngineClient());
+  await page.evaluate(() => (window as any).durability.signOut());
+  await expect.poll(() => session(second)).toEqual(signedOut);
+  expect(await second.evaluate(() => (window as any).durability.vault.activeWebVaultScope())).toBe("");
+});
+
+const LOGOUT_PENDING_SAYS = "Logged out on this device. The server could not be reached: Kamori ends the session there when this device is online again.";
+const NEXT_SIGN_IN_SAYS = "This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.";
+const UNSENT_SAYS = "Edits not sent yet stay on this device and are sent after your next sign-in in this browser.";
+
+test("a logout the server does not confirm signs out on this device and is sent again later", async ({ page }) => {
+  await open(page); await start(page);
+  apiSession = "alice";
+  // This browser keeps the key that unlocks Alice's data without her password.
+  await page.evaluate(base => (window as any).durability.vault.rememberMasterKeyForLocalUnlock(base, "alice", new Uint8Array(32).fill(7)), origin);
+  await page.route("**/auth/logout", route => route.abort());
+  const before = await notifications(page);
+  expect(await page.evaluate(() => (window as any).durability.signOut())).toEqual({ confirmed: false });
+
+  // Signed out here all the same, and told that the server has not ended the session yet.
+  expect(await session(page)).toEqual(signedOut);
+  expect(await page.evaluate(() => (window as any).durability.vault.activeWebVaultScope())).toBe("");
+  const said = added(before, await notifications(page));
+  // Nothing waits to be sent: the message says nothing of unsent edits.
+  expect(said.find(notice => notice.message === `${LOGOUT_PENDING_SAYS} ${NEXT_SIGN_IN_SAYS}`))
+    .toEqual(expect.objectContaining({ kind: "warning", persistent: true }));
+  expect(logouts).toEqual([]);
+  const scope = await page.evaluate(base => (window as any).durability.scope(base, "alice"), origin);
+  expect(await page.evaluate(() => (window as any).durability.device.signedOut())).toBe(scope);
+  expect(await page.evaluate(() => (window as any).durability.device.logoutPending())).toBe(scope);
+  // Nothing restores the session on its own, and the key of the local unlock is gone.
+  expect(await page.evaluate(() => (window as any).durability.device.restoreAllowed())).toBe(false);
+  expect(await page.evaluate(base => (window as any).durability.vault.unlockWebVaultFromLocalUnlock(base, "alice"), origin)).toBeNull();
+
+  // The server answers again: the logout is sent with a fresh token of Alice's session.
+  await page.unroute("**/auth/logout");
+  expect(await page.evaluate(base => (window as any).durability.device.finishLogout(base), origin)).toBe(true);
+  expect(logouts).toEqual(["alice"]);
+  expect(apiSession).toBeNull();
+  expect(await page.evaluate(() => (window as any).durability.device.logoutPending())).toBeNull();
+  expect(await page.evaluate(() => (window as any).durability.device.restoreAllowed())).toBe(false);
+  // The next sign-in starts afresh, with Alice's cache as it was.
+  await open(page); await start(page);
+  expect(await page.evaluate(() => (window as any).durability.device.restoreAllowed())).toBe(true);
+});
+
+test("a confirmed logout forgets the local unlock and keeps the engine's cache", async ({ page }) => {
+  await open(page); const { scope } = await start(page);
+  await save(page, "Kept for the next sign-in");
+  await page.evaluate(base => (window as any).durability.vault.rememberMasterKeyForLocalUnlock(base, "alice", new Uint8Array(32).fill(7)), origin);
+  const before = await notifications(page);
+  expect(await page.evaluate(() => (window as any).durability.signOut())).toEqual({ confirmed: true });
+  // The edit was never sent (no network): the message says it stays on this device.
+  expect(added(before, await notifications(page)).map(notice => notice.message))
+    .toContain(`Logged out. ${NEXT_SIGN_IN_SAYS} ${UNSENT_SAYS}`);
+  expect(await page.evaluate(() => (window as any).durability.device.logoutPending())).toBeNull();
+  expect(await page.evaluate(base => (window as any).durability.vault.unlockWebVaultFromLocalUnlock(base, "alice"), origin)).toBeNull();
+  expect(await opfs(page, "exists", `kamori-web/${scope}`)).toBe(true);
+  await open(page); await start(page, "alice", origin, 7, { ready: false });
+  await expect(page.getByText("Kept for the next sign-in", { exact: true })).toBeVisible();
+});
+
 test("a lost acknowledgement is sent again under the same id and stored once", async ({ page }) => {
   await open(page); await start(page);
   online = true;
@@ -996,10 +1095,12 @@ test("a held local save cannot publish an obsolete editor notification under Bob
   // Nothing Alice's workspace was still doing is shown to Bob: neither the held send's
   // notice nor the held save's error, whether it comes during the switch or after it.
   // The save that could not be written before the sign-out went on is reported by the
-  // one notice that names nothing of it.
-  expect(added(sendSwitch, sendBefore)).toEqual([]);
+  // one notice that names nothing of it. The log out's own message ("Logged out. …")
+  // belongs to the switch and names nothing of the workspace.
+  const workspaceNotices = (list: { message: string }[]) => list.filter(notice => !notice.message.startsWith("Logged out."));
+  expect(workspaceNotices(added(sendSwitch, sendBefore))).toEqual([]);
   expect(added(sendBefore, sendAfter)).toEqual([]);
-  expect(added(saveSwitch, saveBefore)).toEqual([
+  expect(workspaceNotices(added(saveSwitch, saveBefore))).toEqual([
     expect.objectContaining({ message: EDIT_NOT_SAVED, kind: "error", persistent: true }),
   ]);
   expect(added(saveBefore, saveAfter)).toEqual([]);
@@ -1032,11 +1133,12 @@ test("a current local save failure still notifies and rejects without closing th
   expect((await snapshot(page)).pending).toBe(before.pending + 1);
 });
 
-// AppWorkspace checks the session again when a page comes back from the back-forward
-// cache. Chromium does not keep a page in the cache once another tab posts on a
-// BroadcastChannel it listens on (`BroadcastChannelOnMessage`): a sign-in or a
-// sign-out that another tab announces reloads the page instead. So a cached tab can
-// miss only a change no tab announces, which the server alone knows of.
+// A page that goes into the back-forward cache keeps no key there: AppWorkspace ends
+// its engine client and locks its vault on `pagehide`, so a page brought back shows
+// the sign-in, whatever became of the session meanwhile and with or without a
+// network (the layout restores the session from there when it may). Chromium does
+// not keep a page in the cache once another tab posts on a BroadcastChannel it
+// listens on (`BroadcastChannelOnMessage`), so these changes are ones no tab announces.
 const changes = {
   // The session ended on the server, as a password change in another tab or a
   // sign-out elsewhere ends it; its tokens no longer work.
@@ -1044,9 +1146,11 @@ const changes = {
   // The session's cookie is Bob's, and nothing told this tab.
   "now belongs to another account this tab was not told of": "account",
   "is still the same account": "same",
+  // No server can be reached: the page must not need one to lock.
+  "cannot be checked without a network": "offline",
 } as const;
 for (const [change, kind] of Object.entries(changes)) {
-  test(`a tab back from the back-forward cache checks its account again when the session ${change}`, async ({ playwright }) => {
+  test(`a tab back from the back-forward cache comes back locked when the session ${change}`, async ({ playwright }) => {
     // Playwright turns the back-forward cache off, and its headless shell has none: this
     // test runs the full Chromium build with the cache on.
     const browser = await playwright.chromium.launch({ channel: "chromium", ignoreDefaultArgs: ["--disable-back-forward-cache"] });
@@ -1070,38 +1174,27 @@ for (const [change, kind] of Object.entries(changes)) {
         tokens.delete("synthetic-alice");
       } else if (kind === "account") {
         apiSession = "bob";
+      } else if (kind === "same") {
+        apiSession = "alice";
       }
       const sentBefore = logRequests.length;
-      online = true;
+      const refreshesBefore = refreshes.length;
+      online = kind !== "offline";
+      if (kind === "offline") await context.setOffline(true);
       // A page restored from the cache has no load event to wait for.
       await page.goBack({ waitUntil: "commit" });
       await expect.poll(() => page.evaluate(() => (window as any).restoredFromCache), { message: JSON.stringify(notRestored) }).toBe(true);
-      const after = () => logRequests.slice(sentBefore);
-      if (kind === "same") {
-        await expect.poll(() => page.evaluate(() => (window as any).durability.session().token)).toMatch(/^access-/);
-        expect(await session(page)).toMatchObject({ username: "alice" });
-        await expect(page.getByText("Alice before the cache", { exact: true })).toBeVisible();
-        await expect.poll(async () => (await status(page))?.pending).toBe(0);
-        expect(storedIds("alice")).toHaveLength(1);
-        return;
-      }
       await expect.poll(() => session(page)).toEqual(signedOut);
-      expect((await notifications(page)).map(notice => notice.message)).toContain(kind === "ended"
-        ? "Your session ended. Sign in again."
-        : "Another account signed in in another tab.");
+      expect(await page.evaluate(() => (window as any).durability.vault.activeWebVaultScope())).toBe("");
       expect(await page.evaluate(() => (window as any).durability.mounted())).toBe(false);
       await expect(page.getByText("Alice before the cache", { exact: true })).not.toBeVisible();
-      // The page kept no token of Bob's session, and no request carried one with Alice's edit.
-      const bobTokens = [...tokens.entries()].filter(([, account]) => account === "bob").map(([token]) => token);
-      expect(after().filter(request => request.clientOpId && bobTokens.includes(request.token))).toEqual([]);
-      expect(after().filter(request => request.token.startsWith("access-"))).toEqual([]);
+      // Locked without asking the server, and nothing was sent with any token.
+      await page.waitForTimeout(500);
+      expect(refreshes.slice(refreshesBefore)).toEqual([]);
+      expect(logRequests.slice(sentBefore)).toEqual([]);
       expect(storedIds("bob")).toEqual([]);
-      if (kind === "ended") {
-        // Its token was revoked with the session: nothing of Alice's was taken.
-        expect(after().filter(request => request.outcome === 200)).toEqual([]);
-        expect(storedIds("alice")).toEqual([]);
-        tokens.set("synthetic-alice", "alice");
-      }
+      if (kind === "offline") await context.setOffline(false);
+      if (kind === "ended") tokens.set("synthetic-alice", "alice");
       // Alice's edit is still hers when she signs in again.
       online = false;
       await open(page); await start(page);
