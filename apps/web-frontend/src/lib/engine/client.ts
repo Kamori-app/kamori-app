@@ -442,8 +442,10 @@ class TabEngineClient implements EngineClient {
     this.#leaderId = this.#id;
     // The calls held during the bootstrap are taken before the tabs hear of the
     // new owner, so that they do not send them again.
-    for (const served of this.#serving.values()) {
-      if (!served.acked) this.#ack(served);
+    if (this.#owner.ready) {
+      for (const served of this.#serving.values()) {
+        if (!served.acked) this.#ack(served);
+      }
     }
     this.#post({ kind: "leader" });
     this.#takeOwnCalls();
@@ -563,14 +565,16 @@ class TabEngineClient implements EngineClient {
       return;
     }
     const key = `${request.from}\n${request.requestId}`;
+    // Acked only while the engine is ready: not while a bootstrap, or its retry
+    // after a failure, runs (it may hang), so that the calling tab can tell.
     const held = this.#serving.get(key);
     if (held) {
-      if (held.acked) this.#ack(held);
+      if (this.#owner.ready) this.#ack(held);
       return;
     }
     const served: Served = { to: request.from, requestId: request.requestId, acked: false };
     this.#serving.set(key, served);
-    if (this.#owner.serving) this.#ack(served);
+    if (this.#owner.ready) this.#ack(served);
     this.#owner
       .serve(request.method as EngineMethod, request.args as never)
       .then(
@@ -583,10 +587,7 @@ class TabEngineClient implements EngineClient {
       .finally(() => this.#serving.delete(key));
   }
 
-  /**
-   * Tells the calling tab that this one has its call. A tab whose engine still
-   * bootstraps (which may hang) does not: the calling tab's wait goes on.
-   */
+  /** Tells the calling tab that this one has its call and its engine is ready. */
   #ack(served: Served): void {
     served.acked = true;
     this.#post({ kind: "ack", to: served.to, requestId: served.requestId });

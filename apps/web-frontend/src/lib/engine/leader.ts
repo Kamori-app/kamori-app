@@ -127,6 +127,14 @@ export class EngineOwner {
     return this.#state === "serving" || this.#state === "failed";
   }
 
+  /**
+   * Whether the engine's bootstrap succeeded and none runs again now: calls go
+   * straight to it. Not after a failed bootstrap, which a call may retry.
+   */
+  get ready(): boolean {
+    return this.#state === "serving";
+  }
+
   /** Starts a worker that waits for the account's lock, unless one is there. */
   start(): void {
     if (this.#worker || this.#state === "closing") return;

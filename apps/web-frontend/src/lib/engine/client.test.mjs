@@ -713,4 +713,25 @@ describe("the engine client", () => {
     await until(() => tab.worker.tokens.length === 1, "the refusal");
     expect(tab.worker.tokens[0]).toMatchObject({ code: "unavailable" });
   });
+
+  test("a_retried_bootstrap_that_hangs_does_not_take_calls", async () => {
+    const world = new World();
+    const timers = movableTimers();
+    const first = world.tab({
+      timers,
+      bootstrap: async (attempt) => {
+        if (attempt === 1) throw error("unavailable", "the engine could not start");
+        await new Promise(() => {});
+      },
+    });
+    await until(() => first.client.isLeader, "the lead of the failed engine");
+    const second = world.tab({ timers: fastTimers });
+
+    // After the retry delay, the follower's call makes the owner try again, and that hangs.
+    timers.advance(5_000);
+    void second.client.call("listItems", [SPACE]).catch(() => {});
+    await until(() => first.bootstraps === 2, "the retry");
+    await until(() => second.events.some(([name]) => name === "unresponsive"), "the unresponsive event");
+    expect(second.events).toContainEqual(["unresponsive", { waiting: true }]);
+  });
 });
