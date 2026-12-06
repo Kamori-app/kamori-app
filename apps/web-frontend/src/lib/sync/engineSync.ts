@@ -18,7 +18,7 @@ import type {
   SavedUpsert,
   SpaceSyncReport,
 } from "../engine/protocol";
-import type { MaterializedPimItem } from "../pim";
+import { editedFields, type MaterializedPimItem, type PimResourceKind, type PimValue } from "../pim";
 
 /** The part of the engine client the page's sync uses. */
 export interface EngineCaller {
@@ -236,9 +236,12 @@ const REFUSED_BEFORE_WRITE = new Set([
  * other fields, the current ones are saved on top of it under an id of their own,
  * which a later resubmit repeats in turn. One item, holding the latest fields.
  *
- * `form` is every field of the form (a cleared one as null). `edit.fields` may hold
- * only what changed from the version the editor opened; the edit on top of a stored
- * version carries the whole form, so that a change taken back is taken back there too.
+ * `form` is every field of the form, each one the user did not touch as stored (a
+ * cleared one as null). `edit.fields` holds only what changed from the version the
+ * editor opened. The edit on top of a stored version carries the form's values of
+ * the fields this submit changes and of those the earlier one changed: a change
+ * taken back is taken back there too, and a field neither submit named is not
+ * written again (the core would render it anew, and lose what it does not read).
  */
 
 export async function saveAttempt(
@@ -264,15 +267,47 @@ export async function saveAttempt(
       throw error;
     }
     if (!saved.repeated || first === fields) return saved;
+    const named = new Set([...Object.keys(compared), ...Object.keys(JSON.parse(first) as object), "dtstamp"]);
     key = `${key}>${saved.operationId}`;
     next = {
       itemId: saved.itemId,
       kind: edit.kind,
       projectionId: saved.projectionId,
       expectedHeadOperationId: saved.operationId,
-      fields: form,
+      fields: Object.fromEntries(Object.entries({ ...form, ...(edit.fields.dtstamp ? { dtstamp: edit.fields.dtstamp } : {}) })
+        .filter(([name]) => named.has(name))),
     };
   }
+}
+
+/**
+ * Saves an editor's fields under `attempt`, as `saveAttempt` does: the edit names
+ * the fields that differ from the stored version, and a resubmit's edit on top of an
+ * earlier one carries the editor's fields.
+ */
+export function saveEdit(
+  attempts: SubmitAttempts,
+  attempt: string,
+  kind: PimResourceKind,
+  item: Pick<MaterializedPimItem, "resourceId" | "projectionId" | "headOperationId" | "fields"> | undefined,
+  requested: Record<string, PimValue>,
+  upsert: (edit: ItemEdit, clientOpId: string) => Promise<SavedUpsert>,
+  now = new Date(),
+): Promise<SavedUpsert> {
+  const fields = editedFields(kind, item?.fields, requested, now);
+  return saveAttempt(
+    attempts,
+    attempt,
+    {
+      itemId: item?.resourceId,
+      kind,
+      projectionId: item?.projectionId,
+      expectedHeadOperationId: item?.headOperationId,
+      fields,
+    },
+    upsert,
+    { ...requested, ...(fields.dtstamp ? { dtstamp: fields.dtstamp } : {}) },
+  );
 }
 
 /**

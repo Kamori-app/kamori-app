@@ -29,7 +29,7 @@
         SubmitAttempts,
         catalogIsStale,
         replaceSpaces,
-        saveAttempt,
+        saveEdit,
         saveThenShow,
         trashEntry,
         viewItem,
@@ -76,7 +76,6 @@
     } from "#lib/opaqueClient.ts";
     import {
         dateToIcalendarUtc,
-        editedFields,
         type MaterializedPimItem,
         type PimResourceKind,
         type PimValue,
@@ -547,20 +546,14 @@
         setLoading("pim-save");
         try {
             requireWritable(spaceId);
-            const fields = editedFields(kind, item?.fields, requestedFields);
             // A resubmit repeats the first call; fields changed since go on top of it.
-            await writeThenShow(spaceId, () => saveAttempt(
+            await writeThenShow(spaceId, () => saveEdit(
                 submitAttempts,
                 attempt,
-                {
-                    itemId: item?.resourceId,
-                    kind,
-                    projectionId: item?.projectionId,
-                    expectedHeadOperationId: item?.headOperationId,
-                    fields,
-                },
+                kind,
+                item,
+                requestedFields,
                 (edit, clientOpId) => engineCall("upsertItem", [spaceId, edit, clientOpId]),
-                { ...requestedFields, ...(fields.dtstamp ? { dtstamp: fields.dtstamp } : {}) },
             ));
         } catch (error) {
             const message = engineErrorText(error, $locale);

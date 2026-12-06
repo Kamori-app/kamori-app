@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { editedFields, keepUntouched } from "../pim.ts";
+import { keepUntouched } from "../pim.ts";
 import {
   RegisteredKeys,
   SubmitAttempts,
@@ -15,6 +15,7 @@ import {
   engineErrorText,
   replaceSpaces,
   saveAttempt,
+  saveEdit,
   saveThenShow,
   trashEntry,
   viewItem,
@@ -292,28 +293,55 @@ describe("a resubmit with other fields", () => {
     expect(core.calls[0].edit).toEqual(edit("Second"));
   });
 
+  // As an editor and AppWorkspace save: the form's fields, its untouched ones as stored.
+  const field = (value) => ({ type: "text", value });
+  const item = { resourceId: "item-1", projectionId: "p", headOperationId: "head-0" };
+  const submitEditor = (attempts, core, stored, formFields, touched) =>
+    saveEdit(attempts, "editor-1", "task", { ...item, fields: stored },
+      keepUntouched(formFields, new Set(touched), stored), core.upsert);
+
   test("the edit on top of a stored version leaves out a line the core cannot read and the user did not touch", async () => {
     const attempts = new SubmitAttempts();
     const core = engine();
-    const field = (value) => ({ type: "text", value });
-    const existing = { itemId: "item-1", projectionId: "p", expectedHeadOperationId: "head-0" };
     // The core left out PRIORITY:9007199254740993; the task editor shows it as none.
     const stored = { title: field("A") };
-    const shown = { title: field("A"), priority: { type: "integer", value: 0 } };
-    // As AppWorkspace saves an editor's fields.
-    const submit = (title) => {
-      const form = keepUntouched({ ...shown, title: field(title) }, shown, stored);
-      return saveAttempt(attempts, "editor-1", { kind: "task", ...existing, fields: editedFields("task", stored, form) },
-        core.upsert, form);
-    };
+    const form = (title) => ({ title: field(title), priority: { type: "integer", value: 0 } });
     core.loseNextAnswer();
-    await expect(submit("B")).rejects.toBeDefined();
+    await expect(submitEditor(attempts, core, stored, form("B"), ["title"])).rejects.toBeDefined();
 
-    await submit("C");
+    await submitEditor(attempts, core, stored, form("C"), ["title"]);
 
     // A cleared priority on top would remove the line the user never saw.
     expect(core.calls).toHaveLength(3);
-    expect(core.calls[2].edit.fields).toEqual({ title: field("C") });
+    const { dtstamp: _stamp, ...onTop } = core.calls[2].edit.fields;
+    expect(onTop).toEqual({ title: field("C") });
+  });
+
+  test("the edit on top of a stored version names only the fields the user changed", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    // Fields the core lists and the user never touches: rewritten, they would lose
+    // the second CATEGORIES line's layout and the alarm the other client wrote.
+    const stored = {
+      title: field("A"),
+      notes: field("  Bring notes  "),
+      categories: { type: "text_list", value: ["Work, team", "Daily", "Second line"] },
+      reminder_minutes: { type: "integer", value: 15 },
+    };
+    const form = (title, notes) => ({
+      title: field(title),
+      notes: field(notes),
+      categories: { type: "text_list", value: ["Work", "team", "Daily", "Second line"] },
+      reminder_minutes: { type: "integer", value: 15 },
+    });
+    core.loseNextAnswer();
+    await expect(submitEditor(attempts, core, stored, form("B", "Bring notes"), ["title"])).rejects.toBeDefined();
+
+    await submitEditor(attempts, core, stored, form("C", "Changed"), ["title", "notes"]);
+
+    expect(core.calls).toHaveLength(3);
+    const { dtstamp: _stamp, ...onTop } = core.calls[2].edit.fields;
+    expect(onTop).toEqual({ title: field("C"), notes: field("Changed") });
   });
 
   test("an edit whose changes were taken back carries them back on top of the stored version", async () => {

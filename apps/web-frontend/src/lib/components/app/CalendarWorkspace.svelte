@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue, PimCalendarOccurrence } from "#lib/pim.ts";
-    import { localDateTimeToTemporal, calendarOccurrencesOnDay, keepUntouched, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
+    import { localDateTimeToTemporal, calendarOccurrencesOnDay, keepUntouched, temporalToDate, temporalToInputValue, touchedFields } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     export let spaces: { id: string; name: string }[] = [];
@@ -20,8 +20,8 @@
     /** One per opening of the editor: a submit again after a failure repeats the first one. */
     let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
-    /** What the form made of the stored version when it opened; a field still so is not the user's change. */
-    let shown: Record<string, PimValue> | undefined;
+    /** The inputs as the editor opened the stored version; a field whose inputs are still so is not the user's change. */
+    let opened: Record<string, unknown> | undefined;
     let title = "";
     let allDay = false;
     let start = "";
@@ -83,7 +83,7 @@
     };
     const reset = () => {
         editing = undefined;
-        shown = undefined;
+        opened = undefined;
         title = "";
         allDay = false;
         start = "";
@@ -123,7 +123,8 @@
             const startsAt = eventStart(item);
             const endsAt = explicitEventEnd(item);
             startDate = startsAt ? isoDate(startsAt) : "";
-            endDate = endsAt ? isoDate(addDays(endsAt, -1)) : startDate;
+            // An event that ends when it starts (other clients write them) shows its start day.
+            endDate = endsAt && startDate && isoDate(addDays(endsAt, -1)) > startDate ? isoDate(addDays(endsAt, -1)) : startDate;
         } else {
             start = temporalToInputValue(item.fields.starts_at);
             end = temporalToInputValue(item.fields.ends_at);
@@ -135,26 +136,46 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
-        try {
-            shown = formFields();
-        } catch {
-            // A stored time the form cannot show: every field the form saves is the user's.
-            shown = undefined;
-        }
+        opened = formInputs();
         submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
-    /** The fields of the form; throws for times that do not make an event. */
-    const formFields = (): Record<string, PimValue> => {
-        let startsAt: PimValue;
-        let endsAt: PimValue;
+    /** The inputs the fields are made of, as plain values. */
+    const formInputs = (): Record<string, unknown> => ({
+        title, allDay, start, end, startDate, endDate, timezone, location, notes, recurrence, reminderMinutes, categories,
+    });
+    const fieldInputs: Record<string, readonly string[]> = {
+        title: ["title"],
+        starts_at: ["allDay", "start", "startDate", "timezone"],
+        ends_at: ["allDay", "end", "endDate", "timezone"],
+        location: ["location"],
+        notes: ["notes"],
+        recurrence_rule: ["recurrence"],
+        reminder_minutes: ["reminderMinutes"],
+        categories: ["categories"],
+    };
+    /** Throws for times that do not make an event. */
+    const checkTimes = () => {
         if (allDay) {
             if (!startDate || !endDate || endDate < startDate) throw new Error(tr("Choose a valid date range.", "Выберите корректный диапазон дат."));
+        } else if (!start || (!end && !(editing && endWasMissing && !endTouched)) || (end && end <= start)) {
+            throw new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
+        }
+    };
+    /**
+     * The fields of the form. The times are made only when `withTimes`: when they are
+     * not the user's change, they are left as stored, whatever the form could make of them.
+     */
+    const formFields = (withTimes: boolean): Record<string, PimValue> => {
+        let startsAt: PimValue = { type: "null" };
+        let endsAt: PimValue = { type: "null" };
+        if (!withTimes) {
+            // Placeholders: an untouched field is saved as stored.
+        } else if (allDay) {
             startsAt = { type: "record", value: { kind: "date", date: startDate } };
             endsAt = editing && endWasMissing && !endTouched
                 ? { type: "null" }
                 : { type: "record", value: { kind: "date", date: isoDate(addDays(parseIsoDate(endDate), 1)) } };
         } else {
-            if (!start || (!end && !(editing && endWasMissing && !endTouched)) || (end && end <= start)) throw new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
             const originalStart = editing?.fields.starts_at;
             const originalEnd = editing?.fields.ends_at;
             startsAt = editing && temporalToInputValue(originalStart) === start &&
@@ -185,8 +206,12 @@
             return;
         }
         try {
-            const fields = formFields();
-            await onSave(editing, editing ? keepUntouched(fields, shown, editing.fields) : fields, submitAttempt);
+            // A field is the user's change only when the user edited one of its inputs.
+            const touched = touchedFields(fieldInputs, opened, formInputs());
+            const withTimes = !editing || touched.has("starts_at") || touched.has("ends_at");
+            if (withTimes) checkTimes();
+            const fields = formFields(withTimes);
+            await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

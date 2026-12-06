@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue } from "#lib/pim.ts";
-    import { keepUntouched, localDateTimeToTemporal, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
+    import { keepUntouched, localDateTimeToTemporal, temporalToDate, temporalToInputValue, touchedFields } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     export let spaces: { id: string; name: string }[] = [];
@@ -22,8 +22,8 @@
     /** One per opening of the editor: a submit again after a failure repeats the first one. */
     let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
-    /** What the form made of the stored version when it opened; a field still so is not the user's change. */
-    let shown: Record<string, PimValue> | undefined;
+    /** The inputs as the editor opened the stored version; a field whose inputs are still so is not the user's change. */
+    let opened: Record<string, unknown> | undefined;
     let title = "";
     let notes = "";
     let dueAt = "";
@@ -69,7 +69,7 @@
 
     const reset = () => {
         editing = undefined;
-        shown = undefined;
+        opened = undefined;
         title = "";
         notes = "";
         dueAt = "";
@@ -94,17 +94,26 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
-        try {
-            shown = formFields();
-        } catch {
-            // A stored time the form cannot show: every field the form saves is the user's.
-            shown = undefined;
-        }
+        opened = formInputs();
         submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
 
-    /** The fields of the form; throws for a due time that does not exist. */
-    const formFields = (): Record<string, PimValue> => {
+    /** The inputs the fields are made of, as plain values. */
+    const formInputs = (): Record<string, unknown> => ({ title, notes, dueAt, priority, reminderMinutes, categories });
+    const fieldInputs: Record<string, readonly string[]> = {
+        title: ["title"],
+        notes: ["notes"],
+        due_at: ["dueAt"],
+        priority: ["priority"],
+        reminder_minutes: ["reminderMinutes"],
+        categories: ["categories"],
+    };
+
+    /**
+     * The fields of the form; throws for a due time that does not exist. The due time
+     * is made only when `withDue`: when it is not the user's change, it is left as stored.
+     */
+    const formFields = (withDue: boolean): Record<string, PimValue> => {
         const originalDue = editing?.fields.due_at;
         const originalZone = originalDue?.type === "record" && originalDue.value.kind === "zoned_datetime"
             ? originalDue.value.timezone
@@ -112,7 +121,7 @@
         return {
             title: { type: "text", value: title.trim() },
             notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
-            due_at: dueAt
+            due_at: withDue && dueAt
                 ? dueAt === temporalToInputValue(originalDue)
                     ? originalDue ?? { type: "null" }
                     : { type: "record", value: localDateTimeToTemporal(dueAt, originalZone) }
@@ -135,9 +144,11 @@
             return;
         }
         try {
-            const fields = formFields();
+            // A field is the user's change only when the user edited one of its inputs.
+            const touched = touchedFields(fieldInputs, opened, formInputs());
+            const fields = formFields(!editing || touched.has("due_at"));
             if (!editing) fields.completed = { type: "boolean", value: false };
-            await onSave(editing, editing ? keepUntouched(fields, shown, editing.fields) : fields, submitAttempt);
+            await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

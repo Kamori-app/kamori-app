@@ -1240,13 +1240,15 @@ test("unreadable_series_exception_is_marked", async ({ page }) => {
  * Edits the title of the one item of `kind` in the mounted editor, and returns the
  * fields the save gave the engine and the item's text before and after.
  */
-async function editTitle(page: Page, home: Space, kind: string, open: string, label: string, title: string, saveButton: string) {
+async function editTitle(page: Page, home: Space, kind: string, open: string, label: string, title: string, saveButton: string,
+  change?: () => Promise<void>) {
   const before = (await call<Branch[]>(page, "listItems", home.spaceId)).find(branch => branch.kind === kind)!;
   await page.evaluate(([kind, spaceId]) => (globalThis as any).standPim.openEditor(kind, spaceId), [kind, home.spaceId] as const);
   // The calendar's agenda lists this week's occurrences, each with its series' editor.
   if (kind === "calendar_event") await page.getByRole("button", { name: "Agenda", exact: true }).click();
   await page.getByRole("button", { name: open, exact: true }).first().click();
   await page.getByLabel(label, { exact: true }).fill(title);
+  await change?.();
   await page.getByRole("button", { name: saveButton, exact: true }).click();
   await page.waitForFunction(() => (globalThis as any).standPim.saves().length > 0);
   const [save] = await page.evaluate(() => (globalThis as any).standPim.saves()) as { fields: Record<string, unknown>; outcome: { ok: boolean } }[];
@@ -1292,6 +1294,49 @@ test("a_web_edit_of_an_event_keeps_what_the_form_does_not_show", async ({ page }
     .toBe(without(edit.before, "SUMMARY:Standup", "DTSTAMP:20260101T000000Z"));
 });
 
+/** A daily event of another client that ends when it starts, with lines the form shows in its own way. */
+const zeroLengthEvent = (start: string, end: string) => crlf(
+  "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Other client//EN",
+  "BEGIN:VEVENT", "UID:moment@example.invalid", "DTSTAMP:20260101T000000Z", "SUMMARY:Moment",
+  start, end, "RRULE:FREQ=DAILY",
+  "CATEGORIES:Work\\, team,Daily", "CATEGORIES:Second line", "DESCRIPTION:  Bring notes  ",
+  "LOCATION: Room 1 ", "X-OTHER-CLIENT:keep me",
+  "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "TRIGGER:-PT15M", "END:VALARM",
+  "BEGIN:VALARM", "ACTION:AUDIO", "TRIGGER:-PT5M", "END:VALARM",
+  "END:VEVENT", "END:VCALENDAR");
+
+// An event that ends when it starts is common from other clients: the editor opens
+// it, and a field counts as the user's change only when the user edits it.
+for (const [name, start, end] of [
+  ["timed", "DTSTART;TZID=Europe/Berlin:20260105T090000", "DTEND;TZID=Europe/Berlin:20260105T090000"],
+  ["all_day", "DTSTART;VALUE=DATE:20260105", "DTEND;VALUE=DATE:20260105"],
+] as const) {
+  test(`a_web_edit_of_a_zero_length_${name}_event_keeps_what_the_form_does_not_show`, async ({ page }) => {
+    const { home, other } = await pimStand(page);
+    await importedItems(page, home, other, [{ kind: "calendar_event", source: zeroLengthEvent(start, end) }]);
+
+    const edit = await editTitle(page, home, "calendar_event", "Edit series", "Title", "Short moment", "Save event");
+
+    expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "title"]);
+    expect(without(edit.after, "SUMMARY:Short moment", stampLine))
+      .toBe(without(edit.before, "SUMMARY:Moment", "DTSTAMP:20260101T000000Z"));
+  });
+}
+
+test("a_web_edit_of_the_end_of_a_zero_length_event_keeps_the_other_lines", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "calendar_event", source: zeroLengthEvent(
+    "DTSTART;TZID=Europe/Berlin:20260105T090000", "DTEND;TZID=Europe/Berlin:20260105T090000") }]);
+
+  const edit = await editTitle(page, home, "calendar_event", "Edit series", "Title", "Short moment", "Save event",
+    () => page.getByLabel("Ends", { exact: true }).fill("2026-01-05T09:30"));
+
+  expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "ends_at", "title"]);
+  const [, endLine] = edit.after.match(/^(DTEND[^\r]*)\r\n/m)!;
+  expect(without(edit.after, "SUMMARY:Short moment", stampLine, endLine))
+    .toBe(without(edit.before, "SUMMARY:Moment", "DTSTAMP:20260101T000000Z", "DTEND;TZID=Europe/Berlin:20260105T090000"));
+});
+
 test("a_web_edit_of_a_task_keeps_what_the_form_does_not_show", async ({ page }) => {
   const { home, other } = await pimStand(page);
   await importedItems(page, home, other, [{ kind: "task", source: crlf(
@@ -1309,6 +1354,47 @@ test("a_web_edit_of_a_task_keeps_what_the_form_does_not_show", async ({ page }) 
   expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "title"]);
   expect(without(edit.after, "SUMMARY:File the taxes", stampLine))
     .toBe(without(edit.before, "SUMMARY:File taxes", "DTSTAMP:20260101T000000Z"));
+});
+
+// A resubmit after a lost answer saves the fields changed since on top of the stored
+// edit: only what the user changed, so the lines the form shows in its own way stay.
+test("a_web_resubmit_after_a_lost_answer_keeps_what_the_user_did_not_change", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "task", source: crlf(
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Other client//EN", "BEGIN:VTODO", "UID:taxes@example.invalid",
+    "DTSTAMP:20260101T000000Z", "SUMMARY:File taxes", "DESCRIPTION:  Forms  ",
+    "CATEGORIES:Home\\, office,Money", "CATEGORIES;LANGUAGE=en:Paperwork", "X-OTHER-CLIENT:keep me",
+    "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Due soon", "TRIGGER:-PT15M", "X-KAMORI-MANAGED:TRUE",
+    "X-PHONE-SOUND:chime", "END:VALARM",
+    "BEGIN:VALARM", "ACTION:AUDIO", "TRIGGER;RELATED=END:-PT1H", "END:VALARM",
+    "END:VTODO", "END:VCALENDAR") }]);
+  const [before] = await call<Branch[]>(page, "listItems", home.spaceId);
+  // The core lists the categories of every line and the alarm it manages.
+  expect(before.fields).toMatchObject({
+    categories: { type: "text_list", value: ["Home, office", "Money", "Paperwork"] },
+    reminder_minutes: { type: "integer", value: 15 },
+  });
+
+  await page.evaluate(spaceId => (globalThis as any).standPim.openEditor("task", spaceId), home.spaceId);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  await page.getByLabel("Title", { exact: true }).fill("File the taxes");
+  await page.evaluate(() => (globalThis as any).standPim.loseNextAnswer());
+  await page.getByRole("button", { name: "Save task", exact: true }).click();
+  await expect(page.getByText("The answer was lost.")).toBeVisible();
+  // The user changes the notes too, and submits again.
+  await page.getByLabel("Notes", { exact: true }).fill("Forms and receipts");
+  await page.getByRole("button", { name: "Save task", exact: true }).click();
+  await page.waitForFunction(() => (globalThis as any).standPim.saves().length === 3);
+
+  const saves = await page.evaluate(() => (globalThis as any).standPim.saves()) as
+    { fields: Record<string, unknown>; outcome: { ok: boolean; value?: { repeated?: boolean } } }[];
+  expect(saves.map(save => save.outcome.ok)).toEqual([true, true, true]);
+  expect(saves[1].outcome.value?.repeated).toBe(true);
+  // On top of the stored edit: the title and the notes, nothing the user left as it was.
+  expect(Object.keys(saves[2].fields).sort()).toEqual(["dtstamp", "notes", "title"]);
+  const [after] = await call<Branch[]>(page, "listItems", home.spaceId);
+  expect(without(after.payload!, "SUMMARY:File the taxes", "DESCRIPTION:Forms and receipts", stampLine))
+    .toBe(without(before.payload!, "SUMMARY:File taxes", "DESCRIPTION:  Forms  ", "DTSTAMP:20260101T000000Z"));
 });
 
 test("a_web_edit_of_a_contact_keeps_what_the_form_does_not_show", async ({ page }) => {

@@ -136,25 +136,42 @@ export const editedFields = (
 };
 
 /**
+ * The fields the user changed: those with an input that differs from what the form
+ * opened with. `fieldInputs` names the inputs each field is made of. Without the
+ * inputs the form opened with, no field is the user's change: a field counts as
+ * changed only when the user edits it.
+ */
+export const touchedFields = (
+  fieldInputs: Record<string, readonly string[]>,
+  opened: Record<string, unknown> | undefined,
+  current: Record<string, unknown>,
+): Set<string> => {
+  const touched = new Set<string>();
+  if (!opened) return touched;
+  for (const [name, inputs] of Object.entries(fieldInputs)) {
+    if (inputs.some((input) => JSON.stringify(opened[input]) !== JSON.stringify(current[input]))) {
+      touched.add(name);
+    }
+  }
+  return touched;
+};
+
+/**
  * The form's fields, where each one the user did not touch is its stored value. A
  * form shows a field in its own way: it trims text, joins categories with commas and
  * splits them again, shows a priority it cannot read as none. Saved as the form made
  * it, such a field would change what the user did not change. An untouched field the
- * core does not list (it could not read the line, or there is none) is left out: an
- * edit that carries the whole form on top of a stored version (`saveAttempt`) would
- * remove that line with a cleared field. `shown` is what the form made of the stored
- * version when it opened; without it, every field is the user's.
+ * core does not list (it could not read the line, or there is none) is left out: a
+ * cleared field would remove that line.
  */
 export const keepUntouched = (
   submitted: Record<string, PimValue>,
-  shown: Record<string, PimValue> | undefined,
+  touched: ReadonlySet<string>,
   stored: Record<string, PimValue>,
 ): Record<string, PimValue> => {
-  if (!shown) return submitted;
   const kept: Record<string, PimValue> = {};
   for (const [name, value] of Object.entries(submitted)) {
-    const untouched = name in shown && JSON.stringify(shown[name]) === JSON.stringify(value);
-    if (!untouched) kept[name] = value;
+    if (touched.has(name)) kept[name] = value;
     else if (stored[name] !== undefined) kept[name] = stored[name];
   }
   return kept;
@@ -301,7 +318,8 @@ export const intervalOccursOnDay = (
   const effectiveEnd = endsAt ?? startsAt;
   const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate());
   const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
-  return startsAt < dayEnd && effectiveEnd > dayStart;
+  // A zero-length event is a moment: it is on the day it starts, also at midnight.
+  return startsAt < dayEnd && (effectiveEnd > dayStart || startsAt >= dayStart);
 };
 
 export interface PimCalendarOccurrence {

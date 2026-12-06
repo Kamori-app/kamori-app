@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue } from "#lib/pim.ts";
-    import { keepUntouched } from "#lib/pim.ts";
+    import { keepUntouched, touchedFields } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     type LabeledValue = { label: string; value: string; raw_head?: string };
@@ -24,8 +24,8 @@
     /** One per opening of the editor: a submit again after a failure repeats the first one. */
     let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
-    /** What the form made of the stored version when it opened; a field still so is not the user's change. */
-    let shown: Record<string, PimValue> | undefined;
+    /** The inputs as the editor opened the stored version; a field whose inputs are still so is not the user's change. */
+    let opened: Record<string, unknown> | undefined;
     let displayName = "";
     let given = "";
     let family = "";
@@ -80,7 +80,7 @@
 
     const reset = () => {
         editing = undefined;
-        shown = undefined;
+        opened = undefined;
         displayName = "";
         given = "";
         family = "";
@@ -122,7 +122,7 @@
         emails = storedEmails.length > 0 ? storedEmails.map((entry) => ({ ...entry })) : [{ label: "home", value: textField(item, "email") }];
         phones = storedPhones.length > 0 ? storedPhones.map((entry) => ({ ...entry })) : [{ label: "mobile", value: textField(item, "phone") }];
         addresses = (recordsField(item, "addresses") as AddressValue[]).map((entry) => ({ ...entry }));
-        shown = formFields();
+        opened = formInputs();
         submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
     const removeEmail = (index: number) => { emails = emails.filter((_, itemIndex) => itemIndex !== index); };
@@ -134,6 +134,27 @@
         .map((part) => part.trim())
         .filter(Boolean)
         .join(" ");
+    /** The inputs the fields are made of, as plain values (the lists copied). */
+    const formInputs = (): Record<string, unknown> => JSON.parse(JSON.stringify({
+        displayName, given, family, middle, prefix, suffix, organization, jobTitle, birthday, url, notes, categories, favorite,
+        emails, phones, addresses,
+    }));
+    const nameInputs = ["given", "family", "middle", "prefix", "suffix"];
+    const fieldInputs: Record<string, readonly string[]> = {
+        // The display name is made of the name's parts when none is entered.
+        title: ["displayName", ...nameInputs],
+        name: nameInputs,
+        emails: ["emails"],
+        phones: ["phones"],
+        addresses: ["addresses"],
+        organization: ["organization"],
+        job_title: ["jobTitle"],
+        birthday: ["birthday"],
+        url: ["url"],
+        notes: ["notes"],
+        favorite: ["favorite"],
+        categories: ["categories"],
+    };
     const formFields = (): Record<string, PimValue> => ({
         title: { type: "text", value: formTitle() },
         name: { type: "record", value: { family: family.trim(), given: given.trim(), middle: middle.trim(), prefix: prefix.trim(), suffix: suffix.trim() } },
@@ -157,8 +178,10 @@
             return;
         }
         try {
+            // A field is the user's change only when the user edited one of its inputs.
+            const touched = touchedFields(fieldInputs, opened, formInputs());
             const fields = formFields();
-            await onSave(editing, editing ? keepUntouched(fields, shown, editing.fields) : fields, submitAttempt);
+            await onSave(editing, editing ? keepUntouched(fields, touched, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

@@ -10,6 +10,7 @@ import {
   changedFields,
   editedFields,
   keepUntouched,
+  touchedFields,
   pimValuesEqual,
   recurringIntervalOccursOnDay,
   temporalToDate,
@@ -56,6 +57,27 @@ describe("PIM edits", () => {
     expect(editedFields("contact", undefined, requested, now)).toEqual(requested);
   });
 
+  // Which inputs of a form make each field, as an editor names them.
+  const fieldInputs = { title: ["title"], starts_at: ["allDay", "start"], ends_at: ["allDay", "end"], emails: ["emails"] };
+  const opened = { title: "Old", allDay: false, start: "2026-01-05T09:00", end: "2026-01-05T09:00", emails: [{ label: "home", value: "a@example.invalid" }] };
+
+  test("a field is the user's change only when the user edited one of its inputs", () => {
+    expect([...touchedFields(fieldInputs, opened, { ...opened, title: "New" })]).toEqual(["title"]);
+    expect([...touchedFields(fieldInputs, opened, { ...opened, allDay: true }).values()].sort()).toEqual(["ends_at", "starts_at"]);
+    expect([...touchedFields(fieldInputs, opened, { ...opened, emails: [{ label: "home", value: "b@example.invalid" }] })]).toEqual(["emails"]);
+    // Changed and taken back: not a change.
+    expect([...touchedFields(fieldInputs, opened, structuredClone(opened))]).toEqual([]);
+  });
+
+  test("without the inputs the form opened with, no field is the user's change", () => {
+    expect([...touchedFields(fieldInputs, undefined, { ...opened, title: "New" })]).toEqual([]);
+    const stored = { title: text("Old"), notes: text("  Kept  ") };
+    const form = keepUntouched({ title: text("New"), notes: text("Kept") }, new Set(), stored);
+    expect(form).toEqual(stored);
+    // The save then names nothing but its time stamp.
+    expect(editedFields("task", stored, form, new Date("2027-01-02T03:04:05Z"))).toEqual({ dtstamp: text("20270102T030405Z") });
+  });
+
   test("a field the user did not touch keeps its stored value, whatever the form made of it", () => {
     // The form showed the categories joined by commas and would split one that holds a comma.
     const stored = {
@@ -63,25 +85,22 @@ describe("PIM edits", () => {
       categories: { type: "text_list", value: ["Research, unusual", "External"] },
       notes: text("Trailing space "),
     };
-    const shown = {
-      title: text("Old"),
+    const submitted = {
+      title: text("New"),
       categories: { type: "text_list", value: ["Research", "unusual", "External"] },
       notes: text("Trailing space"),
       // The core left out a priority JavaScript cannot hold; the form showed none.
       priority: { type: "integer", value: 0 },
     };
-    const submitted = { ...shown, title: text("New") };
     // An untouched field the core does not list is left out: a cleared one would
     // remove the line the core could not read when an edit carries the whole form.
-    expect(keepUntouched(submitted, shown, stored)).toEqual({
+    expect(keepUntouched(submitted, new Set(["title"]), stored)).toEqual({
       title: text("New"),
       categories: stored.categories,
       notes: stored.notes,
     });
-    // A field the user changed is the user's, even back to what the form showed first.
-    expect(keepUntouched({ ...shown, notes: text("Changed") }, shown, stored).notes).toEqual(text("Changed"));
-    // Without what the form showed, every field is the user's.
-    expect(keepUntouched(submitted, undefined, stored)).toEqual(submitted);
+    // A field the user changed is the user's.
+    expect(keepUntouched({ ...submitted, notes: text("Changed") }, new Set(["title", "notes"]), stored).notes).toEqual(text("Changed"));
   });
 });
 
@@ -133,6 +152,15 @@ describe("PIM dates", () => {
     const exclusiveEnd = new Date(2026, 7, 29);
     expect(intervalOccursOnDay(start, exclusiveEnd, new Date(2026, 7, 28))).toBe(true);
     expect(intervalOccursOnDay(start, exclusiveEnd, new Date(2026, 7, 29))).toBe(false);
+  });
+
+  test("shows a zero-length event on its day, also one at midnight", () => {
+    const midnight = new Date(2026, 7, 28);
+    expect(intervalOccursOnDay(midnight, midnight, new Date(2026, 7, 28))).toBe(true);
+    expect(intervalOccursOnDay(midnight, midnight, new Date(2026, 7, 27))).toBe(false);
+    const nine = new Date(2026, 7, 28, 9);
+    expect(intervalOccursOnDay(nine, nine, new Date(2026, 7, 28))).toBe(true);
+    expect(intervalOccursOnDay(nine, nine, new Date(2026, 7, 29))).toBe(false);
   });
 
   test("expands recurring events and keeps events without DTEND visible", () => {
