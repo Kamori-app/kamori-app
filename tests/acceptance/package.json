@@ -10,7 +10,7 @@
     "engine": "playwright test -c web-engine.config.ts"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1"
+    "@playwright/test": "1.65.2"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.1.3"
