@@ -491,14 +491,24 @@ matrix. See `docs/whitepapers/desktop-dav-bridge.md`.
 ## 9. Mobile system integration
 
 Android and iOS are first-party Flutter clients backed by the real Rust core in
-release builds. System calendar/contact projection is off by default, asks for
+release builds. System calendar projection is off by default, asks for
 platform permission, and is one-way from Kamori in this MVP. Calendar projection
 includes time/all-day state, location, description, recurrence, and reminder.
-Contact projection includes structured names, labeled contact methods, postal
-addresses, organization/title, website, and birthday; notes are omitted on iOS
-because that field requires a separately approved entitlement. Tasks remain
-inside Kamori. Disabling projection lets the user keep or remove projected
-copies. Plaintext written to a system provider leaves Kamori's E2EE boundary.
+Tasks remain inside Kamori. Disabling projection lets the user keep or remove
+projected copies. Plaintext written to a system provider leaves Kamori's E2EE
+boundary.
+
+Kamori itself never writes data into iCloud or any other third-party cloud.
+The Kamori calendar is created only in the on-device source (iOS: the local
+`EKSource` named explicitly; Android: `ACCOUNT_TYPE_LOCAL`), read back after
+creation and checked before every write. Without an on-device source, as on
+most iPhones with iCloud Calendar on, no system calendar is created. A Kamori
+calendar found in a synced account pauses projection until the user keeps or
+deletes it. Contact projection is paused on both platforms until Kamori has a
+contacts store of its own: existing copies stay in place under a persistent
+notice, and removal deletes only an Android card made of the single Kamori
+copy. The enable dialog warns that copies reach device backups and other apps
+with permission. The iOS calendar channel is unverified on a real device.
 An integration choice is persisted before plaintext projection begins; after
 an interrupted projection the collection remains visibly enabled and is
 reconciled on the next sync instead of being reported as disabled.
