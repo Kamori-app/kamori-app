@@ -195,6 +195,8 @@ const STOP_ERRORS: Record<StopReason, EngineError> = {
   protocol_mismatch: { code: "protocol_mismatch", message: "a newer Kamori runs in another tab: reload this page" },
 };
 const CLOSED: EngineError = { code: "internal", message: "the engine client is closed" };
+/** Whether a call failed because the page closed its engine client meanwhile. */
+export const closedClient = (error: unknown): boolean => error === CLOSED;
 const RESTARTED: EngineError = { code: "engine_restarted", message: "this tab let go of the engine; call again" };
 
 type Pending = {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { currentEngine, nextEngineLifetime, setCurrentEngine, signOutEngine } from "./engineSession.ts";
+import { EDIT_SETTLE_MS, currentEngine, nextEngineLifetime, setCurrentEngine, signOutEngine, trackEdit } from "./engineSession.ts";
 
 describe("the engine client of this page", () => {
   test("each unlock lifetime gets a new number", () => {
@@ -47,5 +47,50 @@ describe("the engine client of this page", () => {
     await signOutEngine("c".repeat(64), () => ({ postMessage: (message) => posted.push(message), addEventListener() {}, close() {} }));
     expect(signedOut).toEqual(["signOut"]);
     expect(posted).toEqual([]);
+  });
+
+  test("a_sign_out_waits_for_the_edits_under_way_before_the_engine_goes", async () => {
+    const steps = [];
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    let write;
+    trackEdit(new Promise((resolve) => { write = resolve; }).then(() => steps.push("written")));
+    const signingOut = signOutEngine();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(steps).toEqual([]);
+    // Until the sign-out goes on, the page still has its engine.
+    expect(currentEngine()).not.toBe(null);
+    write();
+    await signingOut;
+    expect(steps).toEqual(["written", "signOut"]);
+    expect(currentEngine()).toBe(null);
+  });
+
+  test("a_failed_edit_does_not_hold_up_the_sign_out", async () => {
+    const steps = [];
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    trackEdit(Promise.reject(new Error("refused"))).catch(() => {});
+    await signOutEngine();
+    expect(steps).toEqual(["signOut"]);
+  });
+
+  test("a_sign_out_waits_for_an_edit_at_most_the_settle_time", async () => {
+    expect(EDIT_SETTLE_MS).toBe(5_000);
+    const steps = [];
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    trackEdit(new Promise(() => {}));
+    const started = Date.now();
+    await signOutEngine(undefined, undefined, { settleMs: 50 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(45);
+    expect(steps).toEqual(["signOut"]);
+  });
+
+  test("a_settled_edit_is_not_waited_for_again", async () => {
+    await trackEdit(Promise.resolve("written"));
+    const steps = [];
+    setCurrentEngine({ signOut: async () => steps.push("signOut") });
+    const started = Date.now();
+    await signOutEngine(undefined, undefined, { settleMs: 1_000 });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(steps).toEqual(["signOut"]);
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { announceSignIn, announceSignOut, engineClient } from "./client.ts";
+import { announceSignIn, announceSignOut, closedClient, engineClient } from "./client.ts";
 import { ENGINE_ACCOUNTS_CHANNEL, ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
 
 // The tabs of one browser, in one process: a BroadcastChannel bus, a lock
@@ -832,5 +832,28 @@ describe("the engine client", () => {
     expect(answers("reply")).toHaveLength(1);
     expect(first.worker.calls.filter((method) => method === "upsertItem")).toHaveLength(1);
     expect(world.db.writes).toBe(1);
+  });
+});
+
+describe("the end of a client", () => {
+  test("a_call_to_a_closed_client_fails_as_closed", async () => {
+    const world = new World();
+    const tab = world.tab();
+    await until(() => tab.client.isLeader, "the tab's lead");
+    await tab.client.close();
+    const failure = await tab.client.call("listItems", [SPACE]).catch((error) => error);
+    expect(closedClient(failure)).toBe(true);
+  });
+
+  test("a_signed_out_client_and_other_failures_are_not_closed", async () => {
+    const world = new World();
+    const tab = world.tab();
+    await until(() => tab.client.isLeader, "the tab's lead");
+    await tab.client.signOut();
+    const failure = await tab.client.call("listItems", [SPACE]).catch((error) => error);
+    expect(failure.code).toBe("session_ended");
+    expect(closedClient(failure)).toBe(false);
+    expect(closedClient({ code: "internal", message: "the engine client is closed" })).toBe(false);
+    expect(closedClient(undefined)).toBe(false);
   });
 });

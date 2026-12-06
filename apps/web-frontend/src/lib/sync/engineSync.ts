@@ -354,6 +354,20 @@ export function replaceSpaces<T extends { spaceId: string }>(current: T[], space
   return [...current.filter((entry) => !changed.has(entry.spaceId)), ...fresh];
 }
 
+/** Says that a sign-out ended an edit before it was written. It names nothing of the edit. */
+export const EDIT_NOT_SAVED_TEXT = {
+  en: "An edit was not saved because the session ended.",
+  ru: "Изменение не сохранено, потому что сеанс завершился.",
+} as const;
+
+/**
+ * Whether an edit failed because its account's session ended: the engine client
+ * stopped for a sign-out, or for another account's sign-in, before it was written.
+ */
+export function editEndedWithSession(error: unknown): boolean {
+  return isEngineError(error) && (error.code === "session_ended" || error.code === "account_changed");
+}
+
 /** An engine error, or any other failure, as the page says it. Task 9 adds the per-space phrases. */
 export function engineErrorText(error: unknown, locale: "en" | "ru"): string {
   if (isEngineError(error)) {

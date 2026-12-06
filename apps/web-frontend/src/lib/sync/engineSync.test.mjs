@@ -7,6 +7,8 @@ import {
   bootstrapEngine,
   callAgain,
   catalogIsStale,
+  EDIT_NOT_SAVED_TEXT,
+  editEndedWithSession,
   engineErrorText,
   replaceSpaces,
   saveAttempt,
@@ -474,5 +476,26 @@ describe("engine errors on the page", () => {
 
   test("a plain error keeps its message", () => {
     expect(engineErrorText(new Error("Reader access does not allow changes."), "en")).toBe("Reader access does not allow changes.");
+  });
+});
+
+describe("an edit the end of a session stops", () => {
+  test("a_sign_out_or_another_accounts_sign_in_ends_an_edit_with_the_session", () => {
+    expect(editEndedWithSession({ code: "session_ended", message: "the account signed out" })).toBe(true);
+    expect(editEndedWithSession({ code: "account_changed", message: "another account signed in" })).toBe(true);
+  });
+
+  test("other_failures_are_not_the_end_of_the_session", () => {
+    expect(editEndedWithSession({ code: "missing_key", message: "no key" })).toBe(false);
+    expect(editEndedWithSession({ code: "protocol_mismatch", message: "newer" })).toBe(false);
+    expect(editEndedWithSession(new Error("The workspace changed."))).toBe(false);
+    expect(editEndedWithSession(undefined)).toBe(false);
+  });
+
+  test("the_notice_names_nothing_of_the_edit_in_both_languages", () => {
+    expect(EDIT_NOT_SAVED_TEXT).toEqual({
+      en: "An edit was not saved because the session ended.",
+      ru: "Изменение не сохранено, потому что сеанс завершился.",
+    });
   });
 });

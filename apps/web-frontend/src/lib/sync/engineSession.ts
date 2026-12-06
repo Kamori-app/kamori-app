@@ -5,6 +5,25 @@ import { announceSignOut, type EngineClient, type TabChannel } from "../engine/c
 let current: Pick<EngineClient, "signOut"> | null = null;
 let lifetime = 0;
 
+/** How long a sign-out from this page waits for the edits it has under way. */
+export const EDIT_SETTLE_MS = 5_000;
+/** The edits this page has under way: each settles, either way. */
+const edits = new Set<Promise<void>>();
+
+/**
+ * Keeps `edit` until it settles, so that a sign-out from this page lets it be
+ * written first, under the account that made it. Returns `edit`.
+ */
+export function trackEdit<T>(edit: Promise<T>): Promise<T> {
+  const settled = edit.then(
+    () => {},
+    () => {},
+  );
+  edits.add(settled);
+  void settled.then(() => edits.delete(settled));
+  return edit;
+}
+
 /** The number of the next unlock lifetime of this page; the engine client carries it. */
 export function nextEngineLifetime(): number {
   lifetime += 1;
@@ -23,6 +42,11 @@ export function currentEngine(): Pick<EngineClient, "signOut"> | null {
  * Signs the account out of the engine in every tab: its owner stops sending and
  * closes the cache. No file is deleted. Called before the server's logout.
  *
+ * First it waits for this page's edits under way, for up to {@link EDIT_SETTLE_MS}:
+ * one written meanwhile is an edit of this account, kept in its cache and sent at
+ * its next sign-in. The session has not changed yet. An edit still unwritten then
+ * fails with the sign-out, and the page says so.
+ *
  * A page without a client signs out all the same; with the account's `scope`, it
  * tells that account's tabs, so that the owner's engine stops and lets go of its
  * lock and files.
@@ -30,7 +54,18 @@ export function currentEngine(): Pick<EngineClient, "signOut"> | null {
 export async function signOutEngine(
   scope?: string,
   openChannel?: (name: string) => TabChannel,
+  options: { settleMs?: number } = {},
 ): Promise<void> {
+  if (edits.size) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, options.settleMs ?? EDIT_SETTLE_MS);
+    });
+    await Promise.race([Promise.all([...edits]), timeout]);
+    clearTimeout(timer);
+    // What is still under way belongs to the session that ends here.
+    edits.clear();
+  }
   const client = current;
   current = null;
   if (client) await client.signOut();
