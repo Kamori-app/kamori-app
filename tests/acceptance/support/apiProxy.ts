@@ -1,7 +1,8 @@
 // A reverse proxy in front of the acceptance stack's API. The web engine runs in
 // a dedicated worker, whose requests `page.route` does not see, so the specs put
 // this proxy between the browser and the API instead. It logs every request,
-// and can hold chosen requests, refuse them, or lose their answers.
+// and can hold chosen requests, refuse them, lose their answers, or leave
+// operations out of the log's pages.
 import { decode, encode } from "@msgpack/msgpack";
 import { createServer, request as forward, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -17,6 +18,10 @@ export interface ProxiedRequest {
   cookie: boolean;
   /** For `POST /operations`: the envelope's space and stream. */
   envelope?: { spaceId: string; streamId: string; clientOpId: string; keyEpoch: number };
+  /** For a key rotation (`rotate-key`, or a member's `revoke`): the items it carries. */
+  rotation?: { newKeyEpoch: number; baseSpaceSeq: number; snapshotStreams: string[]; quarantinedStreams: string[] };
+  /** For `GET /operations`: the operations left out of the answer. */
+  dropped?: string[];
   /** What the browser got: the status, or `held`, `lost`. */
   outcome: number | "held" | "lost" | "pending";
 }
@@ -45,12 +50,32 @@ export const logReads = (spaceId?: string): Match => (request) =>
 export const appends = (spaceId?: string): Match => (request) =>
   request.method === "POST" && request.path === "/operations" && (!spaceId || request.envelope?.spaceId === spaceId);
 
+/** Key rotations of the space: for an invite (`rotate-key`) or a member's removal (`revoke`). */
+export const rotations = (spaceId: string): Match => (request) =>
+  request.method === "POST" &&
+  (request.path === `/spaces/${spaceId}/rotate-key` || new RegExp(`^/spaces/${spaceId}/members/[^/]+/revoke$`).test(request.path));
+
+/** An operation of a log page, as `dropOperations` sees it. */
+export interface LoggedOperation {
+  spaceSeq: number;
+  streamId: string;
+  clientOpId: string;
+}
+
+/** A UUID as the API encodes it: text, or its 16 bytes. */
+const uuidText = (value: unknown): string => {
+  if (typeof value === "string") return value;
+  const hex = Buffer.from(value as Uint8Array).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
+
 export class ApiProxy {
   readonly origin: string;
   readonly log: ProxiedRequest[] = [];
   readonly #server: Server;
   readonly #target: URL;
   #rules: Rule[] = [];
+  #drops: ((operation: LoggedOperation) => boolean)[] = [];
 
   private constructor(server: Server, target: URL) {
     this.#server = server;
@@ -93,6 +118,16 @@ export class ApiProxy {
     return { allow: () => (this.#rules = this.#rules.filter((other) => other !== rule)) };
   }
 
+  /**
+   * Leaves the operations `drop` takes out of the log's pages, as if the server had
+   * never sent them: the page's cursor still moves past them. While any such rule
+   * stands, every page is decoded and encoded again.
+   */
+  dropOperations(drop: (operation: LoggedOperation) => boolean): { allow(): void } {
+    this.#drops.push(drop);
+    return { allow: () => (this.#drops = this.#drops.filter((other) => other !== drop)) };
+  }
+
   /** Sends the next `times` requests `match` takes to the API, and drops the answer. */
   loseAnswers(match: Match, times = 1): void {
     this.#rules.push({ match, kind: "lose", times });
@@ -133,6 +168,24 @@ export class ApiProxy {
         };
       } catch {
         // Not an append the proxy can read: it is passed on as it is.
+      }
+    }
+    if (entry.method === "POST" && /^\/spaces\/[^/]+\/(rotate-key|members\/[^/]+\/revoke)$/.test(entry.path) && body.length) {
+      try {
+        const rotation = decode(body) as {
+          new_key_epoch: number;
+          base_space_seq: number;
+          snapshots: { stream_id: unknown }[];
+          quarantined_streams: unknown[];
+        };
+        entry.rotation = {
+          newKeyEpoch: Number(rotation.new_key_epoch),
+          baseSpaceSeq: Number(rotation.base_space_seq),
+          snapshotStreams: rotation.snapshots.map((snapshot) => uuidText(snapshot.stream_id)),
+          quarantinedStreams: rotation.quarantined_streams.map(uuidText),
+        };
+      } catch {
+        // Not a rotation the proxy can read: it is passed on as it is.
       }
     }
     this.log.push(entry);
@@ -181,8 +234,15 @@ export class ApiProxy {
               response.destroy();
             } else {
               entry.outcome = answer.statusCode ?? 502;
-              response.writeHead(answer.statusCode ?? 502, answer.headers);
-              response.end(Buffer.concat(chunks));
+              let answered = Buffer.concat(chunks);
+              const headers = { ...answer.headers };
+              if (this.#drops.length && entry.method === "GET" && entry.path.startsWith("/operations?") && answer.statusCode === 200) {
+                answered = this.#withoutDropped(answered, entry);
+                delete headers["transfer-encoding"];
+                headers["content-length"] = String(answered.length);
+              }
+              response.writeHead(answer.statusCode ?? 502, headers);
+              response.end(answered);
             }
             resolve();
           });
@@ -196,5 +256,24 @@ export class ApiProxy {
       });
       upstream.end(body);
     });
+  }
+
+  /** The page without the operations a `dropOperations` rule takes, in the API's encoding. */
+  #withoutDropped(answered: Buffer, entry: ProxiedRequest): Buffer {
+    const page = decode(answered) as {
+      operations: { space_seq: number; envelope: { stream_id: unknown; client_op_id: unknown } }[];
+    };
+    entry.dropped = [];
+    page.operations = page.operations.filter((stored) => {
+      const operation = {
+        spaceSeq: Number(stored.space_seq),
+        streamId: uuidText(stored.envelope.stream_id),
+        clientOpId: uuidText(stored.envelope.client_op_id),
+      };
+      if (!this.#drops.some((drop) => drop(operation))) return true;
+      entry.dropped!.push(operation.clientOpId);
+      return false;
+    });
+    return Buffer.from(encode(page));
   }
 }

@@ -1497,6 +1497,30 @@
         }
     };
 
+    const syncRequiredForRotation = () =>
+        new Error(localized(
+            "A complete sync is required before key rotation.",
+            "Перед сменой ключа нужна полная синхронизация.",
+        ));
+
+    /**
+     * Refuses a rotation while this device has edits of the space that wait to be
+     * sent: the server takes only the new key afterwards, so they would be stuck. Held
+     * edits (blocked, or waiting for keys) are stuck already; the engine does not count
+     * them as pending, and they stay as they are.
+     */
+    const refuseWhileEditsAreUnsent = async (spaceId: string) => {
+        const status = (await engineCall("spaceStatuses", [])).find(
+            (entry) => entry.spaceId === spaceId,
+        );
+        if (status && status.pending > 0) {
+            throw new Error(localized(
+                "Some edits in this space have not been sent yet. Sync and try again.",
+                "Некоторые правки в этом пространстве ещё не отправлены. Синхронизируйте и повторите попытку.",
+            ));
+        }
+    };
+
     const rotateSpaceKeyForMembershipChange = async (
         collection: SpaceEntry,
         target?: SpaceMemberSummary,
@@ -1504,7 +1528,7 @@
         const fetchedBefore = catalogFetchedAt;
         await inWorkspace(fullSync());
         if (catalogFetchedAt === fetchedBefore) {
-            throw new Error("A complete sync is required before key rotation.");
+            throw syncRequiredForRotation();
         }
         const refreshedCollection = $appState.collections.find(
             (item) => item.id === collection.id,
@@ -1513,16 +1537,11 @@
             throw new Error("Only the current space owner can rotate membership keys.");
         }
         const synced = await engineCall("syncSpace", [collection.id]);
+        // Unsent edits first: a sync that could not send them stops too, and the user
+        // needs to know that it is about the edits.
+        await refuseWhileEditsAreUnsent(collection.id);
         if (synced.stopped) {
-            throw new Error("A complete sync is required before key rotation.");
-        }
-        // Only this device's own unsent edits stop a rotation (Task 8 adds the
-        // rules for held edits and the RU/EN text).
-        const status = (await engineCall("spaceStatuses", [])).find(
-            (entry) => entry.spaceId === collection.id,
-        );
-        if (status && status.pending > 0) {
-            throw new Error("The encrypted outbox must be empty before key rotation.");
+            throw syncRequiredForRotation();
         }
         const [membersResponse, devicesResponse] = await inWorkspace(Promise.all([
             withAccessRetry((accessToken) =>
@@ -1582,6 +1601,9 @@
                 ),
             })),
         ));
+        // Again right before the cache is read: another tab may have saved an edit
+        // while the members and devices were fetched and the key was wrapped.
+        await refuseWhileEditsAreUnsent(collection.id);
         // One read of the engine's cache: how far the log was received, a signed
         // snapshot of each item known in full through it, and the items known in part.
         // It carries the new key, so it runs in the tab that owns the engine.

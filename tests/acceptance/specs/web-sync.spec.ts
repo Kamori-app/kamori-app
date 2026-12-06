@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
-import { ApiProxy, appends, logReads, type ProxiedRequest } from "../support/apiProxy";
+import { ApiProxy, appends, logReads, rotations, type ProxiedRequest } from "../support/apiProxy";
 import {
   createCollection,
   createTask,
@@ -1124,4 +1124,315 @@ test("this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault", async ({
   // says that it must reload.
   await page.getByRole("button", { name: "Sync now", exact: true }).click();
   await expect(page.getByText("Kamori was updated in another tab. Reload this page.")).toBeVisible();
+});
+
+// --- Task 8: key rotation and a member's removal from the core's snapshots ---
+
+/** Opens the members page of `spaceName`. */
+async function openMembers(page: Page, spaceName: string): Promise<void> {
+  await openAppSection(page, "Spaces");
+  await page
+    .locator("[data-space-id]")
+    .filter({ has: page.getByText(spaceName, { exact: true }) })
+    .getByRole("link", { name: /^(Members and access|Участники и доступ)$/ })
+    .click();
+}
+
+/** The owner removes `username` from the space whose members page is open, and confirms. */
+async function removeMember(owner: Page, username: string): Promise<void> {
+  owner.once("dialog", (dialog) => void dialog.accept());
+  await owner.getByText(username, { exact: false }).locator("..").getByRole("button", { name: "Remove access" }).click();
+}
+
+/** Switches the app's language with the switch in its header. */
+async function chooseLanguage(page: Page, language: "EN" | "RU"): Promise<void> {
+  await page.getByRole("group", { name: "Language / Язык" }).filter({ visible: true }).getByRole("link", { name: language, exact: true }).click();
+}
+
+const heading = (page: Page, title: string) => page.getByRole("heading", { name: title, exact: true });
+
+/** The streams of the first `count` accepted appends into the space, once they are sent. */
+async function streamsOf(proxy: ApiProxy, spaceId: string, count: number): Promise<string[]> {
+  await expect.poll(() => okAppends(proxy, spaceId).length).toBeGreaterThanOrEqual(count);
+  return okAppends(proxy, spaceId).slice(0, count).map((request) => request.envelope!.streamId);
+}
+
+/** Appends of one item's stream. */
+const appendsOf = (spaceId: string, streamId: string) => (request: ProxiedRequest) =>
+  appends(spaceId)(request) && request.envelope?.streamId === streamId;
+
+const UNSENT_EN = "Some edits in this space have not been sent yet. Sync and try again.";
+const UNSENT_RU = "Некоторые правки в этом пространстве ещё не отправлены. Синхронизируйте и повторите попытку.";
+
+test("rotation_does_not_erase_confirmed_versions", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("versions"));
+  const spaceId = await createCollection(first.page, "Space of two versions");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Original title");
+  await createTask(first.page, "Confirmed task");
+  const [, confirmed] = await streamsOf(first.proxy, spaceId, 2);
+
+  // Two browsers of the account edit the same version of a task; the server takes both.
+  const second = await device(browser);
+  await signIn(second.page, account);
+  await openAppSection(second.page, "Tasks");
+  await expect(heading(second.page, "Original title")).toBeVisible();
+  const queued = second.proxy.refuse(appends(spaceId), 503);
+  await editTask(second.page, "Original title", "Version from the second browser");
+  await editTask(first.page, "Original title", "Version from the first browser");
+  queued.allow();
+  await syncNow(second.page);
+  await expect.poll(() => okAppends(second.proxy, spaceId).length).toBe(1);
+  await syncNow(first.page);
+  await expect(heading(first.page, "Version from the first browser")).toBeVisible();
+  await expect(heading(first.page, "Version from the second browser")).toBeVisible();
+
+  // An edit the server refuses is never confirmed: it stays on this device only.
+  first.proxy.refuse(appendsOf(spaceId, confirmed), 422, "invalid_operation");
+  await editTask(first.page, "Confirmed task", "Edit the server refused");
+  await expect.poll(() => first.proxy.seen(appendsOf(spaceId, confirmed)).map((request) => request.outcome)).toEqual([200, 422]);
+
+  // A member joins through the rotation: they read the space from its snapshots only.
+  const member = await device(browser);
+  await signupAndSignIn(member.page, uniqueAccount("versionjoiner"));
+  await invite(first.page, member.page, "Space of two versions", "editor");
+  expect(first.proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
+  expect(member.proxy.seen(logReads()).some((request) => /since=0(&|$)/.test(request.path))).toBe(false);
+  await openAppSection(member.page, "Tasks");
+  await expect(heading(member.page, "Version from the first browser")).toBeVisible();
+  await expect(heading(member.page, "Version from the second browser")).toBeVisible();
+  await expect(heading(member.page, "Confirmed task")).toBeVisible();
+  await expect(heading(member.page, "Edit the server refused")).toHaveCount(0);
+
+  // The owner's devices keep both versions, and the first keeps its refused edit.
+  await openAppSection(first.page, "Tasks");
+  await expect(heading(first.page, "Version from the first browser")).toBeVisible();
+  await expect(heading(first.page, "Version from the second browser")).toBeVisible();
+  await expect(heading(first.page, "Edit the server refused")).toBeVisible();
+  await syncNow(second.page);
+  await expect(heading(second.page, "Version from the first browser")).toBeVisible();
+  await expect(heading(second.page, "Version from the second browser")).toBeVisible();
+  await expectEngineRequests(member.page, member.proxy);
+});
+
+test("rotation_with_a_quarantined_stream_is_accepted", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("quarantine"));
+  const spaceId = await createCollection(first.page, "Space with a partial item");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Fully known task");
+  await createTask(first.page, "Partly known task");
+  await editTask(first.page, "Partly known task", "Partly known task, edited");
+  const [fully, partly] = await streamsOf(first.proxy, spaceId, 2);
+  const creation = okAppends(first.proxy, spaceId)[1].envelope!.clientOpId;
+
+  // A second browser of the account never receives the partial item's creation, so
+  // its edit cannot be applied there and is quarantined. Every page it reads is
+  // decoded and encoded again by the proxy.
+  const second = await device(browser);
+  second.proxy.dropOperations((operation) => operation.clientOpId === creation);
+  await signIn(second.page, account);
+  await openAppSection(second.page, "Tasks");
+  await expect(heading(second.page, "Fully known task")).toBeVisible();
+  await expect(heading(second.page, "Partly known task, edited")).toHaveCount(0);
+  expect(second.proxy.seen(logReads(spaceId)).flatMap((request) => request.dropped ?? [])).toContain(creation);
+
+  // That browser rotates the key: the item it knows in part is named, not snapshotted.
+  await rotate(second.page, "Space with a partial item");
+  const [rotation] = second.proxy.seen(rotations(spaceId));
+  expect(rotation.outcome).toBe(200);
+  expect(rotation.rotation?.quarantinedStreams).toEqual([partly]);
+  expect(rotation.rotation?.snapshotStreams).toEqual([fully]);
+
+  // The browser that knows the item in full still shows it.
+  await syncNow(first.page);
+  await openAppSection(first.page, "Tasks");
+  await expect(heading(first.page, "Partly known task, edited")).toBeVisible();
+  await expect(heading(first.page, "Fully known task")).toBeVisible();
+});
+
+test("owner_with_a_stuck_edit_can_remove_a_member", async ({ browser }) => {
+  const owner = await device(browser);
+  const member = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("stuckowner"));
+  const spaceId = await createCollection(owner.page, "Space with a stuck edit");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task that gets stuck");
+  const [stuck] = await streamsOf(owner.proxy, spaceId, 1);
+  const memberAccount = await signupAndSignIn(member.page, uniqueAccount("removed"));
+  await invite(owner.page, member.page, "Space with a stuck edit", "editor");
+
+  // The server refuses the owner's edit; an edit made on top of it waits with it.
+  owner.proxy.refuse(appendsOf(spaceId, stuck), 422, "invalid_operation");
+  await openAppSection(owner.page, "Tasks");
+  await editTask(owner.page, "Task that gets stuck", "Stuck edit");
+  await expect.poll(() => owner.proxy.seen(appendsOf(spaceId, stuck)).map((request) => request.outcome)).toEqual([200, 422]);
+  await editTask(owner.page, "Stuck edit", "Edit on the stuck edit");
+  await syncNow(owner.page);
+  // Held edits are not unsent edits: nothing waits for its turn.
+  expect(await pendingCount(owner.page)).toBe(0);
+
+  await openMembers(owner.page, "Space with a stuck edit");
+  await removeMember(owner.page, memberAccount.username);
+  await expect(owner.page.getByText(`${memberAccount.username} was removed and the space key was rotated.`)).toBeVisible();
+  const revoke = owner.proxy.seen(rotations(spaceId)).at(-1)!;
+  expect(revoke.path).toMatch(/\/revoke$/);
+  expect(revoke.outcome).toBe(200);
+  expect(revoke.rotation?.snapshotStreams).toEqual([stuck]);
+
+  // The stuck edits are still there, and none of them was sent again.
+  await openAppSection(owner.page, "Tasks");
+  await expect(heading(owner.page, "Edit on the stuck edit")).toBeVisible();
+  await syncNow(owner.page);
+  expect(owner.proxy.seen(appendsOf(spaceId, stuck)).map((request) => request.outcome)).toEqual([200, 422]);
+});
+
+test("invite_with_a_held_edit_works", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("heldinvite"));
+  const spaceId = await createCollection(first.page, "Space with held edits");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Task waiting for keys");
+  await createTask(first.page, "Task with a refused edit");
+  const [waiting, refused] = await streamsOf(first.proxy, spaceId, 2);
+
+  // The server refuses one edit for its role: blocked.
+  first.proxy.refuse(appendsOf(spaceId, refused), 403, "forbidden");
+  await editTask(first.page, "Task with a refused edit", "Edit refused as forbidden");
+  await expect.poll(() => first.proxy.seen(appendsOf(spaceId, refused)).map((request) => request.outcome)).toEqual([200, 403]);
+
+  // Another edit is not sent before a second browser of the account rotates the key:
+  // the server then refuses its old key, and the edit waits for keys.
+  const queued = first.proxy.refuse(appendsOf(spaceId, waiting), 503);
+  await editTask(first.page, "Task waiting for keys", "Edit made with the old key");
+  await expect.poll(() => pendingCount(first.page)).toBe(1);
+  const second = await device(browser);
+  await signIn(second.page, account);
+  await rotate(second.page, "Space with held edits");
+  queued.allow();
+  await syncNow(first.page);
+  await expect
+    .poll(() => first.proxy.seen(appendsOf(spaceId, waiting)).filter((request) => request.outcome !== 503).map((request) => request.outcome))
+    .toEqual([200, 409]);
+  expect(await pendingCount(first.page)).toBe(0);
+
+  // With one edit blocked and one waiting for keys, the first browser invites a member.
+  const member = await device(browser);
+  await signupAndSignIn(member.page, uniqueAccount("heldjoiner"));
+  await invite(first.page, member.page, "Space with held edits", "editor");
+  expect(first.proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
+  await openAppSection(member.page, "Tasks");
+  await expect(heading(member.page, "Task waiting for keys")).toBeVisible();
+  await expect(heading(member.page, "Task with a refused edit")).toBeVisible();
+  await expect(heading(member.page, "Edit made with the old key")).toHaveCount(0);
+  await expect(heading(member.page, "Edit refused as forbidden")).toHaveCount(0);
+
+  // The held edits stay on the first browser.
+  await openAppSection(first.page, "Tasks");
+  await expect(heading(first.page, "Edit made with the old key")).toBeVisible();
+  await expect(heading(first.page, "Edit refused as forbidden")).toBeVisible();
+});
+
+test("rotation_refuses_while_own_edits_are_unsent", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("unsent"));
+  const spaceId = await createCollection(page, "Space with an unsent edit");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task before the unsent edit");
+
+  // The server does not take the edit now: it waits to be sent.
+  const refusal = proxy.refuse(appends(spaceId), 503);
+  await editTask(page, "Task before the unsent edit", "Unsent edit");
+  await expect.poll(() => pendingCount(page)).toBe(1);
+
+  await openMembers(page, "Space with an unsent edit");
+  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect(page.getByText(`Invite generation failed: ${UNSENT_EN}`)).toBeVisible();
+
+  // The notice follows the language at once; this section's labels change only
+  // after a reload, so the button is found in either language.
+  await chooseLanguage(page, "RU");
+  await page.getByRole("button", { name: /^(Generate Invite Code|Создать код приглашения)$/ }).click();
+  await expect(page.getByText(`Не удалось создать приглашение: ${UNSENT_RU}`)).toBeVisible();
+  expect(proxy.seen(rotations(spaceId))).toEqual([]);
+
+  // Once the edit is sent, the same invite goes through.
+  refusal.allow();
+  await chooseLanguage(page, "EN");
+  await syncNow(page);
+  await expect.poll(() => pendingCount(page)).toBe(0);
+  await openMembers(page, "Space with an unsent edit");
+  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect(page.getByText("Invite code generated.")).toBeVisible();
+  expect(proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
+});
+
+/**
+ * In the pages of `page`, not in their workers: holds the page's own requests for a
+ * space's devices while `holdDevices` is on. The rotation asks for them after its
+ * sync; the engine asks for them from its worker during every sync.
+ */
+async function controlDeviceRequests(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const control = { held: 0, holding: false, open: () => {}, gate: Promise.resolve() };
+    (window as unknown as { kamoriDevices: typeof control }).kamoriDevices = control;
+    const original = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (control.holding && /^\/spaces\/[^/]+\/devices$/.test(url.pathname)) {
+        control.held += 1;
+        await control.gate;
+      }
+      return original(input, init);
+    };
+  });
+}
+
+type Devices = { kamoriDevices: { held: number; holding: boolean; open: () => void; gate: Promise<void> } };
+
+test("an_edit_saved_while_a_rotation_prepares_stops_it", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  await controlDeviceRequests(page);
+  const account = await signupAndSignIn(page, uniqueAccount("raced"));
+  const spaceId = await createCollection(page, "Space edited during a rotation");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task edited during the rotation");
+  const other = await context.newPage();
+  await signIn(other, account);
+  await openAppSection(other, "Tasks");
+
+  // The rotation's request for the space's devices waits; it comes after the sync.
+  await page.evaluate(() => {
+    const control = (window as unknown as Devices).kamoriDevices;
+    control.gate = new Promise<void>((resolve) => (control.open = resolve));
+    control.holding = true;
+  });
+  await openMembers(page, "Space edited during a rotation");
+  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as Devices).kamoriDevices.held)).toBe(1);
+
+  // Meanwhile the other tab saves an edit, which the server does not take yet.
+  const refusal = proxy.refuse(appends(spaceId), 503);
+  await editTask(other, "Task edited during the rotation", "Saved during the rotation");
+  await expect.poll(() => proxy.seen(appends(spaceId)).some((request) => request.outcome === 503)).toBe(true);
+  await page.evaluate(() => {
+    const control = (window as unknown as Devices).kamoriDevices;
+    control.holding = false;
+    control.open();
+  });
+
+  // The rotation sees the edit before it reads the cache: it would be stuck under the old key.
+  await expect(page.getByText(`Invite generation failed: ${UNSENT_EN}`)).toBeVisible();
+  expect(proxy.seen(rotations(spaceId))).toEqual([]);
+
+  refusal.allow();
+  await syncNow(page);
+  await expect.poll(() => pendingCount(page)).toBe(0);
+  await page.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect(page.getByText("Invite code generated.")).toBeVisible();
+  expect(proxy.seen(rotations(spaceId)).map((request) => request.outcome)).toEqual([200]);
 });
