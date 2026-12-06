@@ -1,4 +1,3 @@
-import { decode, encode } from "@msgpack/msgpack";
 import { RRule } from "rrule";
 
 export type PimResourceKind = "calendar_event" | "task" | "contact";
@@ -13,48 +12,10 @@ export type PimValue =
   | { type: "bytes"; value: Uint8Array }
   | { type: "null" };
 
-export const CURRENT_PIM_SCHEMA_VERSION = 2;
-
 export type PimTemporal =
   | { kind: "date"; date: string }
   | { kind: "utc"; utc: string }
   | { kind: "zoned_datetime"; local: string; timezone: string; utc: string };
-
-export interface PimUpsertV1 {
-  operation: "upsert";
-  schema_version: number;
-  resource_kind: PimResourceKind;
-  resource_id: string;
-  dependencies: string[];
-  fields: Record<string, PimValue>;
-  raw_projection: Uint8Array;
-}
-
-export interface PimDeleteV1 {
-  operation: "delete";
-  schema_version: number;
-  resource_kind: PimResourceKind;
-  resource_id: string;
-  dependencies: string[];
-  projection_resource_id?: string | null;
-}
-
-export type PimOperationV1 = PimUpsertV1 | PimDeleteV1;
-
-export interface PimSnapshotBranchV2 {
-  projection_resource_id: string;
-  head_operation_id: string;
-  deleted: boolean;
-  materialized_projection: Uint8Array;
-}
-
-export interface PimSnapshotV2 {
-  schema_version: number;
-  covers_through_space_seq: number;
-  resource_kind: PimResourceKind;
-  resource_id: string;
-  branches: PimSnapshotBranchV2[];
-}
 
 export interface MaterializedPimItem {
   spaceId: string;
@@ -66,31 +27,6 @@ export interface MaterializedPimItem {
   headOperationId: string;
   conflict: boolean;
   projectionId?: string;
-}
-
-export interface MaterializedOperationState {
-  spaceId: string;
-  clientOpId: string;
-  /** Server transport sequence; zero means the operation is still local-only. */
-  spaceSeq: number;
-  logicalResourceId: string;
-  projectionId: string;
-  parentOperationId?: string;
-  seedProjectionId?: string;
-  kind: PimResourceKind;
-  title: string;
-  completed: boolean;
-  fields: Record<string, PimValue>;
-  deleted: boolean;
-  /** Complete iCalendar/vCard projection, including properties unknown to Kamori. */
-  materializedProjection: string;
-}
-
-export interface MaterializedPimState {
-  version: 5;
-  items: MaterializedPimItem[];
-  operations: MaterializedOperationState[];
-  cursors: Record<string, number>;
 }
 
 const padDatePart = (value: number, width = 2): string =>
@@ -147,162 +83,6 @@ export const localDateTimeToIcalendarUtc = (value: string): string => {
     throw new Error("This local date-time does not exist in the current timezone.");
   }
   return dateToIcalendarUtc(instant);
-};
-
-export const encodePimOperation = (operation: PimOperationV1): Uint8Array => {
-  const bytes = encode(operation);
-  decodePimOperation(bytes);
-  return bytes;
-};
-
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isResourceKind = (value: unknown): value is PimResourceKind =>
-  value === "calendar_event" || value === "task" || value === "contact";
-
-const isUuid = (value: unknown): value is string =>
-  typeof value === "string" && UUID_PATTERN.test(value);
-
-const isPimValue = (value: unknown): value is PimValue => {
-  if (!isRecord(value) || typeof value.type !== "string") return false;
-  switch (value.type) {
-    case "text":
-      return typeof value.value === "string";
-    case "integer":
-      return typeof value.value === "number" && Number.isSafeInteger(value.value);
-    case "boolean":
-      return typeof value.value === "boolean";
-    case "text_list":
-      return (
-        Array.isArray(value.value) &&
-        value.value.every((entry) => typeof entry === "string")
-      );
-    case "record":
-      return (
-        isRecord(value.value) &&
-        Object.values(value.value).every((entry) => typeof entry === "string")
-      );
-    case "records":
-      return (
-        Array.isArray(value.value) &&
-        value.value.every(
-          (entry) =>
-            isRecord(entry) &&
-            Object.values(entry).every((part) => typeof part === "string"),
-        )
-      );
-    case "bytes":
-      return value.value instanceof Uint8Array;
-    case "null":
-      return value.value === undefined || value.value === null;
-    default:
-      return false;
-  }
-};
-
-const decodeDependencies = (value: unknown): value is string[] =>
-  Array.isArray(value) &&
-  // PIM v1 is intentionally single-parent. Multi-parent convergence is only
-  // valid once the payload is upgraded to a specified CRDT codec.
-  value.length <= 1 &&
-  value.every(isUuid) &&
-  new Set(value).size === value.length;
-
-export const decodePimOperation = (bytes: Uint8Array): PimOperationV1 => {
-  const value: unknown = decode(bytes);
-  if (
-    !isRecord(value) ||
-    !isResourceKind(value.resource_kind) ||
-    !isUuid(value.resource_id) ||
-    !decodeDependencies(value.dependencies)
-  ) {
-    throw new Error("Encrypted PIM operation has an invalid envelope.");
-  }
-  const schemaVersion = value.schema_version ?? 1;
-  if (
-    typeof schemaVersion !== "number" ||
-    !Number.isSafeInteger(schemaVersion) ||
-    schemaVersion < 1 ||
-    schemaVersion > CURRENT_PIM_SCHEMA_VERSION
-  ) {
-    throw new Error("Encrypted PIM operation has an unsupported schema version.");
-  }
-  value.schema_version = schemaVersion;
-  if (value.operation === "upsert") {
-    if (
-      !isRecord(value.fields) ||
-      !Object.values(value.fields).every(isPimValue) ||
-      !(value.raw_projection instanceof Uint8Array)
-    ) {
-      throw new Error("Encrypted PIM upsert payload is invalid.");
-    }
-    return value as unknown as PimUpsertV1;
-  }
-  if (value.operation === "delete") {
-    if (
-      value.projection_resource_id !== undefined &&
-      value.projection_resource_id !== null &&
-      (typeof value.projection_resource_id !== "string" ||
-        value.projection_resource_id.length === 0)
-    ) {
-      throw new Error("Encrypted PIM delete payload is invalid.");
-    }
-    return value as unknown as PimDeleteV1;
-  }
-  throw new Error("Encrypted PIM operation kind is unsupported.");
-};
-
-export const encodePimSnapshot = (snapshot: PimSnapshotV2): Uint8Array => {
-  const bytes = encode(snapshot);
-  decodePimSnapshot(bytes);
-  return bytes;
-};
-
-export const decodePimSnapshot = (bytes: Uint8Array): PimSnapshotV2 => {
-  const value: unknown = decode(bytes);
-  if (!isRecord(value) || value.schema_version !== 2) {
-    throw new Error("Unsupported or invalid PIM snapshot version.");
-  }
-  if (
-    typeof value.covers_through_space_seq !== "number" ||
-    !Number.isSafeInteger(value.covers_through_space_seq) ||
-    value.covers_through_space_seq < 0 ||
-    !isResourceKind(value.resource_kind) ||
-    !isUuid(value.resource_id) ||
-    !Array.isArray(value.branches) ||
-    value.branches.length === 0
-  ) {
-    throw new Error("Encrypted PIM snapshot payload is invalid.");
-  }
-  const projectionIds = new Set<string>();
-  const headIds = new Set<string>();
-  for (const branch of value.branches) {
-    if (
-      !isRecord(branch) ||
-      typeof branch.projection_resource_id !== "string" ||
-      branch.projection_resource_id.length === 0 ||
-      !isUuid(branch.head_operation_id) ||
-      typeof branch.deleted !== "boolean" ||
-      !(branch.materialized_projection instanceof Uint8Array) ||
-      projectionIds.has(branch.projection_resource_id) ||
-      headIds.has(branch.head_operation_id)
-    ) {
-      throw new Error("Encrypted PIM snapshot branch is invalid.");
-    }
-    projectionIds.add(branch.projection_resource_id);
-    headIds.add(branch.head_operation_id);
-    if (!branch.deleted && branch.materialized_projection.length === 0) {
-      throw new Error("A live PIM snapshot must contain a projection.");
-    }
-    if (!branch.deleted) {
-      new TextDecoder("utf-8", { fatal: true }).decode(branch.materialized_projection);
-    }
-  }
-  return value as unknown as PimSnapshotV2;
 };
 
 interface ProjectionLine {

@@ -3,6 +3,8 @@
 // requests `page.route` does not see. The pages point at the proxy, which is
 // not in the CSP's `connect-src`, so these contexts bypass the CSP; the smoke
 // spec shows that the engine runs under the real one.
+import { createHash } from "node:crypto";
+
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 import { ApiProxy, appends, logReads, type ProxiedRequest } from "../support/apiProxy";
@@ -11,6 +13,7 @@ import {
   createTask,
   openAppSection,
   signIn,
+  signup,
   signupAndSignIn,
   syncNow,
   uniqueAccount,
@@ -801,4 +804,123 @@ test("a_space_joined_while_an_automatic_cycle_runs_takes_a_save_at_once", async 
   syncHold.release();
   await syncNow(page);
   await expect.poll(() => okAppends(proxy, shared).length).toBe(1);
+});
+
+// --- Task 7b: the engine's files on deletion, and the vault's upgrade ---
+
+/** The account's hash, as `cryptoVault.accountScope` makes it: the engine's directory is `kamori-web/<scope>`. */
+function accountScope(cloudBaseUrl: string, username: string): string {
+  const base = new URL(cloudBaseUrl).toString().replace(/\/$/, "");
+  return createHash("sha256")
+    .update(Buffer.concat([
+      Buffer.from("kamori.web-vault.account-scope.v1\0"),
+      Buffer.from(JSON.stringify([base, username.trim().toLowerCase()])),
+    ]))
+    .digest("hex");
+}
+
+/** The files under `kamori-web/<scope>` in the origin's private file system, or null without that directory. */
+function engineFiles(page: Page, scope: string): Promise<string[] | null> {
+  return page.evaluate(async (scope) => {
+    type Directory = FileSystemDirectoryHandle & { entries(): AsyncIterable<[string, FileSystemHandle]> };
+    const list = async (directory: Directory, prefix: string): Promise<string[]> => {
+      const names: string[] = [];
+      for await (const [name, handle] of directory.entries()) {
+        if (handle.kind === "directory") names.push(...(await list(handle as Directory, `${prefix}${name}/`)));
+        else names.push(`${prefix}${name}`);
+      }
+      return names;
+    };
+    try {
+      const root = await navigator.storage.getDirectory();
+      const engine = await (await root.getDirectoryHandle("kamori-web")).getDirectoryHandle(scope);
+      return await list(engine as Directory, "");
+    } catch (error) {
+      if ((error as DOMException).name === "NotFoundError") return null;
+      throw error;
+    }
+  }, scope);
+}
+
+test("deleting_local_data_removes_the_engine_files", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("deletelocal"));
+  await createCollection(page, "Space to delete");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task to delete");
+  const scope = accountScope(proxy.origin, account.username);
+  // The first tab owns the engine and keeps its cache open in OPFS.
+  await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
+
+  // The account is deleted in a second tab, which does not own the engine.
+  const other = await context.newPage();
+  await signIn(other, account);
+  await other.getByRole("link", { name: "Settings", exact: true }).filter({ visible: true }).click();
+  await other.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Account", exact: true }).click();
+  const danger = other.locator("div").filter({ has: other.getByRole("button", { name: "Permanently delete account" }) }).last();
+  await danger.getByPlaceholder("Current password").fill(account.password);
+  await danger.getByPlaceholder(`Type DELETE ${account.username}`).fill(`DELETE ${account.username}`);
+  await danger.getByRole("button", { name: "Permanently delete account" }).click();
+  await expect(other.getByText("Account and local encrypted browser data deleted.")).toBeVisible({ timeout: 30_000 });
+
+  // Every generation of the account's engine is gone, from either tab's view.
+  expect(await engineFiles(other, scope)).toBeNull();
+  expect(await engineFiles(page, scope)).toBeNull();
+});
+
+test("an_old_tab_is_asked_to_reload_on_upgrade", async ({ browser }) => {
+  // The account comes from another browser, so that nothing opens this one's vault first.
+  const elsewhere = await device(browser);
+  const account = await signup(elsewhere.page, uniqueAccount("oldtab"));
+  const { context, page } = await device(browser);
+
+  // A tab of the previous version: it holds the vault open at version 7, with the
+  // stores of the TypeScript engine, and does not let go when asked.
+  const old = await context.newPage();
+  await old.goto("/site.webmanifest");
+  await old.evaluate(() => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open("kamori-web-vault", 7);
+    request.onupgradeneeded = () => {
+      for (const name of ["devices", "space-keys", "outbox", "local-unlock", "pim-state", "quarantine", "meta"]) {
+        request.result.createObjectStore(name);
+      }
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const database = request.result;
+      const transaction = database.transaction("outbox", "readwrite");
+      transaction.objectStore("outbox").put({ queued: true }, "scope:space:operation");
+      transaction.oncomplete = () => {
+        (globalThis as { oldVault?: IDBDatabase }).oldVault = database;
+        resolve();
+      };
+      transaction.onerror = () => reject(transaction.error);
+    };
+  }));
+
+  // The sign-in in this version upgrades the vault; the old tab blocks it, and the
+  // page says to reload that tab.
+  await page.goto("/app/sign-in");
+  const surface = page.getByRole("region", { name: "Sign in" });
+  await surface.getByPlaceholder("Username").fill(account.username);
+  await surface.getByPlaceholder("Password", { exact: true }).fill(account.password);
+  await surface.getByRole("button", { name: "Sign in", exact: true }).click();
+  const notice = page.getByText("Kamori is open in another tab with an older version. Reload that tab to continue.");
+  await expect(notice).toBeVisible();
+
+  // The old tab reloads: the upgrade goes on, the sign-in ends, and the notice goes.
+  await old.reload();
+  await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
+  await expect(notice).toBeHidden();
+  const stores = await page.evaluate(() => new Promise<string[]>((resolve, reject) => {
+    const request = indexedDB.open("kamori-web-vault");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const names = Array.from(request.result.objectStoreNames);
+      const version = request.result.version;
+      request.result.close();
+      resolve([String(version), ...names.sort()]);
+    };
+  }));
+  expect(stores).toEqual(["8", "devices", "local-unlock", "space-keys"]);
 });

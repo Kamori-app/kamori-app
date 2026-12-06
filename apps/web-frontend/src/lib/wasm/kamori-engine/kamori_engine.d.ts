@@ -135,8 +135,6 @@ export class WebEngine {
     upsertItem(space_id: string, edit: any, client_op_id: string): Promise<any>;
 }
 
-export function assign_pim_branch_graph(default_projection_resource_id: string, nodes: any): any;
-
 export function decrypt_group_key_from_peer(encrypted: any, recipient_private_key: Uint8Array | number[]): Uint8Array;
 
 export function decrypt_payload(encrypted: any, key: Uint8Array | number[], aad: Uint8Array | number[]): Uint8Array;
@@ -169,8 +167,6 @@ export function generate_x25519_keypair(): any;
  */
 export function master_key_to_recovery_phrase(master_key: Uint8Array | number[]): string;
 
-export function materialize_pim_operation(operation: any, existing_projection?: string | null): string;
-
 export function opaque_signin_finish(flow_id: string, password: Uint8Array | number[], opaque_server_message: Uint8Array | number[]): any;
 
 export function opaque_signin_start(password: Uint8Array | number[]): any;
@@ -179,18 +175,18 @@ export function opaque_signup_finish(flow_id: string, password: Uint8Array | num
 
 export function opaque_signup_start(password: Uint8Array | number[]): any;
 
-export function open_operation_envelope(envelope: any, space_key: Uint8Array | number[]): Uint8Array;
-
 /**
  * Validates a 24-word BIP-39 kit and restores its exact account master key.
  */
 export function recovery_phrase_to_master_key(phrase: string): Uint8Array;
 
+/**
+ * Seals an operation envelope. The web app's engine seals its own; the web
+ * engine stand uses this to seal an operation as another device would.
+ */
 export function seal_operation_envelope(space_id: string, stream_id: string, client_op_id: string, author_device_id: string, key_epoch: number, envelope_kind: string, plaintext: Uint8Array | number[], space_key: Uint8Array | number[], signing_private_key: Uint8Array | number[]): any;
 
 export function unwrap_account_master_key(export_key: Uint8Array | number[], encrypted: Uint8Array | number[]): Uint8Array;
-
-export function verify_operation_envelope(envelope: any, signing_public_key: Uint8Array | number[]): void;
 
 export function wrap_account_master_key(export_key: Uint8Array | number[], master_key: Uint8Array | number[]): Uint8Array;
 
@@ -199,7 +195,6 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_webengine_free: (a: number, b: number) => void;
-    readonly assign_pim_branch_graph: (a: number, b: number, c: any) => [number, number, number];
     readonly decrypt_group_key_from_peer: (a: any, b: number, c: number) => [number, number, number, number];
     readonly decrypt_payload: (a: any, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly decrypt_vault_bytes: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -213,16 +208,13 @@ export interface InitOutput {
     readonly generate_web_device_identity: () => [number, number, number];
     readonly generate_x25519_keypair: () => [number, number, number];
     readonly master_key_to_recovery_phrase: (a: number, b: number) => [number, number, number, number];
-    readonly materialize_pim_operation: (a: any, b: number, c: number) => [number, number, number, number];
     readonly opaque_signin_finish: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly opaque_signin_start: (a: number, b: number) => [number, number, number];
     readonly opaque_signup_finish: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly opaque_signup_start: (a: number, b: number) => [number, number, number];
-    readonly open_operation_envelope: (a: any, b: number, c: number) => [number, number, number, number];
     readonly recovery_phrase_to_master_key: (a: number, b: number) => [number, number, number, number];
     readonly seal_operation_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => [number, number, number];
     readonly unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-    readonly verify_operation_envelope: (a: any, b: number, c: number) => [number, number];
     readonly webengine_close: (a: number) => any;
     readonly webengine_deleteItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
     readonly webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;

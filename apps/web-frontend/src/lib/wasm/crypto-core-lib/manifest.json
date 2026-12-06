@@ -83,15 +83,15 @@
     "packages/crypto-core-lib/src/recovery.rs": "93bfa1b239ef107ccf070f8999016bb1bba9dc139e8d13bb82aa554a9e0ad276",
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
-    "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
+    "packages/crypto-core-lib/src/wasm_bindings.rs": "8e06db834bd2ecd478c1ed3dc49695adae5e09ac683c6fa7bfefc829d9ec8491",
     "packages/crypto-core-lib/src/web_api.rs": "82eefa5efd2d2c8d014271a30ba456d74d1c2f2519a3c2767edcdd593992a55c",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
     "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
   },
   "outputs": {
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "4c52500b1bebb49c8222b40e9ac4a73da93a8535bfb532b13adcd7905de7dcd3",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "351ec508a2ec8ab42881d29a151f1629382796266f0dc9a45d71d1a5f669eac4",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "1510fed04771c438438852e314f8f1e8aae80b7550af0142af59b9079ce221d1",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "8b854b6a1e2b18542b262c864cb259496d2198364b125606554abc40956dfb2a"
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "f09ad90382bb0e1f01acf6fd20c88d22fe53a99eb45093837f80e63bd4daafc8",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "f667b4032e0e6b31ea92a5543545c5392621a1a675a45d468fac37f5c191909c",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "b987154c85f3191b95f17e6d4c53d5fb1860b958dd1be59b5312daff517a0bb1",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "48ac4bad56f10fe7adc01fd5ebfed107343cad32ce68ede113f7e60a0314bb04"
   }
 }

@@ -11,14 +11,9 @@ import initOpaqueWasm, {
   opaque_signin_start,
   opaque_signup_finish,
   opaque_signup_start,
-  open_operation_envelope,
   master_key_to_recovery_phrase,
-  materialize_pim_operation,
-  assign_pim_branch_graph,
   recovery_phrase_to_master_key,
-  seal_operation_envelope,
   unwrap_account_master_key,
-  verify_operation_envelope,
   wrap_account_master_key,
 } from "#lib/wasm/crypto-core-lib/crypto_core_lib.js";
 import { normalizeByteArray } from "#lib/binary.ts";
@@ -258,73 +253,4 @@ export const unwrapSpaceKeyFromAccountRecovery = async (
   } finally {
     identity.private_key.fill(0);
   }
-};
-
-export const sealOperationEnvelope = async (input: {
-  spaceId: string;
-  streamId: string;
-  clientOpId: string;
-  authorDeviceId: string;
-  keyEpoch: number;
-  envelopeKind: "operation" | "snapshot" | "control";
-  plaintext: Uint8Array;
-  spaceKey: Uint8Array;
-  signingPrivateKey: Uint8Array;
-}): Promise<OperationEnvelopeV1> => {
-  await ensureOpaqueRuntime();
-  return seal_operation_envelope(
-    input.spaceId,
-    input.streamId,
-    input.clientOpId,
-    input.authorDeviceId,
-    input.keyEpoch,
-    input.envelopeKind,
-    input.plaintext,
-    input.spaceKey,
-    input.signingPrivateKey,
-  ) as OperationEnvelopeV1;
-};
-
-export const openOperationEnvelope = async (
-  envelope: OperationEnvelopeV1,
-  spaceKey: Uint8Array,
-): Promise<Uint8Array> => {
-  await ensureOpaqueRuntime();
-  return open_operation_envelope(envelope, spaceKey);
-};
-
-export const verifyOperationEnvelope = async (
-  envelope: OperationEnvelopeV1,
-  signingPublicKey: Uint8Array,
-): Promise<void> => {
-  await ensureOpaqueRuntime();
-  verify_operation_envelope(envelope, signingPublicKey);
-};
-
-export const materializePimOperation = async (
-  operation: unknown,
-  existingProjection?: string,
-): Promise<string> => {
-  await ensureOpaqueRuntime();
-  return materialize_pim_operation(operation, existingProjection);
-};
-
-export interface PimBranchNode {
-  operation_id: string;
-  parent_operation_id?: string | null;
-  seed_projection_resource_id?: string | null;
-}
-
-export interface PimBranchAssignment {
-  operation_id: string;
-  projection_resource_id: string;
-  head: boolean;
-}
-
-export const assignPimBranchGraph = async (
-  defaultProjectionResourceId: string,
-  nodes: PimBranchNode[],
-): Promise<PimBranchAssignment[]> => {
-  await ensureOpaqueRuntime();
-  return assign_pim_branch_graph(defaultProjectionResourceId, nodes);
 };

@@ -1,13 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { encode } from "@msgpack/msgpack";
 
 import {
-  CURRENT_PIM_SCHEMA_VERSION,
-  decodePimOperation,
-  decodePimSnapshot,
-  encodePimOperation,
-  encodePimSnapshot,
   dateToIcalendarUtc,
   intervalOccursOnDay,
   localDateTimeToTemporal,
@@ -19,10 +13,7 @@ import {
   temporalToInputValue,
 } from "./pim.ts";
 
-const RESOURCE_ID = "b61c6782-eddd-4bbf-a6fe-4e610720a10c";
-const HEAD_ID = "90664f99-0982-45e2-a76b-61ff3539703c";
-
-describe("encrypted PIM codecs", () => {
+describe("PIM projections and dates", () => {
   test("encodes browser dates as compact UTC iCalendar values", () => {
     expect(dateToIcalendarUtc(new Date("2026-08-23T12:34:56Z"))).toBe(
       "20260823T123456Z",
@@ -33,135 +24,6 @@ describe("encrypted PIM codecs", () => {
     expect(() => localDateTimeToIcalendarUtc("2026-02-30T12:34")).toThrow(
       /does not exist/i,
     );
-  });
-
-  test("accepts a well-formed field operation", () => {
-    const operation = decodePimOperation(
-      encode({
-        operation: "upsert",
-        resource_kind: "task",
-        resource_id: RESOURCE_ID,
-        dependencies: [HEAD_ID],
-        fields: {
-          title: { type: "text", value: "Ship beta" },
-          completed: { type: "boolean", value: false },
-        },
-        raw_projection: new Uint8Array(),
-      }),
-    );
-    expect(operation.resource_id).toBe(RESOURCE_ID);
-    expect(operation.schema_version).toBe(1);
-  });
-
-  test("accepts rich schema v2 values and rejects future schemas", () => {
-    const payload = {
-      operation: "upsert",
-      schema_version: CURRENT_PIM_SCHEMA_VERSION,
-      resource_kind: "task",
-      resource_id: RESOURCE_ID,
-      dependencies: [HEAD_ID],
-      fields: {
-        due_at: {
-          type: "record",
-          value: {
-            kind: "zoned_datetime",
-            local: "20260828T183000",
-            timezone: "Asia/Tbilisi",
-            utc: "20260828T143000Z",
-          },
-        },
-        categories: { type: "text_list", value: ["Release", "Work"] },
-      },
-      raw_projection: new Uint8Array(),
-    };
-    expect(decodePimOperation(encode(payload)).schema_version).toBe(2);
-    expect(() =>
-      decodePimOperation(encode({ ...payload, schema_version: 3 })),
-    ).toThrow(/unsupported schema version/i);
-  });
-
-  test("rejects values that only satisfy a TypeScript cast", () => {
-    expect(() =>
-      decodePimOperation(
-        encode({
-          operation: "upsert",
-          resource_kind: "task",
-          resource_id: RESOURCE_ID,
-          dependencies: [],
-          fields: { completed: { type: "boolean", value: "false" } },
-          raw_projection: new Uint8Array(),
-        }),
-      ),
-    ).toThrow("invalid");
-  });
-
-  test("refuses to encode invalid operations and snapshots", () => {
-    expect(() => encodePimOperation({
-      operation: "delete",
-      resource_kind: "task",
-      resource_id: RESOURCE_ID,
-      dependencies: [HEAD_ID, RESOURCE_ID],
-      projection_resource_id: null,
-    })).toThrow(/invalid envelope/i);
-    expect(() => encodePimSnapshot({
-      schema_version: 2,
-      covers_through_space_seq: 1,
-      resource_kind: "contact",
-      resource_id: RESOURCE_ID,
-      branches: [],
-    })).toThrow(/invalid/i);
-  });
-
-  test("preserves a tombstone snapshot with an empty projection", () => {
-    const snapshot = decodePimSnapshot(
-      encode({
-        schema_version: 2,
-        covers_through_space_seq: 42,
-        resource_kind: "contact",
-        resource_id: RESOURCE_ID,
-        branches: [{
-          projection_resource_id: "alice.vcf",
-          head_operation_id: HEAD_ID,
-          deleted: true,
-          materialized_projection: new Uint8Array(),
-        }],
-      }),
-    );
-    expect(snapshot.branches[0].deleted).toBe(true);
-  });
-
-  test("rejects a live snapshot without materialized data", () => {
-    expect(() =>
-      decodePimSnapshot(
-        encode({
-          schema_version: 2,
-          covers_through_space_seq: 42,
-          resource_kind: "contact",
-          resource_id: RESOURCE_ID,
-          branches: [{
-            projection_resource_id: "alice.vcf",
-            head_operation_id: HEAD_ID,
-            deleted: false,
-            materialized_projection: new Uint8Array(),
-          }],
-        }),
-      ),
-    ).toThrow("must contain");
-  });
-
-  test("rejects multi-parent PIM v1 operations", () => {
-    const encoded = encode({
-      operation: "delete",
-      resource_kind: "task",
-      resource_id: "00000000-0000-4000-8000-000000000001",
-      dependencies: [
-        "00000000-0000-4000-8000-000000000002",
-        "00000000-0000-4000-8000-000000000003",
-      ],
-      projection_resource_id: null,
-    });
-
-    expect(() => decodePimOperation(encoded)).toThrow(/invalid envelope/i);
   });
 
   test("reads parameterized and folded vCard properties", () => {

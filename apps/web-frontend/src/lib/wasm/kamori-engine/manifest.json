@@ -87,15 +87,15 @@
     "packages/crypto-core-lib/src/recovery.rs": "93bfa1b239ef107ccf070f8999016bb1bba9dc139e8d13bb82aa554a9e0ad276",
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
-    "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
+    "packages/crypto-core-lib/src/wasm_bindings.rs": "8e06db834bd2ecd478c1ed3dc49695adae5e09ac683c6fa7bfefc829d9ec8491",
     "packages/crypto-core-lib/src/web_api.rs": "82eefa5efd2d2c8d014271a30ba456d74d1c2f2519a3c2767edcdd593992a55c",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
     "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
   },
   "outputs": {
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "030aa414cd35b13ce1b496e2cf13f7e1e4d5559913ee2b2e47fc7591f32ff809",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "ca156c0bfbc70c6b8aa99d3a2c5e961e660eadfa47871345ef7bc4fa34fe0579",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "74f172e92603238f8b5fbe79c1086af63d35bbcc74577eb6c65fe1955c8c2fbb",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "73a30113bc28f61dc176c755da42f482ae33b4ac76af05b329633042ea7525c6"
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "1c9b86957c8718e18e6b87deb83145bb9312fd38ed626953004bb948f9d4eeed",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "8790c16a7b135a6f4014e909c21ed3ec2cf1be76a9aef875f760f6836732a07c",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "222016d56f3a7247d7af71c1ae2c1644a4e0f713edfbf65edc900323b2c72954",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "2a52f48be0648b0421ce049bcd3e8fa18a38d8b788deafa50b7edce5e79cf22f"
   }
 }

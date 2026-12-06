@@ -374,21 +374,6 @@ export class WebEngine {
 if (Symbol.dispose) WebEngine.prototype[Symbol.dispose] = WebEngine.prototype.free;
 
 /**
- * @param {string} default_projection_resource_id
- * @param {any} nodes
- * @returns {any}
- */
-export function assign_pim_branch_graph(default_projection_resource_id, nodes) {
-    const ptr0 = passStringToWasm0(default_projection_resource_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.assign_pim_branch_graph(ptr0, len0, nodes);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return takeFromExternrefTable0(ret[0]);
-}
-
-/**
  * @param {any} encrypted
  * @param {Uint8Array | number[]} recipient_private_key
  * @returns {Uint8Array}
@@ -676,32 +661,6 @@ export function master_key_to_recovery_phrase(master_key) {
 }
 
 /**
- * @param {any} operation
- * @param {string | null} [existing_projection]
- * @returns {string}
- */
-export function materialize_pim_operation(operation, existing_projection) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        var ptr0 = isLikeNone(existing_projection) ? 0 : passStringToWasm0(existing_projection, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len0 = WASM_VECTOR_LEN;
-        const ret = wasm.materialize_pim_operation(operation, ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
  * @param {string} flow_id
  * @param {Uint8Array | number[]} password
  * @param {Uint8Array | number[]} opaque_server_message
@@ -786,23 +745,6 @@ export function opaque_signup_start(password) {
 }
 
 /**
- * @param {any} envelope
- * @param {Uint8Array | number[]} space_key
- * @returns {Uint8Array}
- */
-export function open_operation_envelope(envelope, space_key) {
-    const ptr0 = passArray8ToWasm0(space_key, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.open_operation_envelope(envelope, ptr0, len0);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
-    }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
-}
-
-/**
  * Validates a 24-word BIP-39 kit and restores its exact account master key.
  * @param {string} phrase
  * @returns {Uint8Array}
@@ -820,6 +762,8 @@ export function recovery_phrase_to_master_key(phrase) {
 }
 
 /**
+ * Seals an operation envelope. The web app's engine seals its own; the web
+ * engine stand uses this to seal an operation as another device would.
  * @param {string} space_id
  * @param {string} stream_id
  * @param {string} client_op_id
@@ -893,19 +837,6 @@ export function unwrap_account_master_key(export_key, encrypted) {
     var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v3;
-}
-
-/**
- * @param {any} envelope
- * @param {Uint8Array | number[]} signing_public_key
- */
-export function verify_operation_envelope(envelope, signing_public_key) {
-    const ptr0 = passArray8ToWasm0(signing_public_key, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.verify_operation_envelope(envelope, ptr0, len0);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
 }
 
 /**
@@ -1579,12 +1510,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1702, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1700, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 922, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 920, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_);
             return ret;
         },
