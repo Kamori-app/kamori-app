@@ -417,6 +417,53 @@ test("a_damaged_slot_header_is_set_aside", async ({ page }) => {
   expect(await snapshot(page, generation(owner, 0))).toEqual(before);
 });
 
+// A worker whose browser refuses the pool's files with `error` (a `DOMException` name):
+// `createFile` for a slot file it creates, `access` for every file it opens.
+function faultyStorage(where: "createFile" | "access", error: string) {
+  const patch = where === "createFile"
+    ? `const create = FileSystemDirectoryHandle.prototype.getFileHandle;
+FileSystemDirectoryHandle.prototype.getFileHandle = function (name, options) {
+  if (options?.create && !name.startsWith(".") && name !== "generation") return Promise.reject(new DOMException("refused by the stand", ${JSON.stringify(error)}));
+  return create.call(this, name, options);
+};`
+    : `FileSystemFileHandle.prototype.createSyncAccessHandle = function () {
+  return Promise.reject(new DOMException("refused by the stand", ${JSON.stringify(error)}));
+};`;
+  replaced["/engine-worker.js"] = { type: "text/javascript", body: `${patch}\n${engineWorker}` };
+}
+
+test("a_pool_that_cannot_grow_is_storage_unavailable_and_nothing_is_set_aside", async ({ page }) => {
+  faultyStorage("createFile", "QuotaExceededError");
+  await page.goto(origin);
+  const owner = account();
+  expect((await refusal(page, "open", openOptions(owner))).code).toBe("storage_unavailable");
+  expect((await refusal(page, "setAsideUnreadable", { scope: owner.scope, masterKey: bytes(owner.masterKey) })).code)
+    .toBe("storage_unavailable");
+  expect(await files(page, "read", `kamori-web/${owner.scope}/generation`)).toBeNull();
+  expect(await files(page, "exists", generation(owner, 1))).toBe(false);
+});
+
+test("a_storage_fault_on_a_readable_cache_sets_nothing_aside", async ({ page }) => {
+  const { owner, home } = await accountWithAnItem(page);
+  const before = await snapshot(page, generation(owner, 0));
+
+  faultyStorage("access", "UnknownError");
+  await page.evaluate(() => (globalThis as any).stand.restart());
+  expect((await refusal(page, "open", openOptions(owner))).code).toBe("storage_unavailable");
+  expect((await refusal(page, "setAsideUnreadable", { scope: owner.scope, masterKey: bytes(owner.masterKey) })).code)
+    .toBe("storage_unavailable");
+  expect(await files(page, "read", `kamori-web/${owner.scope}/generation`)).toBeNull();
+  expect(await files(page, "exists", generation(owner, 1))).toBe(false);
+  expect(await snapshot(page, generation(owner, 0))).toEqual(before);
+
+  // The fault passes: the same cache opens with its item.
+  replaced = {};
+  await page.evaluate(() => (globalThis as any).stand.restart());
+  await open(page, owner);
+  await register(page, home);
+  expect(await titles(page, home)).toEqual(["Water the plants"]);
+});
+
 test("set_aside_twice_keeps_both", async ({ page }) => {
   const { owner, home } = await accountWithAnItem(page);
   const first = await snapshot(page, generation(owner, 0));

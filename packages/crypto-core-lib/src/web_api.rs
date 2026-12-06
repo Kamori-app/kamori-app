@@ -68,24 +68,42 @@ thread_local! {
 }
 
 /// The browser gives the engine no storage it can keep: it has no OPFS, the window
-/// is private, or another worker holds the account's pool.
+/// is private, another worker holds the account's pool, or the browser refused an
+/// operation on its files (no space left, an I/O fault). The page tries again later;
+/// nothing is set aside for it.
 #[derive(Debug, thiserror::Error)]
 #[error("the browser's storage is unavailable: {0}")]
 struct StorageUnavailable(String);
 
-/// The pool of the current generation cannot be taken although the browser has
-/// storage: a slot header is damaged, for one. Like a cache the key does not open,
-/// it is set aside, and its files stay as they are.
+/// The pool of the current generation cannot be taken because of what its files
+/// hold: a slot header is damaged, or two slots name the same file. Like a cache the
+/// key does not open, it is set aside once a second read says the same, and its
+/// files stay as they are.
 #[derive(Debug, thiserror::Error)]
 #[error("the cache storage cannot be read: {0}")]
 struct PoolUnreadable(String);
 
 /// Why a generation's pool was not taken.
 enum PoolRefused {
-    /// The browser keeps no files for the engine, or another worker holds them.
+    /// The browser keeps no files for the engine, another worker holds them, or the
+    /// browser refused an operation on them.
     Storage(StorageUnavailable),
-    /// The files are there, but not as a pool the engine can take.
+    /// The files are there, but what they hold is not a pool the engine can take.
     Unreadable(PoolUnreadable),
+}
+
+impl PoolRefused {
+    /// Only what the files themselves say makes a pool unreadable: the same answer
+    /// comes back however often they are read. Every other refusal, a failure to grow
+    /// the pool among them, is the browser's and may pass.
+    fn of(action: &str, error: OpfsSAHError) -> Self {
+        match error {
+            OpfsSAHError::InvalidHeader { .. } | OpfsSAHError::DuplicateFilename(_) => {
+                Self::Unreadable(PoolUnreadable(format!("{action}: {error}")))
+            }
+            error => Self::Storage(StorageUnavailable(format!("{action}: {error}"))),
+        }
+    }
 }
 
 impl From<PoolRefused> for anyhow::Error {
@@ -491,7 +509,9 @@ impl WebEngine {
     /// Moves the account to a new generation when its cache cannot be read, so that
     /// the next `open` starts an empty one. The old generation is left as it is. A
     /// cache that the key opens is not set aside, and one that does not exist yet
-    /// needs nothing. Answers the generation that `open` uses now.
+    /// needs nothing. Only a refusal that two reads confirm sets a cache aside: a
+    /// fault of the browser's storage is `storage_unavailable` and changes nothing.
+    /// Answers the generation that `open` uses now.
     #[wasm_bindgen(js_name = setAsideUnreadable)]
     pub async fn set_aside_unreadable(options: JsValue) -> Result<JsValue, JsValue> {
         let options: SetAsideOptions = from_js(options, "set-aside options")?;
@@ -1060,20 +1080,29 @@ async fn set_aside(options: SetAsideOptions) -> anyhow::Result<u64> {
     let _slot = EngineSlot::take()?;
     let scope_directory = scope_directory(scope).await?;
     let generation = current_generation(&scope_directory).await?;
-    match install_pool(&pool_directory(scope, generation)).await {
-        Ok(pool) => {
-            let unreadable = unreadable(&pool, &key);
-            // Nothing is open on the pool now.
-            release(&pool)?;
-            if !unreadable? {
-                return Ok(generation);
+    // Asked twice, as a key that does not open the cache is: one read does not decide.
+    let mut refusals = 0;
+    loop {
+        match install_pool(&pool_directory(scope, generation)).await {
+            Ok(pool) => {
+                let unreadable = unreadable(&pool, &key);
+                // Nothing is open on the pool now.
+                release(&pool)?;
+                if !unreadable? {
+                    return Ok(generation);
+                }
+                break;
             }
+            Err(PoolRefused::Unreadable(error)) => {
+                refusals += 1;
+                if refusals == 2 {
+                    // Not taken, and not touched: the next generation starts beside it.
+                    tracing::warn!(%error, generation, "setting aside a pool that cannot be taken");
+                    break;
+                }
+            }
+            Err(refused @ PoolRefused::Storage(_)) => return Err(refused.into()),
         }
-        // Not taken, and not touched: the next generation starts beside it.
-        Err(PoolRefused::Unreadable(error)) => {
-            tracing::warn!(%error, generation, "setting aside a pool that cannot be taken");
-        }
-        Err(refused @ PoolRefused::Storage(_)) => return Err(refused.into()),
     }
     // A generation that exists is never reused, even one the file does not name.
     let mut next = generation + 1;
@@ -1103,9 +1132,9 @@ fn pool_directory(scope: &str, generation: u64) -> String {
 /// Takes the pool of a generation as SQLite's default storage. Another worker that is
 /// ending may still hold it for a moment, so that is retried for a while.
 ///
-/// Only a browser that keeps no files, or files held by another worker, is
-/// `Storage`: any other refusal is about this generation's files, which a new
-/// generation leaves behind.
+/// Only what this generation's files hold is `Unreadable` (see [`PoolRefused::of`]),
+/// which a new generation leaves behind. A browser that keeps no files, files held by
+/// another worker, and every other refusal of the browser are `Storage`.
 async fn install_pool(directory: &str) -> Result<OpfsSAHPoolUtil, PoolRefused> {
     let started = rt::now_unix_ms();
     loop {
@@ -1118,9 +1147,7 @@ async fn install_pool(directory: &str) -> Result<OpfsSAHPoolUtil, PoolRefused> {
             Ok(pool) => {
                 if let Err(error) = pool.ensure_capacity(POOL_CAPACITY).await {
                     let _ = release(&pool);
-                    return Err(PoolRefused::Unreadable(PoolUnreadable(format!(
-                        "grow the cache storage: {error}"
-                    ))));
+                    return Err(PoolRefused::of("grow the cache storage", error));
                 }
                 return Ok(pool);
             }
@@ -1137,11 +1164,7 @@ async fn install_pool(directory: &str) -> Result<OpfsSAHPoolUtil, PoolRefused> {
                     "another worker holds the cache storage: {error}"
                 ))));
             }
-            Err(error) => {
-                return Err(PoolRefused::Unreadable(PoolUnreadable(format!(
-                    "open the cache storage: {error}"
-                ))));
-            }
+            Err(error) => return Err(PoolRefused::of("open the cache storage", error)),
         }
     }
 }

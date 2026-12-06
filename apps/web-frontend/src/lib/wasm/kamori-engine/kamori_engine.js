@@ -278,7 +278,9 @@ export class WebEngine {
      * Moves the account to a new generation when its cache cannot be read, so that
      * the next `open` starts an empty one. The old generation is left as it is. A
      * cache that the key opens is not set aside, and one that does not exist yet
-     * needs nothing. Answers the generation that `open` uses now.
+     * needs nothing. Only a refusal that two reads confirm sets a cache aside: a
+     * fault of the browser's storage is `storage_unavailable` and changes nothing.
+     * Answers the generation that `open` uses now.
      * @param {any} options
      * @returns {Promise<any>}
      */
