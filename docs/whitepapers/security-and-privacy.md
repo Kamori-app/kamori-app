@@ -84,16 +84,33 @@ named by a hash of the account rather than your username.
   windows do, Kamori says so and does not work there; it never keeps your
   data only in memory. A private window that does give storage forgets the
   data when it closes, including edits not sent yet.
+- **Storage faults.** If the device's storage fails under the database (a full
+  disk, a failing browser storage), Kamori says so in place of the data and
+  tries again by itself; the data comes back without a reload once the
+  storage works again. Nothing is set aside or deleted for such a fault.
 - **Without a network.** While the page is open, edits are saved and wait
   until the network returns. Opening Kamori without a network after a reload
   does not work yet.
 - **A database that cannot be read** is set aside, not deleted, and the data
-  is loaded again from the server. Edits that never left that database stay
-  in it and are not sent. A set-aside database keeps taking space in the
-  browser until the account is deleted.
+  is loaded again from the server. Kamori sets it aside only when its files
+  refuse two reads, never for a fault of the storage itself. Edits that never
+  left that database stay in it and are not sent yet; every tab of the
+  account says so until you hide the notice. A set-aside database keeps taking
+  space in the browser until the account is deleted.
 - **Signing out** keeps the encrypted database and its unsent edits for your
-  next sign-in. If an edit may not have been saved because the session ended,
-  the app says so and asks you to check it after you sign in again.
+  next sign-in, and says when unsent edits stay on this device. It also
+  forgets the key that let this browser unlock your data by itself (local
+  unlock): the next sign-in here needs your password or your Data Recovery
+  Kit. The sign-out is kept on the device, so that every tab of the account
+  signs out without asking the server, and no page restores the session by
+  itself until you sign in again. If the server cannot be reached, you are
+  signed out here all the same, the app says so, and it ends the server
+  session when the device is online again. If an edit may not have been saved
+  because the session ended, the app says so and asks you to check it after
+  you sign in again.
+- **The back-forward cache.** A Kamori page that the browser keeps for its
+  Back button keeps no key there: it comes back locked, and unlocks again by
+  itself only with a working session and local unlock.
 - **Edits that wait for new keys** cannot be deleted; a later version of
   Kamori re-encrypts and sends them.
 - **Deleting your account** also removes this browser's database for it. If

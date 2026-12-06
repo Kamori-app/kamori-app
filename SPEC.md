@@ -237,9 +237,14 @@ without changing this envelope or tying durable history to MLS messages.
   `<scope>` is a hash of the account, not its username. The cache key is
   derived from the account's master key, so the file is readable only after
   that account signs in. Device and space keys stay in the encrypted IndexedDB
-  vault. A cache that cannot be read is set aside, not deleted: the account
-  moves to a new generation, the old files stay as they were, and the user is
-  told that the data is being loaded again from the server. A service worker
+  vault. A cache that cannot be read is set aside, not deleted: only when its
+  files refuse two reads (a fault of the storage itself, such as a full disk
+  or an I/O error, is `storage_unavailable` and sets nothing aside), the
+  account moves to a new generation, the old files stay as they were, and
+  every tab of the account shows a notice, kept in `localStorage` until the
+  user hides it, that edits not sent yet may stay in the set-aside copy. A
+  storage fault shows its own message in place of the data, and the page asks
+  the engine again every 5 s until the storage works. A service worker
   caches the shell; it does not precache the engine module, which the browser
   caches when it first loads it.
 - Web asks the browser for persistent storage. While the browser refuses it,
@@ -266,6 +271,21 @@ without changing this envelope or tying durable history to MLS messages.
 - Web works without a network only while a page is open: edits are saved and
   wait in the queue. Starting Kamori without a network after a reload is not
   supported yet.
+- The worker opens the engine only for the API origin of its build (a build
+  for a loopback API also accepts loopback origins, for development and the
+  test stands); any other `cloudBaseUrl` is refused with `api_origin_refused`.
+- A sign-out is kept in `localStorage` (`kamori-web-engine:signed-out`: the
+  scope and an id), announced on the account's channel whatever the state of
+  the page's engine client, and cleared by the next sign-in. A tab that misses
+  the message stops on the storage event; no page restores a session from the
+  cookie while it is set. A page going into the back-forward cache ends its
+  engine client and locks its vault; brought back, it restores the session
+  only through the cookie and local unlock. Log out forgets the local-unlock
+  record and says that the next sign-in needs the password or the Data
+  Recovery Kit, and whether unsent edits stay on the device. A logout the
+  server does not confirm signs out locally, says so, and is sent again
+  (`kamori-web-engine:logout-pending`) for the same account only, without
+  keeping the refreshed token.
 - Signing out keeps the account's encrypted cache and its unsent edits for the
   next sign-in. Before an own sign-out ends, the page waits up to 5 s for saves
   already under way; if an edit might not have reached the cache because the
