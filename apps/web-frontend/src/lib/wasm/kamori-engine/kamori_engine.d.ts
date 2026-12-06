@@ -55,7 +55,8 @@ export class WebEngine {
      *
      * `access_tokens(rejected)` gets an access token from the page. `rejected` is the
      * token the server has just refused, or `null` for the first request. Its promise
-     * answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
+     * answers `{token}`, or `{code}` with `session_ended`, `offline` or another code.
+     * Any other code, `account_changed` among them, is taken as `unavailable`.
      */
     static open(options: any, access_tokens: Function): Promise<WebEngine>;
     registerSpaceKey(space_id: string, epoch: number, key: Uint8Array | number[], sync_start_seq: string): Promise<void>;

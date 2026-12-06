@@ -445,7 +445,8 @@ impl WebEngine {
     ///
     /// `access_tokens(rejected)` gets an access token from the page. `rejected` is the
     /// token the server has just refused, or `null` for the first request. Its promise
-    /// answers `{token}`, or `{code}` with `session_ended`, `unavailable` or `offline`.
+    /// answers `{token}`, or `{code}` with `session_ended`, `offline` or another code.
+    /// Any other code, `account_changed` among them, is taken as `unavailable`.
     pub async fn open(
         options: JsValue,
         access_tokens: js_sys::Function,

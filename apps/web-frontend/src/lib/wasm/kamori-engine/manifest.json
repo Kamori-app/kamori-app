@@ -88,14 +88,14 @@
     "packages/crypto-core-lib/src/secret_vault.rs": "37ef2d50f9d943556d278fe93feeb29f271e55652bf38a21a5c2ee17ab87480b",
     "packages/crypto-core-lib/src/tests.rs": "091bf3c74a531e6d1d0bb09baee45e940f51e4094d123d2cbfd9c76430de7a9a",
     "packages/crypto-core-lib/src/wasm_bindings.rs": "38d463494955d98e5d50053f84bc61f9ac4a0690324862fbf1d658d8a64fa837",
-    "packages/crypto-core-lib/src/web_api.rs": "5f11c362490b7c1d8bc4d9cfce284bfe607a775c2963b8e8cf982e8a08e22052",
+    "packages/crypto-core-lib/src/web_api.rs": "ee3421b6486ff1ad9ff78461fa54fb641875eeef6c8a6e8ba0d8ff1456997326",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
     "scripts/web-crypto-wasm.mjs": "bf360657b2e6b1c88571c5df4fbecf57f8ca097b16363a43dc97c202040135f3"
   },
   "outputs": {
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "7c2e4cd373e1bb7b1fe60ab7fa3f245bbc317f85fd5a881b86c05360d59f9810",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "ff85b8fb4d574af5f410a35423fc17e1c013bdebdf2283665b49961836ee2db2",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "8647e541053fe201fd003c3c00a061919c81b5bf25ab2efb9f2d194c62165c27",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "e1eddd623473abb538df3d11833ee6dd3a8fbef91058732d88e79cea3722d63e",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "d1ffb77a2f10275afd7d820955ea90dfc0d8678e558ce93d20ffc7351f1b9376",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "856a67678ad738014fdbda13b5a1d9eebe96ee3ae0be7d8216f2e3293bc876b0",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "2d6cb96c8afff4b1a9457ce439b508de5b027641ccece50754a169bdee0c11a6"
   }
 }
