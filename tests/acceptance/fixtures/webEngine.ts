@@ -27,7 +27,7 @@ let notices: unknown[] = [];
 // spec's answers in turn; a refresh without one fails as a lost request does.
 const session = {
   token: "stand-access" as string | null,
-  refreshes: [] as ({ access_token: string } | { error: Record<string, unknown> })[],
+  refreshes: [] as ({ access_token: string; username: string } | { error: Record<string, unknown> })[],
   refreshed: 0,
   /** The `rejected` of every request for a token, in order. */
   asked: [] as (string | null)[],
@@ -42,6 +42,10 @@ const answers = accessTokenAnswers({
     return next;
   },
   onAccessTokenRotated: token => { session.token = token; },
+}, {
+  // The engine's account, as the app gives it: a refresh must stay with its user.
+  scope: "stand:alice@example.test",
+  scopeOf: async username => `stand:${username}`,
 });
 
 /** Sets the page's token and the answers of its refreshes, and forgets what was asked. */

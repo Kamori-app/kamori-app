@@ -688,7 +688,7 @@ test("401_asks_the_page_for_a_token_once", async ({ page }) => {
   await page.goto(origin);
   // The page's token has expired; its refresh gives the one the server takes.
   cloud.accepted = "fresh";
-  await pageTokens(page, "stale", [{ access_token: "fresh" }]);
+  await pageTokens(page, "stale", [{ access_token: "fresh", username: "alice@example.test" }]);
   await open(page, owner);
   await register(page, first);
   await register(page, second);
@@ -713,7 +713,7 @@ test("only_the_page_ends_the_engine_session", async ({ page }) => {
   await open(page, owner);
   await register(page, home);
   expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
-  await pageTokens(page, "stale", [{ access_token: "fresh" }]);
+  await pageTokens(page, "stale", [{ access_token: "fresh", username: "alice@example.test" }]);
   expect((await sync(page, home)).stopped).toBeNull();
 
   // Kamori refuses the refresh with its own 401: the session has ended.
@@ -729,7 +729,7 @@ test("a_refused_new_token_is_access_refused_not_session_ended", async ({ page })
   await page.goto(origin);
   // The page's refresh works, but the server refuses the token it gives as well.
   cloud.accepted = "newer";
-  await pageTokens(page, "stale", [{ access_token: "fresh" }]);
+  await pageTokens(page, "stale", [{ access_token: "fresh", username: "alice@example.test" }]);
   await open(page, owner);
   await register(page, first);
   expect((await sync(page, first)).stopped?.reason).toBe("access_refused");
@@ -737,9 +737,25 @@ test("a_refused_new_token_is_access_refused_not_session_ended", async ({ page })
   expect((await statuses(page)).find(status => status.spaceId === first.spaceId)?.stopped).toBe("access_refused");
 
   // The session goes on: the next token is taken, and the stop is gone.
-  await pageTokens(page, "fresh", [{ access_token: "newer" }]);
+  await pageTokens(page, "fresh", [{ access_token: "newer", username: "alice@example.test" }]);
   expect((await sync(page, first)).stopped).toBeNull();
   expect((await statuses(page)).find(status => status.spaceId === first.spaceId)?.stopped).toBeNull();
+});
+
+test("a_refreshed_token_of_another_account_does_not_reach_the_engine", async ({ page }) => {
+  const owner = account();
+  const home = space();
+  await page.goto(origin);
+  // Another account has signed in in another tab: the page's refresh finds its session.
+  cloud.accepted = "theirs";
+  await pageTokens(page, "stale", [{ access_token: "theirs", username: "bob@example.test" }]);
+  await open(page, owner);
+  await register(page, home);
+
+  expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
+  // Neither the engine nor the page took bob's token.
+  expect(await session(page)).toEqual({ token: "stale", refreshed: 1, asked: [null, "stale"] });
+  expect(engineRequests().map(seen => seen.bearer)).not.toContain("theirs");
 });
 
 test("engine_requests_carry_no_cookies", async ({ page, context }) => {
