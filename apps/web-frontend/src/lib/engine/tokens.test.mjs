@@ -12,8 +12,11 @@ afterEach(() => {
   else Reflect.deleteProperty(globalThis, "navigator");
 });
 
-/** A page whose token is `token`; `refresh` is its cookie refresh; `account` the engine's account, if checked. */
-function page(token, refresh, account) {
+/** The engine of alice's account; a scope here is `scope:` and the username. */
+const alice = { scope: "scope:alice", scopeOf: async (username) => `scope:${username}` };
+
+/** A page whose token is `token`; `refresh` is its cookie refresh; `account` the engine's account. */
+function page(token, refresh, account = alice) {
   const events = { refreshes: 0, rotated: [], ended: 0 };
   const session = {
     getAccessToken: () => token,
@@ -32,9 +35,6 @@ function page(token, refresh, account) {
   return { answers: accessTokenAnswers(session, account), events };
 }
 
-/** The engine of alice's account; a scope here is `scope:` and the username. */
-const alice = { scope: "scope:alice", scopeOf: async (username) => `scope:${username}` };
-
 /** What the real refresh request throws when the server answers `response`. */
 const refreshAnswering = (response) => async () => {
   globalThis.fetch = async () => response;
@@ -45,13 +45,13 @@ const msgpack = (body, status) =>
   new Response(encode(body), { status, headers: { "content-type": "application/msgpack" } });
 
 test("the_first_request_gets_the_page_token_without_a_refresh", async () => {
-  const { answers, events } = page("current", async () => ({ access_token: "new" }));
+  const { answers, events } = page("current", async () => ({ access_token: "new", username: "alice" }));
   expect(await answers(null)).toEqual({ token: "current" });
   expect(events.refreshes).toBe(0);
 });
 
 test("a_rejected_token_is_refreshed_and_kept_by_the_page", async () => {
-  const { answers, events } = page("current", async () => ({ access_token: "new" }));
+  const { answers, events } = page("current", async () => ({ access_token: "new", username: "alice" }));
   expect(await answers("current")).toEqual({ token: "new" });
   expect(events.rotated).toEqual(["new"]);
   // The page has moved on: a token rejected before that is answered with the new one.
@@ -60,7 +60,7 @@ test("a_rejected_token_is_refreshed_and_kept_by_the_page", async () => {
 });
 
 test("a_page_without_a_token_refreshes", async () => {
-  const { answers, events } = page(null, async () => ({ access_token: "new" }));
+  const { answers, events } = page(null, async () => ({ access_token: "new", username: "alice" }));
   expect(await answers(null)).toEqual({ token: "new" });
   expect(events.refreshes).toBe(1);
 });
@@ -70,7 +70,7 @@ test("overlapping_requests_share_one_refresh", async () => {
   const { answers, events } = page("current", () => new Promise((resolve) => (finish = resolve)));
   const both = Promise.all([answers("current"), answers("current")]);
   await Promise.resolve();
-  finish({ access_token: "new" });
+  finish({ access_token: "new", username: "alice" });
   expect(await both).toEqual([{ token: "new" }, { token: "new" }]);
   expect(events.refreshes).toBe(1);
 });
@@ -181,12 +181,12 @@ test("an_answer_the_engine_does_not_know_is_unavailable", async () => {
 
 test("a_refresh_to_another_account_is_refused", async () => {
   // The session's cookie now belongs to bob, who signed in in another tab.
-  const { answers, events } = page("current", async () => ({ access_token: "bobs", username: "bob" }), alice);
+  const { answers, events } = page("current", async () => ({ access_token: "bobs", username: "bob" }));
   expect(await answers("current")).toEqual({ code: "account_changed" });
   // The page does not keep bob's token for alice's engine either.
   expect(events.rotated).toEqual([]);
 
-  const answer = (username) => page("current", async () => ({ access_token: "new", username }), alice).answers("current");
+  const answer = (username) => page("current", async () => ({ access_token: "new", username })).answers("current");
   expect(await answer("alice")).toEqual({ token: "new" });
   expect(await answer(undefined)).toEqual({ code: "account_changed" });
 });

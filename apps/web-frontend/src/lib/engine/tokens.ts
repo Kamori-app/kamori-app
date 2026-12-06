@@ -30,13 +30,13 @@ export interface EngineAccount {
 /**
  * Answers the engine's requests for a token. The page's current token is given
  * unless it is the one the server has just refused; only then is the session
- * refreshed, once for every request that overlaps. With `account`, a refresh
- * that finds another account's session (signed in in another tab) answers
+ * refreshed, once for every request that overlaps. A refresh that finds another
+ * account's session than `account` (signed in in another tab) answers
  * `account_changed`, and its token goes neither to the engine nor to the page.
  */
 export function accessTokenAnswers(
   session: PageSession,
-  account?: EngineAccount,
+  account: EngineAccount,
 ): (rejected: string | null) => Promise<AccessTokenAnswer> {
   let refreshing: Promise<AccessTokenAnswer> | null = null;
   const refresh = async (): Promise<AccessTokenAnswer> => {
@@ -44,10 +44,8 @@ export function accessTokenAnswers(
       const rotated = await session.refresh();
       const token = typeof rotated?.access_token === "string" ? rotated.access_token.trim() : "";
       if (!token) return { code: "unavailable" };
-      if (account) {
-        const username = typeof rotated?.username === "string" ? rotated.username : "";
-        if (!username || (await account.scopeOf(username)) !== account.scope) return { code: "account_changed" };
-      }
+      const username = typeof rotated?.username === "string" ? rotated.username : "";
+      if (!username || (await account.scopeOf(username)) !== account.scope) return { code: "account_changed" };
       session.onAccessTokenRotated?.(token);
       return { token };
     } catch (error) {

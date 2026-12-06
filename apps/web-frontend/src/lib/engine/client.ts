@@ -73,7 +73,12 @@ export interface EngineClientOptions {
    * engine with this tab's vault and registers the keys of its catalog.
    */
   bootstrap(engine: LocalEngine): Promise<void>;
-  /** The page's answers to the engine's requests for an access token (`accessTokenAnswers`). */
+  /**
+   * The page's answers to the engine's requests for an access token
+   * (`accessTokenAnswers` with this client's account). They must check the
+   * account: a token refreshed for another account's session is answered
+   * `account_changed`, never handed over, and this client then stops.
+   */
   accessTokens(rejected: string | null): Promise<AccessTokenAnswer>;
   createWorker?(): EngineWorker;
   openChannel?(name: string): TabChannel;
