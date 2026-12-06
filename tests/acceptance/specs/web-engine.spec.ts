@@ -58,7 +58,7 @@ let cloud: {
 type Seen = { method: string; path: string; bearer: string | null; cookie: string | null };
 let requests: Seen[];
 
-function bundle(kind: "page" | "tabs" | "worker" | "helper") {
+function bundle(kind: "page" | "pim" | "tabs" | "worker" | "helper") {
   const compiled = spawnSync("bun", [new URL("../fixtures/webEngine.bundle.mjs", import.meta.url).pathname, kind], {
     encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
   });
@@ -120,6 +120,11 @@ test.beforeAll(async () => {
   const files: Record<string, StandFile> = {
     "/": { type: "text/html", body: readFileSync(new URL("../fixtures/webEngine.html", import.meta.url)) },
     "/stand.js": { type: "text/javascript", body: bundle("page") },
+    "/pim": {
+      type: "text/html",
+      body: '<!doctype html><html><head><meta charset="utf-8"><title>Kamori PIM stand</title></head><body><script type="module" src="/pim.js"></script></body></html>',
+    },
+    "/pim.js": { type: "text/javascript", body: bundle("pim") },
     "/tabs": { type: "text/html", body: readFileSync(new URL("../fixtures/webEngineTabs.html", import.meta.url)) },
     "/tabs.js": { type: "text/javascript", body: bundle("tabs") },
     "/engine-worker.js": { type: "text/javascript", body: engineWorker },
@@ -1089,6 +1094,240 @@ test("a_number_javascript_cannot_hold_leaves_the_item_listed", async ({ page }) 
   const bread = items.find(listed => listed.itemId === item)!;
   expect(bread.fields).not.toHaveProperty("priority");
   expect(bread.payload).toContain("PRIORITY:9007199254740993");
+});
+
+// --- PIM fields from the core ------------------------------------------------------
+
+const corpusRoot = new URL("../../fixtures/pim/", import.meta.url);
+type CorpusSample = { instant?: string; day?: string; occurs: boolean; title?: string; start?: string; end?: string;
+  start_day?: string; end_day?: string; location?: string; notes?: string };
+type CorpusFixture = { file: string; kind: string; uid: string; fields: Record<string, unknown>; display: CorpusSample[] };
+const corpus: CorpusFixture[] = JSON.parse(readFileSync(new URL("corpus.json", corpusRoot), "utf8"));
+const crlf = (...lines: string[]) => [...lines, ""].join("\r\n");
+
+/** The stand page with the PIM editors, an open engine and one registered space. */
+async function pimStand(page: Page) {
+  const owner = account();
+  const home = space();
+  await page.goto(`${origin}/pim`);
+  await page.waitForFunction(() => (globalThis as any).standPim);
+  await open(page, owner);
+  await register(page, home);
+  const other = device();
+  devicesOfTheSpace(owner, other);
+  return { home, other };
+}
+
+/** Items another client wrote as text, synced into the engine; their ids in order. */
+async function importedItems(page: Page, home: Space, author: Device, items: { kind: string; source: string }[]) {
+  const ids: string[] = [];
+  for (const item of items) {
+    const id = randomUUID();
+    ids.push(id);
+    await remoteOperation(page, home, author, {
+      operation: "upsert", schema_version: 2, resource_kind: item.kind, resource_id: id, dependencies: [],
+      fields: {}, raw_projection: new TextEncoder().encode(item.source),
+    });
+  }
+  expect((await sync(page, home)).stopped).toBeNull();
+  const listed = await call<Branch[]>(page, "listItems", home.spaceId);
+  return ids.map(id => listed.find(branch => branch.itemId === id)!);
+}
+
+type Occurrence = { recurrenceId: number; startsAt: string; endsAt: string; allDay: boolean; title?: string; notes?: string; location?: string };
+const occurrences = (page: Page, fields: Record<string, unknown>, sample: { instant?: string; day?: string }) =>
+  page.evaluate(([fields, sample]) => (globalThis as any).standPim.occurrences(fields, sample), [fields, sample] as const) as Promise<Occurrence[]>;
+const localMidnight = (page: Page, day: string) =>
+  page.evaluate(day => (globalThis as any).standPim.localMidnight(day), day) as Promise<string>;
+
+test("the_pim_corpus_reads_through_the_engine", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  const sources = corpus.map(fixture => readFileSync(new URL(fixture.file, corpusRoot), "utf8"));
+
+  const items = await importedItems(page, home, other, corpus.map((fixture, index) => ({ kind: fixture.kind, source: sources[index] })));
+
+  for (const [index, fixture] of corpus.entries()) {
+    const item = items[index];
+    expect(item.kind, fixture.file).toBe(fixture.kind);
+    // The text stays as the other client wrote it, byte for byte.
+    expect(item.payload, fixture.file).toBe(sources[index]);
+    expect(item.payload, fixture.file).toContain(`\r\nUID:${fixture.uid}\r\n`);
+    // A calendar's fields are exactly the corpus's, which the UI gates mount; the
+    // contact's are a part of them (the core adds `email` and `favorite`).
+    if (fixture.kind === "calendar_event") expect(item.fields, fixture.file).toEqual(fixture.fields);
+    else expect(item.fields, fixture.file).toMatchObject(fixture.fields);
+    for (const sample of fixture.display) {
+      const listed = await occurrences(page, item.fields!, sample);
+      const where = `${fixture.file} ${sample.instant ?? sample.day}`;
+      expect(listed.length, where).toBe(sample.occurs ? 1 : 0);
+      if (!sample.occurs) continue;
+      const [occurrence] = listed;
+      const fields = item.fields as Record<string, { value: string }>;
+      if (sample.title) expect(occurrence.title ?? fields.title.value, where).toBe(sample.title);
+      if (sample.start) expect(occurrence.startsAt, where).toBe(new Date(sample.start).toISOString());
+      if (sample.end) expect(occurrence.endsAt, where).toBe(new Date(sample.end).toISOString());
+      if (sample.start_day) expect(occurrence.startsAt, where).toBe(await localMidnight(page, sample.start_day));
+      if (sample.end_day) expect(occurrence.endsAt, where).toBe(await localMidnight(page, sample.end_day));
+      if (sample.location) expect(occurrence.location ?? fields.location.value, where).toBe(sample.location);
+      if (sample.notes) expect(occurrence.notes ?? fields.notes.value, where).toBe(sample.notes);
+    }
+  }
+});
+
+// What the web's own parser read in `pim.test.mjs`, before the core read the text.
+test("the_engine_reads_what_the_web_parser_read", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  const [folded, rich, alarm, master] = await importedItems(page, home, other, [
+    { kind: "contact", source: crlf("BEGIN:VCARD", "VERSION:4.0", "UID:alice", "FN:Alice Ex", " ample",
+      "item1.EMAIL;TYPE=work:alice@example.com", "END:VCARD") },
+    { kind: "contact", source: crlf("BEGIN:VCARD", "VERSION:4.0", "UID:alice", "FN:Alice Example", "N:Example;Alice;;;",
+      'EMAIL;X-KAMORI-LABEL="personal;secure":alice@example.com', "TEL;TYPE=cell:+995555123456",
+      "ADR;TYPE=home:;;1 Rustaveli Ave;Tbilisi;;0108;Georgia", "ORG:Kamori", "TITLE:Engineer", "BDAY:1990-08-28",
+      "X-KAMORI-FAVORITE:TRUE", "END:VCARD") },
+    { kind: "calendar_event", source: crlf("BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:event-1",
+      "SUMMARY:Release review", "DTSTART;TZID=Asia/Tbilisi:20260828T183000", "DTEND;TZID=Asia/Tbilisi:20260828T193000",
+      "RRULE:FREQ=WEEKLY;BYDAY=FR", "BEGIN:VALARM", "X-KAMORI-MANAGED:TRUE", "TRIGGER:-PT15M", "ACTION:DISPLAY",
+      "END:VALARM", "END:VEVENT", "END:VCALENDAR") },
+    { kind: "calendar_event", source: crlf("BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:event-1",
+      "SUMMARY:Master", "END:VEVENT", "BEGIN:VEVENT", "UID:event-1", "RECURRENCE-ID:20260823T120000Z",
+      "SUMMARY:Exception", "END:VEVENT", "END:VCALENDAR") },
+  ]);
+
+  expect(folded.fields).toMatchObject({ title: text("Alice Example"), email: text("alice@example.com") });
+  expect(rich.fields).toMatchObject({
+    name: { type: "record", value: { family: "Example", given: "Alice" } },
+    emails: { type: "records", value: [{ label: "personal;secure", value: "alice@example.com" }] },
+    phones: { type: "records", value: [{ label: "cell", value: "+995555123456" }] },
+    organization: text("Kamori"),
+    favorite: { type: "boolean", value: true },
+  });
+  expect(alarm.fields).toMatchObject({
+    reminder_minutes: { type: "integer", value: 15 },
+    recurrence_rule: text("FREQ=WEEKLY;BYDAY=FR"),
+    starts_at: { type: "record", value: { kind: "zoned_datetime", local: "20260828T183000", timezone: "Asia/Tbilisi" } },
+  });
+  expect((await occurrences(page, alarm.fields!, { instant: "2026-08-28T14:30:00Z" }))[0].startsAt)
+    .toBe("2026-08-28T14:30:00.000Z");
+  expect(master.fields).toMatchObject({ title: text("Master") });
+});
+
+test("unreadable_series_exception_is_marked", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  // A moved occurrence whose original date no client can read.
+  const [series] = await importedItems(page, home, other, [{ kind: "calendar_event", source: crlf(
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Other//EN", "BEGIN:VEVENT", "UID:weekly@example.invalid",
+    "DTSTAMP:20260101T000000Z", "SUMMARY:Weekly review", "DTSTART:20260105T120000Z", "DTEND:20260105T130000Z",
+    "RRULE:FREQ=WEEKLY", "END:VEVENT", "BEGIN:VEVENT", "UID:weekly@example.invalid", "RECURRENCE-ID:garbage",
+    "DTSTART:20260106T150000Z", "SUMMARY:Moved review", "END:VEVENT", "END:VCALENDAR") }]);
+
+  expect(series.fields).toMatchObject({
+    title: text("Weekly review"),
+    recurrence_unsupported: { type: "text_list", value: ["RECURRENCE-ID"] },
+  });
+  expect(series.fields).not.toHaveProperty("recurrence_overrides");
+  // No occurrence is shown that the lost exception may have moved.
+  expect(await occurrences(page, series.fields!, { instant: "2026-01-12T12:00:00Z" })).toEqual([]);
+
+  // The calendar marks the series as the phone does, and the series can still be opened.
+  await page.evaluate(spaceId => (globalThis as any).standPim.openEditor("calendar_event", spaceId), home.spaceId);
+  const mark = page.getByRole("status").filter({ hasText: "Weekly review" });
+  await expect(mark).toContainText("This imported recurrence cannot be displayed here. Its original calendar data is preserved for DAV clients.");
+  await mark.getByRole("button", { name: "Edit series", exact: true }).click();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Weekly review");
+});
+
+/**
+ * Edits the title of the one item of `kind` in the mounted editor, and returns the
+ * fields the save gave the engine and the item's text before and after.
+ */
+async function editTitle(page: Page, home: Space, kind: string, open: string, label: string, title: string, saveButton: string) {
+  const before = (await call<Branch[]>(page, "listItems", home.spaceId)).find(branch => branch.kind === kind)!;
+  await page.evaluate(([kind, spaceId]) => (globalThis as any).standPim.openEditor(kind, spaceId), [kind, home.spaceId] as const);
+  // The calendar's agenda lists this week's occurrences, each with its series' editor.
+  if (kind === "calendar_event") await page.getByRole("button", { name: "Agenda", exact: true }).click();
+  await page.getByRole("button", { name: open, exact: true }).first().click();
+  await page.getByLabel(label, { exact: true }).fill(title);
+  await page.getByRole("button", { name: saveButton, exact: true }).click();
+  await page.waitForFunction(() => (globalThis as any).standPim.saves().length > 0);
+  const [save] = await page.evaluate(() => (globalThis as any).standPim.saves()) as { fields: Record<string, unknown>; outcome: { ok: boolean } }[];
+  expect(save.outcome.ok).toBe(true);
+  const after = (await call<Branch[]>(page, "listItems", home.spaceId)).find(branch => branch.itemId === before.itemId)!;
+  return { fields: save.fields, before: before.payload!, after: after.payload! };
+}
+
+/** The text without the given lines; each must be there once. */
+function without(payload: string, ...lines: (string | RegExp)[]) {
+  return lines.reduce<string>((rest, line) => {
+    const pattern = typeof line === "string" ? new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\r\n`, "m") : line;
+    expect(rest).toMatch(pattern);
+    return rest.replace(pattern, "");
+  }, payload);
+}
+const stampLine = /^DTSTAMP:\d{8}T\d{6}Z\r\n/m;
+
+// The owner's rule: a user never loses data. An edit in the web names only what the
+// user changed, so every line of the text that the form does not show, or shows in
+// its own way, stays as the other client wrote it.
+test("a_web_edit_of_an_event_keeps_what_the_form_does_not_show", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "calendar_event", source: crlf(
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Other client//EN", "X-WR-CALNAME:Team",
+    "BEGIN:VEVENT", "UID:standup@example.invalid", "DTSTAMP:20260101T000000Z", "SUMMARY:Standup",
+    "DTSTART;TZID=Europe/Berlin:20260105T090000", "DTEND;TZID=Europe/Berlin:20260105T091500", "RRULE:FREQ=DAILY",
+    "EXDATE;TZID=Europe/Berlin:20260106T090000",
+    "CATEGORIES:Work\\, team,Daily", "CATEGORIES:Second line",
+    'ATTENDEE;CN="Bob, the builder";ROLE=REQ-PARTICIPANT:mailto:bob@example.invalid',
+    "ORGANIZER;CN=Ann:mailto:ann@example.invalid", "DESCRIPTION:Bring notes ", "LOCATION:Room 1",
+    "X-OTHER-CLIENT;X-PARAM=1:A long value that the other client folded because it is longer than seventy-f",
+    " ive octets",
+    "BEGIN:VALARM", "ACTION:AUDIO", "TRIGGER:-PT5M", "END:VALARM", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:standup@example.invalid", "RECURRENCE-ID;TZID=Europe/Berlin:20260107T090000",
+    "DTSTART;TZID=Europe/Berlin:20260107T100000", "DTEND;TZID=Europe/Berlin:20260107T101500",
+    "SUMMARY:Moved standup", "END:VEVENT", "END:VCALENDAR") }]);
+
+  const edit = await editTitle(page, home, "calendar_event", "Edit series", "Title", "Daily standup", "Save event");
+
+  expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "title"]);
+  expect(without(edit.after, "SUMMARY:Daily standup", stampLine))
+    .toBe(without(edit.before, "SUMMARY:Standup", "DTSTAMP:20260101T000000Z"));
+});
+
+test("a_web_edit_of_a_task_keeps_what_the_form_does_not_show", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "task", source: crlf(
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Other client//EN", "BEGIN:VTODO", "UID:taxes@example.invalid",
+    "DTSTAMP:20260101T000000Z", "SUMMARY:File taxes", "STATUS:NEEDS-ACTION",
+    // No JavaScript number holds this priority, so the core leaves it out of the fields.
+    "PRIORITY:9007199254740993", "DUE;TZID=America/New_York:20270415T170000",
+    "CATEGORIES:Home\\, office,Money", "CATEGORIES:Paperwork", "PERCENT-COMPLETE:40",
+    "RELATED-TO;RELTYPE=PARENT:parent@example.invalid", "X-OTHER-CLIENT:keep me", "DESCRIPTION:Forms  ",
+    "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "TRIGGER;RELATED=END:-PT1H", "END:VALARM",
+    "END:VTODO", "END:VCALENDAR") }]);
+
+  const edit = await editTitle(page, home, "task", "Edit", "Title", "File the taxes", "Save task");
+
+  expect(Object.keys(edit.fields).sort()).toEqual(["dtstamp", "title"]);
+  expect(without(edit.after, "SUMMARY:File the taxes", stampLine))
+    .toBe(without(edit.before, "SUMMARY:File taxes", "DTSTAMP:20260101T000000Z"));
+});
+
+test("a_web_edit_of_a_contact_keeps_what_the_form_does_not_show", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "contact", source: crlf(
+    "BEGIN:VCARD", "VERSION:4.0", "UID:urn:uuid:3c4c1f52-4d1c-4b39-9f61-0d8a6e1d2a11", "FN:Ada Lovelace",
+    "N:Lovelace;Ada;King;Countess;", "KIND:individual", "ORG:Analytical Engines;Research",
+    "item1.EMAIL;TYPE=INTERNET,pref:ada@example.invalid", "item1.X-ABLabel:Work",
+    "TEL;TYPE=cell;PREF=1:+44 20 7946 0000",
+    `ADR;TYPE=home;LABEL="12 St James's Sq":;;12 St James's Square;London;;SW1Y 4LB;UK`,
+    "BDAY:--1210", "IMPP;X-SERVICE-TYPE=Skype:skype:ada.lovelace",
+    "PHOTO;MEDIATYPE=image/png:https://example.invalid/ada.png",
+    "CATEGORIES:Math\\, early,Friends", "CATEGORIES:Second line", "NOTE:Wrote the first program ",
+    "X-SOCIALPROFILE;TYPE=twitter:https://example.invalid/ada", "REV:20260101T000000Z", "END:VCARD") }]);
+
+  const edit = await editTitle(page, home, "contact", "Details", "Display name", "Ada King Lovelace", "Save contact");
+
+  expect(Object.keys(edit.fields)).toEqual(["title"]);
+  expect(without(edit.after, "FN:Ada King Lovelace")).toBe(without(edit.before, "FN:Ada Lovelace"));
 });
 
 // --- The worker of the owner tab ------------------------------------------------------

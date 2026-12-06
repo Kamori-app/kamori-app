@@ -76,6 +76,7 @@
     } from "#lib/opaqueClient.ts";
     import {
         dateToIcalendarUtc,
+        editedFields,
         type MaterializedPimItem,
         type PimResourceKind,
         type PimValue,
@@ -460,28 +461,6 @@
         }
     };
 
-    const pimValuesEqual = (
-        left: PimValue | undefined,
-        right: PimValue,
-    ): boolean => {
-        if (right.type === "null") return left === undefined || left.type === "null";
-        if (!left || left.type !== right.type) return false;
-        if (left.type === "bytes" && right.type === "bytes") {
-            return left.value.length === right.value.length &&
-                left.value.every((value, index) => value === right.value[index]);
-        }
-        if (left.type === "record" && right.type === "record") {
-            const leftEntries = Object.entries(left.value).sort();
-            const rightEntries = Object.entries(right.value).sort();
-            return JSON.stringify(leftEntries) === JSON.stringify(rightEntries);
-        }
-        if (left.type === "records" && right.type === "records") {
-            return JSON.stringify(left.value.map((entry) => Object.entries(entry).sort())) ===
-                JSON.stringify(right.value.map((entry) => Object.entries(entry).sort()));
-        }
-        return JSON.stringify(left.value) === JSON.stringify(right.value);
-    };
-
     /** The space a save goes to, if this account may write to it; the core does not check roles of its own saves. */
     const requireWritable = (spaceId: string): SpaceEntry => {
         const collection = $appState.collections.find((item) => item.id === spaceId);
@@ -568,19 +547,7 @@
         setLoading("pim-save");
         try {
             requireWritable(spaceId);
-            const fields = item
-                ? Object.fromEntries(
-                      Object.entries(requestedFields).filter(
-                          ([name, value]) => !pimValuesEqual(item.fields[name], value),
-                      ),
-                  )
-                : { ...requestedFields };
-            if (kind !== "contact") {
-                fields.dtstamp = {
-                    type: "text",
-                    value: dateToIcalendarUtc(new Date()),
-                };
-            }
+            const fields = editedFields(kind, item?.fields, requestedFields);
             // A resubmit repeats the first call; fields changed since go on top of it.
             await writeThenShow(spaceId, () => saveAttempt(
                 submitAttempts,

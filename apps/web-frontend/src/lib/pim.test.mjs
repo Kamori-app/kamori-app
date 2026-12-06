@@ -1,19 +1,90 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 
+import * as pim from "./pim.ts";
 import {
   dateToIcalendarUtc,
   intervalOccursOnDay,
   localDateTimeToTemporal,
   localDateTimeToIcalendarUtc,
-  projectionFields,
-  projectionProperty,
+  changedFields,
+  editedFields,
+  keepUntouched,
+  pimValuesEqual,
   recurringIntervalOccursOnDay,
   temporalToDate,
   temporalToInputValue,
 } from "./pim.ts";
 
-describe("PIM projections and dates", () => {
+describe("PIM text", () => {
+  test("pim.ts reads no iCalendar or vCard text: the core does", () => {
+    for (const name of ["projectionFields", "projectionProperty", "unescapeProjectionText"]) {
+      expect(pim[name]).toBeUndefined();
+    }
+  });
+});
+
+describe("PIM edits", () => {
+  const text = (value) => ({ type: "text", value });
+  const cleared = { type: "null" };
+
+  test("a cleared field is the same as an absent one, and records ignore key order", () => {
+    expect(pimValuesEqual(undefined, cleared)).toBe(true);
+    expect(pimValuesEqual({ type: "null" }, cleared)).toBe(true);
+    expect(pimValuesEqual(undefined, text(""))).toBe(false);
+    expect(pimValuesEqual(
+      { type: "records", value: [{ value: "a@example.invalid", label: "home" }] },
+      { type: "records", value: [{ label: "home", value: "a@example.invalid" }] },
+    )).toBe(true);
+    expect(pimValuesEqual({ type: "text_list", value: ["a"] }, { type: "text_list", value: ["a", "b"] })).toBe(false);
+  });
+
+  test("an edit carries only the fields that differ from the stored version", () => {
+    const stored = { title: text("Old"), notes: text("Kept"), priority: { type: "integer", value: 4 } };
+    expect(changedFields(stored, {
+      title: text("New"), notes: text("Kept"), priority: { type: "integer", value: 4 }, location: cleared,
+    })).toEqual({ title: text("New") });
+  });
+
+  test("a saved edit of an event or task is stamped, a contact's is not, and a new item carries every field", () => {
+    const now = new Date("2027-01-02T03:04:05Z");
+    const stored = { title: text("Old"), notes: text("Kept") };
+    const requested = { title: text("New"), notes: text("Kept") };
+    expect(editedFields("task", stored, requested, now)).toEqual({ title: text("New"), dtstamp: text("20270102T030405Z") });
+    expect(editedFields("calendar_event", stored, requested, now)).toEqual({ title: text("New"), dtstamp: text("20270102T030405Z") });
+    expect(editedFields("contact", stored, requested, now)).toEqual({ title: text("New") });
+    expect(editedFields("contact", undefined, requested, now)).toEqual(requested);
+  });
+
+  test("a field the user did not touch keeps its stored value, whatever the form made of it", () => {
+    // The form showed the categories joined by commas and would split one that holds a comma.
+    const stored = {
+      title: text("Old"),
+      categories: { type: "text_list", value: ["Research, unusual", "External"] },
+      notes: text("Trailing space "),
+    };
+    const shown = {
+      title: text("Old"),
+      categories: { type: "text_list", value: ["Research", "unusual", "External"] },
+      notes: text("Trailing space"),
+      // The core left out a priority JavaScript cannot hold; the form showed none.
+      priority: { type: "integer", value: 0 },
+    };
+    const submitted = { ...shown, title: text("New") };
+    expect(keepUntouched(submitted, shown, stored)).toEqual({
+      title: text("New"),
+      categories: stored.categories,
+      notes: stored.notes,
+      priority: cleared,
+    });
+    // A field the user changed is the user's, even back to what the form showed first.
+    expect(keepUntouched({ ...shown, notes: text("Changed") }, shown, stored).notes).toEqual(text("Changed"));
+    // Without what the form showed, every field is the user's.
+    expect(keepUntouched(submitted, undefined, stored)).toEqual(submitted);
+  });
+});
+
+describe("PIM dates", () => {
   test("encodes browser dates as compact UTC iCalendar values", () => {
     expect(dateToIcalendarUtc(new Date("2026-08-23T12:34:56Z"))).toBe(
       "20260823T123456Z",
@@ -26,89 +97,14 @@ describe("PIM projections and dates", () => {
     );
   });
 
-  test("reads parameterized and folded vCard properties", () => {
-    const projection = [
-      "BEGIN:VCARD",
-      "VERSION:4.0",
-      "UID:alice",
-      "FN:Alice Ex",
-      " ample",
-      "item1.EMAIL;TYPE=work:alice@example.com",
-      "END:VCARD",
-      "",
-    ].join("\r\n");
-
-    expect(projectionProperty(projection, "contact", "FN")).toBe("Alice Example");
-    expect(projectionFields(projection, "contact")).toMatchObject({
-      title: { type: "text", value: "Alice Example" },
-      email: { type: "text", value: "alice@example.com" },
-    });
-  });
-
-  test("extracts rich fields without losing quoted custom labels", () => {
-    const projection = [
-      "BEGIN:VCARD",
-      "VERSION:4.0",
-      "UID:alice",
-      "FN:Alice Example",
-      "N:Example;Alice;;;",
-      'EMAIL;X-KAMORI-LABEL="personal;secure":alice@example.com',
-      "TEL;TYPE=cell:+995555123456",
-      "ADR;TYPE=home:;;1 Rustaveli Ave;Tbilisi;;0108;Georgia",
-      "ORG:Kamori",
-      "TITLE:Engineer",
-      "BDAY:1990-08-28",
-      "X-KAMORI-FAVORITE:TRUE",
-      "END:VCARD",
-      "",
-    ].join("\r\n");
-
-    expect(projectionFields(projection, "contact")).toMatchObject({
-      name: {
-        type: "record",
-        value: { family: "Example", given: "Alice" },
-      },
-      emails: {
-        type: "records",
-        value: [{ label: "personal;secure", value: "alice@example.com" }],
-      },
-      phones: {
-        type: "records",
-        value: [{ label: "cell", value: "+995555123456" }],
-      },
-      organization: { type: "text", value: "Kamori" },
-      favorite: { type: "boolean", value: true },
-    });
-  });
-
-  test("extracts managed reminders and timezone-aware event instants", () => {
-    const projection = [
-      "BEGIN:VCALENDAR",
-      "VERSION:2.0",
-      "BEGIN:VEVENT",
-      "UID:event-1",
-      "SUMMARY:Release review",
-      "DTSTART;TZID=Asia/Tbilisi:20260828T183000",
-      "DTEND;TZID=Asia/Tbilisi:20260828T193000",
-      "RRULE:FREQ=WEEKLY;BYDAY=FR",
-      "BEGIN:VALARM",
-      "X-KAMORI-MANAGED:TRUE",
-      "TRIGGER:-PT15M",
-      "ACTION:DISPLAY",
-      "END:VALARM",
-      "END:VEVENT",
-      "END:VCALENDAR",
-      "",
-    ].join("\r\n");
-    const fields = projectionFields(projection, "calendar_event");
-    expect(fields).toMatchObject({
-      reminder_minutes: { type: "integer", value: 15 },
-      recurrence_rule: { type: "text", value: "FREQ=WEEKLY;BYDAY=FR" },
-    });
-    expect(temporalToDate(fields.starts_at)?.toISOString()).toBe(
-      "2026-08-28T14:30:00.000Z",
-    );
-    expect(temporalToInputValue(fields.starts_at)).toBe("2026-08-28T18:30");
+  test("reads the core's zoned date-time, which carries no UTC instant", () => {
+    // The core lists an imported DTSTART;TZID=Asia/Tbilisi:20260828T183000 so.
+    const startsAt = {
+      type: "record",
+      value: { kind: "zoned_datetime", local: "20260828T183000", timezone: "Asia/Tbilisi" },
+    };
+    expect(temporalToDate(startsAt)?.toISOString()).toBe("2026-08-28T14:30:00.000Z");
+    expect(temporalToInputValue(startsAt)).toBe("2026-08-28T18:30");
   });
 
   test("creates a typed temporal value from a browser-local input", () => {
@@ -165,26 +161,6 @@ describe("PIM projections and dates", () => {
       "",
       new Date(2026, 7, 28),
     )).toBe(true);
-  });
-
-  test("reads the recurrence master instead of an exception", () => {
-    const projection = [
-      "BEGIN:VCALENDAR",
-      "VERSION:2.0",
-      "BEGIN:VEVENT",
-      "UID:event-1",
-      "SUMMARY:Master",
-      "END:VEVENT",
-      "BEGIN:VEVENT",
-      "UID:event-1",
-      "RECURRENCE-ID:20260823T120000Z",
-      "SUMMARY:Exception",
-      "END:VEVENT",
-      "END:VCALENDAR",
-      "",
-    ].join("\r\n");
-
-    expect(projectionProperty(projection, "calendar_event", "SUMMARY")).toBe("Master");
   });
 });
 

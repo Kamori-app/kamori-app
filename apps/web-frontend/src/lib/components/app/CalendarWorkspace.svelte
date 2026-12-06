@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue, PimCalendarOccurrence } from "#lib/pim.ts";
-    import { localDateTimeToTemporal, calendarOccurrencesOnDay, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
+    import { localDateTimeToTemporal, calendarOccurrencesOnDay, keepUntouched, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     export let spaces: { id: string; name: string }[] = [];
@@ -20,6 +20,8 @@
     /** One per opening of the editor: a submit again after a failure repeats the first one. */
     let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
+    /** What the form made of the stored version when it opened; a field still so is not the user's change. */
+    let shown: Record<string, PimValue> | undefined;
     let title = "";
     let allDay = false;
     let start = "";
@@ -61,7 +63,7 @@
     const occurrenceTime = (occurrence: PimCalendarOccurrence) => occurrence.allDay
         ? tr("All day", "Весь день")
         : `${new Intl.DateTimeFormat($locale, { dateStyle: "medium", timeStyle: "short" }).format(occurrence.startsAt)}–${new Intl.DateTimeFormat($locale, { timeStyle: "short" }).format(occurrence.endsAt)}`;
-    const isSeries = (item: MaterializedPimItem) => Boolean(textField(item, "recurrence_rule") || item.fields.recurrence_rdates || item.fields.recurrence_overrides);
+    const isSeries = (item: MaterializedPimItem) => Boolean(textField(item, "recurrence_rule") || item.fields.recurrence_rdates || item.fields.recurrence_overrides || listField(item, "recurrence_unsupported").length);
     const editLabel = (item: MaterializedPimItem) => isSeries(item) ? tr("Edit series", "Изменить серию") : tr("Edit event", "Изменить событие");
     const calendarDays = (month: Date) => {
         const first = new Date(month.getFullYear(), month.getMonth(), 1);
@@ -81,6 +83,7 @@
     };
     const reset = () => {
         editing = undefined;
+        shown = undefined;
         title = "";
         allDay = false;
         start = "";
@@ -132,7 +135,49 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
+        try {
+            shown = formFields();
+        } catch {
+            // A stored time the form cannot show: every field the form saves is the user's.
+            shown = undefined;
+        }
         submitAttempt = crypto.randomUUID(); editorOpen = true;
+    };
+    /** The fields of the form; throws for times that do not make an event. */
+    const formFields = (): Record<string, PimValue> => {
+        let startsAt: PimValue;
+        let endsAt: PimValue;
+        if (allDay) {
+            if (!startDate || !endDate || endDate < startDate) throw new Error(tr("Choose a valid date range.", "Выберите корректный диапазон дат."));
+            startsAt = { type: "record", value: { kind: "date", date: startDate } };
+            endsAt = editing && endWasMissing && !endTouched
+                ? { type: "null" }
+                : { type: "record", value: { kind: "date", date: isoDate(addDays(parseIsoDate(endDate), 1)) } };
+        } else {
+            if (!start || (!end && !(editing && endWasMissing && !endTouched)) || (end && end <= start)) throw new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
+            const originalStart = editing?.fields.starts_at;
+            const originalEnd = editing?.fields.ends_at;
+            startsAt = editing && temporalToInputValue(originalStart) === start &&
+                    (!(originalStart?.type === "record") || originalStart.value.kind !== "zoned_datetime" || originalStart.value.timezone === timezone)
+                ? originalStart ?? { type: "record", value: localDateTimeToTemporal(start, timezone) }
+                : { type: "record", value: localDateTimeToTemporal(start, timezone) };
+            endsAt = editing && endWasMissing && !endTouched
+                ? { type: "null" }
+                : editing && temporalToInputValue(originalEnd) === end &&
+                        (!(originalEnd?.type === "record") || originalEnd.value.kind !== "zoned_datetime" || originalEnd.value.timezone === timezone)
+                    ? originalEnd ?? { type: "record", value: localDateTimeToTemporal(end, timezone) }
+                    : { type: "record", value: localDateTimeToTemporal(end, timezone) };
+        }
+        return {
+            title: { type: "text", value: title.trim() },
+            starts_at: startsAt,
+            ends_at: endsAt,
+            location: location.trim() ? { type: "text", value: location.trim() } : { type: "null" },
+            notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
+            recurrence_rule: recurrence ? { type: "text", value: recurrence } : { type: "null" },
+            reminder_minutes: reminderMinutes ? { type: "integer", value: Number(reminderMinutes) } : { type: "null" },
+            categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
+        };
     };
     const save = async () => {
         if (!title.trim()) {
@@ -140,39 +185,8 @@
             return;
         }
         try {
-            let startsAt: PimValue;
-            let endsAt: PimValue;
-            if (allDay) {
-                if (!startDate || !endDate || endDate < startDate) throw new Error(tr("Choose a valid date range.", "Выберите корректный диапазон дат."));
-                startsAt = { type: "record", value: { kind: "date", date: startDate } };
-                endsAt = editing && endWasMissing && !endTouched
-                    ? { type: "null" }
-                    : { type: "record", value: { kind: "date", date: isoDate(addDays(parseIsoDate(endDate), 1)) } };
-            } else {
-                if (!start || (!end && !(editing && endWasMissing && !endTouched)) || (end && end <= start)) throw new Error(tr("End time must be later than start time.", "Время окончания должно быть позже начала."));
-                const originalStart = editing?.fields.starts_at;
-                const originalEnd = editing?.fields.ends_at;
-                startsAt = editing && temporalToInputValue(originalStart) === start &&
-                        (!(originalStart?.type === "record") || originalStart.value.kind !== "zoned_datetime" || originalStart.value.timezone === timezone)
-                    ? originalStart ?? { type: "record", value: localDateTimeToTemporal(start, timezone) }
-                    : { type: "record", value: localDateTimeToTemporal(start, timezone) };
-                endsAt = editing && endWasMissing && !endTouched
-                    ? { type: "null" }
-                    : editing && temporalToInputValue(originalEnd) === end &&
-                            (!(originalEnd?.type === "record") || originalEnd.value.kind !== "zoned_datetime" || originalEnd.value.timezone === timezone)
-                        ? originalEnd ?? { type: "record", value: localDateTimeToTemporal(end, timezone) }
-                        : { type: "record", value: localDateTimeToTemporal(end, timezone) };
-            }
-            await onSave(editing, {
-                title: { type: "text", value: title.trim() },
-                starts_at: startsAt,
-                ends_at: endsAt,
-                location: location.trim() ? { type: "text", value: location.trim() } : { type: "null" },
-                notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
-                recurrence_rule: recurrence ? { type: "text", value: recurrence } : { type: "null" },
-                reminder_minutes: reminderMinutes ? { type: "integer", value: Number(reminderMinutes) } : { type: "null" },
-                categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
-            }, submitAttempt);
+            const fields = formFields();
+            await onSave(editing, editing ? keepUntouched(fields, shown, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {
@@ -216,8 +230,9 @@
     </div>
     {#if !canWrite}<p class="border-l-4 border-gold bg-sand/45 p-3 text-sm text-slate">{tr("This space is read-only or its key is unavailable on this device.", "Пространство доступно только для чтения или его ключ недоступен на устройстве.")}</p>{/if}
 
+    <!-- A series the calendar cannot lay out is not in the views; as on the phone, it is listed with its mark and can be edited and deleted. -->
     {#each visible.filter(item => listField(item, "recurrence_unsupported").length) as item}
-        <p role="status" class="border border-slate/20 p-3 text-sm">{item.title}: {tr("This imported recurrence cannot be displayed here. Its original calendar data is preserved for DAV clients.", "Это импортированное повторение пока не отображается здесь. Исходные данные сохранены для DAV-клиентов.")}</p>
+        <div role="status" class="flex flex-wrap items-center gap-2 border border-slate/20 p-3 text-sm"><p class="min-w-0 flex-1">{item.title}: {tr("This imported recurrence cannot be displayed here. Its original calendar data is preserved for DAV clients.", "Это импортированное повторение пока не отображается здесь. Исходные данные сохранены для DAV-клиентов.")}</p><Button variant="ghost" on:click={() => openEdit(item)} disabled={!canWrite}>{editLabel(item)}</Button><Button variant="danger" on:click={() => onDelete(item)} disabled={!canWrite}>{tr("Delete series", "Удалить серию")}</Button></div>
     {/each}
     {#if mode === "month"}
         <div class="border border-slate/15 bg-white/60">

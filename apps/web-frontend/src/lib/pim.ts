@@ -85,411 +85,76 @@ export const localDateTimeToIcalendarUtc = (value: string): string => {
   return dateToIcalendarUtc(instant);
 };
 
-interface ProjectionLine {
-  head: string;
-  property: string;
-  value: string;
-  componentId: number | null;
-}
-
-const splitProjectionLine = (line: string): [string, string] | null => {
-  let quoted = false;
-  let escaped = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index];
-    if (escaped) {
-      escaped = false;
-    } else if (char === "\\" && quoted) {
-      escaped = true;
-    } else if (char === '"') {
-      quoted = !quoted;
-    } else if (char === ":" && !quoted) {
-      return [line.slice(0, index), line.slice(index + 1)];
-    }
+/**
+ * Whether a field of an edit is the value already stored. A cleared field is the
+ * same as an absent one; records compare without regard to the order of their keys.
+ */
+export const pimValuesEqual = (left: PimValue | undefined, right: PimValue): boolean => {
+  if (right.type === "null") return left === undefined || left.type === "null";
+  if (!left || left.type !== right.type) return false;
+  if (left.type === "bytes" && right.type === "bytes") {
+    return left.value.length === right.value.length &&
+      left.value.every((value, index) => value === right.value[index]);
   }
-  return null;
+  if (left.type === "record" && right.type === "record") {
+    return JSON.stringify(Object.entries(left.value).sort()) ===
+      JSON.stringify(Object.entries(right.value).sort());
+  }
+  if (left.type === "records" && right.type === "records") {
+    return JSON.stringify(left.value.map((entry) => Object.entries(entry).sort())) ===
+      JSON.stringify(right.value.map((entry) => Object.entries(entry).sort()));
+  }
+  return JSON.stringify(left.value) === JSON.stringify(right.value);
 };
 
-const projectionPropertyName = (head: string): string =>
-  (head.split(";", 1)[0]?.split(".").at(-1) ?? "").toUpperCase();
-
-const parseProjectionLines = (
-  projection: string,
-): { lines: ProjectionLine[]; components: string[]; parents: (number | null)[] } => {
-  const unfolded: string[] = [];
-  for (const line of projection.replaceAll("\r\n", "\n").split("\n")) {
-    if ((line.startsWith(" ") || line.startsWith("\t")) && unfolded.length > 0) {
-      unfolded[unfolded.length - 1] += line.slice(1);
-    } else if (line.length > 0) {
-      unfolded.push(line);
-    }
-  }
-  const components: string[] = [];
-  const parents: (number | null)[] = [];
-  const stack: number[] = [];
-  const lines: ProjectionLine[] = [];
-  for (const logical of unfolded) {
-    const content = splitProjectionLine(logical);
-    if (!content) continue;
-    const [head, value] = content;
-    const property = projectionPropertyName(head);
-    const componentId = stack.at(-1) ?? null;
-    if (property === "BEGIN") {
-      components.push(value.trim().toUpperCase());
-      parents.push(componentId);
-      stack.push(components.length - 1);
-    } else if (property === "END") {
-      stack.pop();
-    }
-    lines.push({ head, property, value, componentId });
-  }
-  return { lines, components, parents };
-};
-
-export const unescapeProjectionText = (value: string): string => {
-  let result = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const char = value[index];
-    if (char !== "\\" || index + 1 >= value.length) {
-      result += char;
-      continue;
-    }
-    const escaped = value[(index += 1)];
-    result += escaped === "n" || escaped === "N" ? "\n" : escaped;
-  }
-  return result;
-};
-
-export const projectionProperty = (
-  projection: string,
-  kind: PimResourceKind,
-  name: string,
-): string | undefined => {
-  const parsed = parseProjectionLines(projection);
-  const componentName =
-    kind === "contact" ? "VCARD" : kind === "task" ? "VTODO" : "VEVENT";
-  const ids = parsed.components
-    .map((component, id) => (component === componentName ? id : -1))
-    .filter((id) => id >= 0);
-  const primary =
-    ids.find(
-      (id) =>
-        !parsed.lines.some(
-          (line) => line.componentId === id && line.property === "RECURRENCE-ID",
-        ),
-    ) ?? ids[0];
-  if (primary === undefined) return undefined;
-  return parsed.lines.find(
-    (line) =>
-      line.componentId === primary && line.property === name.toUpperCase(),
-  )?.value;
-};
-
-const projectionProperties = (
-  projection: string,
-  kind: PimResourceKind,
-  name: string,
-): ProjectionLine[] => {
-  const parsed = parseProjectionLines(projection);
-  const componentName =
-    kind === "contact" ? "VCARD" : kind === "task" ? "VTODO" : "VEVENT";
-  const ids = parsed.components
-    .map((component, id) => (component === componentName ? id : -1))
-    .filter((id) => id >= 0);
-  const primary =
-    ids.find(
-      (id) =>
-        !parsed.lines.some(
-          (line) => line.componentId === id && line.property === "RECURRENCE-ID",
-        ),
-    ) ?? ids[0];
-  if (primary === undefined) return [];
-  return parsed.lines.filter(
-    (line) =>
-      line.componentId === primary && line.property === name.toUpperCase(),
+/**
+ * The fields of `requested` that differ from the stored version's. The core keeps
+ * every line of the item's text that an edit does not name: what the form does not
+ * show stays as it was.
+ */
+export const changedFields = (
+  stored: Record<string, PimValue>,
+  requested: Record<string, PimValue>,
+): Record<string, PimValue> =>
+  Object.fromEntries(
+    Object.entries(requested).filter(([name, value]) => !pimValuesEqual(stored[name], value)),
   );
-};
 
-const projectionParameter = (head: string, name: string): string | undefined => {
-  const parameters: string[] = [];
-  let start = 0;
-  let quoted = false;
-  let escaped = false;
-  for (let index = 0; index < head.length; index += 1) {
-    const character = head[index];
-    if (escaped) {
-      escaped = false;
-    } else if (character === "\\" && quoted) {
-      escaped = true;
-    } else if (character === '"') {
-      quoted = !quoted;
-    } else if (character === ";" && !quoted) {
-      parameters.push(head.slice(start, index));
-      start = index + 1;
-    }
-  }
-  parameters.push(head.slice(start));
-  for (const parameter of parameters.slice(1)) {
-    const separator = parameter.indexOf("=");
-    if (separator < 0) continue;
-    if (parameter.slice(0, separator).toUpperCase() !== name.toUpperCase()) continue;
-    return parameter
-      .slice(separator + 1)
-      .replace(/^"|"$/g, "")
-      .replaceAll('\\"', '"')
-      .replaceAll("\\\\", "\\");
-  }
-  return undefined;
-};
-
-const splitEscaped = (value: string, separator: string): string[] => {
-  const parts: string[] = [];
-  let current = "";
-  let escaped = false;
-  for (const character of value) {
-    if (escaped) {
-      current += `\\${character}`;
-      escaped = false;
-    } else if (character === "\\") {
-      escaped = true;
-    } else if (character === separator) {
-      parts.push(unescapeProjectionText(current));
-      current = "";
-    } else {
-      current += character;
-    }
-  }
-  if (escaped) current += "\\";
-  parts.push(unescapeProjectionText(current));
-  return parts;
-};
-
-const compactDateToIso = (value: string): string =>
-  /^\d{8}$/.test(value)
-    ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
-    : value;
-
-const temporalFromProjection = (line: ProjectionLine): PimValue => {
-  if (projectionParameter(line.head, "VALUE")?.toUpperCase() === "DATE") {
-    return {
-      type: "record",
-      value: { kind: "date", date: compactDateToIso(line.value) },
-    };
-  }
-  const timezone = projectionParameter(line.head, "TZID");
-  if (timezone) {
-    return {
-      type: "record",
-      value: { kind: "zoned_datetime", local: line.value, timezone },
-    };
-  }
-  return { type: "record", value: { kind: "utc", utc: line.value } };
-};
-
-const labeledProjectionRecords = (lines: ProjectionLine[]): Record<string, string>[] =>
-  lines.map((line) => ({
-    label:
-      projectionParameter(line.head, "X-KAMORI-LABEL") ??
-      projectionParameter(line.head, "TYPE")?.split(",")[0]?.toLowerCase() ??
-      "",
-    value: unescapeProjectionText(line.value),
-    raw_head: line.head,
-  }));
-
-const managedAlarmMinutes = (
-  projection: string,
+/**
+ * The fields an editor's save gives the engine: those that changed from the stored
+ * version (every one for a new item), and the time stamp of an event or task.
+ */
+export const editedFields = (
   kind: PimResourceKind,
-): number | undefined => {
-  if (kind === "contact") return undefined;
-  const parsed = parseProjectionLines(projection);
-  const componentName = kind === "task" ? "VTODO" : "VEVENT";
-  const componentIds = parsed.components
-    .map((component, id) => (component === componentName ? id : -1))
-    .filter((id) => id >= 0);
-  const primary =
-    componentIds.find(
-      (id) =>
-        !parsed.lines.some(
-          (line) => line.componentId === id && line.property === "RECURRENCE-ID",
-        ),
-    ) ?? componentIds[0];
-  if (primary === undefined) return undefined;
-  const alarms = parsed.components
-    .map((component, id) =>
-      component === "VALARM" && parsed.parents[id] === primary ? id : -1,
-    )
-    .filter((id) => id >= 0);
-  for (const alarm of alarms) {
-    const managed = parsed.lines.some(
-      (line) =>
-        line.componentId === alarm &&
-        line.property === "X-KAMORI-MANAGED" &&
-        line.value.toUpperCase() === "TRUE",
-    );
-    if (!managed) continue;
-    const trigger = parsed.lines.find(
-      (line) => line.componentId === alarm && line.property === "TRIGGER",
-    )?.value;
-    const match = trigger && /^-PT(\d+)M$/i.exec(trigger);
-    if (match) return Number(match[1]);
-  }
-  return undefined;
-};
-
-export const projectionFields = (
-  projection: string,
-  kind: PimResourceKind,
+  stored: Record<string, PimValue> | undefined,
+  requested: Record<string, PimValue>,
+  now = new Date(),
 ): Record<string, PimValue> => {
-  const fields: Record<string, PimValue> = {};
-  const title = projectionProperty(
-    projection,
-    kind,
-    kind === "contact" ? "FN" : "SUMMARY",
-  );
-  if (title !== undefined) {
-    fields.title = { type: "text", value: unescapeProjectionText(title) };
-  }
-  for (const [field, property] of [
-    ["starts_at", "DTSTART"],
-    ["ends_at", "DTEND"],
-    ["due_at", "DUE"],
-  ] as const) {
-    const line = projectionProperties(projection, kind, property)[0];
-    if (line) fields[field] = temporalFromProjection(line);
-  }
-  if (kind === "task") {
-    fields.completed = {
-      type: "boolean",
-      value:
-        projectionProperty(projection, kind, "STATUS")?.toUpperCase() ===
-        "COMPLETED",
-    };
-    const completedAt = projectionProperty(projection, kind, "COMPLETED");
-    if (completedAt) fields.completed_at = { type: "text", value: completedAt };
-    const priority = Number(projectionProperty(projection, kind, "PRIORITY"));
-    if (Number.isSafeInteger(priority) && priority >= 0 && priority <= 9) {
-      fields.priority = { type: "integer", value: priority };
-    }
-  }
-  const textProperties =
-    kind === "contact"
-      ? ([
-          ["organization", "ORG"],
-          ["job_title", "TITLE"],
-          ["birthday", "BDAY"],
-          ["url", "URL"],
-          ["notes", "NOTE"],
-        ] as const)
-      : ([
-          ["location", "LOCATION"],
-          ["notes", "DESCRIPTION"],
-          ["recurrence_rule", "RRULE"],
-        ] as const);
-  for (const [field, property] of textProperties) {
-    const value = projectionProperty(projection, kind, property);
-    if (value !== undefined) {
-      fields[field] = {
-        type: "text",
-        value: property === "RRULE" ? value : unescapeProjectionText(value),
-      };
-    }
-  }
-  if (kind !== "contact") {
-    const unsupported = new Set<string>();
-    for (const [field, property] of [["recurrence_exdates", "EXDATE"], ["recurrence_rdates", "RDATE"]]) {
-      const values = projectionProperties(projection, kind, property).flatMap(line => {
-        if (property === "RDATE" && projectionParameter(line.head, "VALUE")?.toUpperCase() === "PERIOD") {
-          unsupported.add("RDATE;VALUE=PERIOD"); return [];
-        }
-        return line.value.split(",").map(value => temporalFromProjection({ ...line, value }));
-      });
-      if (values.length) fields[field] = { type: "records", value: values.flatMap(value => value.type === "record" ? [value.value] : []) };
-    }
-    const parsed = parseProjectionLines(projection);
-    const componentName = kind === "task" ? "VTODO" : "VEVENT";
-    const overrides: Record<string, string>[] = [];
-    parsed.components.forEach((name, id) => {
-      if (name !== componentName) return;
-      const lines = parsed.lines.filter(line => line.componentId === id);
-      const recurrenceId = lines.find(line => line.property === "RECURRENCE-ID");
-      if (!recurrenceId) return;
-      if (projectionParameter(recurrenceId.head, "RANGE")) { unsupported.add("RECURRENCE-ID;RANGE"); return; }
-      const record: Record<string, string> = {};
-      for (const [field, property] of [["recurrence_id", "RECURRENCE-ID"], ["starts_at", "DTSTART"], ["ends_at", "DTEND"]]) {
-        const line = lines.find(line => line.property === property);
-        if (!line) continue;
-        const temporal = temporalFromProjection(line);
-        if (temporal.type === "record") for (const [key, value] of Object.entries(temporal.value)) record[`${field}_${key}`] = value;
-      }
-      for (const [field, property] of [["title", "SUMMARY"], ["notes", "DESCRIPTION"], ["location", "LOCATION"]]) {
-        const line = lines.find(line => line.property === property);
-        if (line) record[field] = unescapeProjectionText(line.value);
-      }
-      if (lines.some(line => line.property === "STATUS" && line.value.toUpperCase() === "CANCELLED")) record.cancelled = "true";
-      overrides.push(record);
-    });
-    if (overrides.length) fields.recurrence_overrides = { type: "records", value: overrides };
-    if (unsupported.size) fields.recurrence_unsupported = { type: "text_list", value: [...unsupported] };
-  }
-  const categories = projectionProperty(projection, kind, "CATEGORIES");
-  if (categories !== undefined) {
-    fields.categories = { type: "text_list", value: splitEscaped(categories, ",") };
-  }
-  const reminder = managedAlarmMinutes(projection, kind);
-  if (reminder !== undefined) {
-    fields.reminder_minutes = { type: "integer", value: reminder };
-  }
-  if (kind === "contact") {
-    const emails = labeledProjectionRecords(projectionProperties(projection, kind, "EMAIL"));
-    const phones = labeledProjectionRecords(projectionProperties(projection, kind, "TEL"));
-    const addresses = projectionProperties(projection, kind, "ADR").map((line) => {
-      const parts = splitEscaped(line.value, ";");
-      return {
-        label:
-          projectionParameter(line.head, "X-KAMORI-LABEL") ??
-          projectionParameter(line.head, "TYPE")?.split(",")[0]?.toLowerCase() ??
-          "",
-        raw_head: line.head,
-        po_box: parts[0] ?? "",
-        extended: parts[1] ?? "",
-        street: parts[2] ?? "",
-        locality: parts[3] ?? "",
-        region: parts[4] ?? "",
-        postal_code: parts[5] ?? "",
-        country: parts[6] ?? "",
-      };
-    });
-    if (emails.length > 0) {
-      fields.emails = { type: "records", value: emails };
-      fields.email = { type: "text", value: emails[0].value };
-    }
-    if (phones.length > 0) {
-      fields.phones = { type: "records", value: phones };
-      fields.phone = { type: "text", value: phones[0].value };
-    }
-    if (addresses.length > 0) fields.addresses = { type: "records", value: addresses };
-    const structuredName = projectionProperty(projection, kind, "N");
-    if (structuredName !== undefined) {
-      const parts = splitEscaped(structuredName, ";");
-      fields.name = {
-        type: "record",
-        value: {
-          family: parts[0] ?? "",
-          given: parts[1] ?? "",
-          middle: parts[2] ?? "",
-          prefix: parts[3] ?? "",
-          suffix: parts[4] ?? "",
-        },
-      };
-    }
-    fields.favorite = {
-      type: "boolean",
-      value:
-        projectionProperty(projection, kind, "X-KAMORI-FAVORITE")?.toUpperCase() ===
-        "TRUE",
-    };
-  }
+  const fields = stored ? changedFields(stored, requested) : { ...requested };
+  if (kind !== "contact") fields.dtstamp = { type: "text", value: dateToIcalendarUtc(now) };
   return fields;
+};
+
+/**
+ * The form's fields, where each one the user did not touch is its stored value (a
+ * cleared field for one the core does not list). A form shows a field in its own
+ * way: it trims text, joins categories with commas and splits them again, shows a
+ * priority it cannot read as none. Saved as the form made it, such a field would
+ * change what the user did not change. `shown` is what the form made of the stored
+ * version when it opened; without it, every field is the user's.
+ */
+export const keepUntouched = (
+  submitted: Record<string, PimValue>,
+  shown: Record<string, PimValue> | undefined,
+  stored: Record<string, PimValue>,
+): Record<string, PimValue> => {
+  if (!shown) return submitted;
+  return Object.fromEntries(Object.entries(submitted).map(([name, value]) => [
+    name,
+    name in shown && JSON.stringify(shown[name]) === JSON.stringify(value)
+      ? stored[name] ?? { type: "null" }
+      : value,
+  ]));
 };
 
 export const localDateTimeToTemporal = (

@@ -105,7 +105,10 @@ for ui_input in \
   tests/acceptance/specs/web-engine.spec.ts \
   tests/acceptance/fixtures/webEngine.bundle.mjs \
   tests/acceptance/fixtures/webEngine.html \
-  tests/acceptance/fixtures/webEngine.ts; do
+  tests/acceptance/fixtures/webEngine.ts \
+  tests/acceptance/fixtures/webEnginePim.ts \
+  tests/acceptance/fixtures/webEngineTabs.ts \
+  tests/acceptance/fixtures/webEngineWorker.ts; do
   assert_case "frontend UI input: $ui_input" "$web" "$ui_input"
 done
 

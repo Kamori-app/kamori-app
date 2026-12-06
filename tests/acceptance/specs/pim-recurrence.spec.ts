@@ -6,13 +6,18 @@ import type { AddressInfo } from "node:net";
 
 let server: ReturnType<typeof createServer>;
 let baseURL: string;
-const source = readFileSync(new URL("../../fixtures/pim/zoned-exceptions.ics", import.meta.url), "utf8");
+// The fields the core lists for the corpus files (`the_pim_corpus_reads_through_the_engine`).
+type Fields = Record<string, any>;
+const corpus: { file: string; fields: Fields }[] =
+  JSON.parse(readFileSync(new URL("../../fixtures/pim/corpus.json", import.meta.url), "utf8"));
+const corpusFields = (file: string): Fields => structuredClone(corpus.find(fixture => fixture.file === file)!.fields);
+const source = corpusFields("zoned-exceptions.ics");
 test.use({ timezoneId: "UTC" });
 test.beforeAll(async () => {
   const bundle = spawnSync("bun", [new URL("../fixtures/taskEditor.bundle.mjs", import.meta.url).pathname, "calendarCorpus.js"], { encoding: "utf8" });
   if (bundle.status !== 0) throw new Error(bundle.stderr);
   server = createServer((_request, response) => {
-    response.writeHead(200, { "content-type": "text/html" });
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     response.end(`<html><body><script type="module">${bundle.stdout}</script></body></html>`);
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -62,9 +67,10 @@ test("mounted month and week show moved override content and preserve delete ide
 });
 
 test("mounted agenda lists a multiday occurrence once and reports unsupported imports", async ({ page }) => {
-  const allDay = readFileSync(new URL("../../fixtures/pim/all-day-exceptions.ics", import.meta.url), "utf8")
-    .replace("DTEND;VALUE=DATE:20261031", "DTEND;VALUE=DATE:20261102");
-  const unsupported = readFileSync(new URL("../../fixtures/pim/unsupported-period-range.ics", import.meta.url), "utf8");
+  // The all-day series lasts three days (DTEND;VALUE=DATE:20261102).
+  const allDay = corpusFields("all-day-exceptions.ics");
+  allDay.ends_at = { type: "record", value: { kind: "date", date: "2026-11-02" } };
+  const unsupported = corpusFields("unsupported-period-range.ics");
   await page.clock.install({ time: new Date("2026-10-31T12:00:00Z") });
   await page.goto(baseURL);
   await page.evaluate(sources => (window as any).openCalendar(sources), [allDay, unsupported]);
@@ -76,12 +82,14 @@ test("mounted agenda lists a multiday occurrence once and reports unsupported im
 });
 
 test("agenda retains distinct original instances moved to the same actual time", async ({ page }) => {
-  const collision = source.replace("END:VCALENDAR", [
-    "BEGIN:VEVENT", "UID:synthetic-zoned@example.invalid",
-    "RECURRENCE-ID;TZID=America/New_York:20261113T193000",
-    "DTSTART;TZID=America/New_York:20261107T203000", "DTEND;TZID=America/New_York:20261107T204500",
-    "SUMMARY:Another moved instance", "END:VEVENT", "END:VCALENDAR",
-  ].join("\r\n"));
+  // A second moved instance at the same actual time as the first one.
+  const collision = corpusFields("zoned-exceptions.ics");
+  collision.recurrence_overrides.value.push({
+    recurrence_id_kind: "zoned_datetime", recurrence_id_local: "20261113T193000", recurrence_id_timezone: "America/New_York",
+    starts_at_kind: "zoned_datetime", starts_at_local: "20261107T203000", starts_at_timezone: "America/New_York",
+    ends_at_kind: "zoned_datetime", ends_at_local: "20261107T204500", ends_at_timezone: "America/New_York",
+    title: "Another moved instance",
+  });
   await page.clock.install({ time: new Date("2026-11-08T12:00:00Z") });
   await page.goto(baseURL);
   await page.evaluate(source => (window as any).openCalendar([source]), collision);
@@ -89,4 +97,39 @@ test("agenda retains distinct original instances moved to the same actual time",
   await page.getByRole("button", { name: "Today", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Detached override", exact: true })).toHaveCount(1);
   await expect(page.getByRole("heading", { name: "Another moved instance", exact: true })).toHaveCount(1);
+});
+
+test("unreadable_series_exception_is_marked", async ({ page }) => {
+  // The core marks a series whose exception it cannot read, and lists no exception.
+  const marked: Fields = {
+    title: { type: "text", value: "Weekly review" },
+    starts_at: { type: "record", value: { kind: "utc", utc: "20261102T120000Z" } },
+    ends_at: { type: "record", value: { kind: "utc", utc: "20261102T130000Z" } },
+    recurrence_rule: { type: "text", value: "FREQ=WEEKLY" },
+    recurrence_unsupported: { type: "text_list", value: ["RECURRENCE-ID"] },
+  };
+  await page.clock.install({ time: new Date("2026-11-08T12:00:00Z") });
+  await page.goto(baseURL);
+  await page.evaluate(fields => (window as any).openCalendar([fields]), marked);
+  await page.getByRole("button", { name: "Agenda", exact: true }).click();
+  // No occurrence is shown that the lost exception may have moved; the mark says so,
+  // as on the phone, and the series can still be edited and deleted.
+  await expect(page.getByRole("heading", { name: "Weekly review", exact: true })).toHaveCount(0);
+  const mark = page.getByRole("status").filter({ hasText: "Weekly review" });
+  await expect(mark).toContainText("This imported recurrence cannot be displayed here. Its original calendar data is preserved for DAV clients.");
+  await mark.getByRole("button", { name: "Delete series", exact: true }).click();
+  expect(await page.evaluate(() => (window as any).deleted.resourceId)).toBe("series-0");
+  await mark.getByRole("button", { name: "Edit series", exact: true }).click();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Weekly review");
+  await page.getByLabel("Title", { exact: true }).fill("Weekly sync");
+  await page.getByRole("button", { name: "Save event", exact: true }).click();
+  await page.waitForFunction(() => (window as any).saved);
+  expect(await page.evaluate(() => (window as any).saved.item.resourceId)).toBe("series-0");
+
+  // In Russian. The calendar is opened in it: following a later switch is W1, Task 11.
+  await page.goto(baseURL);
+  await page.evaluate(fields => { (window as any).setLocale("ru"); (window as any).openCalendar([fields]); }, marked);
+  await expect(mark).toContainText("Это импортированное повторение пока не отображается здесь. Исходные данные сохранены для DAV-клиентов.");
+  await expect(mark.getByRole("button", { name: "Изменить серию", exact: true })).toBeVisible();
+  await expect(mark.getByRole("button", { name: "Удалить серию", exact: true })).toBeVisible();
 });

@@ -2,7 +2,7 @@
     import Button from "#lib/components/ui/Button.svelte";
     import Modal from "#lib/components/ui/Modal.svelte";
     import type { MaterializedPimItem, PimValue } from "#lib/pim.ts";
-    import { localDateTimeToTemporal, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
+    import { keepUntouched, localDateTimeToTemporal, temporalToDate, temporalToInputValue } from "#lib/pim.ts";
     import { locale } from "#lib/i18n.ts";
 
     export let spaces: { id: string; name: string }[] = [];
@@ -22,6 +22,8 @@
     /** One per opening of the editor: a submit again after a failure repeats the first one. */
     let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
+    /** What the form made of the stored version when it opened; a field still so is not the user's change. */
+    let shown: Record<string, PimValue> | undefined;
     let title = "";
     let notes = "";
     let dueAt = "";
@@ -67,6 +69,7 @@
 
     const reset = () => {
         editing = undefined;
+        shown = undefined;
         title = "";
         notes = "";
         dueAt = "";
@@ -91,7 +94,38 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
+        try {
+            shown = formFields();
+        } catch {
+            // A stored time the form cannot show: every field the form saves is the user's.
+            shown = undefined;
+        }
         submitAttempt = crypto.randomUUID(); editorOpen = true;
+    };
+
+    /** The fields of the form; throws for a due time that does not exist. */
+    const formFields = (): Record<string, PimValue> => {
+        const originalDue = editing?.fields.due_at;
+        const originalZone = originalDue?.type === "record" && originalDue.value.kind === "zoned_datetime"
+            ? originalDue.value.timezone
+            : undefined;
+        return {
+            title: { type: "text", value: title.trim() },
+            notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
+            due_at: dueAt
+                ? dueAt === temporalToInputValue(originalDue)
+                    ? originalDue ?? { type: "null" }
+                    : { type: "record", value: localDateTimeToTemporal(dueAt, originalZone) }
+                : { type: "null" },
+            priority: { type: "integer", value: Number(priority) },
+            reminder_minutes: reminderMinutes
+                ? { type: "integer", value: Number(reminderMinutes) }
+                : { type: "null" },
+            categories: {
+                type: "text_list",
+                value: categories.split(",").map((value) => value.trim()).filter(Boolean),
+            },
+        };
     };
 
     const save = async () => {
@@ -101,29 +135,9 @@
             return;
         }
         try {
-            const originalDue = editing?.fields.due_at;
-            const originalZone = originalDue?.type === "record" && originalDue.value.kind === "zoned_datetime"
-                ? originalDue.value.timezone
-                : undefined;
-            const fields: Record<string, PimValue> = {
-                title: { type: "text", value: normalizedTitle },
-                notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
-                due_at: dueAt
-                    ? dueAt === temporalToInputValue(originalDue)
-                        ? originalDue ?? { type: "null" }
-                        : { type: "record", value: localDateTimeToTemporal(dueAt, originalZone) }
-                    : { type: "null" },
-                priority: { type: "integer", value: Number(priority) },
-                reminder_minutes: reminderMinutes
-                    ? { type: "integer", value: Number(reminderMinutes) }
-                    : { type: "null" },
-                categories: {
-                    type: "text_list",
-                    value: categories.split(",").map((value) => value.trim()).filter(Boolean),
-                },
-            };
+            const fields = formFields();
             if (!editing) fields.completed = { type: "boolean", value: false };
-            await onSave(editing, fields, submitAttempt);
+            await onSave(editing, editing ? keepUntouched(fields, shown, editing.fields) : fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {
