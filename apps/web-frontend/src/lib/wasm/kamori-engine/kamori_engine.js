@@ -150,6 +150,16 @@ export class WebEngine {
         return ret;
     }
     /**
+     * Registers the keys of the spaces the cache remembers, for a start without the
+     * server's list: what the device has stays readable and writable. The keys stay
+     * in the engine; the page gets each space's id, name, epoch and access.
+     * @returns {Promise<any>}
+     */
+    registerRememberedSpaces() {
+        const ret = wasm.webengine_registerRememberedSpaces(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * @param {string} space_id
      * @param {number} epoch
      * @param {Uint8Array | number[]} key
@@ -1560,12 +1570,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1687, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1697, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 907, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 917, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_);
             return ret;
         },

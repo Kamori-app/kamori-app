@@ -24,7 +24,10 @@
         callAgain,
         engineErrorText,
         RegisteredKeys,
+        SubmitAttempts,
+        catalogIsStale,
         replaceSpaces,
+        saveThenShow,
         trashEntry,
         viewItem,
         type EngineCatalog,
@@ -101,7 +104,7 @@
     import ContactsWorkspace from "#lib/components/app/ContactsWorkspace.svelte";
     import TrashWorkspace from "#lib/components/app/TrashWorkspace.svelte";
     import { locale } from "#lib/i18n.ts";
-    import { notify } from "#lib/stores/notifications.ts";
+    import { clearNotifications, notify } from "#lib/stores/notifications.ts";
     import {
         markSyncFailure,
         markSyncSuccess,
@@ -445,16 +448,6 @@
                 ),
             ));
             await inWorkspace(storeSpaceKey(spaceId, 1, spaceKey));
-            // The user saves into the new space next: the engine gets its key now,
-            // in the owner tab, which this tab becomes if it is not.
-            await inWorkspace(registerSpaceNow({
-                spaceId,
-                name,
-                keyEpoch: 1,
-                key: spaceKey,
-                syncStartSeq: "0",
-                readOnly: false,
-            }));
             const entry: SpaceEntry = {
                 id: spaceId,
                 name,
@@ -478,6 +471,8 @@
 
             selectedCollectionId = entry.id;
             collectionName = "";
+            // The owner tab registers the new key from a catalog fetched again.
+            spacesChangedHere();
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             collectionFormError = `${localized("Space creation failed", "Не удалось создать пространство")}: ${message}`;
@@ -1180,18 +1175,42 @@
         })();
     };
 
+    /**
+     * A space this tab has just created or joined: its key reaches the engine with
+     * the catalog fetched for it, which a save into it waits for.
+     */
+    const keyReady = async (spaceId: string) => {
+        if (!engine?.isLeader || engineKeys.epochOf(spaceId) === undefined) await catalogApplied;
+    };
+
+    /** The operation id of each submit attempt, until it succeeds. */
+    const submitAttempts = new SubmitAttempts();
+
+    /**
+     * Writes through the engine, then reads the space's items again. The save is its
+     * write: a failed re-read does not fail it (`changed` reads the items again).
+     */
+    const writeThenShow = <T,>(spaceId: string, write: () => Promise<T>): Promise<T> =>
+        saveThenShow(write, () => inWorkspace(loadView([spaceId])), (error) => {
+            console.warn("Kamori could not read the view again after a save", error);
+        });
+
     const savePimItem = async (
         kind: PimResourceKind,
         item: MaterializedPimItem | undefined,
         requestedFields: Record<string, PimValue>,
+        editorAttempt?: string,
     ) => {
         if (item) selectedCollectionId = item.spaceId;
         const spaceId = item?.spaceId ?? selectedCollectionId;
-        // Once per submit: a call the engine restarted under repeats it.
-        const clientOpId = crypto.randomUUID();
+        // One per opening of the editor: a submit again after any failure repeats the
+        // first call, which the engine answers with what it wrote, if it wrote it.
+        const attempt = `save:${editorAttempt ?? crypto.randomUUID()}`;
+        const clientOpId = submitAttempts.idFor(attempt);
         setLoading("pim-save");
         try {
             requireWritable(spaceId);
+            await inWorkspace(keyReady(spaceId));
             const fields = item
                 ? Object.fromEntries(
                       Object.entries(requestedFields).filter(
@@ -1205,7 +1224,7 @@
                     value: dateToIcalendarUtc(new Date()),
                 };
             }
-            await engineCall("upsertItem", [
+            await writeThenShow(spaceId, () => engineCall("upsertItem", [
                 spaceId,
                 {
                     itemId: item?.resourceId,
@@ -1215,9 +1234,7 @@
                     fields,
                 },
                 clientOpId,
-            ]);
-            await inWorkspace(loadView([spaceId]));
-            sendInBackground(spaceId, true);
+            ]));
         } catch (error) {
             const message = engineErrorText(error, $locale);
             setNotice(message, { kind: "error", source: localized("Editor", "Редактор") });
@@ -1226,6 +1243,11 @@
         } finally {
             clearLoading();
         }
+        // The save is its local write: from here on it has succeeded, and an error of
+        // an earlier attempt of it no longer holds.
+        submitAttempts.settled(attempt);
+        clearNotifications(localized("Editor", "Редактор"));
+        sendInBackground(spaceId, true);
     };
 
     const setTaskCompleted = async (
@@ -1233,11 +1255,13 @@
         completed: boolean,
     ) => {
         selectedCollectionId = item.spaceId;
-        const clientOpId = crypto.randomUUID();
+        // The same change of the same version is the same attempt until it succeeds.
+        const attempt = `complete:${item.spaceId}:${item.projectionId}:${item.headOperationId}:${completed}`;
+        const clientOpId = submitAttempts.idFor(attempt);
         setLoading(`task-${item.resourceId}`);
         try {
             requireWritable(item.spaceId);
-            await engineCall("upsertItem", [
+            await writeThenShow(item.spaceId, () => engineCall("upsertItem", [
                 item.spaceId,
                 {
                     itemId: item.resourceId,
@@ -1253,8 +1277,8 @@
                     },
                 },
                 clientOpId,
-            ]);
-            await inWorkspace(loadView([item.spaceId]));
+            ]));
+            submitAttempts.settled(attempt);
             sendInBackground(item.spaceId, false);
             setNotice(completed
                 ? localized("Task completed.", "Задача выполнена.")
@@ -1268,11 +1292,12 @@
 
     const deletePimItem = async (item: MaterializedPimItem) => {
         selectedCollectionId = item.spaceId;
-        const clientOpId = crypto.randomUUID();
+        const attempt = `delete:${item.spaceId}:${item.projectionId}:${item.headOperationId}`;
+        const clientOpId = submitAttempts.idFor(attempt);
         setLoading(`delete-${item.resourceId}`);
         try {
             requireWritable(item.spaceId);
-            await engineCall("deleteItem", [
+            await writeThenShow(item.spaceId, () => engineCall("deleteItem", [
                 item.spaceId,
                 {
                     itemId: item.resourceId,
@@ -1281,8 +1306,8 @@
                     expectedHeadOperationId: item.headOperationId,
                 },
                 clientOpId,
-            ]);
-            await inWorkspace(loadView([item.spaceId]));
+            ]));
+            submitAttempts.settled(attempt);
             sendInBackground(item.spaceId, false);
             setNotice(localized(
                 "Item moved to Trash. You can restore it from the Trash section.",
@@ -1297,12 +1322,15 @@
 
     const restorePimItem = async (item: TrashEntry) => {
         selectedCollectionId = item.spaceId;
-        const clientOpId = crypto.randomUUID();
+        const attempt = `restore:${item.spaceId}:${item.tombstoneOperationId}`;
+        const clientOpId = submitAttempts.idFor(attempt);
         setLoading(`restore-${item.tombstoneOperationId}`);
         try {
             requireWritable(item.spaceId);
-            await engineCall("restoreItem", [item.spaceId, item.tombstoneOperationId, clientOpId]);
-            await inWorkspace(loadView([item.spaceId]));
+            await writeThenShow(item.spaceId, () =>
+                engineCall("restoreItem", [item.spaceId, item.tombstoneOperationId, clientOpId]),
+            );
+            submitAttempts.settled(attempt);
             sendInBackground(item.spaceId, false);
             notify(
                 localized(
@@ -1365,7 +1393,9 @@
             if (removed) {
                 trashedCollections = [removed, ...trashedCollections];
             }
-            // The next full sync forgets its key; its unsent edits stay held in the engine.
+            // The owner fetches its catalog again: the engine forgets the key, and the
+            // space's unsent edits stay held.
+            spacesChangedHere();
             if (selectedCollectionId === collectionId) {
                 selectedCollectionId = "";
             }
@@ -1396,6 +1426,8 @@
                 "Space restored. Syncing its encrypted history...",
                 "Пространство восстановлено. Синхронизируем зашифрованную историю…",
             ));
+            markCatalogStale();
+            engine?.catalogChanged();
             await inWorkspace(syncNow());
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -1996,6 +2028,8 @@
 
     /** After a pass: the statuses, and whether a space stopped. */
     const finishPass = async (reports: Record<string, SpaceSyncReport>): Promise<boolean> => {
+        // A space trashed, left or rotated away: the next pass fetches the catalog first.
+        if (catalogIsStale(reports)) markCatalogStale();
         const statuses = await engineCall("spaceStatuses", []);
         showStatuses(statuses);
         const pending = statuses.reduce((sum, status) => sum + status.pending, 0);
@@ -2017,6 +2051,8 @@
         showLoading?: boolean;
         /** Also sync in a tab that does not own the engine (the owner runs it). */
         evenAsFollower?: boolean;
+        /** Called once the fetched catalog is in the engine (or this tab does not own it). */
+        onCatalogApplied?: () => void;
     }
 
     /**
@@ -2035,7 +2071,9 @@
             const catalog = await refreshCatalog();
             const client = engine;
             let reports: Record<string, SpaceSyncReport> = {};
-            if (client && (await inWorkspace(applyCatalog(client, engineKeys, catalog)))) {
+            const applied = client ? await inWorkspace(applyCatalog(client, engineKeys, catalog)) : false;
+            options.onCatalogApplied?.();
+            if (client && applied) {
                 reports = await engineCall("syncSpaces", []);
             } else if (client && options.evenAsFollower) {
                 reports = await engineCall("syncSpaces", []);
@@ -2095,21 +2133,28 @@
         }
     });
 
+    /** The next pass fetches the catalog before it gives the engine any key or hold. */
+    const markCatalogStale = () => {
+        catalogFetchedAt = 0;
+    };
+
     /**
-     * Gives the engine the key of a space the user has just made or joined, before the
-     * next full sync: the save that follows needs it. A tab that does not own the
-     * engine takes it over for this, as for any call with a key.
+     * Resolved once the catalog asked for by the last change of spaces in this tab
+     * has been fetched and, in the owner, given to the engine.
      */
-    const registerSpaceNow = async (space: RememberedSpace): Promise<void> => {
-        if (engineCatalog) {
-            engineCatalog = {
-                spaces: [...engineCatalog.spaces.filter((entry) => entry.spaceId !== space.spaceId), space],
-                listedIds: [...new Set([...engineCatalog.listedIds, space.spaceId])],
-            };
-        }
-        if (engineKeys.epochOf(space.spaceId) === space.keyEpoch && engine?.isLeader) return;
-        await engineCall("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]);
-        engineKeys.registered(space.spaceId, space.keyEpoch);
+    let catalogApplied: Promise<void> = Promise.resolve();
+
+    /**
+     * This tab created, joined or trashed a space: it fetches its catalog again and
+     * tells the account's other tabs to do so. No key goes to another tab: the owner
+     * registers keys only from a catalog it fetched itself.
+     */
+    const spacesChangedHere = () => {
+        markCatalogStale();
+        engine?.catalogChanged();
+        catalogApplied = new Promise((resolve) => {
+            void fullSync({ onCatalogApplied: resolve }).finally(resolve);
+        });
     };
 
     /** The session ended (Kamori's 401 on a refresh): the page signs in again. */
@@ -2186,6 +2231,23 @@
                     },
                     catalog: engineCatalog,
                     keys: engineKeys,
+                    onRemembered: (spaces) => {
+                        // Until a catalog comes, the spaces the cache remembers are the list.
+                        if (!isCurrent() || engineCatalog) return;
+                        appState.update((state) => ({
+                            ...state,
+                            collections: spaces.map((space) => ({
+                                id: space.spaceId,
+                                name: space.name,
+                                keyAvailable: true,
+                                keyEpoch: space.keyEpoch,
+                                // The cache keeps no role: owner actions wait for the catalog.
+                                role: space.readOnly ? "reader" : "editor",
+                                syncedItems: 0,
+                            })),
+                        }));
+                        void loadView().catch(() => {});
+                    },
                     onSetAside: () => setNotice(localized(
                         "The local copy of your data could not be read. It was set aside and is being rebuilt from the server.",
                         "Локальную копию данных не удалось прочитать. Она отложена, данные заново загружаются с сервера.",
@@ -2213,6 +2275,19 @@
             engineUnresponsive = waiting;
         });
         client.on("stopped", ({ reason }) => onEngineStopped(client, reason));
+        // Another tab changed the account's spaces: fetch the catalog again here too.
+        client.on("catalogChanged", () => {
+            if (!isCurrent()) return;
+            markCatalogStale();
+            void fullSync();
+        });
+        // A new owner never acts on the catalog it had as a follower: its first pass
+        // fetches it before any hold of missing spaces.
+        client.on("leader", ({ isLocal }) => {
+            if (!isCurrent() || !isLocal) return;
+            markCatalogStale();
+            void fullSync();
+        });
         client.startAutoSync(AUTO_SYNC_INTERVAL_MS, () => automaticCycle());
         void loadView().catch((error) => {
             if (isCurrent()) setNotice(engineErrorText(error, $locale), { kind: "error" });
@@ -2719,15 +2794,9 @@
 
             inviteCodeToRedeem = "";
             inviteRedeemedNote = decryptedInviteNote;
-            // The catalog gives the joined space its log start; then the engine gets
-            // its key at once, as for a space the user creates.
-            void (async () => {
-                await fullSync();
-                const joined = engineCatalog?.spaces.find((space) => space.spaceId === redeemed.space_id);
-                if (joined) await registerSpaceNow(joined);
-            })().catch((error) => {
-                setNotice(engineErrorText(error, $locale), { kind: "error", source: localized("Sharing", "Доступ") });
-            });
+            // The catalog gives the joined space its key and log start; the owner tab
+            // registers them from a catalog fetched again.
+            spacesChangedHere();
         } catch (error) {
             const message =
                 error instanceof Error ? error.message : String(error);
@@ -3004,7 +3073,7 @@
             canWrite={canWriteSelectedCollection}
             items={visibleItems}
             busy={loadingAction}
-            onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => savePimItem("task", item, fields)}
+            onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => savePimItem("task", item, fields, attempt)}
             onToggle={setTaskCompleted}
             onDelete={deletePimItem}
         />
@@ -3019,7 +3088,7 @@
             canWrite={canWriteSelectedCollection}
             items={visibleItems}
             busy={loadingAction}
-            onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => savePimItem("calendar_event", item, fields)}
+            onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => savePimItem("calendar_event", item, fields, attempt)}
             onDelete={deletePimItem}
         />
     </Card>
@@ -3033,7 +3102,7 @@
             canWrite={canWriteSelectedCollection}
             items={visibleItems}
             busy={loadingAction}
-            onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => savePimItem("contact", item, fields)}
+            onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => savePimItem("contact", item, fields, attempt)}
             onDelete={deletePimItem}
         />
     </Card>

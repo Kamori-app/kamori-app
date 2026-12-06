@@ -118,6 +118,12 @@ export interface EngineClient {
   signOut(): Promise<void>;
   /** This tab leaves; another tab of the account takes the engine. */
   close(): Promise<void>;
+  /**
+   * Tells the account's other tabs that the spaces changed (created, joined,
+   * trashed or restored), so that they fetch their catalogs again. It carries no
+   * key and does not touch the engine.
+   */
+  catalogChanged(): void;
 }
 
 export function engineClient(options: EngineClientOptions): EngineClient {
@@ -216,6 +222,7 @@ class TabEngineClient implements EngineClient {
     leader: new Set(),
     stopped: new Set(),
     unresponsive: new Set(),
+    catalogChanged: new Set(),
   };
   readonly #unsubscribe: (() => void)[] = [];
   /** Calls sent to the owner tab, by request id. */
@@ -556,6 +563,9 @@ class TabEngineClient implements EngineClient {
       case "event":
         if (message.scope === this.#scope && !this.#owner.serving) this.#emit(message.event, message.data as never);
         return;
+      case "catalogChanged":
+        if (message.scope === this.#scope) this.#emit("catalogChanged", {});
+        return;
     }
   }
 
@@ -657,6 +667,10 @@ class TabEngineClient implements EngineClient {
     await this.#owner.letGo(reason === "signed_out" ? "signOut" : "close");
     this.#channel.close();
     this.#accounts.close();
+  }
+
+  catalogChanged(): void {
+    if (!this.#ended) this.#post({ kind: "catalogChanged" });
   }
 
   async signOut(): Promise<void> {

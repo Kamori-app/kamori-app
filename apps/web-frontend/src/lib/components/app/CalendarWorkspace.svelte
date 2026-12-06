@@ -10,13 +10,15 @@
     export let canWrite = false;
     export let items: MaterializedPimItem[] = [];
     export let busy = "";
-    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => Promise<void>;
+    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => Promise<void>;
     export let onDelete: (item: MaterializedPimItem) => Promise<void>;
 
     type CalendarMode = "month" | "week" | "list";
     let mode: CalendarMode = "month";
     let anchor = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
     let editorOpen = false;
+    /** One per opening of the editor: a submit again after a failure repeats the first one. */
+    let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
     let title = "";
     let allDay = false;
@@ -102,7 +104,7 @@
             startDate = isoDate(day);
             endDate = startDate;
         }
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
     const openEdit = (item: MaterializedPimItem) => {
         editing = item;
@@ -130,7 +132,7 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
     const save = async () => {
         if (!title.trim()) {
@@ -170,7 +172,7 @@
                 recurrence_rule: recurrence ? { type: "text", value: recurrence } : { type: "null" },
                 reminder_minutes: reminderMinutes ? { type: "integer", value: Number(reminderMinutes) } : { type: "null" },
                 categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
-            });
+            }, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

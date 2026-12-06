@@ -204,6 +204,14 @@ export interface SpaceStatus {
   waitingForKeys: number;
 }
 
+/** A space the cache remembers, as the page may see it: no key. */
+export interface CachedSpace {
+  spaceId: string;
+  name: string;
+  keyEpoch: number;
+  readOnly: boolean;
+}
+
 export interface SpaceSyncReport {
   applied: string;
   stopped: { reason: string; message: string } | null;
@@ -227,6 +235,11 @@ export interface EngineMethods {
   unregisterSpaceKey: { args: [spaceId: string]; result: null };
   /** Replaces the spaces the account remembers and registers their keys. */
   rememberSpaces: { args: [records: RememberedSpace[]]; result: null };
+  /**
+   * Registers, inside the engine, the keys of the spaces the cache remembers, for a
+   * start without the server's list. Answers what the cache holds of them, without keys.
+   */
+  registerRememberedSpaces: { args: []; result: CachedSpace[] };
   /** Holds this device's unsent edits of the spaces the server's list does not name. */
   holdEditsOfMissingSpaces: { args: [listedIds: string[]]; result: null };
   /** A repeat with the same `clientOpId` changes nothing and answers as the first time. */
@@ -367,7 +380,8 @@ export const ENGINE_ACCOUNTS_CHANNEL = "kamori-web-engine";
 /**
  * The calls another tab may send to the owner tab. None carries key material
  * (`open`, `setAsideUnreadable`, `registerSpaceKey`, `rememberSpaces` and
- * `rotationInputs` do), and none ends the engine. Each one is safe to
+ * `rotationInputs` do; `registerRememberedSpaces` registers keys from the cache,
+ * which only the owner's bootstrap may do), and none ends the engine. Each one is safe to
  * send again to a new owner: it reads, syncs, is idempotent, or carries a
  * `clientOpId` whose repeat answers the first time.
  */
@@ -415,6 +429,8 @@ export interface EngineEvents {
   stopped: { reason: StopReason };
   /** Another tab owns the engine and has not taken this tab's calls for 10 s. */
   unresponsive: { waiting: boolean };
+  /** Another tab of the account changed its spaces: this tab fetches its catalog again. */
+  catalogChanged: Record<string, never>;
 }
 
 /** Every message between tabs carries the sender's account, its unlock lifetime and protocol. */
@@ -440,6 +456,8 @@ export type TabMessage = TabEnvelope &
     | { kind: "event"; event: "changed"; data: EngineEvents["changed"] }
     | { kind: "event"; event: "status"; data: EngineEvents["status"] }
     | { kind: "signOut" }
+    /** The sender created, joined, trashed or restored a space; no key goes with it. */
+    | { kind: "catalogChanged" }
     /** On {@link ENGINE_ACCOUNTS_CHANNEL}: the sender signs in to `scope`; every other account stops. */
     | { kind: "signIn" }
   );

@@ -296,6 +296,16 @@ struct RememberedSpace {
     read_only: bool,
 }
 
+/// A remembered space as the page may see it: everything but the key.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedSpace {
+    space_id: Uuid,
+    name: String,
+    key_epoch: u32,
+    read_only: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SpaceStatus {
@@ -718,6 +728,27 @@ impl WebEngine {
             });
         }
         runner.remember_spaces(spaces).await.map_err(engine_error)
+    }
+
+    /// Registers the keys of the spaces the cache remembers, for a start without the
+    /// server's list: what the device has stays readable and writable. The keys stay
+    /// in the engine; the page gets each space's id, name, epoch and access.
+    #[wasm_bindgen(js_name = registerRememberedSpaces)]
+    pub async fn register_remembered_spaces(&self) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let spaces: Vec<CachedSpace> = runner
+            .register_remembered_spaces()
+            .await
+            .map_err(engine_error)?
+            .iter()
+            .map(|space| CachedSpace {
+                space_id: space.space_id,
+                name: space.name.clone(),
+                key_epoch: space.key_epoch,
+                read_only: space.read_only,
+            })
+            .collect();
+        to_js(&spaces)
     }
 
     /// Holds this device's unsent edits of the spaces the server's list does not

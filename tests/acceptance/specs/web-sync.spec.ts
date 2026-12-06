@@ -472,3 +472,160 @@ test("an_unsent_edit_and_a_foreign_rotation_show_both_versions", async ({ browse
   await expect(member.page.getByRole("heading", { name: "Owner's next edit", exact: true })).toBeVisible();
   await expectEngineRequests(member.page, member.proxy, true);
 });
+
+// --- Fix round 1: the catalog the owner acts on, a start without it, and saves ---
+
+test("trashing_a_space_does_not_fail_the_next_automatic_cycle", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("autotrash"));
+  const trashed = await createCollection(page, "Space trashed in one tab");
+  const kept = await createCollection(page, "Space kept in one tab");
+  await openAppSection(page, "Tasks");
+  await showSpace(page, kept);
+  await createTask(page, "Task in the kept space");
+
+  await openAppSection(page, "Spaces");
+  await page.locator("[data-space-id]").filter({ has: page.getByText("Space trashed in one tab", { exact: true }) }).getByRole("button", { name: "Delete" }).click();
+  await page.getByRole("button", { name: "Move to Trash" }).click();
+  await expect(page.getByText("Space moved to trash for 30 days.")).toBeVisible();
+  const trashedAt = proxy.log.length;
+  const startedAt = Date.now();
+
+  // No `syncNow`: the automatic cycle (every 30 s) runs at least once.
+  await expect
+    .poll(() => proxy.log.slice(trashedAt).filter(logReads(kept)).length, { timeout: 45_000, intervals: [1_000] })
+    .toBeGreaterThan(1);
+  await page.waitForTimeout(Math.max(0, 31_000 - (Date.now() - startedAt)));
+  await expect(syncButton(page)).not.toContainText("Sync failed");
+  // The engine forgot the trashed space's key with the catalog fetched again: it reads it no more.
+  expect(proxy.log.slice(trashedAt).filter(logReads(trashed))).toEqual([]);
+});
+
+test("a_space_joined_in_another_tab_is_registered_by_the_owner", async ({ browser }) => {
+  const owner = await device(browser);
+  const member = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("sharer"));
+  const shared = await createCollection(owner.page, "Space joined in a follower");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task of the joined space");
+
+  // The member's first tab owns the engine; the second tab joins the space.
+  const account = await signupAndSignIn(member.page, uniqueAccount("joiner"));
+  await openAppSection(member.page, "Tasks");
+  const follower = await member.context.newPage();
+  await signIn(follower, account);
+  await invite(owner.page, follower, "Space joined in a follower", "editor");
+
+  await openAppSection(follower, "Tasks");
+  await showSpace(follower, shared);
+  await expect(follower.getByRole("heading", { name: "Task of the joined space", exact: true })).toBeVisible();
+
+  // The owner tab's worker read the joined space; the follower's never read anything,
+  // so the follower neither registered the key nor took the engine over.
+  const ownerWorker = member.page.workers().find((worker) => worker.url().includes("/_app/immutable/workers/"));
+  expect(ownerWorker, "the owner tab's engine worker").toBeTruthy();
+  const ownerReads = await ownerWorker!.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
+  expect(ownerReads.some((name) => name.startsWith(`${member.proxy.origin}/operations?space_id=${shared}`))).toBe(true);
+  for (const worker of follower.workers()) {
+    const reads = await worker.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
+    expect(reads.filter((name) => name.startsWith(`${member.proxy.origin}/operations`))).toEqual([]);
+  }
+});
+
+test("cached_spaces_stay_usable_when_the_catalog_cannot_be_fetched", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("nocatalog"));
+  const spaceId = await createCollection(page, "Space from the cache");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task from the cache");
+
+  // The server's list of spaces does not answer after the reload.
+  const refusal = proxy.refuse((request) => request.method === "GET" && request.path === "/spaces", 503);
+  await page.reload();
+  await signIn(page, account);
+  await openAppSection(page, "Tasks");
+  await expect(page.getByRole("heading", { name: "Task from the cache", exact: true })).toBeVisible();
+  expect(proxy.seen((request) => request.path === "/spaces").some((request) => request.outcome === 503)).toBe(true);
+
+  // A save is taken locally, and the engine sends it.
+  await createTask(page, "Saved without the catalog");
+  await expect.poll(() => okAppends(proxy, spaceId).length).toBe(2);
+  refusal.allow();
+  await syncNow(page);
+  await expect(page.getByRole("heading", { name: "Saved without the catalog", exact: true })).toBeVisible();
+});
+
+test("a_save_whose_view_read_fails_succeeds_and_a_resubmit_repeats_it", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { context, page, proxy } = await device(browser);
+  // In the page: fail the engine worker's `listItems` replies for a while, or lose
+  // the next `upsertItem` reply after the worker has done the write.
+  await context.addInitScript(() => {
+    const control = { failReadsUntil: 0, failedReads: 0, loseUpsertReplies: 0 };
+    (window as unknown as { kamoriTest: typeof control }).kamoriTest = control;
+    const lost = new Set<number>();
+    const refusal = (id: number, message: string) => ({ type: "reply", id, ok: false, error: { code: "internal", message } });
+    const add = Worker.prototype.addEventListener;
+    Worker.prototype.addEventListener = function (this: Worker, type: string, listener: unknown, options?: unknown) {
+      if (type !== "message" || typeof listener !== "function") return add.call(this, type, listener as EventListener, options as boolean);
+      const wrapped = (event: MessageEvent) => {
+        const data = event.data as { type?: string; id?: number };
+        if (data?.type === "reply" && typeof data.id === "number" && lost.delete(data.id)) {
+          listener.call(this, new MessageEvent("message", { data: refusal(data.id, "the acceptance test lost this answer") }));
+          return;
+        }
+        listener.call(this, event);
+      };
+      return add.call(this, type, wrapped as EventListener, options as boolean);
+    } as typeof Worker.prototype.addEventListener;
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, message: { type?: string; id?: number; method?: string }, ...rest: unknown[]) {
+      if (message?.type === "call" && typeof message.id === "number") {
+        const id = message.id;
+        if (message.method === "listItems" && Date.now() < control.failReadsUntil) {
+          control.failedReads += 1;
+          setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: refusal(id, "the acceptance test failed this read") })), 0);
+          return;
+        }
+        if (message.method === "upsertItem" && control.loseUpsertReplies > 0) {
+          control.loseUpsertReplies -= 1;
+          lost.add(id);
+        }
+      }
+      return (post as (...args: unknown[]) => void).call(this, message, ...rest);
+    } as typeof Worker.prototype.postMessage;
+  });
+  await signupAndSignIn(page, uniqueAccount("reread"));
+  const spaceId = await createCollection(page, "Space of the failed read");
+  await openAppSection(page, "Tasks");
+
+  type Control = { kamoriTest: { failReadsUntil: number; failedReads: number; loseUpsertReplies: number } };
+  // The write succeeds and every read of the view fails for 2 s: the save has succeeded.
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  let editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Saved while the view failed");
+  await page.evaluate(() => ((window as unknown as Control).kamoriTest.failReadsUntil = Date.now() + 2_000));
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor).toBeHidden();
+  expect(await page.evaluate(() => (window as unknown as Control).kamoriTest.failedReads)).toBeGreaterThan(0);
+  await page.waitForTimeout(2_000);
+  // The next save reads the view again and shows both.
+  await createTask(page, "Saved after the failed read");
+  await expect(page.getByRole("heading", { name: "Saved while the view failed", exact: true })).toHaveCount(1);
+
+  // The answer of a write is lost; the editor says so, and the submit again repeats it.
+  await page.evaluate(() => ((window as unknown as Control).kamoriTest.loseUpsertReplies = 1));
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Saved once");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor.getByRole("alert")).toContainText("internal");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor).toBeHidden();
+  await syncNow(page);
+  await expect(page.getByRole("heading", { name: "Saved once", exact: true })).toHaveCount(1);
+  // Three tasks, each sent once.
+  await expect.poll(() => new Set(okAppends(proxy, spaceId).map((request) => request.envelope?.clientOpId)).size).toBe(3);
+  expect(okAppends(proxy, spaceId).length).toBe(3);
+});

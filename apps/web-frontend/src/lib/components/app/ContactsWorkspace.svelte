@@ -13,13 +13,15 @@
     export let canWrite = false;
     export let items: MaterializedPimItem[] = [];
     export let busy = "";
-    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => Promise<void>;
+    export let onSave: (item: MaterializedPimItem | undefined, fields: Record<string, PimValue>, attempt?: string) => Promise<void>;
     export let onDelete: (item: MaterializedPimItem) => Promise<void>;
 
     let search = "";
     let sort: SortMode = "name";
     let favoritesOnly = false;
     let editorOpen = false;
+    /** One per opening of the editor: a submit again after a failure repeats the first one. */
+    let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
     let displayName = "";
     let given = "";
@@ -93,7 +95,7 @@
         addresses = [];
         formError = "";
     };
-    const openCreate = () => { reset(); editorOpen = true; };
+    const openCreate = () => { reset(); submitAttempt = crypto.randomUUID(); editorOpen = true; };
     const openEdit = (item: MaterializedPimItem) => {
         reset();
         editing = item;
@@ -116,7 +118,7 @@
         emails = storedEmails.length > 0 ? storedEmails.map((entry) => ({ ...entry })) : [{ label: "home", value: textField(item, "email") }];
         phones = storedPhones.length > 0 ? storedPhones.map((entry) => ({ ...entry })) : [{ label: "mobile", value: textField(item, "phone") }];
         addresses = (recordsField(item, "addresses") as AddressValue[]).map((entry) => ({ ...entry }));
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
     const removeEmail = (index: number) => { emails = emails.filter((_, itemIndex) => itemIndex !== index); };
     const removePhone = (index: number) => { phones = phones.filter((_, itemIndex) => itemIndex !== index); };
@@ -147,7 +149,7 @@
                 notes: notes.trim() ? { type: "text", value: notes.trim() } : { type: "null" },
                 favorite: { type: "boolean", value: favorite },
                 categories: { type: "text_list", value: categories.split(",").map((value) => value.trim()).filter(Boolean) },
-            });
+            }, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

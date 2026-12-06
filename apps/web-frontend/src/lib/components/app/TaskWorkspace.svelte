@@ -13,11 +13,14 @@
     export let onSave: (
         item: MaterializedPimItem | undefined,
         fields: Record<string, PimValue>,
+        attempt?: string,
     ) => Promise<void>;
     export let onToggle: (item: MaterializedPimItem, completed: boolean) => Promise<void>;
     export let onDelete: (item: MaterializedPimItem) => Promise<void>;
 
     let editorOpen = false;
+    /** One per opening of the editor: a submit again after a failure repeats the first one. */
+    let submitAttempt = "";
     let editing: MaterializedPimItem | undefined;
     let title = "";
     let notes = "";
@@ -75,7 +78,7 @@
 
     const openCreate = () => {
         reset();
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
 
     const openEdit = (item: MaterializedPimItem) => {
@@ -88,7 +91,7 @@
         reminderMinutes = reminder?.type === "integer" ? String(reminder.value) : "";
         categories = listField(item, "categories").join(", ");
         formError = "";
-        editorOpen = true;
+        submitAttempt = crypto.randomUUID(); editorOpen = true;
     };
 
     const save = async () => {
@@ -120,7 +123,7 @@
                 },
             };
             if (!editing) fields.completed = { type: "boolean", value: false };
-            await onSave(editing, fields);
+            await onSave(editing, fields, submitAttempt);
             editorOpen = false;
             reset();
         } catch (error) {

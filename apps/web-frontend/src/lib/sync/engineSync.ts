@@ -5,6 +5,7 @@
 import { RELOAD_TEXT } from "../engine/client";
 import type { LocalEngine } from "../engine/leader";
 import type {
+  CachedSpace,
   DeletedItem,
   EngineError,
   EngineMethod,
@@ -13,6 +14,7 @@ import type {
   ItemKind,
   OpenOptions,
   RememberedSpace,
+  SpaceSyncReport,
 } from "../engine/protocol";
 import type { MaterializedPimItem } from "../pim";
 
@@ -119,12 +121,20 @@ export interface BootstrapOptions {
   keys: RegisteredKeys;
   /** The cache could not be read and was set aside; the engine starts an empty one. */
   onSetAside(): void;
+  /**
+   * Without a catalog: the spaces the cache remembers, whose keys the engine has
+   * registered from the cache itself. Only their ids and names reach the page.
+   */
+  onRemembered?(spaces: CachedSpace[]): void;
 }
 
 /**
  * Opens the engine in the tab that has just become its owner and registers the
  * keys of this tab's catalog. A cache the key does not open is set aside (its
  * files stay as they are) and a new one is opened: the server's log fills it.
+ * Without a catalog (not fetched yet, or the server did not answer), the engine
+ * registers the keys of the spaces its cache remembers, so that what the device
+ * has stays readable and writable offline. A catalog fetched later wins.
  */
 export async function bootstrapEngine(engine: LocalEngine, options: BootstrapOptions): Promise<void> {
   options.keys.clear();
@@ -136,7 +146,12 @@ export async function bootstrapEngine(engine: LocalEngine, options: BootstrapOpt
     options.onSetAside();
     await engine.call("open", [options.open]);
   }
-  if (!options.catalog) return;
+  if (!options.catalog) {
+    const remembered = await engine.call("registerRememberedSpaces", []);
+    for (const space of remembered) options.keys.registered(space.spaceId, space.keyEpoch);
+    options.onRemembered?.(remembered);
+    return;
+  }
   for (const space of options.catalog.spaces) {
     await engine.call("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]);
     options.keys.registered(space.spaceId, space.keyEpoch);
@@ -148,6 +163,55 @@ const text = (fields: ItemBranch["fields"], name: string): string => {
   const value = fields?.[name];
   return value?.type === "text" ? value.value : "";
 };
+
+/**
+ * One `clientOpId` for each submit attempt of an editor or action, until it
+ * succeeds: a submit again after any failure repeats the first call, which the
+ * engine answers with what it wrote, if it wrote it.
+ */
+export class SubmitAttempts {
+  readonly #ids = new Map<string, string>();
+
+  idFor(attempt: string): string {
+    let id = this.#ids.get(attempt);
+    if (!id) {
+      id = crypto.randomUUID();
+      this.#ids.set(attempt, id);
+    }
+    return id;
+  }
+
+  settled(attempt: string): void {
+    this.#ids.delete(attempt);
+  }
+}
+
+/**
+ * A save is its local write: once `write` answered, it succeeded. Reading the view
+ * again is separate, and its failure goes to `onShowFailed` (the `changed` event
+ * reads it again anyway).
+ */
+export async function saveThenShow<T>(
+  write: () => Promise<T>,
+  show: () => Promise<void>,
+  onShowFailed: (error: unknown) => void,
+): Promise<T> {
+  const written = await write();
+  try {
+    await show();
+  } catch (error) {
+    onShowFailed(error);
+  }
+  return written;
+}
+
+/** Stops that mean the server's list of spaces changed for this account. */
+const CATALOG_STOPS = new Set(["space_trashed", "access_lost", "missing_key"]);
+
+/** Whether a pass stopped in a space that this tab's catalog no longer describes. */
+export function catalogIsStale(reports: Record<string, SpaceSyncReport>): boolean {
+  return Object.values(reports).some((report) => report.stopped !== null && CATALOG_STOPS.has(report.stopped.reason));
+}
 
 /** A branch of an item as the editors show it. */
 export function viewItem(branch: ItemBranch): MaterializedPimItem {

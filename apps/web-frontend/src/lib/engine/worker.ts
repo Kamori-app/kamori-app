@@ -66,6 +66,7 @@ const handlers: Handlers = {
     await opened().rememberSpaces(records);
     return null;
   },
+  registerRememberedSpaces: () => opened().registerRememberedSpaces(),
   holdEditsOfMissingSpaces: async (listedIds) => {
     await opened().holdEditsOfMissingSpaces(listedIds);
     return null;

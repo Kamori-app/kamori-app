@@ -2,11 +2,14 @@ import { describe, expect, test } from "bun:test";
 
 import {
   RegisteredKeys,
+  SubmitAttempts,
   applyCatalog,
   bootstrapEngine,
   callAgain,
+  catalogIsStale,
   engineErrorText,
   replaceSpaces,
+  saveThenShow,
   trashEntry,
   viewItem,
 } from "./engineSync.ts";
@@ -109,14 +112,21 @@ describe("the bootstrap", () => {
     expect(keys.epochOf(SPACE_A)).toBe(1);
   });
 
-  test("without a catalog it only opens the engine", async () => {
+  test("without a catalog it registers the spaces its cache remembers and tells the page", async () => {
     const keys = new RegisteredKeys();
     keys.registered(SPACE_B, 3);
-    const { client: engine, methods } = fakeClient();
-    await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside() {} });
-    expect(methods()).toEqual(["open"]);
-    // A new engine knows no key yet.
-    expect(keys.epochOf(SPACE_B)).toBe(undefined);
+    const cached = [
+      { spaceId: SPACE_A, name: "Home", keyEpoch: 2, readOnly: false },
+      { spaceId: SPACE_C, name: "Shared", keyEpoch: 1, readOnly: true },
+    ];
+    let told = null;
+    const { client: engine, methods } = fakeClient({ answers: { registerRememberedSpaces: () => cached } });
+    await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside() {}, onRemembered: (spaces) => (told = spaces) });
+    expect(methods()).toEqual(["open", "registerRememberedSpaces"]);
+    expect(told).toEqual(cached);
+    // The engine knows these keys now, and no other: a later catalog forgets the ones it lacks.
+    expect(keys.spaceIds().sort()).toEqual([SPACE_A, SPACE_C]);
+    expect(keys.epochOf(SPACE_A)).toBe(2);
   });
 
   test("an unreadable cache is set aside and opened again, and the page is told", async () => {
@@ -131,10 +141,11 @@ describe("the bootstrap", () => {
           return null;
         },
         setAsideUnreadable: () => ({ generation: "1" }),
+        registerRememberedSpaces: () => [],
       },
     });
     await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside: () => (told += 1) });
-    expect(methods()).toEqual(["open", "setAsideUnreadable", "open"]);
+    expect(methods()).toEqual(["open", "setAsideUnreadable", "open", "registerRememberedSpaces"]);
     expect(calls[1][1]).toEqual([{ scope: "scope", masterKey: openOptions.masterKey }]);
     expect(told).toBe(1);
   });
@@ -146,6 +157,60 @@ describe("the bootstrap", () => {
     await expect(
       bootstrapEngine(engine, { open: openOptions, catalog: null, keys: new RegisteredKeys(), onSetAside() {} }),
     ).rejects.toEqual({ code: "storage_unavailable", message: "no OPFS" });
+  });
+});
+
+describe("an edit that is submitted again", () => {
+  test("repeats the first attempt's operation until one succeeds", () => {
+    const attempts = new SubmitAttempts();
+    const first = attempts.idFor("editor-1");
+    // The first attempt failed after the engine may have written it: the resubmit repeats it.
+    expect(attempts.idFor("editor-1")).toBe(first);
+    expect(attempts.idFor("editor-2")).not.toBe(first);
+    attempts.settled("editor-1");
+    expect(attempts.idFor("editor-1")).not.toBe(first);
+  });
+
+  test("a save that wrote is a success even if reading the view again fails", async () => {
+    const shown = [];
+    const saved = await saveThenShow(
+      async () => "written",
+      async () => {
+        throw { code: "engine_restarted", message: "call again" };
+      },
+      (error) => shown.push(error.code),
+    );
+    expect(saved).toBe("written");
+    expect(shown).toEqual(["engine_restarted"]);
+  });
+
+  test("a save that did not write fails, and the view is not read", async () => {
+    let read = 0;
+    await expect(saveThenShow(
+      async () => {
+        throw { code: "missing_key", message: "no key" };
+      },
+      async () => {
+        read += 1;
+      },
+      () => {},
+    )).rejects.toMatchObject({ code: "missing_key" });
+    expect(read).toBe(0);
+  });
+});
+
+describe("a stale catalog", () => {
+  const report = (reason) => ({ applied: "0", stopped: reason ? { reason, message: reason } : null, sendAgain: false });
+
+  test("a space the server no longer gives this account makes the catalog stale", () => {
+    for (const reason of ["space_trashed", "access_lost", "missing_key"]) {
+      expect(catalogIsStale({ [SPACE_A]: report(null), [SPACE_B]: report(reason) })).toBe(true);
+    }
+  });
+
+  test("a network failure does not", () => {
+    expect(catalogIsStale({ [SPACE_A]: report("offline"), [SPACE_B]: report("unavailable"), [SPACE_C]: report(null) })).toBe(false);
+    expect(catalogIsStale({})).toBe(false);
   });
 });
 

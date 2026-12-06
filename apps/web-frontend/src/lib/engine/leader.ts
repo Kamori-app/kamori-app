@@ -65,6 +65,7 @@ const STATUS_CHANGES = new Set<EngineMethod>([
   "registerSpaceKey",
   "unregisterSpaceKey",
   "rememberSpaces",
+  "registerRememberedSpaces",
   "holdEditsOfMissingSpaces",
 ]);
 

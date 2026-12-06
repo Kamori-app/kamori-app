@@ -35,6 +35,7 @@ export const webengine_itemCounts: (a: number) => any;
 export const webengine_listDeletedItems: (a: number, b: number, c: number) => any;
 export const webengine_listItems: (a: number, b: number, c: number) => any;
 export const webengine_open: (a: any, b: any) => any;
+export const webengine_registerRememberedSpaces: (a: number) => any;
 export const webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
 export const webengine_releaseBlockedEdits: (a: number, b: number, c: number) => any;
 export const webengine_rememberSpaces: (a: number, b: any) => any;

@@ -304,7 +304,7 @@ class World {
         await engine.call("registerSpaceKey", [SPACE, 1, new Uint8Array(32), "0"]);
       },
     });
-    for (const name of ["changed", "status", "leader", "stopped", "unresponsive"]) {
+    for (const name of ["changed", "status", "leader", "stopped", "unresponsive", "catalogChanged"]) {
       tab.client.on(name, (data) => tab.events.push([name, data]));
     }
     Object.defineProperty(tab, "worker", { get: () => tab.workers.at(-1) });
@@ -422,6 +422,34 @@ describe("the engine client", () => {
       operationId: "op-1", itemId: "item-1", projectionId: "item-1",
     });
     expect(world.db.writes).toBe(1);
+  });
+
+  test("a_catalog_change_is_told_to_the_other_tabs_of_the_account_without_keys", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+    await second.client.call("version", []);
+    const posted = [];
+    for (const channel of second.channels) {
+      const post = channel.postMessage.bind(channel);
+      channel.postMessage = (message) => {
+        posted.push(message);
+        post(message);
+      };
+    }
+
+    second.client.catalogChanged();
+
+    await until(() => first.events.some(([name]) => name === "catalogChanged"), "the owner hearing of it");
+    expect(first.events).toContainEqual(["catalogChanged", {}]);
+    // Only the tab that changed it knows it already; the message carries nothing but the account.
+    expect(second.events.some(([name]) => name === "catalogChanged")).toBe(false);
+    const told = posted.find((message) => message.kind === "catalogChanged");
+    expect(Object.keys(told).sort()).toEqual(["from", "kind", "lifetime", "protocolVersion", "scope"]);
+    // The owner did not change.
+    expect(first.client.isLeader).toBe(true);
+    expect(second.client.isLeader).toBe(false);
   });
 
   test("sign_out_in_a_follower_stops_the_leader", async () => {

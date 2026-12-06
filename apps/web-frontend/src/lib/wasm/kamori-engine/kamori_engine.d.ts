@@ -59,6 +59,12 @@ export class WebEngine {
      * Any other code, `account_changed` among them, is taken as `unavailable`.
      */
     static open(options: any, access_tokens: Function): Promise<WebEngine>;
+    /**
+     * Registers the keys of the spaces the cache remembers, for a start without the
+     * server's list: what the device has stays readable and writable. The keys stay
+     * in the engine; the page gets each space's id, name, epoch and access.
+     */
+    registerRememberedSpaces(): Promise<any>;
     registerSpaceKey(space_id: string, epoch: number, key: Uint8Array | number[], sync_start_seq: string): Promise<void>;
     /**
      * Puts the blocked edits of a space back in the queue; the next pass sends them.
@@ -221,6 +227,7 @@ export interface InitOutput {
     readonly webengine_listDeletedItems: (a: number, b: number, c: number) => any;
     readonly webengine_listItems: (a: number, b: number, c: number) => any;
     readonly webengine_open: (a: any, b: any) => any;
+    readonly webengine_registerRememberedSpaces: (a: number) => any;
     readonly webengine_registerSpaceKey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
     readonly webengine_releaseBlockedEdits: (a: number, b: number, c: number) => any;
     readonly webengine_rememberSpaces: (a: number, b: any) => any;

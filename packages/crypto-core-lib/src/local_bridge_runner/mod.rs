@@ -499,6 +499,14 @@ impl LocalBridgeRunner {
         rt::spawn_blocking(move || cache.read(|conn| cache::list_spaces(conn, &base_url))).await?
     }
 
+    /// Registers the keys of the spaces remembered for the signed-in account, as a
+    /// start without the server's list of spaces does, and answers those spaces.
+    pub async fn register_remembered_spaces(&self) -> Result<Vec<SpaceRecord>> {
+        let spaces = self.remembered_spaces().await?;
+        self.register_space_keys(&spaces).await?;
+        Ok(spaces)
+    }
+
     /// Deletes the remembered spaces of the signed-in account. The queue stays.
     pub async fn forget_spaces(&self) -> Result<()> {
         let cache = self.state.cache.clone();
@@ -2173,6 +2181,59 @@ mod first_party_pim_tests {
         );
         // Nothing but the account was written: no token is stored.
         assert!(!runner.state.cache.has_runtime_credentials().unwrap());
+        drop(runner);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn remembered_spaces_get_their_keys_back_without_the_catalog() {
+        let path =
+            std::env::temp_dir().join(format!("kamori-remembered-{}.sqlite3", Uuid::new_v4()));
+        let config = || {
+            LocalBridgeConfig::new(path.clone(), "http://127.0.0.1:9", "web-access")
+                .with_sqlite_key(CacheKey::with_salt([3; 32], [4; 16]))
+                .with_device_identity(LocalDeviceIdentity {
+                    device_id: Uuid::from_u128(0x52),
+                    signing_private_key: [7; 32],
+                })
+        };
+        let space = SpaceRecord {
+            space_id: SPACE,
+            name: "Home".into(),
+            key_epoch: 2,
+            cmk: SPACE_KEY,
+            sync_start_seq: 0,
+            read_only: true,
+        };
+        let first = LocalBridgeRunner::new(config()).unwrap();
+        first.start_web_session("alice").await.unwrap();
+        first.remember_spaces(vec![space.clone()]).await.unwrap();
+        drop(first);
+
+        // The next start knows no key until something registers one.
+        let runner = LocalBridgeRunner::new(config()).unwrap();
+        runner.start_web_session("alice").await.unwrap();
+        assert!(
+            runner
+                .space_statuses()
+                .await
+                .unwrap()
+                .iter()
+                .all(|status| !status.available)
+        );
+
+        let registered = runner.register_remembered_spaces().await.unwrap();
+
+        assert_eq!(registered, vec![space]);
+        let statuses = runner.space_statuses().await.unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].available, "the cached key is registered again");
+        let keys = runner.state.collection_keys.read().await;
+        assert_eq!(
+            keys.get(&SPACE).map(|epochs| epochs.contains_key(&2)),
+            Some(true)
+        );
+        drop(keys);
         drop(runner);
         let _ = std::fs::remove_file(path);
     }
