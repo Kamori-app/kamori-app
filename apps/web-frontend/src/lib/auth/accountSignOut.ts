@@ -9,11 +9,11 @@ import { clearLogoutPending, recordLogoutPending, type EngineClient } from "../e
 import { accountScope, activeWebVaultScope, forgetMasterKeyForLocalUnlock, lockWebVault } from "../cryptoVault";
 import { locale } from "../i18n";
 import { appState } from "../stores/app";
-import { notify } from "../stores/notifications";
 import { resetSyncState } from "../stores/sync";
 import { signOutEngine } from "../sync/engineSession";
 import { logoutText, type UnsentAtLogout } from "../sync/engineText";
 import { bestEffortLogoutWithRefresh } from "./session-flow.js";
+import { showLogoutNotice } from "./logoutNotice";
 import { finishPendingLogout } from "./pendingLogout";
 import { tokenStore } from "./tokenStore";
 
@@ -64,12 +64,8 @@ export async function signOutOfAccount(): Promise<{ confirmed: boolean }> {
     collections: [],
   }));
   const language = get(locale);
-  notify(logoutText(confirmed, unsent, language), {
-    kind: confirmed ? "success" : "warning",
-    source: "Kamori",
-    // Kept until the user hides it: it says what the next sign-in here needs.
-    persistent: true,
-  });
+  // Kept until the user hides it or signs in: it says what the next sign-in here needs.
+  showLogoutNotice(logoutText(confirmed, unsent, language), confirmed ? "success" : "warning");
   return { confirmed };
 }
 

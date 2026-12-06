@@ -1,5 +1,6 @@
 <script lang="ts">
     import { cloudApi } from "#lib/api/cloud.ts";
+    import { dismissLogoutNotice } from "#lib/auth/logoutNotice.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
     import { appState } from "#lib/stores/app.ts";
     import Button from "#lib/components/ui/Button.svelte";
@@ -219,6 +220,7 @@
         const scope = await accountScope($appState.cloudBaseUrl, username);
         forgetPendingRemoval(scope);
         announceSignIn(scope);
+        dismissLogoutNotice();
     };
 
     const completePasswordSignin = async (
