@@ -33,6 +33,12 @@ export interface EngineCatalog {
   spaces: RememberedSpace[];
   /** Every space the server's list names, with a key here or not. */
   listedIds: string[];
+  /**
+   * Listed spaces the catalog could not describe this time and has no earlier entry
+   * for: the engine keeps whatever key it holds for them, and the spaces its cache
+   * remembers are left as they are until a catalog describes every space.
+   */
+  kept?: string[];
 }
 
 export { isEngineError };
@@ -99,7 +105,7 @@ export async function applyCatalog(
   catalog: EngineCatalog,
   stillCurrent: () => boolean = () => true,
 ): Promise<boolean> {
-  const listed = new Set(catalog.spaces.map((space) => space.spaceId));
+  const listed = new Set([...catalog.spaces.map((space) => space.spaceId), ...(catalog.kept ?? [])]);
   // Asked again before every call: the tab may have let go of the engine, or changed
   // its spaces, meanwhile.
   const mayGoOn = () => client.isLeader && stillCurrent();
@@ -118,7 +124,8 @@ export async function applyCatalog(
     keys.forgotten(spaceId);
   }
   if (!mayGoOn()) return false;
-  await callAgain(() => client.call("rememberSpaces", [catalog.spaces]));
+  // `rememberSpaces` replaces the cache's list: a kept space would drop out of it.
+  if (!catalog.kept?.length) await callAgain(() => client.call("rememberSpaces", [catalog.spaces]));
   await callAgain(() => client.call("holdEditsOfMissingSpaces", [catalog.listedIds]));
   return true;
 }

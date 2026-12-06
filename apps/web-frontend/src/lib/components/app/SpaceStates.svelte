@@ -10,10 +10,12 @@
     import type { SpaceStatus } from "#lib/engine/protocol.ts";
     import { locale } from "#lib/i18n.ts";
     import type { SpaceEntry } from "#lib/stores/app.ts";
-    import { stopReasonText } from "#lib/sync/engineText.ts";
+    import { catalogStopText, stopReasonText, type CatalogStopCode } from "#lib/sync/engineText.ts";
 
     export let spaces: SpaceEntry[] = [];
     export let statuses: SpaceStatus[] = [];
+    /** The spaces the last catalog could not describe, and why. */
+    export let catalogStops: Record<string, CatalogStopCode> = {};
 
     const copies = {
         en: {
@@ -74,9 +76,15 @@
      * What the user sees of a space at a glance: a stop is shown whatever else is true,
      * and "synced" only if nothing waits and nothing stopped.
      */
-    const linesOf = (status: SpaceStatus | undefined, words: (typeof copies)[keyof typeof copies], language: "en" | "ru"): string[] => {
-        if (!status) return [words.neverSynced];
+    const linesOf = (
+        status: SpaceStatus | undefined,
+        catalogStop: CatalogStopCode | undefined,
+        words: (typeof copies)[keyof typeof copies],
+        language: "en" | "ru",
+    ): string[] => {
         const lines: string[] = [];
+        if (catalogStop) lines.push(words.stopped(catalogStopText(catalogStop, language)));
+        if (!status) return [...lines, words.neverSynced];
         if (status.stopped) lines.push(words.stopped(stopReasonText(status.stopped, language)));
         if (status.pending > 0) lines.push(words.notSent(status.pending));
         if (status.blocked > 0) lines.push(words.blocked(status.blocked));
@@ -114,7 +122,7 @@
                                 <Badge>{copy.readOnly}</Badge>
                             {/if}
                         </div>
-                        {#each linesOf(row.status, copy, $locale) as line}
+                        {#each linesOf(row.status, catalogStops[row.spaceId], copy, $locale) as line}
                             <p class="text-sm text-slate/80">{line}</p>
                         {/each}
                     </li>

@@ -3,7 +3,8 @@
     import { page as pageState } from "$app/state";
     import { toStore } from "svelte/store";
     const page = toStore(() => ({ url: pageState.url }));
-    import { cloudApi, type SpaceMemberSummary } from "#lib/api/cloud.ts";
+    import { cloudApi, type SpaceMemberSummary, type SpaceSummary } from "#lib/api/cloud.ts";
+    import { HttpStatusError, RequestTimeoutError } from "#lib/api/msgpack.ts";
     import { decode, encode } from "@msgpack/msgpack";
     import { normalizeByteArray } from "#lib/binary.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
@@ -39,7 +40,13 @@
         editNotSavedText,
         isEngineError,
     } from "#lib/sync/engineSync.ts";
-    import { bothLanguages, inviteRedeemErrorText, stopReasonText } from "#lib/sync/engineText.ts";
+    import {
+        bothLanguages,
+        catalogStopText,
+        inviteRedeemErrorText,
+        stopReasonText,
+        type CatalogStopCode,
+    } from "#lib/sync/engineText.ts";
     import {
         currentEngine,
         nextEngineLifetime,
@@ -163,6 +170,8 @@
     /** This tab's catalog as the engine takes it, once fetched in this unlock lifetime. */
     let engineCatalog: EngineCatalog | null = null;
     let catalogFetchedAt = 0;
+    /** The spaces the last catalog could not describe, and why; the next pass tries them again. */
+    let catalogStops: Record<string, CatalogStopCode> = {};
     let deletedItems: TrashEntry[] = [];
     let visibleItems: MaterializedPimItem[] = [];
     let visibleDeletedItems: TrashEntry[] = [];
@@ -967,9 +976,124 @@
     };
 
     /**
+     * Why the catalog could not describe a space, as its state says it: its key
+     * could not be read, or the server's details of it could not be loaded.
+     */
+    const catalogStopOf = (step: "key" | "details", error: unknown): CatalogStopCode =>
+        step === "key" && !(error instanceof HttpStatusError || error instanceof RequestTimeoutError || error instanceof TypeError)
+            ? "space_key_unreadable"
+            : "space_details_unavailable";
+
+    /**
+     * A failure of one space's part of the catalog, unless the whole workspace ended:
+     * a sign-out, another account, or the end of the session (the refresh's 401
+     * dropped the token) stops the whole fetch.
+     */
+    const spaceFailure = (error: unknown): unknown => {
+        requireWorkspaceCurrent();
+        if (!tokenStore.getAccessToken()) throw error;
+        return error;
+    };
+
+    /** This space's key at its current epoch: this device's own, or unwrapped from a package. */
+    const spaceKeyOf = async (
+        space: SpaceSummary,
+        recoveryPackages: Map<string, Uint8Array>,
+        device: ReturnType<typeof getActiveWebDevice>,
+    ): Promise<Uint8Array | null> => {
+        let key = await inWorkspace(loadSpaceKey(space.space_id, space.key_epoch));
+        if (!key) {
+            const recoveryPackage = recoveryPackages.get(
+                `${space.space_id}:${space.key_epoch}`,
+            );
+            if (recoveryPackage) {
+                key = await inWorkspace(withActiveMasterKey((masterKey) =>
+                    unwrapSpaceKeyFromAccountRecovery(
+                        masterKey,
+                        decode(recoveryPackage),
+                    ),
+                ));
+                if (key.length !== 32) {
+                    throw new Error(
+                        `Invalid recovery key package for space ${space.space_id}`,
+                    );
+                }
+                await inWorkspace(storeSpaceKey(space.space_id, space.key_epoch, key));
+            }
+        }
+        const packageForThisDevice = space.device_key_packages.find(
+            (item) =>
+                item.device_id === device.deviceId &&
+                item.key_epoch === space.key_epoch,
+        );
+        if (!key && packageForThisDevice) {
+            key = await inWorkspace(unwrapSpaceKeyForDevice(
+                decode(packageForThisDevice.encrypted_key_package),
+                device.identity.hpke_private_key,
+            ));
+            await inWorkspace(storeSpaceKey(space.space_id, space.key_epoch, key));
+        }
+        return key;
+    };
+
+    /** Gives the server the packages of `key` it lacks: this device's and the account's recovery one. */
+    const shareSpaceKey = async (
+        space: SpaceSummary,
+        key: Uint8Array,
+        recoveryPackages: Map<string, Uint8Array>,
+        device: ReturnType<typeof getActiveWebDevice>,
+    ): Promise<void> => {
+        const packageForThisDevice = space.device_key_packages.some(
+            (item) =>
+                item.device_id === device.deviceId &&
+                item.key_epoch === space.key_epoch,
+        );
+        if (!packageForThisDevice) {
+            const encryptedDevicePackage = encode(
+                await inWorkspace(wrapSpaceKeyForDevice(
+                    key,
+                    device.identity.hpke_public_key,
+                )),
+            );
+            await inWorkspace(withAccessRetry((accessToken) =>
+                cloudApi.putDeviceKeyPackage(
+                    $appState.cloudBaseUrl,
+                    space.space_id,
+                    {
+                        device_id: device.deviceId,
+                        key_epoch: space.key_epoch,
+                        encrypted_key_package: encryptedDevicePackage,
+                    },
+                    accessToken,
+                ),
+            ));
+        }
+        if (!recoveryPackages.has(`${space.space_id}:${space.key_epoch}`)) {
+            const recoveryPackage = await inWorkspace(withActiveMasterKey(
+                async (masterKey) =>
+                    encode(await inWorkspace(wrapSpaceKeyForAccountRecovery(masterKey, key))),
+            ));
+            await inWorkspace(withAccessRetry((accessToken) =>
+                cloudApi.putRecoveryKeyPackage(
+                    $appState.cloudBaseUrl,
+                    space.space_id,
+                    space.key_epoch,
+                    recoveryPackage,
+                    accessToken,
+                ),
+            ));
+        }
+    };
+
+    /**
      * Fetches the catalog: the spaces, their roles, key packages and names, the
      * trashed spaces and the members of owned spaces. Keys come from this device's
      * package or the account's recovery package, as before.
+     *
+     * One space whose part fails (its key package, its members, a package upload)
+     * does not stop the others: it keeps its last known key and state, and says
+     * why in its own state (`catalogStops`). Only the list of spaces itself, or the
+     * end of the workspace, fails the whole fetch.
      */
     const refreshCatalog = async (): Promise<EngineCatalog | null> => {
         const version = spacesVersion;
@@ -997,88 +1121,56 @@
         const device = getActiveWebDevice();
         const collections: SpaceEntry[] = [];
         const remembered: RememberedSpace[] = [];
+        const kept: string[] = [];
+        const stops: Record<string, CatalogStopCode> = {};
         const nextSpaceMembers: Record<string, SpaceMemberSummary[]> = {};
+        const known = new Map((engineCatalog?.spaces ?? []).map((entry) => [entry.spaceId, entry]));
+        const shown = new Map($appState.collections.map((collection) => [collection.id, collection]));
         for (const space of response.spaces) {
-            if (space.role === "owner") {
-                const memberDirectory = await inWorkspace(withAccessRetry((accessToken) =>
-                    cloudApi.listSpaceMembers(
-                        $appState.cloudBaseUrl,
-                        space.space_id,
-                        accessToken,
-                    ),
-                ));
-                nextSpaceMembers[space.space_id] = memberDirectory.members;
+            let key: Uint8Array | null = null;
+            try {
+                key = await spaceKeyOf(space, recoveryPackages, device);
+            } catch (error) {
+                stops[space.space_id] = catalogStopOf("key", spaceFailure(error));
             }
-            let key = await inWorkspace(loadSpaceKey(space.space_id, space.key_epoch));
-            if (!key) {
-                const recoveryPackage = recoveryPackages.get(
-                    `${space.space_id}:${space.key_epoch}`,
-                );
-                if (recoveryPackage) {
-                    key = await inWorkspace(withActiveMasterKey((masterKey) =>
-                        unwrapSpaceKeyFromAccountRecovery(
-                            masterKey,
-                            decode(recoveryPackage),
-                        ),
-                    ));
-                    if (key.length !== 32) {
-                        throw new Error(
-                            `Invalid recovery key package for space ${space.space_id}`,
-                        );
-                    }
-                    await inWorkspace(storeSpaceKey(space.space_id, space.key_epoch, key));
+            if (key) {
+                try {
+                    await shareSpaceKey(space, key, recoveryPackages, device);
+                } catch (error) {
+                    stops[space.space_id] ??= catalogStopOf("details", spaceFailure(error));
                 }
             }
-            const packageForThisDevice = space.device_key_packages.find(
-                (item) =>
-                    item.device_id === device.deviceId &&
-                    item.key_epoch === space.key_epoch,
-            );
-            if (!key && packageForThisDevice) {
-                key = await inWorkspace(unwrapSpaceKeyForDevice(
-                    decode(packageForThisDevice.encrypted_key_package),
-                    device.identity.hpke_private_key,
-                ));
-                await inWorkspace(storeSpaceKey(space.space_id, space.key_epoch, key));
+            if (space.role === "owner") {
+                try {
+                    const memberDirectory = await inWorkspace(withAccessRetry((accessToken) =>
+                        cloudApi.listSpaceMembers(
+                            $appState.cloudBaseUrl,
+                            space.space_id,
+                            accessToken,
+                        ),
+                    ));
+                    nextSpaceMembers[space.space_id] = memberDirectory.members;
+                } catch (error) {
+                    stops[space.space_id] ??= catalogStopOf("details", spaceFailure(error));
+                    if (spaceMembers[space.space_id]) nextSpaceMembers[space.space_id] = spaceMembers[space.space_id];
+                }
             }
-            if (key && !packageForThisDevice) {
-                const encryptedDevicePackage = encode(
-                    await inWorkspace(wrapSpaceKeyForDevice(
-                        key,
-                        device.identity.hpke_public_key,
-                    )),
-                );
-                await inWorkspace(withAccessRetry((accessToken) =>
-                    cloudApi.putDeviceKeyPackage(
-                        $appState.cloudBaseUrl,
-                        space.space_id,
-                        {
-                            device_id: device.deviceId,
-                            key_epoch: space.key_epoch,
-                            encrypted_key_package: encryptedDevicePackage,
-                        },
-                        accessToken,
-                    ),
-                ));
-            }
-            if (
-                key &&
-                !recoveryPackages.has(`${space.space_id}:${space.key_epoch}`)
-            ) {
-                const spaceKey = key;
-                const recoveryPackage = await inWorkspace(withActiveMasterKey(
-                    async (masterKey) =>
-                        encode(await inWorkspace(wrapSpaceKeyForAccountRecovery(masterKey, spaceKey))),
-                ));
-                await inWorkspace(withAccessRetry((accessToken) =>
-                    cloudApi.putRecoveryKeyPackage(
-                        $appState.cloudBaseUrl,
-                        space.space_id,
-                        space.key_epoch,
-                        recoveryPackage,
-                        accessToken,
-                    ),
-                ));
+            if (!key && stops[space.space_id]) {
+                // Its last known state: the entry this tab had, or none, and the key the
+                // engine holds stays registered (`kept`).
+                const before = known.get(space.space_id);
+                const collection = shown.get(space.space_id);
+                collections.push({
+                    id: space.space_id,
+                    name: collection?.name ?? before?.name ?? `Space ${space.space_id.slice(0, 8)}`,
+                    keyAvailable: Boolean(before) || (collection?.keyAvailable ?? false),
+                    keyEpoch: before?.keyEpoch ?? collection?.keyEpoch ?? space.key_epoch,
+                    role: space.role,
+                    syncedItems: 0,
+                });
+                if (before) remembered.push(before);
+                else kept.push(space.space_id);
+                continue;
             }
             const name = await spaceName(space.space_id, key, space.encrypted_metadata);
             collections.push({
@@ -1125,9 +1217,11 @@
             collection.syncedItems = previous.get(collection.id) ?? 0;
         }
         appState.update((state) => ({ ...state, collections }));
+        catalogStops = stops;
         const catalog: EngineCatalog = {
             spaces: remembered,
             listedIds: response.spaces.map((space) => space.space_id),
+            kept,
         };
         engineCatalog = catalog;
         catalogFetchedAt = Date.now();
@@ -1156,11 +1250,14 @@
     /** The spaces a sync pass stopped in, with the reason in words, as the sync status says it. */
     const stoppedText = (reports: Record<string, SpaceSyncReport>, language: "en" | "ru"): string => {
         const names = new Map($appState.collections.map((collection) => [collection.id, collection.name]));
-        return Object.entries(reports)
-            .filter(([, report]) => report.stopped)
-            .map(([spaceId, report]) =>
-                `${names.get(spaceId) ?? spaceId.slice(0, 8)}: ${stopReasonText(report.stopped?.reason ?? "", language)}`)
-            .join("; ");
+        const name = (spaceId: string) => names.get(spaceId) ?? spaceId.slice(0, 8);
+        return [
+            ...Object.entries(catalogStops)
+                .map(([spaceId, code]) => `${name(spaceId)}: ${catalogStopText(code, language)}`),
+            ...Object.entries(reports)
+                .filter(([spaceId, report]) => report.stopped && !catalogStops[spaceId])
+                .map(([spaceId, report]) => `${name(spaceId)}: ${stopReasonText(report.stopped?.reason ?? "", language)}`),
+        ].join("; ");
     };
 
     const appliedCount = (reports: Record<string, SpaceSyncReport>): number =>
@@ -1173,6 +1270,7 @@
         const statuses = await engineCall("spaceStatuses", []);
         showStatuses(statuses);
         const pending = statuses.reduce((sum, status) => sum + status.pending, 0);
+        // A space the catalog could not describe counts as one the engine stopped in.
         if (stoppedText(reports, "en")) {
             markSyncFailure({
                 en: `Some spaces did not sync: ${stoppedText(reports, "en")}`,
@@ -1207,7 +1305,17 @@
         if (options.showLoading) setLoading("sync-now");
         markSyncing();
         try {
-            const catalog = await refreshCatalog();
+            // A catalog that cannot be fetched at all stops no space: the engine still
+            // syncs the spaces it has registered. The end of the workspace or session
+            // is no such failure.
+            let catalog: EngineCatalog | null = null;
+            let catalogFailed: unknown = null;
+            try {
+                catalog = await refreshCatalog();
+            } catch (error) {
+                if (!isWorkspaceCurrent() || !tokenStore.getAccessToken()) throw error;
+                catalogFailed = error;
+            }
             const client = engine;
             let reports: Record<string, SpaceSyncReport> = {};
             // A catalog fetched while this tab changed its spaces is not given to the
@@ -1216,12 +1324,11 @@
             const applied = client && catalog
                 ? await inWorkspace(applyCatalog(client, engineKeys, catalog, catalogIsCurrent))
                 : false;
-            if (client && applied) {
-                reports = await engineCall("syncSpaces", []);
-            } else if (client && options.evenAsFollower) {
+            if (client && (applied || options.evenAsFollower || (catalogFailed && client.isLeader))) {
                 reports = await engineCall("syncSpaces", []);
             }
             const synced = await finishPass(reports);
+            if (catalogFailed) throw catalogFailed;
             if (options.announce) {
                 const stopped = stoppedText(reports, $locale);
                 notify(
@@ -1262,7 +1369,12 @@
      * has not registered yet, then every space.
      */
     const automaticCycle = (): Promise<boolean> => serialized(async () => {
-        if (!engineCatalog || !catalogIsCurrent() || Date.now() - catalogFetchedAt >= CATALOG_MAX_AGE_MS) {
+        if (
+            !engineCatalog ||
+            !catalogIsCurrent() ||
+            Object.keys(catalogStops).length > 0 ||
+            Date.now() - catalogFetchedAt >= CATALOG_MAX_AGE_MS
+        ) {
             return fullSyncNow();
         }
         const client = engine;
@@ -1636,7 +1748,7 @@
     ): Promise<{ keyEpoch: number; rotationId: string; spaceKey: Uint8Array }> => {
         const fetchedBefore = catalogFetchedAt;
         await inWorkspace(fullSync());
-        if (catalogFetchedAt === fetchedBefore) {
+        if (catalogFetchedAt === fetchedBefore || catalogStops[collection.id]) {
             throw syncRequiredForRotation();
         }
         const refreshedCollection = $appState.collections.find(
@@ -2291,7 +2403,7 @@
             </div>
         {/if}
     </Card>
-    <SpaceStates spaces={$appState.collections} statuses={spaceStatuses} />
+    <SpaceStates spaces={$appState.collections} statuses={spaceStatuses} {catalogStops} />
     <HeldEdits
         edits={heldEdits}
         spaces={$appState.collections}

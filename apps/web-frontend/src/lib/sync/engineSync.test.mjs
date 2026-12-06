@@ -73,6 +73,24 @@ describe("the catalog in the engine", () => {
     expect(calls[3][1]).toEqual([[SPACE_A, SPACE_C]]);
   });
 
+  test("a_space_the_catalog_could_not_describe_keeps_its_key_and_the_cache_list", async () => {
+    const keys = new RegisteredKeys();
+    const { client, calls, methods } = fakeClient();
+    await applyCatalog(client, keys, { spaces: [space(SPACE_A), space(SPACE_B)], listedIds: [SPACE_A, SPACE_B] });
+    calls.length = 0;
+    // B's part of the catalog failed and this tab has no entry for it: its key stays
+    // registered, and the cache's list of spaces is not replaced without it.
+    const applied = await applyCatalog(client, keys, {
+      spaces: [space(SPACE_A)],
+      listedIds: [SPACE_A, SPACE_B],
+      kept: [SPACE_B],
+    });
+    expect(applied).toBe(true);
+    expect(methods()).toEqual(["holdEditsOfMissingSpaces"]);
+    expect(calls[0][1]).toEqual([[SPACE_A, SPACE_B]]);
+    expect(keys.epochOf(SPACE_B)).toBe(1);
+  });
+
   test("a catalog this tab changed its spaces since touches no key and holds nothing", async () => {
     const keys = new RegisteredKeys();
     const { client, methods } = fakeClient();

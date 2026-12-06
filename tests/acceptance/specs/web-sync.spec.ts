@@ -196,6 +196,72 @@ test("one_broken_space_does_not_stop_the_others", async ({ browser }) => {
   await expect(second.page.getByRole("heading", { name: "Task in the broken space", exact: true })).toBeVisible();
 });
 
+test("a_space_the_catalog_cannot_describe_does_not_stop_the_others", async ({ browser }) => {
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("catalog"));
+  const broken = await createCollection(first.page, "Space without members");
+  const healthy = await createCollection(first.page, "Healthy space");
+
+  // A second browser of the account, whose request for the members of one space fails.
+  const second = await device(browser);
+  const members = (request: ProxiedRequest) => request.method === "GET" && request.path === `/spaces/${broken}/members`;
+  const refusal = second.proxy.refuse(members, 503);
+  await signIn(second.page, account);
+  await expect.poll(() => second.proxy.seen(members).some((request) => request.outcome === 503)).toBe(true);
+
+  // The other space still receives an edit made on the first browser.
+  await openAppSection(first.page, "Tasks");
+  await first.page.getByRole("combobox", { name: "Space" }).selectOption(healthy);
+  await createTask(first.page, "Sent while the other space fails");
+  await syncNow(first.page);
+  await second.page.getByRole("button", { name: "Sync now", exact: true }).click();
+  await openAppSection(second.page, "Tasks");
+  await second.page.getByRole("combobox", { name: "Space" }).selectOption(healthy);
+  await expect(second.page.getByRole("heading", { name: "Sent while the other space fails", exact: true })).toBeVisible();
+  await expect.poll(() => second.proxy.seen(logReads(healthy)).some((request) => request.outcome === 200)).toBe(true);
+
+  // The space that fails says so in its own state.
+  await openAppSection(second.page, "Spaces");
+  const state = second.page.locator(`[data-space-state="${broken}"]`);
+  await expect(state).toContainText("Stopped: The server's details of the space could not be loaded");
+  await expect(second.page.locator(`[data-space-state="${healthy}"]`)).not.toContainText("Stopped");
+
+  // Once the request is answered, the stop is gone.
+  refusal.allow();
+  await syncNow(second.page);
+  await expect(state).not.toContainText("Stopped");
+});
+
+test("a_catalog_that_cannot_be_fetched_still_lets_the_spaces_sync", async ({ browser }) => {
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("nocatalog"));
+  const spaceId = await createCollection(first.page, "Space synced without a catalog");
+  const second = await device(browser);
+  await signIn(second.page, account);
+  await openAppSection(second.page, "Tasks");
+  await second.page.getByRole("combobox", { name: "Space" }).selectOption(spaceId);
+
+  // The second browser's engine has the space's key once it has read its log.
+  await expect.poll(() => second.proxy.seen(logReads(spaceId)).length).toBeGreaterThan(0);
+  // Its list of spaces fails from now on.
+  const list = (request: ProxiedRequest) => request.method === "GET" && request.path === "/spaces";
+  const refusal = second.proxy.refuse(list, 503);
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Received without a catalog");
+  await syncNow(first.page);
+  await second.page.getByRole("button", { name: "Sync now", exact: true }).click();
+  // The same pass reads the log once the list failed: well before the owner's next
+  // automatic cycle (30 s), which would read it without fetching the list.
+  const readsAfterTheFailedList = () => {
+    const seen = second.proxy.seen(() => true);
+    const failed = seen.findIndex((request) => list(request) && request.outcome === 503);
+    return failed < 0 ? 0 : seen.slice(failed + 1).filter(logReads(spaceId)).length;
+  };
+  await expect.poll(readsAfterTheFailedList, { timeout: 5_000 }).toBeGreaterThan(0);
+  await expect(second.page.getByRole("heading", { name: "Received without a catalog", exact: true })).toBeVisible();
+  refusal.allow();
+});
+
 /** Saves a new task and answers how long the editor took to close with the task shown. */
 async function timedCreate(page: Page, title: string): Promise<number> {
   await page.getByRole("button", { name: "New task", exact: true }).click();

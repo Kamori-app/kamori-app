@@ -41,6 +41,23 @@ export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
   storage: { en: "Local data could not be read or written", ru: "Не удалось прочитать или записать локальные данные" },
 };
 
+/** Why the page's catalog could not describe one space; the engine's stops are above. */
+export type CatalogStopCode = "space_key_unreadable" | "space_details_unavailable";
+
+/** The reason the catalog could not describe a space, as its state says it. */
+export const CATALOG_STOP_TEXT: Record<CatalogStopCode, Phrase> = {
+  space_key_unreadable: { en: "The key of the space could not be read", ru: "Не удалось прочитать ключ пространства" },
+  space_details_unavailable: {
+    en: "The server's details of the space could not be loaded",
+    ru: "Не удалось загрузить с сервера сведения о пространстве",
+  },
+};
+
+/** Why the catalog could not describe a space, in words. */
+export function catalogStopText(code: CatalogStopCode, locale: TextLocale): string {
+  return CATALOG_STOP_TEXT[code][locale];
+}
+
 /**
  * What a page shows in place of its data screen when its engine could never use this
  * window's storage (`storage_unavailable` before any call was served), as in a private
