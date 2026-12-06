@@ -73,6 +73,26 @@ describe("the catalog in the engine", () => {
     expect(calls[3][1]).toEqual([[SPACE_A, SPACE_C]]);
   });
 
+  test("a_tab_that_lost_the_engine_during_the_catalog_stops_without_an_error", async () => {
+    const keys = new RegisteredKeys();
+    const { client } = fakeClient();
+    await applyCatalog(client, keys, { spaces: [space(SPACE_A), space(SPACE_B)], listedIds: [SPACE_A, SPACE_B] });
+    // The tab lets go of the engine: its catalog calls are refused, not forwarded.
+    const refused = {
+      get isLeader() { return false; },
+      call: async () => { throw { code: "engine_restarted", message: "not the owner" }; },
+    };
+    let checks = 0;
+    const losing = {
+      get isLeader() { return checks++ < 1; },
+      call: refused.call,
+    };
+    expect(await applyCatalog(losing, keys, { spaces: [space(SPACE_A)], listedIds: [SPACE_A] })).toBe(false);
+    // The key it could not forget is still known as registered: the next owner's
+    // catalog pass decides.
+    expect(keys.epochOf(SPACE_B)).toBe(1);
+  });
+
   test("a_space_the_catalog_could_not_describe_keeps_its_key_and_the_cache_list", async () => {
     const keys = new RegisteredKeys();
     const { client, calls, methods } = fakeClient();

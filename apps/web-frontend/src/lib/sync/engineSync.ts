@@ -117,17 +117,27 @@ export async function applyCatalog(
     );
     keys.registered(space.spaceId, space.keyEpoch);
   }
+  // Refused once this tab no longer owns the engine (never sent to the next owner):
+  // the catalog ends there, as when the tab let go before the call.
+  const asOwner = async (run: () => Promise<unknown>): Promise<boolean> => {
+    try {
+      await callAgain(run);
+      return true;
+    } catch (error) {
+      if (!client.isLeader && isEngineError(error) && error.code === "engine_restarted") return false;
+      throw error;
+    }
+  };
   for (const spaceId of keys.spaceIds()) {
     if (listed.has(spaceId)) continue;
     if (!mayGoOn()) return false;
-    await callAgain(() => client.call("unregisterSpaceKey", [spaceId]));
+    if (!(await asOwner(() => client.call("unregisterSpaceKey", [spaceId])))) return false;
     keys.forgotten(spaceId);
   }
   if (!mayGoOn()) return false;
   // `rememberSpaces` replaces the cache's list: a kept space would drop out of it.
   if (!catalog.kept?.length) await callAgain(() => client.call("rememberSpaces", [catalog.spaces]));
-  await callAgain(() => client.call("holdEditsOfMissingSpaces", [catalog.listedIds]));
-  return true;
+  return asOwner(() => client.call("holdEditsOfMissingSpaces", [catalog.listedIds]));
 }
 
 export interface BootstrapOptions {

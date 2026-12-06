@@ -13,6 +13,7 @@ import {
   ENGINE_ACCOUNTS_CHANNEL,
   ENGINE_PROTOCOL_VERSION,
   FORWARDED_METHODS,
+  OWNER_ONLY_METHODS,
   engineChannelName,
   type AccessTokenAnswer,
   type EngineError,
@@ -254,6 +255,7 @@ const browserPage = (): PageLifecycle => ({
 const browserWorker = (): EngineWorker => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
 
 const FORWARDED: ReadonlySet<string> = new Set(FORWARDED_METHODS);
+const OWNER_ONLY: ReadonlySet<string> = new Set(OWNER_ONLY_METHODS);
 const OWN_METHODS: ReadonlySet<EngineMethod> = new Set(["open", "close", "signOut"]);
 
 const STOP_ERRORS: Record<StopReason, EngineError> = {
@@ -423,6 +425,11 @@ class TabEngineClient implements EngineClient {
     if (this.#ended) return Promise.reject(this.#endError());
     if (OWN_METHODS.has(method)) {
       return Promise.reject({ code: "internal", message: `${method} is the engine client's own` } satisfies EngineError);
+    }
+    if (OWNER_ONLY.has(method)) {
+      // Never waits to lead, and never goes to another tab.
+      if (!this.#owner.owns) return Promise.reject(RESTARTED);
+      return this.#owned(this.#owner.serve(method, args));
     }
     if (!FORWARDED.has(method)) {
       // A call with key material runs only in this tab's own engine.

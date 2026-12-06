@@ -345,6 +345,24 @@ describe("the engine client", () => {
     expect(await second.client.call("listItems", [SPACE])).toEqual([{ spaceId: SPACE, itemId: "item-1", title: "Milk" }]);
   });
 
+  test("the_catalog_calls_of_a_tab_that_does_not_own_the_engine_are_refused_and_never_forwarded", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    const second = world.tab();
+    for (const [method, args] of [["unregisterSpaceKey", [SPACE]], ["holdEditsOfMissingSpaces", [[SPACE]]]]) {
+      await expect(second.client.call(method, args)).rejects.toMatchObject({ code: "engine_restarted" });
+    }
+    await pause(5);
+    // The owner never ran them: its registered keys would not learn of them.
+    expect(first.worker.calls).not.toContain("unregisterSpaceKey");
+    expect(first.worker.calls).not.toContain("holdEditsOfMissingSpaces");
+    expect(second.client.isLeader).toBe(false);
+    // The owner itself runs them in its engine (this fake worker does not answer them).
+    await first.client.call("holdEditsOfMissingSpaces", [[SPACE]]).catch(() => {});
+    expect(first.worker.calls).toContain("holdEditsOfMissingSpaces");
+  });
+
   test("a_pending_request_is_retried_after_the_leader_changes", async () => {
     const world = new World();
     const first = world.tab();

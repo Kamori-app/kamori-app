@@ -398,12 +398,14 @@ export const ENGINE_ACCOUNTS_CHANNEL = "kamori-web-engine";
  * send again to a new owner: it reads, syncs, is idempotent, or carries a
  * `clientOpId` whose repeat answers what the first time wrote (`upsertItem` adds
  * `repeated: true`).
+ *
+ * The catalog's `unregisterSpaceKey` and `holdEditsOfMissingSpaces` are not among
+ * them: they belong to the catalog of the tab that owns the engine and keeps its
+ * registered keys. Another tab is refused them ({@link OWNER_ONLY_METHODS}).
  */
 export const FORWARDED_METHODS = [
   "version",
   "rememberedSpaces",
-  "unregisterSpaceKey",
-  "holdEditsOfMissingSpaces",
   "upsertItem",
   "deleteItem",
   "listItems",
@@ -421,6 +423,13 @@ export const FORWARDED_METHODS = [
 ] as const satisfies readonly EngineMethod[];
 
 export type ForwardedMethod = (typeof FORWARDED_METHODS)[number];
+
+/**
+ * Calls only the owner tab makes, on its own engine: a tab that does not own it (or
+ * lets go of it meanwhile) gets `engine_restarted`, and the call never reaches the
+ * next owner, whose registered keys would not learn of it.
+ */
+export const OWNER_ONLY_METHODS = ["unregisterSpaceKey", "holdEditsOfMissingSpaces"] as const;
 
 /** Why a tab's engine client has stopped for good; the page makes a new one. */
 export type StopReason = "signed_out" | "account_changed" | "protocol_mismatch";
