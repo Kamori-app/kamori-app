@@ -377,6 +377,21 @@
                 return inWorkspace(cloudApi.refresh($appState.cloudBaseUrl));
             },
             onAccessTokenRotated: persistRotatedAccessToken,
+            // The cookie may hold another account's session (signed in in another
+            // tab): its token is never used here, and this page stops as it does for
+            // that sign-in.
+            isAccount: async (username: string) =>
+                (await accountScope($appState.cloudBaseUrl, username)) === activeWebVaultScope(),
+            onAccountChanged: () => {
+                if (!isWorkspaceCurrent()) return;
+                const client = engine;
+                if (client && currentEngine() === client) setCurrentEngine(null);
+                if (client) void client.close();
+                showSignedOut(localized(
+                    "Another account signed in in another tab.",
+                    "В другой вкладке выполнен вход в другой аккаунт.",
+                ));
+            },
             onRefreshUnauthorized: () => {
                 requireWorkspaceCurrent();
                 tokenStore.clear();

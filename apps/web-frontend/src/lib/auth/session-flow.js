@@ -32,7 +32,11 @@ export const refreshFailure = (error) => {
 
 /**
  * Runs an authenticated operation with one refresh retry on 401. The session
- * ends only when the refresh gets Kamori's 401.
+ * ends only when the refresh gets Kamori's 401. With `isAccount`, the refreshed
+ * session must be this page's account (as the engine's `accessTokenAnswers`
+ * checks): a refresh that names another account, or none, calls
+ * `onAccountChanged` and fails with `account_changed`; its token is never used
+ * nor kept.
  */
 export const runWithAccessRefreshRetry = async ({
   getAccessToken,
@@ -40,6 +44,8 @@ export const runWithAccessRefreshRetry = async ({
   refresh,
   onAccessTokenRotated,
   onRefreshUnauthorized,
+  isAccount,
+  onAccountChanged,
   missingAccessTokenMessage = "Sign in first.",
   refreshUnauthorizedMessage = "Session expired. Sign in again.",
 }) => {
@@ -73,6 +79,13 @@ export const runWithAccessRefreshRetry = async ({
       : "";
   if (!rotatedAccessToken) {
     throw new Error("refresh did not return access token");
+  }
+  if (isAccount) {
+    const username = typeof rotated?.username === "string" ? rotated.username.trim() : "";
+    if (!username || !(await isAccount(username))) {
+      onAccountChanged?.();
+      throw Object.assign(new Error("Another account signed in in another tab."), { code: "account_changed" });
+    }
   }
 
   onAccessTokenRotated?.(rotatedAccessToken);

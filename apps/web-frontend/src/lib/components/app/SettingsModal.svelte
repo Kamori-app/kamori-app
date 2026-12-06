@@ -26,6 +26,8 @@
         encryptVaultBytes,
     } from "#lib/opaqueClient.ts";
     import {
+        accountScope,
+        activeWebVaultScope,
         getActiveWebDevice,
         deleteWebVaultAccount,
         loadSpaceKey,
@@ -195,6 +197,11 @@
             operation,
             refresh: () => cloudApi.refresh($appState.cloudBaseUrl),
             onAccessTokenRotated: persistRotatedAccessToken,
+            // Another account's session (signed in in another tab) is never used here;
+            // the workspace stops on that sign-in.
+            isAccount: async (username: string) =>
+                (await accountScope($appState.cloudBaseUrl, username)) === activeWebVaultScope(),
+            onAccountChanged: () => {},
             onRefreshUnauthorized: () => {
                 tokenStore.clear();
                 appState.update((state) => ({

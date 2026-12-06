@@ -276,3 +276,39 @@ test("bestEffortLogoutWithRefresh_says_whether_the_server_ended_the_session", as
   // Without a token in memory the page cannot end it now.
   assert.equal(await bestEffortLogoutWithRefresh({ accessToken: null, logout: logout([]), refresh: refresh({}) }), false);
 });
+
+test("runWithAccessRefreshRetry_never_uses_a_refreshed_token_of_another_account", async () => {
+  const used = [];
+  const rotated = [];
+  let changed = 0;
+  const run = (username) => runWithAccessRefreshRetry({
+    getAccessToken: () => "expired-token",
+    operation: async (token) => {
+      used.push(token);
+      if (token === "expired-token") throw { status: 401 };
+      return "done";
+    },
+    refresh: async () => ({ access_token: `token-of-${username}`, username }),
+    onAccessTokenRotated: (token) => rotated.push(token),
+    isAccount: async (name) => name === "alice",
+    onAccountChanged: () => { changed += 1; },
+  });
+
+  await assert.rejects(run("bob"), (error) => error.code === "account_changed");
+  assert.deepEqual(used, ["expired-token"]);
+  assert.deepEqual(rotated, []);
+  assert.equal(changed, 1);
+
+  // A refresh that names no account is no proof of this one either.
+  used.length = 0;
+  await assert.rejects(run(""), (error) => error.code === "account_changed");
+  assert.deepEqual(used, ["expired-token"]);
+  assert.deepEqual(rotated, []);
+
+  // The same account goes on as before.
+  used.length = 0;
+  assert.equal(await run("alice"), "done");
+  assert.deepEqual(used, ["expired-token", "token-of-alice"]);
+  assert.deepEqual(rotated, ["token-of-alice"]);
+  assert.equal(changed, 2);
+});
