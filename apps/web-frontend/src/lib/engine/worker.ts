@@ -128,7 +128,6 @@ const restarted = (id: number): WorkerMessage => ({
   error: { code: "engine_restarted", message: "the engine stopped on an internal fault; call again" },
 });
 
-
 /**
  * The instance has trapped: its memory may be torn and a lock in it may stay
  * held, so it is never called again, not even to close. The calls under way
