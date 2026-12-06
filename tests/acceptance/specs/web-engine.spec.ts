@@ -1441,6 +1441,38 @@ test("sign_out_in_a_follower_stops_the_leader", async ({ page, context }) => {
   expect(await tabTitles(third, home)).toEqual(["Milk"]);
 });
 
+for (const from of ["this tab", "another tab"] as const) {
+  test(`a_sign_out_from_${from === "this tab" ? "this_tab" : "another_tab"}_lets_the_owner_finish_the_writes_it_accepted`, async ({ page, context }) => {
+    const owner = account();
+    const home = space();
+    const first = await openTab(context, owner, [home], {}, page);
+    await leads(first);
+    await tabSave(first, home, "Milk");
+    // The save reaches the worker; the sign-out comes while the engine writes it.
+    await first.evaluate(async ([spaceId, edit, from, scope]) => {
+      const tabs = (globalThis as any).tabs;
+      tabs.callLater("save", "upsertItem", [spaceId, edit, crypto.randomUUID()]);
+      while (!tabs.workerCalls().includes("upsertItem") || tabs.workerCalls().filter((method: string) => method === "upsertItem").length < 2) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      if (from === "this tab") void tabs.signOut();
+      else tabs.stranger(scope, { kind: "signOut", scope, lifetime: 0, protocolVersion: 1, from: "sign-out" });
+    }, [home.spaceId, task("Bread"), from, owner.scope] as const);
+
+    await expect.poll(async () => named(await tabEvents(first), "stopped")).toEqual([{ reason: "signed_out" }]);
+    await expect.poll(() => tabs(first, "outcome", "save")).not.toBeNull();
+    // The write the engine had taken is finished and answered before it stops.
+    expect(await tabs(first, "outcome", "save")).toEqual({ ok: true, value: expect.objectContaining({ itemId: expect.any(String) }) });
+    const calls = await tabs<string[]>(first, "workerCalls");
+    expect(calls.lastIndexOf("upsertItem")).toBeLessThan(calls.indexOf("signOut"));
+    await expect.poll(() => heldLocks(first)).not.toContain(lockOf(owner));
+    // The next sign-in finds it.
+    const next = await openTab(context, owner, [home]);
+    await leads(next);
+    expect(await tabTitles(next, home)).toEqual(["Bread", "Milk"]);
+  });
+}
+
 test("only_the_leader_runs_the_automatic_cycle", async ({ page, context }) => {
   const owner = account();
   const home = space();

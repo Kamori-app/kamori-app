@@ -201,7 +201,7 @@ async function serveLogRequest(response: ServerResponse, url: URL, entry: LogReq
   }
   const refuse = rules.find(rule => rule.kind === "refuse" && rule.match(entry));
   if (refuse?.kind === "refuse") {
-    entry.outcome = refuse.status;
+    entry.outcome = entry.aborted ? "lost" : refuse.status;
     if (!entry.aborted) fail(response, refuse.status, refuse.code, "refused by the synthetic server");
     return;
   }
@@ -345,6 +345,10 @@ for (const outcome of ["lost", "partial"] as const) {
  */
 async function switchTo(page: Page, account = "alice", endpoint = origin, keyByte = 7): Promise<{ scope: string; deviceId: string }> {
   const started = await page.evaluate(args => (window as any).durability.start(args), { endpoint, account, space, keyByte });
+  return signedIn(account, endpoint, started);
+}
+/** What the sign-in page does on the server's side: the session and the device. */
+function signedIn<T extends { deviceId: string; signingPublicKey: number[] }>(account: string, endpoint: string, started: T): T {
   apiSession = account;
   const cloud = cloudOf(hostOf(endpoint), account);
   if (!cloud.devices.some(item => item.device_id === started.deviceId)) {
@@ -352,6 +356,33 @@ async function switchTo(page: Page, account = "alice", endpoint = origin, keyByt
   }
   return started;
 }
+/**
+ * Starts the switch to `account` and comes back once the page's sign-out has begun,
+ * so that the test acts while the sign-out waits; `done` waits for the sign-in.
+ */
+async function switchLater(page: Page, account: string, endpoint = origin, keyByte = 7) {
+  await page.evaluate(args => {
+    const durability = (window as any).durability;
+    durability.switching = durability.start(args);
+  }, { endpoint, account, space, keyByte });
+  await expect.poll(() => page.evaluate(() => (window as any).durability.signingOut)).toBe(true);
+  return {
+    async done() {
+      const started = await page.evaluate(() => (window as any).durability.switching);
+      signedIn(account, endpoint, started);
+      await expect(page.getByRole("button", { name: "New task", exact: true })).toBeVisible();
+    },
+  };
+}
+/** The notice of an edit that a sign-out ended before it was written. It names nothing of the edit. */
+const EDIT_NOT_SAVED = "An edit was not saved because the session ended.";
+/** How a save that waits for the engine ends when the account signs out meanwhile. */
+const waitingSaveEnds = {
+  "it is written before the sign-out goes on": "written",
+  "it cannot be written before the sign-out goes on": "reported",
+} as const;
+/** The notices in `after` that `before` did not have. */
+const added = (before: { id: string }[], after: { id: string }[]) => after.filter(notice => !before.some(other => other.id === notice.id));
 /** Waits until the engine has the space's key and the first sync pass has ended. */
 async function ready(page: Page) {
   await expect(page.getByRole("button", { name: "New task", exact: true })).toBeVisible();
@@ -514,50 +545,103 @@ test("a sign-in to another account in one tab signs the other tab out and keeps 
   expect(titles(await snapshot(page))).toEqual(["Alice private task", "Alice second task"]);
 });
 
-test("a save waiting for the engine cannot cross an account switch", async ({ page, context }) => {
-  await open(page); const { scope } = await start(page); await save(page, "Alice committed before switch");
-  const committed = await snapshot(page);
-  expect(committed.pending).toBe(1);
-  // Reopen, so that the account's engine lock goes free; another page then holds it,
-  // and the save waits for an engine that no tab owns.
-  await open(page);
-  const blocker = await context.newPage(); await open(blocker);
-  const lock = await holdEngineLock(blocker, scope);
-  await start(page, "alice", origin, 7, { ready: false });
-  const editor = await submit(page, "Alice pending at account switch");
-  await expect(editor.getByRole("button", { name: "Saving…", exact: true })).toBeVisible();
-  // The shell's sign-out and sign-in, as the layout and the sign-in page do them.
-  await switchTo(page, "bob", origin, 8);
-  await lock.release();
-  await ready(page);
-  expect(await snapshot(page)).toEqual({ items: [], pending: 0 });
-  await expect(page.getByText("Alice pending at account switch", { exact: true })).not.toBeVisible();
-  await start(page);
-  expect(await snapshot(page)).toEqual(committed);
-  // Only the committed edit ever reaches the server.
-  await syncAll(page);
-  expect(storedIds("alice")).toHaveLength(1);
-  expect(titles(await snapshot(page))).toEqual(["Alice committed before switch"]);
-});
+for (const [when, outcome] of Object.entries(waitingSaveEnds)) {
+  test(`a save waiting for the engine cannot cross an account switch: ${when}`, async ({ page, context }) => {
+    await open(page); const { scope } = await start(page); await save(page, "Alice committed before switch");
+    const committed = await snapshot(page);
+    expect(committed.pending).toBe(1);
+    // Reopen, so that the account's engine lock goes free; another page then holds it,
+    // and the save waits for an engine that no tab owns.
+    await open(page);
+    const blocker = await context.newPage(); await open(blocker);
+    const lock = await holdEngineLock(blocker, scope);
+    await start(page, "alice", origin, 7, { ready: false });
+    const editor = await submit(page, "Alice pending at account switch");
+    await expect(editor.getByRole("button", { name: "Saving…", exact: true })).toBeVisible();
+    const beforeSwitch = await notifications(page);
+    // The shell's sign-out and sign-in, as the layout and the sign-in page do them.
+    // The sign-out waits for the save; the engine comes free during the wait, or not.
+    const switching = await switchLater(page, "bob", origin, 8);
+    if (outcome === "written") await lock.release();
+    await switching.done();
+    if (outcome === "reported") await lock.release();
+    await ready(page);
+    expect(await snapshot(page)).toEqual({ items: [], pending: 0 });
+    await expect(page.getByText("Alice pending at account switch", { exact: true })).not.toBeVisible();
+    const underBob = added(beforeSwitch, await notifications(page));
+    // Bob sees nothing of Alice's edit: at most the notice that names nothing.
+    expect(underBob.filter(notice => notice.message.includes("Alice"))).toEqual([]);
+    if (outcome === "written") {
+      expect(underBob.filter(notice => notice.message === EDIT_NOT_SAVED)).toEqual([]);
+    } else {
+      expect(underBob.filter(notice => notice.message === EDIT_NOT_SAVED)).toEqual([
+        expect.objectContaining({ kind: "error", persistent: true }),
+      ]);
+    }
+    await start(page);
+    if (outcome === "written") {
+      expect(titles(await snapshot(page))).toEqual(["Alice committed before switch", "Alice pending at account switch"]);
+    } else {
+      expect(await snapshot(page)).toEqual(committed);
+    }
+    // Only Alice's own edits reach the server, under Alice.
+    await syncAll(page);
+    expect(storedIds("alice")).toHaveLength(outcome === "written" ? 2 : 1);
+    expect(storedIds("bob")).toEqual([]);
+  });
+}
 
-test("signing out and in again to the same account ends a save that waited for the engine", async ({ page, context }) => {
-  await open(page); const { scope } = await start(page); await save(page, "Alice committed before unlock");
-  const before = await snapshot(page);
+for (const [when, outcome] of Object.entries(waitingSaveEnds)) {
+  test(`signing out and in again to the same account keeps or reports a save that waited for the engine: ${when}`, async ({ page, context }) => {
+    await open(page); const { scope } = await start(page); await save(page, "Alice committed before sign-out");
+    const before = await snapshot(page);
+    await open(page);
+    const blocker = await context.newPage(); await open(blocker);
+    const lock = await holdEngineLock(blocker, scope);
+    await start(page, "alice", origin, 7, { ready: false });
+    const editor = await submit(page, "Old session task");
+    await expect(editor.getByRole("button", { name: "Saving…", exact: true })).toBeVisible();
+    const beforeSignOut = await notifications(page);
+    // The sign-out and the sign-in of the same account.
+    const switching = await switchLater(page, "alice", origin, 7);
+    if (outcome === "written") await lock.release();
+    await switching.done();
+    if (outcome === "reported") await lock.release();
+    await ready(page);
+    await expect(page.getByRole("button", { name: "Saving…", exact: true })).toHaveCount(0);
+    const notices = added(beforeSignOut, await notifications(page)).filter(notice => notice.message === EDIT_NOT_SAVED);
+    // Either the edit is there after the sign-in, or the page said it was not saved.
+    if (outcome === "written") {
+      await expect(page.getByText("Old session task", { exact: true })).toBeVisible();
+      expect(titles(await snapshot(page))).toEqual(["Alice committed before sign-out", "Old session task"]);
+      expect(notices).toEqual([]);
+    } else {
+      expect(await snapshot(page)).toEqual(before);
+      expect(notices).toEqual([expect.objectContaining({ kind: "error", persistent: true })]);
+    }
+    await syncAll(page);
+    expect(storedIds("alice")).toHaveLength(outcome === "written" ? 2 : 1);
+  });
+}
+
+test("a save waiting for the engine in a tab that another tab signs out is reported", async ({ page, context }) => {
+  await open(page); const { scope } = await start(page);
   await open(page);
   const blocker = await context.newPage(); await open(blocker);
   const lock = await holdEngineLock(blocker, scope);
   await start(page, "alice", origin, 7, { ready: false });
-  const editor = await submit(page, "Old unlock lifetime task");
+  const editor = await submit(page, "Saved while another tab signs out");
   await expect(editor.getByRole("button", { name: "Saving…", exact: true })).toBeVisible();
-  // A new unlock lifetime of the same vault: the sign-out and the sign-in of the same account.
-  await switchTo(page, "alice", origin, 7);
+  const before = await notifications(page);
+  const other = await context.newPage(); await open(other); await start(other, "alice", origin, 7, { ready: false });
+  await other.evaluate(() => (window as any).durability.signOut());
+  await expect.poll(() => session(page)).toEqual(signedOut);
+  await expect.poll(async () => added(before, await notifications(page)).map(notice => notice.message)).toContain(EDIT_NOT_SAVED);
+  expect(added(before, await notifications(page)).find(notice => notice.message === EDIT_NOT_SAVED))
+    .toEqual(expect.objectContaining({ kind: "error", persistent: true }));
   await lock.release();
-  await ready(page);
-  await expect(page.getByRole("button", { name: "Saving…", exact: true })).toHaveCount(0);
-  expect(await snapshot(page)).toEqual(before);
-  await expect(page.getByText("Old unlock lifetime task", { exact: true })).not.toBeVisible();
-  await syncAll(page);
-  expect(storedIds("alice")).toHaveLength(1);
+  await open(page); await start(page);
+  expect(await snapshot(page)).toEqual({ items: [], pending: 0 });
 });
 
 test("a lost acknowledgement is sent again under the same id and stored once", async ({ page }) => {
@@ -696,8 +780,12 @@ for (const when of ["after a switch in this tab", "while another account holds t
       online = false;
       await start(page, "bob", origin, 8);
       await expect(page.getByText("Bob auth sentinel", { exact: true })).toBeVisible();
+      // Alice's engine ended with the sign-out: the held request was aborted with it.
+      await expect.poll(() => logRequests.filter(appendsOf("alice"))[0].aborted).toBe(true);
       held.release();
-      await expect.poll(() => logRequests.filter(appendsOf("alice"))[0].outcome).toBe(401);
+      // The peer has decided: the 401 was never written, so nothing could refresh on it.
+      await expect.poll(() => logRequests.filter(appendsOf("alice"))[0].outcome).toBe("lost");
+      expect(logRequests.filter(appendsOf("alice"))).toHaveLength(1);
       // No refresh, and no logout after Bob signed in: the only CSRF bootstraps are
       // those of the two sign-outs (Bob's, then Alice's).
       expect(refreshes).toEqual([]);
@@ -766,9 +854,10 @@ test("a held local save cannot publish an obsolete editor notification under Bob
   await start(page, "bob", origin, 8);
   await expect(page.getByText("Bob notification sentinel", { exact: true })).toBeVisible();
   const sendBefore = await notifications(page);
-  held.release();
   await expect.poll(() => logRequests.filter(appendsOf("alice"))[0].aborted).toBe(true);
-  await page.waitForTimeout(1_000);
+  held.release();
+  // The peer has answered the held send, to a worker that is gone.
+  await expect.poll(() => logRequests.filter(appendsOf("alice"))[0].outcome).toBe("lost");
   const sendAfter = await notifications(page);
   // 2. The save itself waits for an engine no tab owns.
   await open(page);
@@ -785,8 +874,11 @@ test("a held local save cannot publish an obsolete editor notification under Bob
   const sessionBefore = await session(page);
   expect(sessionBefore).toEqual({ username: "bob", token: "synthetic-bob", accessToken: "synthetic-bob" });
   await lock.release();
-  // Long enough for a late answer of either to reach this page.
-  await page.waitForTimeout(1_000);
+  // Alice's engine is free and no tab takes it: her ended client is gone with its worker.
+  await expect.poll(() => page.evaluate(async name => {
+    const locks = await navigator.locks.query();
+    return [...(locks.held ?? []), ...(locks.pending ?? [])].filter(lock => lock.name === name).length;
+  }, `kamori-web-engine:${scope}`)).toBe(0);
   const saveAfter = await notifications(page);
   const bobAfter = await snapshot(page);
   const sessionAfter = await session(page);
@@ -798,10 +890,13 @@ test("a held local save cannot publish an obsolete editor notification under Bob
   expect(refreshes).toEqual([]);
   // Nothing Alice's workspace was still doing is shown to Bob: neither the held send's
   // notice nor the held save's error, whether it comes during the switch or after it.
-  const added = (before: { id: string }[], after: { id: string }[]) => after.filter(notice => !before.some(other => other.id === notice.id));
+  // The save that could not be written before the sign-out went on is reported by the
+  // one notice that names nothing of it.
   expect(added(sendSwitch, sendBefore)).toEqual([]);
   expect(added(sendBefore, sendAfter)).toEqual([]);
-  expect(added(saveSwitch, saveBefore)).toEqual([]);
+  expect(added(saveSwitch, saveBefore)).toEqual([
+    expect.objectContaining({ message: EDIT_NOT_SAVED, kind: "error", persistent: true }),
+  ]);
   expect(added(saveBefore, saveAfter)).toEqual([]);
   // Alice's saved edit is kept; the save that never reached the engine is not.
   await open(page); await start(page);
@@ -874,7 +969,7 @@ for (const [change, kind] of Object.entries(changes)) {
       online = true;
       // A page restored from the cache has no load event to wait for.
       await page.goBack({ waitUntil: "commit" });
-      expect(await page.evaluate(() => (window as any).restoredFromCache), JSON.stringify(notRestored)).toBe(true);
+      await expect.poll(() => page.evaluate(() => (window as any).restoredFromCache), { message: JSON.stringify(notRestored) }).toBe(true);
       const after = () => logRequests.slice(sentBefore);
       if (kind === "same") {
         await expect.poll(() => page.evaluate(() => (window as any).durability.session().token)).toMatch(/^access-/);

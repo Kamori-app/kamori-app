@@ -26,8 +26,16 @@ appState.subscribe(state => {
   sessionState = state;
   if (component && !state.accessToken) queueMicrotask(() => { if (!sessionState.accessToken) unmountWorkspace(); });
 });
-// The layout's `logout`, in its order.
+// The layout's `logout`, in its order. `signingOut` is true from its start to its end.
 const signOut = async () => {
+  window.durability.signingOut = true;
+  try {
+    await signOutAsTheLayoutDoes();
+  } finally {
+    window.durability.signingOut = false;
+  }
+};
+const signOutAsTheLayoutDoes = async () => {
   await signOutEngine();
   await bestEffortLogoutWithRefresh({
     accessToken: tokenStore.getAccessToken(),
@@ -42,7 +50,7 @@ const signOut = async () => {
   unmountWorkspace();
 };
 window.durability = {
-  cloudApi, vault, requestManualSync, signOut,
+  cloudApi, vault, requestManualSync, signOut, signingOut: false,
   session: () => ({ username: sessionState.currentUsername, accessToken: sessionState.accessToken, token: tokenStore.getAccessToken() }),
   mounted: () => Boolean(component),
   /** Calls this page's engine client, for what the engine itself holds. */
