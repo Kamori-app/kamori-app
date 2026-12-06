@@ -1410,6 +1410,41 @@ test("a_moved_start_keeps_an_end_stored_in_another_time_zone", async ({ page }) 
     .toBe(without(before.payload!, "DTSTAMP:20260101T000000Z", "DTSTART;TZID=Europe/Berlin:20260105T090000"));
 });
 
+// An end whose instant the browser cannot read (Outlook writes Windows zone names):
+// the order is checked on the wall-clock times the form shows, never skipped.
+test("a_moved_start_is_checked_against_an_end_in_a_zone_the_browser_does_not_know", async ({ page }) => {
+  const { home, other } = await pimStand(page);
+  await importedItems(page, home, other, [{ kind: "calendar_event", source: zeroLengthEvent(
+    "DTSTART;TZID=Europe/Berlin:20260105T090000", "DTEND;TZID=Eastern Standard Time:20260105T140000") }]);
+  const before = (await call<Branch[]>(page, "listItems", home.spaceId))[0];
+  // The core keeps the zone's name and its local time; no instant.
+  expect(before.fields!.ends_at).toEqual({ type: "record",
+    value: { kind: "zoned_datetime", local: "20260105T140000", timezone: "Eastern Standard Time" } });
+  await page.evaluate(spaceId => (globalThis as any).standPim.openEditor("calendar_event", spaceId), home.spaceId);
+  await page.getByRole("button", { name: "Agenda", exact: true }).click();
+  await page.getByRole("button", { name: "Edit series", exact: true }).first().click();
+  await expect(page.getByLabel("Ends", { exact: true })).toHaveValue("2026-01-05T14:00");
+
+  // Past the end the form shows: refused, nothing saved.
+  await page.getByLabel("Starts", { exact: true }).fill("2026-01-05T15:00");
+  await page.getByRole("button", { name: "Save event", exact: true }).click();
+  await expect(page.getByText("End time must be later than start time.")).toBeVisible();
+  expect(await page.evaluate(() => (globalThis as any).standPim.saves().length)).toBe(0);
+
+  // Before it: saved, and the end stays as the other client wrote it.
+  await page.getByLabel("Starts", { exact: true }).fill("2026-01-05T13:00");
+  await page.getByRole("button", { name: "Save event", exact: true }).click();
+  await page.waitForFunction(() => (globalThis as any).standPim.saves().length > 0);
+  const [save] = await page.evaluate(() => (globalThis as any).standPim.saves()) as
+    { fields: Record<string, unknown>; outcome: { ok: boolean } }[];
+  expect(save.outcome.ok).toBe(true);
+  expect(Object.keys(save.fields).sort()).toEqual(["dtstamp", "starts_at"]);
+  const after = (await call<Branch[]>(page, "listItems", home.spaceId))[0];
+  expect(after.payload).toContain("\r\nDTEND;TZID=Eastern Standard Time:20260105T140000\r\n");
+  expect(without(after.payload!, stampLine, "DTSTART;TZID=Europe/Berlin:20260105T130000"))
+    .toBe(without(before.payload!, "DTSTAMP:20260101T000000Z", "DTSTART;TZID=Europe/Berlin:20260105T090000"));
+});
+
 test("a_web_edit_of_a_task_keeps_what_the_form_does_not_show", async ({ page }) => {
   const { home, other } = await pimStand(page);
   await importedItems(page, home, other, [{ kind: "task", source: crlf(

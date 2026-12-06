@@ -165,12 +165,16 @@
     /**
      * Throws when a timed end is not after its start. It compares instants: the end
      * may be stored in another zone than the start (a flight), and shown in its own.
+     * When an instant cannot be read (a zone this browser does not know, such as
+     * Outlook's "Eastern Standard Time", or a time a clock change skips), it compares
+     * the wall-clock times the form shows: an order it cannot verify never passes.
      */
     const checkOrder = (startsAt: PimValue, endsAt: PimValue) => {
         if (allDay || endsAt.type === "null") return;
         const startInstant = temporalToDate(startsAt);
         const endInstant = temporalToDate(endsAt);
-        if (startInstant && endInstant && endInstant <= startInstant) throw endTimeError();
+        const inverted = startInstant && endInstant ? endInstant <= startInstant : !end || end <= start;
+        if (inverted) throw endTimeError();
     };
     /** Whether the end's inputs are as the editor opened them: the stored end keeps its meaning. */
     const endUntouched = () => !!opened && opened.end === end && opened.timezone === timezone && opened.allDay === allDay;
