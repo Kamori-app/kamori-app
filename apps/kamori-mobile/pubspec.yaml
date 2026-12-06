@@ -17,8 +17,10 @@ dependencies:
   path_provider: ^2.1.6
   # 11.x requires compile SDK 37; Android target SDK remains Flutter-managed.
   flutter_secure_storage: ^11.2.0
-  flutter_contacts: ^2.6.0
-  device_calendar_plus: ^0.8.1
+  # Pinned exactly: system projection depends on how these plugins pick the
+  # calendar source and which contact they delete. Review before any upgrade.
+  flutter_contacts: 2.6.0
+  device_calendar_plus: 0.8.1
   rrule: ^0.2.18
   timezone: ^0.11.2
 
@@ -31,8 +33,10 @@ dev_dependencies:
   # Select real native scheduling adapters independently of the test host OS.
   workmanager_android: 0.10.9
   workmanager_apple: 0.9.11
-  # Exercise the installed calendar provider channel without native OS access.
+  # Exercise the installed calendar provider channels without native OS access.
+  # These pins also fix the platform plugins the app resolves.
   device_calendar_plus_android: 0.7.2
+  device_calendar_plus_ios: 0.7.0
   integration_test:
     sdk: flutter
   flutter_test:
