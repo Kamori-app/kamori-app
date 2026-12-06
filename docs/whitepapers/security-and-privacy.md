@@ -179,11 +179,15 @@ optional adapters deliberately cross that boundary:
 - Android/iOS system projection writes selected decrypted copies to the
   operating system's Calendar or Contacts database after explicit permission.
 
-On iOS, Kamori does not yet choose where the system calendar is created. If
-iCloud calendars are active, the Kamori calendar is currently created in iCloud,
-and Apple stores the copied events. Contact copies go to the phone's default
-contacts account, which can also be iCloud. Leave calendar and contacts
-integration off if you do not want this.
+Kamori itself never writes data into iCloud or any other third-party cloud.
+The system calendar is created only in the phone's on-device storage and
+checked before every write; an iPhone with iCloud Calendar on usually has no
+such storage and then gets no Kamori calendar. Contact copies are paused on
+both platforms, because the default contacts account syncs to Google or
+iCloud. System copies can still land in device backups (an iCloud backup,
+end-to-end encrypted only with Advanced Data Protection; Google backup) and
+can be read by other apps with permission. See
+[mobile system integration](mobile-system-integration.md).
 
 Those external applications or system stores may create plaintext indexes,
 backups, notifications, or cloud copies under their own policies. Leave the

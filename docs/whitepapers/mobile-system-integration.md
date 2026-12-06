@@ -1,6 +1,7 @@
 # Kamori mobile system integration
 
-Status: MVP product and privacy contract
+Status: MVP product and privacy contract. The iOS calendar channel is
+unverified on a real iPhone (see "Where the system copies live").
 
 [Русская версия](mobile-system-integration.ru.md)
 
@@ -13,9 +14,14 @@ sortable contacts with structured names and multiple labeled contact methods
 and addresses. You do not need to install a profile, configure a DAV account,
 keep the app open, or connect another app to `127.0.0.1`.
 
-If you want Kamori data to appear in the phone's built-in Calendar or Contacts
-apps, Kamori can create an optional system projection. The app asks first. You
-can decline and continue using Kamori normally.
+If you want Kamori events to appear in the phone's built-in Calendar app,
+Kamori can create an optional system projection. The app asks first. You can
+decline and continue using Kamori normally. Showing people in the built-in
+Contacts app is paused for now (see "Contacts are paused").
+
+Kamori itself never writes data into iCloud or any other third-party cloud.
+System copies on the device may land in device backups; the app warns about
+this when you turn integration on.
 
 ## Why Kamori does not run a local server on phones
 
@@ -40,8 +46,8 @@ model of each platform.
 
 1. Kamori explains which system data category it wants to use.
 2. Android or iOS shows its own permission prompt.
-3. Kamori creates a clearly named Kamori calendar and individually tracked
-   contact copies.
+3. Kamori creates a clearly named Kamori calendar in the phone's on-device
+   storage and tracks each event copy individually.
 4. Remote changes are decrypted on the device and projected to the enabled
    system store.
 5. Changes made in Kamori still become signed encrypted operations and enter
@@ -53,23 +59,20 @@ reconciliation; the UI never reports the integration as disabled while tracked
 copies may already exist.
 
 For enabled calendars, the system copy includes title, all-day or timed range,
-location, description, supported recurrence, and one reminder. For enabled
-contacts it includes the structured name, labeled email addresses, phone
-numbers and postal addresses, organization and job title, website, and
-birthday. Contact notes are projected on Android; iOS keeps them only in Kamori
-because writing contact notes requires a separately approved entitlement.
-Categories, favorite state, task data, and fields unsupported by the target OS
-remain available in Kamori without being forced into a lossy system field.
+location, description, supported recurrence, and one reminder. Categories,
+favorite state, task data, and fields unsupported by the target OS remain
+available in Kamori without being forced into a lossy system field.
 
 Kamori never sends plaintext calendar entries, tasks, or contacts to the
 Kamori service.
 
 ## Your choices
 
-You can independently choose whether to expose calendars and contacts to the
-system. A denial does not block login, offline use, sharing, export, or the
-native Kamori interface. Permissions can be changed later in Kamori settings
-or the operating system's settings.
+You choose for each space whether to expose its events to the system. A denial
+does not block login, offline use, sharing, export, or the native Kamori
+interface. Permissions can be changed later in Kamori settings or the operating
+system's settings. The contacts option is shown but cannot be turned on yet,
+with an explanation.
 
 Tasks remain inside Kamori for the MVP because Android and iOS do not offer one
 shared system reminders interface with equivalent behavior.
@@ -86,13 +89,70 @@ exist in the phone's Calendar or Contacts database. They are then subject to
 the device lock, operating-system backups, other apps with permission, and any
 separate accounts configured in those system apps.
 
-On iOS, Kamori does not yet choose where the system calendar is created. If
-iCloud calendars are active, the Kamori calendar is currently created in iCloud,
-and Apple stores the copied events. Contact copies go to the phone's default
-contacts account, which can also be iCloud. Leave calendar and contacts
-integration off if you do not want this.
+Two of these reach beyond the phone, and the enable dialog names both:
+
+- **Device backups.** The system copies are part of the phone's backup. On
+  iOS an iCloud backup keeps them with Apple; they are end-to-end encrypted
+  there only when Advanced Data Protection is on. On Android, Google backup
+  stores them with Google. Turning the backup on or off is the owner's
+  setting, not Kamori's.
+- **Other apps.** Any app that you allow to read Calendar or Contacts can read
+  the copies, and may store or send them under its own policy.
 
 For the strongest isolation, use the Kamori app without system projection.
+
+## Where the system copies live
+
+Kamori itself never writes data into iCloud or any other third-party cloud.
+
+- **iOS calendar.** Kamori creates its calendar only in the on-device source
+  ("On My iPhone"), by naming that source explicitly. It reads the calendar
+  back after creating it and checks on every run, before any write, that the
+  calendar is still on the device only, because iOS can move local calendars
+  into iCloud when iCloud Calendar is turned on. Kamori never adopts a
+  calendar just because it has the Kamori name.
+- **No on-device source.** With iCloud Calendar on, an iPhone usually offers
+  no on-device source. Kamori then creates no calendar and explains why; the
+  events stay available in Kamori. Most iPhones that use iCloud Calendar
+  therefore get no Kamori calendar in the system app. This is accepted.
+- **Kamori calendar found in a cloud.** If the Kamori calendar turns up in
+  iCloud or another synced account, Kamori stops writing to it at once and
+  shows a notice. You choose to keep that calendar or to delete it. Deleting
+  removes the events Kamori wrote, and the calendar itself only if nothing
+  else is left in it. Nothing is deleted unless you choose it.
+- **Android calendar.** The calendar is created in the local account type
+  (`ACCOUNT_TYPE_LOCAL`), which no account syncs. A later stage moves it to
+  Kamori's own account on the phone.
+- **Event changes.** Kamori updates or deletes an event copy only while it is
+  in the verified Kamori calendar. A copy found anywhere else is left alone.
+
+Status: the iOS checks are covered by automated tests against the plugin
+channel, not yet by a run on a real iPhone with iCloud Calendar on and off.
+Until that run, treat the iOS calendar channel as unverified.
+
+## Contacts are paused
+
+Earlier builds wrote contact copies into the phone's default contacts account.
+On most phones that account syncs to Google or iCloud, so the copies could
+reach a third-party cloud. Android may also merge a copy with one of your own
+contacts into a single card. Kamori has therefore stopped writing contact
+copies on both platforms until it has a separate store of its own on the phone
+(Android: its own account; iOS: a contact provider).
+
+If copies already exist, Kamori keeps them where they are and shows a notice
+until you decide:
+
+- **Keep copies.** Nothing changes in Contacts; Kamori no longer updates them.
+- **Remove copies.** On Android, Kamori deletes only a card that consists of
+  its single copy and still holds what Kamori wrote. A card merged with your
+  own contact, or changed since, is left alone and you get its name to delete
+  it yourself. On iPhone, Kamori cannot see whether a copy was linked with
+  your own contact, so it deletes nothing itself and lists the cards instead.
+
+Removal from a cloud is not guaranteed. A deletion on the phone reaches a
+synced account only on its next sync, Google keeps deleted contacts in its
+trash for 30 days, and what other apps or backups already copied stays there.
+Changes you made to a copy in the Contacts app are lost when it is deleted.
 
 ## Editing and deletion in the MVP
 
@@ -105,7 +165,7 @@ import remains a post-MVP roadmap item and requires explicit conflict UX.
 
 Kamori assigns stable identifiers to projected objects and avoids duplicating
 them across sync runs. Deletion in Kamori creates a tombstone operation and
-removes the tracked system copy. Offline deletion remains in the local outbox
+removes the tracked event copy from the verified Kamori calendar. Offline deletion remains in the local outbox
 until acknowledged. Removing the app or revoking permission does not pretend
 that unsynchronized edits were uploaded.
 
