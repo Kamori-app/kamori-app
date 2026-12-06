@@ -751,4 +751,38 @@ describe("the engine client", () => {
     expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
     await expect(tab.client.call("listItems", [])).rejects.toMatchObject({ code: "account_changed" });
   });
+
+  test("a_call_held_while_a_failed_bootstrap_is_retried_is_taken_and_answered_once", async () => {
+    const world = new World();
+    const timers = movableTimers();
+    let release;
+    const first = world.tab({
+      timers,
+      bootstrap: async (attempt) => {
+        if (attempt === 1) throw error("unavailable", "the engine could not start");
+        await new Promise((resolve) => (release = resolve));
+      },
+    });
+    await until(() => first.client.isLeader, "the lead of the failed engine");
+    const second = world.tab();
+    const heard = [];
+    world.bus.open(engineChannelName(SCOPE)).addEventListener("message", ({ data }) => heard.push(data));
+
+    // After the retry delay the follower's save makes the owner try again; the owner holds it.
+    timers.advance(5_000);
+    const saving = second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => first.bootstraps === 2 && release, "the retry");
+    await pause(5);
+    const request = heard.find((message) => message.kind === "request" && message.method === "upsertItem");
+    const answers = (kind) => heard.filter((message) => message.kind === kind && message.requestId === request.requestId);
+    expect(answers("ack")).toEqual([]);
+    release();
+
+    expect(await within(saving)).toEqual({ operationId: "op-1", itemId: "item-1", projectionId: "item-1" });
+    await pause(5);
+    expect(answers("ack")).toHaveLength(1);
+    expect(answers("reply")).toHaveLength(1);
+    expect(first.worker.calls.filter((method) => method === "upsertItem")).toHaveLength(1);
+    expect(world.db.writes).toBe(1);
+  });
 });
