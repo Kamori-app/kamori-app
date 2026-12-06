@@ -1742,11 +1742,13 @@ test("persist_denied_shows_the_warning", async ({ browser }) => {
   await expect(denied.page.getByText(PERSIST_DENIED_RU, { exact: true })).toBeVisible();
   await chooseLanguage(denied.page, "EN");
   await expect(warning).toBeVisible();
-  // It stays until the first save.
+  // A save does not make the data safe: the warning stays, until the user hides it.
   await createCollection(denied.page, "Space after the warning");
   await openAppSection(denied.page, "Tasks");
   await expect(warning).toBeVisible();
   await createTask(denied.page, "First saved task");
+  await expect(warning).toBeVisible();
+  await denied.page.getByRole("button", { name: "Hide this warning", exact: true }).click();
   await expect(warning).toHaveCount(0);
 
   // A browser that keeps the data says nothing.
@@ -1757,12 +1759,38 @@ test("persist_denied_shows_the_warning", async ({ browser }) => {
   await expect(granted.page.getByText(PERSIST_DENIED_EN, { exact: true })).toHaveCount(0);
 });
 
+test("a_refusal_after_a_save_still_shows_the_warning", async ({ browser }) => {
+  // The browser answers `persist()` only later (Firefox asks the user first).
+  const late = await device(browser);
+  await late.context.addInitScript(() => {
+    const waiting: ((granted: boolean) => void)[] = [];
+    (window as unknown as { answerPersist: (granted: boolean) => void }).answerPersist = (granted) => {
+      for (const answer of waiting.splice(0)) answer(granted);
+    };
+    Object.defineProperty(StorageManager.prototype, "persisted", { configurable: true, value: async () => false });
+    Object.defineProperty(StorageManager.prototype, "persist", {
+      configurable: true,
+      value: () => new Promise<boolean>((resolve) => waiting.push(resolve)),
+    });
+  });
+  await signupAndSignIn(late.page, uniqueAccount("persistlate"));
+  await createCollection(late.page, "Space saved before the answer");
+  await openAppSection(late.page, "Tasks");
+  await createTask(late.page, "Saved before the browser answered");
+  const warning = late.page.getByText(PERSIST_DENIED_EN, { exact: true });
+  await expect(warning).toHaveCount(0);
+  // The refusal comes after the save: the user is told all the same.
+  await late.page.evaluate(() => (window as unknown as { answerPersist: (granted: boolean) => void }).answerPersist(false));
+  await expect(warning).toBeVisible();
+});
+
 const STORAGE_UNAVAILABLE_EN = "This browser window cannot keep Kamori data, as in a private window. Kamori does not work without it here: open Kamori in a normal window.";
 const STORAGE_UNAVAILABLE_RU = "Это окно браузера не может хранить данные Kamori — как приватное окно. Без этого Kamori здесь не работает: откройте Kamori в обычном окне.";
 
 test("storage_unavailable_shows_the_message_and_no_data_screen", async ({ browser }) => {
-  // A browser without a private file system: the engine's worker gets no OPFS, as in
-  // a private Safari window. Served by the page's own origin, so `route` sees it.
+  // A browser without a private file system: the engine's worker gets no OPFS. (A real
+  // private WebKit window fails differently inside the engine, with the same code; the
+  // engine stand covers it.) Served by the page's own origin, so `route` sees it.
   const proxy = await ApiProxy.start();
   proxies.push(proxy);
   const context = await browser.newContext({ baseURL: webUrl, bypassCSP: true, serviceWorkers: "block" });
@@ -1805,4 +1833,69 @@ test("storage_unavailable_shows_the_message_and_no_data_screen", async ({ browse
   }
   // The engine never wrote anything to the server for this account.
   expect(proxy.seen(appends())).toEqual([]);
+});
+
+test("a_busy_storage_keeps_the_editor_and_the_next_save_succeeds", async ({ browser }) => {
+  // The engine has served this page; then one save meets storage that another worker
+  // still holds (`storage_unavailable`), and the next one is served again.
+  const { context, page } = await device(browser);
+  await context.route(/\/_app\/immutable\/workers\/worker-[^/]+\.js$/, async (route) => {
+    const response = await route.fetch();
+    const headers = { ...response.headers() };
+    delete headers["content-encoding"];
+    delete headers["content-length"];
+    const refuseOnce = `(() => {
+      const add = self.addEventListener.bind(self);
+      self.refuseSaves = 0;
+      self.addEventListener = (type, listener, ...rest) => add(type, type !== "message" ? listener : (event) => {
+        const call = event.data;
+        if (call && call.type === "call" && call.method === "upsertItem" && self.refuseSaves > 0) {
+          self.refuseSaves -= 1;
+          self.postMessage({ type: "reply", id: call.id, ok: false,
+            error: { code: "storage_unavailable", message: "another worker still holds the files" } });
+          return;
+        }
+        listener(event);
+      }, ...rest);
+    })();\n`;
+    await route.fulfill({ status: response.status(), headers, body: refuseOnce + (await response.text()) });
+  });
+  await signupAndSignIn(page, uniqueAccount("busystorage"));
+  await createCollection(page, "Space with busy storage");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Saved before the storage was busy");
+
+  const worker = page.workers().find((candidate) => candidate.url().includes("/_app/immutable/workers/"));
+  expect(worker, "the engine worker runs").toBeTruthy();
+  await worker!.evaluate(() => ((self as unknown as { refuseSaves: number }).refuseSaves = 1));
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Typed while the storage was busy");
+  await editor.getByRole("button", { name: "Save task" }).click();
+
+  // An ordinary error: the editor stays open with what the user typed, and says why.
+  await expect(editor.getByText("Kamori's data is busy in another tab. Try again in a moment.", { exact: true })).toBeVisible();
+  await expect(editor.getByRole("textbox", { name: "Title" })).toHaveValue("Typed while the storage was busy");
+  await expect(page.getByText(STORAGE_UNAVAILABLE_EN, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Saved before the storage was busy", exact: true })).toBeVisible();
+
+  // The next save is served.
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Typed while the storage was busy", exact: true })).toBeVisible();
+});
+
+test("a_wrong_invite_code_is_said_in_words", async ({ browser }) => {
+  // The server's refusal is English and names no language; the page says it by its code.
+  const { page } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("wrongcode"));
+  await openAppSection(page, "Spaces");
+  await page.getByRole("link", { name: "Redeem invite code" }).click();
+  await page.getByPlaceholder("ABCD-EFGH-JKLM-NPQR").fill("ABCD-EFGH-JKLM-NPQR");
+  await page.getByRole("button", { name: "Redeem Code" }).click();
+  await expect(page.getByText("Invite redemption failed: The invite code is invalid or has expired.", { exact: true })).toBeVisible();
+  await expect(page.getByText(/invite code is invalid or expired/)).toHaveCount(0);
+  await chooseLanguage(page, "RU");
+  await page.getByRole("button", { name: /^(Redeem Code|Принять код)$/ }).click();
+  await expect(page.getByText("Не удалось принять приглашение: Код приглашения неверен или истёк.", { exact: true })).toBeVisible();
 });

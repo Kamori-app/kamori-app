@@ -3,6 +3,7 @@
 // trash and errors reach the view. The catalog (spaces, roles, key packages and
 // names) stays in TypeScript; the engine gets the keys, as desktop's does.
 import type { LocalEngine } from "../engine/leader";
+import { isEngineError } from "./engineText";
 import type {
   CachedSpace,
   DeletedItem,
@@ -34,11 +35,7 @@ export interface EngineCatalog {
   listedIds: string[];
 }
 
-export const isEngineError = (error: unknown): error is EngineError =>
-  typeof error === "object" &&
-  error !== null &&
-  !(error instanceof Error) &&
-  typeof (error as EngineError).code === "string";
+export { isEngineError };
 
 /** How many times a call is made in all while the engine restarts under it. */
 export const RESTART_ATTEMPTS = 3;

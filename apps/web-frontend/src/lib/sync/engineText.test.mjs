@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { HttpStatusError } from "../api/msgpack.ts";
+import { HttpStatusError, RequestTimeoutError } from "../api/msgpack.ts";
 import {
   ENGINE_ERROR_TEXT,
   STOP_REASON_TEXT,
@@ -56,8 +56,11 @@ describe("the phrases of the engine's codes", () => {
       .toBe("This device does not have the key of the space yet. Sync and try again.");
     expect(engineErrorText({ code: "missing_key", message: "x" }, "ru"))
       .toBe("У этого устройства ещё нет ключа пространства. Синхронизируйте и повторите попытку.");
+    // As an error of a call (the engine served before), the storage is busy, not missing.
+    expect(engineErrorText({ code: "storage_unavailable", message: "x" }, "en"))
+      .toBe("Kamori's data is busy in another tab. Try again in a moment.");
     expect(engineErrorText({ code: "storage_unavailable", message: "x" }, "ru"))
-      .toBe("Это окно браузера не может хранить данные Kamori — как приватное окно. Без этого Kamori здесь не работает: откройте Kamori в обычном окне.");
+      .toBe("Данные Kamori заняты другой вкладкой. Повторите попытку через минуту.");
   });
 
   test("every_stop_reason_has_its_own_phrase", () => {
@@ -89,6 +92,36 @@ describe("the phrases of the engine's codes", () => {
     expect(engineErrorText(new HttpStatusError("Service Unavailable", 503), "ru")).toBe("Сервер не отвечает. Повторите попытку позже.");
     // A one-shot action is not retried by itself: no phrase promises that.
     for (const phrase of Object.values(ENGINE_ERROR_TEXT)) expect(phrase.en).not.toContain("will try again");
+  });
+
+  test("a_timeout_of_the_page_is_said_in_words", () => {
+    expect(engineErrorText(new RequestTimeoutError(), "en")).toBe("The server did not answer in time. Try again later.");
+    expect(engineErrorText(new RequestTimeoutError(), "ru")).toBe("Сервер не ответил вовремя. Повторите попытку позже.");
+  });
+
+  test("a_kamori_refusal_is_said_by_its_code_not_the_servers_english", () => {
+    const refusal = (status, code, message = "the server's own English") =>
+      new HttpStatusError(message, status, { code, request_id: "r" });
+    expect(engineErrorText(refusal(400, "invalid_request"), "en")).toBe("The server did not accept the request.");
+    expect(engineErrorText(refusal(400, "invalid_request"), "ru")).toBe("Сервер не принял запрос.");
+    expect(engineErrorText(refusal(409, "conflict"), "ru")).toBe("Сервер обнаружил конфликт с другим изменением. Синхронизируйте и повторите попытку.");
+    expect(engineErrorText(refusal(403, "forbidden"), "en")).toBe("You are not allowed to do this.");
+    expect(engineErrorText(refusal(403, "space_read_only"), "en")).toBe("You can only read this space.");
+    expect(engineErrorText(refusal(409, "stale_key_epoch"), "ru")).toBe("Ключи пространства сменились. Синхронизируйте и повторите попытку.");
+    expect(engineErrorText(refusal(503, "server_busy"), "en")).toBe("The server is busy. Try again later.");
+    // A code the page does not know: the general phrase with the code, never the server's text.
+    expect(engineErrorText(refusal(418, "teapot"), "en")).toBe("Kamori could not finish this (teapot).");
+    expect(engineErrorText(refusal(418, "teapot"), "ru")).toBe("Kamori не удалось выполнить это действие (teapot).");
+    // Kamori's 401 for a token just refreshed stays the refusal of access.
+    expect(engineErrorText(refusal(401, "unauthenticated"), "en")).toBe("The server refused access. Try again; if this repeats, sign in again.");
+    for (const code of ["invalid_request", "conflict", "not_found", "quota_exceeded", "internal_error", "payload_too_large"]) {
+      expect(engineErrorText(refusal(400, code), "en")).not.toContain("the server's own English");
+      expect(engineErrorText(refusal(400, code), "en")).not.toContain(`(${code})`);
+    }
+  });
+
+  test("a_refusal_without_kamoris_body_is_said_by_its_status", () => {
+    expect(engineErrorText(new HttpStatusError("Not Found", 404), "ru")).toBe("Kamori не удалось выполнить это действие (HTTP 404).");
   });
 
   test("a_plain_error_keeps_its_message", () => {

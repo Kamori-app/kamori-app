@@ -2,6 +2,7 @@
 // codes of the engine protocol, the reasons a space stopped syncing, and the
 // server's reasons for refusing an edit. The meaning follows the desktop app's
 // dictionary. An unknown code gets the general phrase with the code.
+import { RequestTimeoutError } from "../api/msgpack";
 import { RELOAD_TEXT } from "../engine/client";
 import type { EngineError, EngineErrorCode } from "../engine/protocol";
 
@@ -40,7 +41,11 @@ export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
   storage: { en: "Local data could not be read or written", ru: "Не удалось прочитать или записать локальные данные" },
 };
 
-/** What a page shows when this window cannot keep Kamori's data (`storage_unavailable`). */
+/**
+ * What a page shows in place of its data screen when its engine could never use this
+ * window's storage (`storage_unavailable` before any call was served), as in a private
+ * window. Once the engine has served, the same code means the storage is busy.
+ */
 export const STORAGE_UNAVAILABLE_TEXT: Phrase = {
   en: "This browser window cannot keep Kamori data, as in a private window. Kamori does not work without it here: open Kamori in a normal window.",
   ru: "Это окно браузера не может хранить данные Kamori — как приватное окно. Без этого Kamori здесь не работает: откройте Kamori в обычном окне.",
@@ -72,7 +77,12 @@ export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
     en: "The local copy of your data could not be read. Reload the page: Kamori sets it aside and loads the data from the server again.",
     ru: "Локальную копию данных не удалось прочитать. Обновите страницу: Kamori отложит её и заново загрузит данные с сервера.",
   },
-  storage_unavailable: STORAGE_UNAVAILABLE_TEXT,
+  // As the error of a call: the engine has served before, so the storage is there, but
+  // another worker still holds its files (a tab handing the engine over).
+  storage_unavailable: {
+    en: "Kamori's data is busy in another tab. Try again in a moment.",
+    ru: "Данные Kamori заняты другой вкладкой. Повторите попытку через минуту.",
+  },
   account_changed: {
     en: "Another account signed in in another tab.",
     ru: "В другой вкладке выполнен вход в другой аккаунт.",
@@ -126,6 +136,50 @@ export const HELD_REASON_TEXT: Record<string, Phrase> = {
   payload_too_large: { en: "The edit is too large", ru: "Правка слишком большая" },
 };
 
+/**
+ * Kamori's codes in a refusal of the page's own requests (`HttpStatusError.code`), such
+ * as a space created or an invite redeemed: the server's message is English.
+ */
+export const SERVER_CODE_TEXT: Record<string, Phrase> = {
+  invalid_request: { en: "The server did not accept the request.", ru: "Сервер не принял запрос." },
+  unauthenticated: ENGINE_ERROR_TEXT.access_refused,
+  forbidden: { en: "You are not allowed to do this.", ru: "Вам нельзя это делать." },
+  conflict: {
+    en: "The server found a conflict with another change. Sync and try again.",
+    ru: "Сервер обнаружил конфликт с другим изменением. Синхронизируйте и повторите попытку.",
+  },
+  operation_id_conflict: {
+    en: "The server already holds another change with the same id.",
+    ru: "Сервер уже хранит другое изменение с таким же номером.",
+  },
+  quota_exceeded: { en: "A limit was reached.", ru: "Достигнут лимит." },
+  not_found: {
+    en: "The server could not find this. Sync and try again.",
+    ru: "Сервер не нашёл это. Синхронизируйте и повторите попытку.",
+  },
+  space_read_only: { en: "You can only read this space.", ru: "Вам разрешено только читать это пространство." },
+  space_membership_ended: { en: "You are no longer a member of this space.", ru: "Вы больше не участник этого пространства." },
+  space_trashed: { en: "The space is in the trash.", ru: "Пространство в корзине." },
+  device_revoked: { en: "This device was removed from the account.", ru: "Это устройство отключено от аккаунта." },
+  stale_key_epoch: {
+    en: "The keys of the space changed. Sync and try again.",
+    ru: "Ключи пространства сменились. Синхронизируйте и повторите попытку.",
+  },
+  rate_limited: ENGINE_ERROR_TEXT.rate_limited,
+  payload_too_large: { en: "The request is too large.", ru: "Запрос слишком большой." },
+  server_busy: { en: "The server is busy. Try again later.", ru: "Сервер занят. Повторите попытку позже." },
+  internal_error: {
+    en: "The server could not finish this because of an internal error. Try again later.",
+    ru: "Сервер не смог выполнить это из-за внутренней ошибки. Повторите попытку позже.",
+  },
+};
+
+/** A request of the page that the server did not answer in time (`RequestTimeoutError`). */
+export const REQUEST_TIMEOUT_TEXT: Phrase = {
+  en: "The server did not answer in time. Try again later.",
+  ru: "Сервер не ответил вовремя. Повторите попытку позже.",
+};
+
 const has = <K extends string>(table: Record<K, Phrase>, code: string): code is K =>
   Object.prototype.hasOwnProperty.call(table, code);
 
@@ -151,39 +205,46 @@ export function engineCodeText(code: string, locale: TextLocale): string {
   return has(ENGINE_ERROR_TEXT, code) ? ENGINE_ERROR_TEXT[code][locale] : generalText(code, locale);
 }
 
-const isEngineErrorObject = (error: unknown): error is EngineError =>
+/** An engine error: a plain object with a code, not an `Error`. */
+export const isEngineError = (error: unknown): error is EngineError =>
   typeof error === "object" &&
   error !== null &&
   !(error instanceof Error) &&
   typeof (error as EngineError).code === "string";
 
 /**
- * The server refused a request of the page (an `HttpStatusError` with Kamori's body,
- * or any error with an HTTP status), such as a 401 for a token just refreshed.
+ * The server refused a request of the page (an `HttpStatusError`, or any error with an
+ * HTTP status), and the Kamori code its body carried, if any.
  */
-const httpStatusOf = (error: unknown): number | null => {
+const httpRefusalOf = (error: unknown): { status: number; code: string | null } | null => {
   if (!(error instanceof Error) || !("status" in error)) return null;
   const status = Number((error as { status: unknown }).status);
-  return Number.isFinite(status) ? status : null;
-};
-
-/** The page's own refusals of a request to the server, by status. */
-const HTTP_STATUS_TEXT: Record<number, Phrase> = {
-  401: ENGINE_ERROR_TEXT.access_refused,
-  429: ENGINE_ERROR_TEXT.rate_limited,
+  if (!Number.isFinite(status)) return null;
+  const code = (error as { code?: unknown }).code;
+  return { status, code: typeof code === "string" && code ? code : null };
 };
 
 /**
- * An engine error, a refusal of the server, or any other failure, as the page says
- * it. A known code gets its phrase; an unknown one the general phrase with the code.
- * Another error says its own message, which the page writes in the user's language.
+ * An engine error, a refusal of the server, a timeout, or any other failure, as the
+ * page says it. A known code gets its phrase; an unknown one the general phrase with
+ * the code (for a refusal without Kamori's body, its HTTP status). No text of the
+ * server reaches the user. Any other error says its own message: the page throws
+ * those itself, with the text already in the user's language.
  */
 export function engineErrorText(error: unknown, locale: TextLocale): string {
-  if (isEngineErrorObject(error)) return engineCodeText(error.code, locale);
-  const status = httpStatusOf(error);
-  if (status !== null) {
-    if (status in HTTP_STATUS_TEXT) return HTTP_STATUS_TEXT[status][locale];
-    if (status >= 500) return ENGINE_ERROR_TEXT.unavailable[locale];
+  if (isEngineError(error)) return engineCodeText(error.code, locale);
+  if (error instanceof RequestTimeoutError) return REQUEST_TIMEOUT_TEXT[locale];
+  const refusal = httpRefusalOf(error);
+  if (refusal) {
+    // Kamori's 401 for a token just refreshed refuses access; it does not end the session.
+    if (refusal.status === 401) return ENGINE_ERROR_TEXT.access_refused[locale];
+    if (refusal.code) {
+      if (has(SERVER_CODE_TEXT, refusal.code)) return SERVER_CODE_TEXT[refusal.code][locale];
+      return engineCodeText(refusal.code, locale);
+    }
+    if (refusal.status === 429) return ENGINE_ERROR_TEXT.rate_limited[locale];
+    if (refusal.status >= 500) return ENGINE_ERROR_TEXT.unavailable[locale];
+    return generalText(`HTTP ${refusal.status}`, locale);
   }
   return error instanceof Error ? error.message : String(error);
 }

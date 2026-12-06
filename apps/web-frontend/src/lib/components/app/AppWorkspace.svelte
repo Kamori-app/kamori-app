@@ -164,10 +164,13 @@
     let spaceStatuses: SpaceStatus[] = [];
     /** This device's edits that are not being sent: refused, or waiting for keys. */
     let heldEdits: HeldEdit[] = [];
-    /** This window has no storage the engine can use: no data screen, nothing in memory. */
+    /**
+     * This window has no storage the engine can use (as a private window): no data
+     * screen, nothing in memory. Only before the engine has served this page a call.
+     */
     let storageUnavailable = false;
-    /** This page has saved an edit (the storage warning was seen before it). */
-    let savedHere = false;
+    /** The engine has answered a call of this page: its storage exists. */
+    let engineServed = false;
     let syncTail: Promise<unknown> = Promise.resolve();
     let viewTail: Promise<unknown> = Promise.resolve();
     /** How often the owner tab syncs, and how old the catalog may get before it is fetched again. */
@@ -603,7 +606,6 @@
         // The save is its local write: from here on it has succeeded, and an error of
         // an earlier attempt of it no longer holds.
         submitAttempts.settled(attempt);
-        savedHere = true;
         clearNotifications(localized("Editor", "Редактор"));
         sendInBackground(spaceId, true);
     };
@@ -637,8 +639,7 @@
                 clientOpId,
             ]));
             submitAttempts.settled(attempt);
-            savedHere = true;
-            sendInBackground(item.spaceId, false);
+                sendInBackground(item.spaceId, false);
             setNotice(completed
                 ? localized("Task completed.", "Задача выполнена.")
                 : localized("Task reopened.", "Задача снова открыта."));
@@ -667,8 +668,7 @@
                 clientOpId,
             ]));
             submitAttempts.settled(attempt);
-            savedHere = true;
-            sendInBackground(item.spaceId, false);
+                sendInBackground(item.spaceId, false);
             setNotice(localized(
                 "Item moved to Trash. You can restore it from the Trash section.",
                 "Элемент перемещён в корзину. Его можно восстановить в разделе «Корзина».",
@@ -691,8 +691,7 @@
                 engineCall("restoreItem", [item.spaceId, item.tombstoneOperationId, clientOpId]),
             );
             submitAttempts.settled(attempt);
-            savedHere = true;
-            sendInBackground(item.spaceId, false);
+                sendInBackground(item.spaceId, false);
             notify(
                 localized(
                     "Item restored from Trash.",
@@ -838,9 +837,12 @@
         }
         const call = callAgain(() => client.call(method, args)).then(
             (value) => {
-                // Storage that was busy (another worker still held its files) is back:
-                // the data screen comes back without a reload.
-                if (storageUnavailable && isWorkspaceCurrent()) storageUnavailable = false;
+                if (isWorkspaceCurrent()) {
+                    engineServed = true;
+                    // Storage that was only busy at the start is back: the data screen
+                    // comes back without a reload.
+                    storageUnavailable = false;
+                }
                 return value;
             },
             (error: unknown) => {
@@ -856,11 +858,14 @@
     };
 
     /**
-     * Whether the engine said this window has no storage it can use. From then on the
-     * page shows that in place of its data screen, and nothing else.
+     * Whether the engine said this window has no storage it can use, before it ever
+     * served this page: then the page shows that in place of its data screen, and
+     * nothing else. Once it has served, the storage exists and is only busy (another
+     * worker still holds its files): an ordinary error, which keeps the data screen
+     * and an open editor with what the user typed.
      */
     const storageGone = (error: unknown): boolean => {
-        if (!isEngineError(error) || error.code !== "storage_unavailable") return false;
+        if (engineServed || !isEngineError(error) || error.code !== "storage_unavailable") return false;
         if (isWorkspaceCurrent()) storageUnavailable = true;
         return true;
     };
@@ -2026,7 +2031,10 @@
             // The other tabs, and the catalog of this one, learn of the space.
             spacesChangedHere();
         } catch (error) {
-            const message = engineErrorText(error, $locale);
+            // The server answers a wrong or expired code with `invalid_request`.
+            const message = (error as { code?: unknown })?.code === "invalid_request"
+                ? localized("The invite code is invalid or has expired.", "Код приглашения неверен или истёк.")
+                : engineErrorText(error, $locale);
             setNotice(`${localized("Invite redemption failed", "Не удалось принять приглашение")}: ${message}`);
         } finally {
             clearLoading();
@@ -2111,7 +2119,7 @@
     </p>
 {/if}
 
-<StorageNotice unavailable={storageUnavailable} saved={savedHere} />
+<StorageNotice unavailable={storageUnavailable} />
 
 {#if deviceAuthorizationCode}
     <Card>
