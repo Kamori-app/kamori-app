@@ -435,7 +435,8 @@ class BridgeController extends Notifier<BridgeState> {
         syncedItemsTotal: 0,
         clearLastSyncAt: true,
         calendarProjectionCollectionIds: const <String>{},
-        contactsProjectionCollectionIds: const <String>{},
+        pausedContactsCollectionIds: const <String>{},
+        clearPausedCalendarSource: true,
         error: serverWarning,
       );
     } catch (error) {
@@ -700,19 +701,9 @@ class BridgeController extends Notifier<BridgeState> {
           projectionWarning = 'Calendar projection cleanup failed: $error';
         }
       }
-      if (state.contactsProjectionCollectionIds.contains(collectionId)) {
-        try {
-          await _systemProjectionService.disableContacts(
-            collectionId,
-            removeProjectedData: true,
-          );
-        } catch (error) {
-          projectionWarning = [
-            if (projectionWarning != null) projectionWarning,
-            'Contacts projection cleanup failed: $error',
-          ].join(' ');
-        }
-      }
+      // Contact copies are paused and are never deleted on their own: Android
+      // may have merged one with the owner's own card. They stay listed in
+      // the notice until the owner keeps or removes them.
       state = state.copyWith(
         isBusy: false,
         collections: updated,
@@ -721,9 +712,6 @@ class BridgeController extends Notifier<BridgeState> {
             .toList(growable: false),
         calendarProjectionCollectionIds: {
           ...state.calendarProjectionCollectionIds,
-        }..remove(collectionId),
-        contactsProjectionCollectionIds: {
-          ...state.contactsProjectionCollectionIds,
         }..remove(collectionId),
         error: projectionWarning,
         clearError: projectionWarning == null,
@@ -952,66 +940,86 @@ class BridgeController extends Notifier<BridgeState> {
       );
     } catch (error) {
       final settings = await _systemProjectionService.readSettings();
-      state = state.copyWith(
+      state = _withProjectionSettings(settings).copyWith(
         isBusy: false,
-        calendarProjectionCollectionIds: settings.calendarCollectionIds,
-        error: 'Failed to update Calendar integration: $error',
+        error: _projectionError(
+            error, 'Failed to update Calendar integration: $error'),
       );
     }
   }
 
-  Future<void> setContactsProjectionEnabled(
-    String collectionId,
-    bool enabled, {
-    bool removeProjectedData = false,
-  }) =>
-      _withSession(() => _setContactsProjectionEnabledUnlocked(
-          collectionId, enabled,
-          removeProjectedData: removeProjectedData));
+  /// Ends the contacts pause; every copy stays in the phone's Contacts.
+  Future<void> keepContactCopies() => _withSession(() async {
+        state = state.copyWith(isBusy: true, clearError: true);
+        try {
+          await _systemProjectionService.keepPausedContactCopies();
+          await _reloadProjectionSettings();
+          state = state.copyWith(isBusy: false);
+        } catch (error) {
+          state = state.copyWith(
+            isBusy: false,
+            error: _projectionError(
+                error, 'Failed to keep Contacts copies: $error'),
+          );
+        }
+      });
 
-  Future<void> _setContactsProjectionEnabledUnlocked(
-    String collectionId,
-    bool enabled, {
-    bool removeProjectedData = false,
-  }) async {
-    if (!state.collections.any((collection) => collection.id == collectionId)) {
-      state = state.copyWith(error: 'Collection not found.');
-      return;
-    }
-    state = state.copyWith(isBusy: true, clearError: true);
-    try {
-      if (enabled) {
-        await _systemProjectionService.enableContacts(
-          collectionId,
-          state.pimItems,
-        );
-      } else {
-        await _systemProjectionService.disableContacts(
-          collectionId,
-          removeProjectedData: removeProjectedData,
-        );
-      }
-      final enabledCollections = {
-        ...state.contactsProjectionCollectionIds,
-      };
-      if (enabled) {
-        enabledCollections.add(collectionId);
-      } else {
-        enabledCollections.remove(collectionId);
-      }
-      state = state.copyWith(
-        isBusy: false,
-        contactsProjectionCollectionIds: enabledCollections,
-      );
-    } catch (error) {
-      final settings = await _systemProjectionService.readSettings();
-      state = state.copyWith(
-        isBusy: false,
-        contactsProjectionCollectionIds: settings.contactsCollectionIds,
-        error: 'Failed to update Contacts integration: $error',
-      );
-    }
-  }
+  /// Asks the system to delete the contact copies that are safe to delete.
+  /// Returns null after a failure, which is shown as the error.
+  Future<ContactCopyRemoval?> removeContactCopies() => _withSession(() async {
+        state = state.copyWith(isBusy: true, clearError: true);
+        try {
+          final report = await _systemProjectionService
+              .removePausedContactCopies(state.pimItems);
+          await _reloadProjectionSettings();
+          state = state.copyWith(isBusy: false);
+          return report;
+        } catch (error) {
+          await _reloadProjectionSettings();
+          state = state.copyWith(
+            isBusy: false,
+            error: _projectionError(
+                error, 'Failed to remove Contacts copies: $error'),
+          );
+          return null;
+        }
+      });
+
+  /// Ends the calendar pause; the calendar stays where the system put it.
+  Future<void> keepPausedCalendar() => _withSession(() async {
+        state = state.copyWith(isBusy: true, clearError: true);
+        try {
+          await _systemProjectionService.keepPausedCalendar();
+          await _reloadProjectionSettings();
+          state = state.copyWith(isBusy: false);
+        } catch (error) {
+          state = state.copyWith(
+            isBusy: false,
+            error: _projectionError(
+                error, 'Failed to keep the Kamori calendar: $error'),
+          );
+        }
+      });
+
+  /// Deletes Kamori's copies from the paused calendar, and the calendar once
+  /// it is empty. Returns null after a failure, which is shown as the error.
+  Future<CalendarRemoval?> removePausedCalendar() => _withSession(() async {
+        state = state.copyWith(isBusy: true, clearError: true);
+        try {
+          final report = await _systemProjectionService.removePausedCalendar();
+          await _reloadProjectionSettings();
+          state = state.copyWith(isBusy: false);
+          return report;
+        } catch (error) {
+          await _reloadProjectionSettings();
+          state = state.copyWith(
+            isBusy: false,
+            error: _projectionError(
+                error, 'Failed to delete the Kamori calendar: $error'),
+          );
+          return null;
+        }
+      });
 
   /// Persists rotated credentials across app lifecycle transitions.
   Future<void> handleLifecycleState(AppLifecycleState lifecycleState) =>
@@ -1264,24 +1272,46 @@ class BridgeController extends Notifier<BridgeState> {
       username: vault.username,
     );
     final settings = await _systemProjectionService.readSettings();
-    state = state.copyWith(
-      calendarProjectionCollectionIds: settings.calendarCollectionIds,
-      contactsProjectionCollectionIds: settings.contactsCollectionIds,
-    );
+    state = _withProjectionSettings(settings);
   }
 
+  BridgeState _withProjectionSettings(SystemProjectionSettings settings) =>
+      state.copyWith(
+        calendarProjectionCollectionIds: settings.calendarCollectionIds,
+        pausedContactsCollectionIds: settings.pausedContactsCollectionIds,
+        pausedCalendarSource: settings.pausedCalendarSource,
+        clearPausedCalendarSource: settings.pausedCalendarSource == null,
+      );
+
+  // The settings of the configured account; a failed read keeps what is shown.
+  Future<void> _reloadProjectionSettings() async {
+    try {
+      state = _withProjectionSettings(
+          await _systemProjectionService.readSettings());
+    } catch (_) {}
+  }
+
+  /// A refusal becomes a key the app translates; anything else keeps its text.
+  String _projectionError(Object error, String fallback) =>
+      error is SystemProjectionRefusal
+          ? 'projection.${error.code.name}'
+          : fallback;
+
   Future<void> _projectSystemCopies(List<PimItem> items) async {
-    if (state.calendarProjectionCollectionIds.isEmpty &&
-        state.contactsProjectionCollectionIds.isEmpty) {
+    // Contact copies are paused, so only calendar spaces are projected.
+    if (state.calendarProjectionCollectionIds.isEmpty) {
       return;
     }
     try {
       await _systemProjectionService.projectEnabled(items);
     } catch (error) {
       state = state.copyWith(
-        error: 'Encrypted sync succeeded, but system projection failed: $error',
+        error: _projectionError(error,
+            'Encrypted sync succeeded, but system projection failed: $error'),
       );
     }
+    // A run may have paused calendar projection; the notice must show it.
+    await _reloadProjectionSettings();
   }
 
   /// Imports refresh token from secure storage into Rust runtime state.

@@ -24,7 +24,8 @@ class BridgeState {
     this.syncedItemsTotal = 0,
     this.backgroundSyncEnabled = true,
     this.calendarProjectionCollectionIds = const <String>{},
-    this.contactsProjectionCollectionIds = const <String>{},
+    this.pausedContactsCollectionIds = const <String>{},
+    this.pausedCalendarSource,
   });
 
   factory BridgeState.initial() {
@@ -60,7 +61,14 @@ class BridgeState {
   final int syncedItemsTotal;
   final bool backgroundSyncEnabled;
   final Set<String> calendarProjectionCollectionIds;
-  final Set<String> contactsProjectionCollectionIds;
+
+  /// Spaces whose contact copies stay in the phone's Contacts but are no
+  /// longer updated, until the owner keeps or removes them.
+  final Set<String> pausedContactsCollectionIds;
+
+  /// Where the Kamori calendar was found outside the device ("iCloud"), while
+  /// calendar projection is paused; null otherwise.
+  final String? pausedCalendarSource;
 
   BridgeState copyWith({
     bool? isBusy,
@@ -83,7 +91,9 @@ class BridgeState {
     int? syncedItemsTotal,
     bool? backgroundSyncEnabled,
     Set<String>? calendarProjectionCollectionIds,
-    Set<String>? contactsProjectionCollectionIds,
+    Set<String>? pausedContactsCollectionIds,
+    String? pausedCalendarSource,
+    bool clearPausedCalendarSource = false,
   }) {
     return BridgeState(
       isBusy: isBusy ?? this.isBusy,
@@ -105,9 +115,12 @@ class BridgeState {
       calendarProjectionCollectionIds: Set.unmodifiable(
         calendarProjectionCollectionIds ?? this.calendarProjectionCollectionIds,
       ),
-      contactsProjectionCollectionIds: Set.unmodifiable(
-        contactsProjectionCollectionIds ?? this.contactsProjectionCollectionIds,
+      pausedContactsCollectionIds: Set.unmodifiable(
+        pausedContactsCollectionIds ?? this.pausedContactsCollectionIds,
       ),
+      pausedCalendarSource: clearPausedCalendarSource
+          ? null
+          : (pausedCalendarSource ?? this.pausedCalendarSource),
     );
   }
 }

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:kamori_mobile/src/services/background_sync_service.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -18,6 +19,7 @@ import 'package:kamori_mobile/src/services/system_projection_service.dart';
 import 'package:kamori_mobile/src/services/token_storage_service.dart';
 import 'package:kamori_mobile/src/state/bridge_controller.dart';
 import 'package:kamori_mobile/src/state/bridge_state.dart';
+import 'package:kamori_mobile/src/ui/dashboard_screen.dart';
 import 'package:kamori_mobile/src/ui/pim_screen.dart';
 
 class _FakeRustBridgeApi implements RustBridgeApi {
@@ -676,10 +678,19 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
 
 class _FakeSystemProjectionService implements SystemProjectionService {
   final Set<String> calendarCollectionIds = <String>{};
-  final Set<String> contactsCollectionIds = <String>{};
+  final Set<String> pausedContactsCollectionIds = <String>{};
+  String? pausedCalendarSource;
   int projectCalls = 0;
+  int keepContactCalls = 0;
+  int removeContactCalls = 0;
+  int keepCalendarCalls = 0;
+  int removeCalendarCalls = 0;
   bool? lastCalendarRemoveChoice;
-  bool? lastContactsRemoveChoice;
+  List<PimItem>? lastRemovalItems;
+  Object? enableCalendarError;
+  void Function()? onProject;
+  ContactCopyRemoval contactRemoval =
+      const ContactCopyRemoval(removed: 0, keptNames: [], notFound: 0);
 
   @override
   void configureAccount({
@@ -691,21 +702,23 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   Future<SystemProjectionSettings> readSettings() async {
     return SystemProjectionSettings(
       calendarCollectionIds: Set.unmodifiable(calendarCollectionIds),
-      contactsCollectionIds: Set.unmodifiable(contactsCollectionIds),
+      pausedContactsCollectionIds:
+          Set.unmodifiable(pausedContactsCollectionIds),
+      pausedCalendarSource: pausedCalendarSource,
     );
   }
 
   @override
   Future<void> enableCalendar(String collectionId, List<PimItem> items) async {
+    if (enableCalendarError case final error?) throw error;
     calendarCollectionIds.add(collectionId);
     projectCalls += 1;
   }
 
   @override
-  Future<void> enableContacts(String collectionId, List<PimItem> items) async {
-    contactsCollectionIds.add(collectionId);
-    projectCalls += 1;
-  }
+  Future<void> enableContacts(String collectionId, List<PimItem> items) async =>
+      throw const SystemProjectionRefusal(
+          SystemProjectionRefusalCode.contactsUnavailable);
 
   @override
   Future<void> disableCalendar(
@@ -717,18 +730,47 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   }
 
   @override
-  Future<void> disableContacts(
-    String collectionId, {
-    required bool removeProjectedData,
-  }) async {
-    contactsCollectionIds.remove(collectionId);
-    lastContactsRemoveChoice = removeProjectedData;
+  Future<void> keepPausedContactCopies() async {
+    keepContactCalls += 1;
+    pausedContactsCollectionIds.clear();
+  }
+
+  @override
+  Future<ContactCopyRemoval> removePausedContactCopies(
+      List<PimItem> items) async {
+    removeContactCalls += 1;
+    lastRemovalItems = items;
+    if (contactRemoval.keptNames.isEmpty) pausedContactsCollectionIds.clear();
+    return contactRemoval;
+  }
+
+  @override
+  Future<void> keepPausedCalendar() async {
+    keepCalendarCalls += 1;
+    pausedCalendarSource = null;
+    calendarCollectionIds.clear();
+  }
+
+  @override
+  Future<CalendarRemoval> removePausedCalendar() async {
+    removeCalendarCalls += 1;
+    pausedCalendarSource = null;
+    calendarCollectionIds.clear();
+    return const CalendarRemoval(
+        calendarDeleted: true, eventsRemoved: 2, eventsKept: 0);
   }
 
   @override
   Future<void> projectEnabled(List<PimItem> items) async {
     projectCalls += 1;
+    onProject?.call();
   }
+}
+
+class _FailingCalendarProjection extends NativeSystemProjectionService {
+  @override
+  Future<void> projectEnabled(List<PimItem> items) async =>
+      throw PlatformException(code: 'provider-unavailable');
 }
 
 // The mock's lease queue is static. Its futures belong to the zone of the test that
@@ -764,6 +806,7 @@ void main() {
     _FakeSyncRuntimeStorage? syncRuntimeStorage,
     _FakeDeviceVaultStorage? deviceVaultStorage,
     _FakeLocalCacheKeyStorage? cacheKeyStorage,
+    String platform = 'android',
   }) {
     final cacheKeys = cacheKeyStorage ?? _FakeLocalCacheKeyStorage();
     return ProviderContainer(
@@ -784,7 +827,7 @@ void main() {
         systemProjectionServiceProvider.overrideWith(
           (ref) => systemProjectionService ?? _FakeSystemProjectionService(),
         ),
-        mobilePlatformProvider.overrideWith((ref) => 'android'),
+        mobilePlatformProvider.overrideWith((ref) => platform),
         schedulePeriodicSyncProvider.overrideWith(
           (ref) => schedulePeriodicSync ?? (() async {}),
         ),
@@ -819,7 +862,7 @@ void main() {
         final controller = container.read(bridgeControllerProvider.notifier);
         await controller.loginWithPassword(
             username: 'alice', password: 'secret');
-        await controller.setContactsProjectionEnabled('space', true);
+        await controller.setCalendarProjectionEnabled('space', true);
         final background = _FakeRustBridgeApi();
         background.onSync = () => background.importRefreshToken(
             refreshToken: 'background-after',
@@ -872,7 +915,7 @@ void main() {
             await controller.setBackgroundSyncEnabled(false);
           }
           if (action == 'disableCollection') {
-            await controller.setContactsProjectionEnabled('space', false);
+            await controller.setCalendarProjectionEnabled('space', false);
           }
           mutationCompleted = true;
         }();
@@ -903,7 +946,7 @@ void main() {
           expect(runtime.snapshot?.backgroundSyncEnabled, isFalse);
         }
         if (action == 'disableCollection') {
-          expect(projection.contactsCollectionIds, isEmpty);
+          expect(projection.calendarCollectionIds, isEmpty);
         }
       });
     }
@@ -2405,19 +2448,280 @@ void main() {
       await controller.createCollection('Work');
       final collections = container.read(bridgeControllerProvider).collections;
 
-      await controller.setContactsProjectionEnabled(collections.first.id, true);
+      await controller.setCalendarProjectionEnabled(collections.first.id, true);
 
       expect(
         container
             .read(bridgeControllerProvider)
-            .contactsProjectionCollectionIds,
+            .calendarProjectionCollectionIds,
         {collections.first.id},
       );
-      expect(projection.contactsCollectionIds, {collections.first.id});
+      expect(projection.calendarCollectionIds, {collections.first.id});
       expect(
-        projection.contactsCollectionIds.contains(collections.last.id),
+        projection.calendarCollectionIds.contains(collections.last.id),
         isFalse,
       );
+    });
+
+    test('a refused calendar enable shows its reason and stays off', () async {
+      final projection = _FakeSystemProjectionService()
+        ..enableCalendarError = const SystemProjectionRefusal(
+            SystemProjectionRefusalCode.noLocalCalendarSource);
+      final container = createContainer(
+        bridge: _FakeRustBridgeApi(),
+        systemProjectionService: projection,
+      );
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      final id = container.read(bridgeControllerProvider).collections.single.id;
+
+      await controller.setCalendarProjectionEnabled(id, true);
+
+      final state = container.read(bridgeControllerProvider);
+      expect(state.calendarProjectionCollectionIds, isEmpty);
+      // A key the app translates, never an English sentence.
+      expect(state.error, 'projection.noLocalCalendarSource');
+    });
+
+    test('paused contact copies are shown and resolved only by the owner',
+        () async {
+      final bridge = _FakeRustBridgeApi();
+      final projection = _FakeSystemProjectionService()
+        ..pausedContactsCollectionIds.add('people')
+        ..contactRemoval = const ContactCopyRemoval(
+            removed: 2, keptNames: ['Bob'], notFound: 1);
+      final container = createContainer(
+        bridge: bridge,
+        systemProjectionService: projection,
+      );
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('People');
+      final id = container.read(bridgeControllerProvider).collections.single.id;
+
+      expect(
+          container.read(bridgeControllerProvider).pausedContactsCollectionIds,
+          {'people'});
+      // Trashing a space never deletes contact copies on its own.
+      await controller.deleteCollection(id);
+      expect(projection.removeContactCalls, 0);
+      expect(
+          container.read(bridgeControllerProvider).pausedContactsCollectionIds,
+          {'people'});
+
+      final report = await controller.removeContactCopies();
+      expect(report?.keptNames, ['Bob']);
+      expect(projection.lastRemovalItems, isNotNull);
+      expect(
+          container.read(bridgeControllerProvider).pausedContactsCollectionIds,
+          {'people'});
+
+      await controller.keepContactCopies();
+      expect(projection.keepContactCalls, 1);
+      expect(
+          container.read(bridgeControllerProvider).pausedContactsCollectionIds,
+          isEmpty);
+    });
+
+    test('a calendar pause found by sync is shown and resolved', () async {
+      final bridge = _FakeRustBridgeApi();
+      final projection = _FakeSystemProjectionService();
+      final container = createContainer(
+        bridge: bridge,
+        systemProjectionService: projection,
+      );
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      final id = container.read(bridgeControllerProvider).collections.single.id;
+      await controller.setCalendarProjectionEnabled(id, true);
+      projection.onProject = () => projection.pausedCalendarSource = 'iCloud';
+
+      await controller.syncNow();
+
+      expect(container.read(bridgeControllerProvider).pausedCalendarSource,
+          'iCloud');
+      final report = await controller.removePausedCalendar();
+      expect(report?.calendarDeleted, isTrue);
+      final state = container.read(bridgeControllerProvider);
+      expect(state.pausedCalendarSource, isNull);
+      expect(state.calendarProjectionCollectionIds, isEmpty);
+
+      projection.pausedCalendarSource = 'iCloud';
+      projection.calendarCollectionIds.add(id);
+      await controller.syncNow();
+      await controller.keepPausedCalendar();
+      expect(projection.keepCalendarCalls, 1);
+      expect(container.read(bridgeControllerProvider).pausedCalendarSource,
+          isNull);
+    });
+
+    group('system integration screen', () {
+      Future<(ProviderContainer, _FakeSystemProjectionService)> openDashboard(
+        WidgetTester tester, {
+        String platform = 'android',
+        Locale locale = const Locale('en'),
+        void Function(_FakeSystemProjectionService)? setUp,
+      }) async {
+        tester.view.physicalSize = const Size(900, 3200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final projection = _FakeSystemProjectionService();
+        setUp?.call(projection);
+        final container = createContainer(
+          bridge: _WidgetTestBridge(),
+          systemProjectionService: projection,
+          platform: platform,
+        );
+        addTearDown(container.dispose);
+        final controller = container.read(bridgeControllerProvider.notifier);
+        await controller.loginWithPassword(
+            username: 'alice', password: 'secret');
+        await controller.createCollection('Personal');
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            locale: locale,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localizationsDelegates: const [
+              AppLocalizations.delegate,
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: const DashboardScreen(),
+          ),
+        ));
+        await tester.pumpAndSettle();
+        return (container, projection);
+      }
+
+      SwitchListTile switchTile(WidgetTester tester, String title) => tester
+          .widget<SwitchListTile>(find.widgetWithText(SwitchListTile, title));
+
+      testWidgets('contacts cannot be turned on and say why', (tester) async {
+        await openDashboard(tester);
+        expect(switchTile(tester, 'Show people in Contacts').onChanged, isNull);
+        expect(find.textContaining('syncs to Google or iCloud'), findsWidgets);
+      });
+
+      for (final (platform, phrase) in [
+        ('android', 'Google backup'),
+        ('ios', 'Advanced Data Protection'),
+      ]) {
+        testWidgets('$platform enable dialog names its backups and other apps',
+            (tester) async {
+          final (container, projection) =
+              await openDashboard(tester, platform: platform);
+          await tester.tap(
+              find.widgetWithText(SwitchListTile, 'Show events in Calendar'));
+          await tester.pumpAndSettle();
+          final dialog = find.byType(AlertDialog);
+          expect(
+              find.descendant(
+                  of: dialog, matching: find.textContaining(phrase)),
+              findsOneWidget);
+          expect(
+              find.descendant(
+                  of: dialog, matching: find.textContaining('Other apps')),
+              findsOneWidget);
+          await tester.tap(find.text('Continue'));
+          await tester.pumpAndSettle();
+          expect(projection.calendarCollectionIds, hasLength(1));
+          expect(
+              container
+                  .read(bridgeControllerProvider)
+                  .calendarProjectionCollectionIds,
+              hasLength(1));
+        });
+      }
+
+      testWidgets('a refusal is explained in Russian', (tester) async {
+        await openDashboard(tester,
+            locale: const Locale('ru'),
+            setUp: (projection) => projection.enableCalendarError =
+                const SystemProjectionRefusal(
+                    SystemProjectionRefusalCode.noLocalCalendarSource));
+        await tester.tap(find.widgetWithText(
+            SwitchListTile, 'Показывать события в Календаре'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Продолжить'));
+        await tester.pumpAndSettle();
+        expect(
+            find.textContaining(
+                'нет календаря, который хранится только на устройстве'),
+            findsOneWidget);
+        expect(find.textContaining('projection.'), findsNothing);
+      });
+
+      testWidgets('paused contact copies stay until the owner decides',
+          (tester) async {
+        final (_, projection) = await openDashboard(tester,
+            setUp: (projection) => projection
+              ..pausedContactsCollectionIds.add('people')
+              ..contactRemoval = const ContactCopyRemoval(
+                  removed: 1, keptNames: ['Bob Merged'], notFound: 0));
+        expect(
+            find.text('Contact copies are no longer updated'), findsOneWidget);
+        await tester.tap(find.text('Remove copies'));
+        await tester.pumpAndSettle();
+        // The owner is told what deletion can and cannot reach.
+        expect(find.textContaining('30 days'), findsOneWidget);
+        expect(find.textContaining('not guaranteed'), findsOneWidget);
+        expect(projection.removeContactCalls, 0);
+        await tester.tap(find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Remove copies')));
+        await tester.pumpAndSettle();
+        expect(projection.removeContactCalls, 1);
+        expect(find.textContaining('Bob Merged'), findsOneWidget);
+        await tester.tap(find.text('OK'));
+        await tester.pumpAndSettle();
+        // One card still waits for the owner, so the notice stays.
+        expect(
+            find.text('Contact copies are no longer updated'), findsOneWidget);
+        await tester.tap(find.text('Keep copies'));
+        await tester.pumpAndSettle();
+        expect(projection.keepContactCalls, 1);
+        expect(find.text('Contact copies are no longer updated'), findsNothing);
+      });
+
+      testWidgets('ios removal of contact copies only lists them',
+          (tester) async {
+        await openDashboard(tester,
+            platform: 'ios',
+            setUp: (projection) =>
+                projection.pausedContactsCollectionIds.add('people'));
+        await tester.tap(find.text('Remove copies'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('deletes nothing itself'), findsOneWidget);
+      });
+
+      testWidgets('a calendar found in iCloud is deleted only on request',
+          (tester) async {
+        final (_, projection) = await openDashboard(tester,
+            setUp: (projection) => projection.pausedCalendarSource = 'iCloud');
+        expect(find.textContaining('“iCloud”'), findsWidgets);
+        expect(switchTile(tester, 'Show events in Calendar').onChanged, isNull);
+        await tester.tap(find.text('Delete calendar'));
+        await tester.pumpAndSettle();
+        expect(projection.removeCalendarCalls, 0);
+        expect(find.textContaining('not guaranteed'), findsOneWidget);
+        await tester.tap(find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Delete calendar')));
+        await tester.pumpAndSettle();
+        expect(projection.removeCalendarCalls, 1);
+        expect(find.text('The calendar was deleted.'), findsOneWidget);
+        await tester.tap(find.text('OK'));
+        await tester.pumpAndSettle();
+        expect(find.text('Kamori calendar is no longer updated'), findsNothing);
+      });
     });
 
     test('reader spaces reject organizer writes before calling the bridge',
@@ -2662,7 +2966,7 @@ void backgroundTests() {
     late _FakeSyncRuntimeStorage runtime;
     late _FakeDeviceVaultStorage vaults;
     late _FakeRefreshTokenStorage tokens;
-    late NativeSystemProjectionService projection;
+    late SystemProjectionService projection;
     late Map<String, Map<String, dynamic>> osContacts;
     late List<String> osCalls;
     late bool providerFails;
@@ -2750,64 +3054,57 @@ void backgroundTests() {
           .setMockMethodCallHandler(channel, null);
     });
 
-    test('reconciles opted-in create update delete without permission prompts',
-        () async {
+    // Contacts projection is paused until Kamori has its own system account:
+    // the default account syncs to Google or iCloud. A background run must
+    // neither create, update, delete nor even look up a contact copy.
+    test('background sync leaves paused contact copies untouched', () async {
+      osContacts['native-kept'] = {
+        'id': 'native-kept',
+        'name': {'first': 'Alice'}
+      };
+      await const FlutterSecureStorage().write(
+          key: 'kamori.projection.contacts.items.$scope',
+          value: '{"enabled/kept.vcf":"native-kept"}');
       final item = await contact('Alice');
       bridge.materializedItems = [
         item,
         await contact('Private', space: 'disabled')
       ];
       expect(await run(), isTrue);
-      expect(osContacts, hasLength(1));
-      expect(osContacts.values.single['name']['first'], 'Alice');
       bridge.materializedItems = [
         await contact('Alicia', id: item.projectionId)
       ];
       expect(await run(), isTrue);
-      expect(osContacts.values.single['name']['first'], 'Alicia');
       bridge.materializedItems = [];
       expect(await run(), isTrue);
-      expect(osContacts, isEmpty);
-      expect(
-          osCalls, containsAll(['crud.create', 'crud.update', 'crud.delete']));
-      expect(osCalls.where((method) => method.contains('permission')), isEmpty);
-    });
-
-    test('recreates externally deleted contacts and removes stale mappings',
-        () async {
-      final item = await contact('Alice');
-      bridge.materializedItems = [item];
-      expect(await run(), isTrue);
-      osContacts.clear(); // User deletes the projection in the system app.
-      await projection.projectEnabled([item]);
-      expect(osContacts, hasLength(1));
-      expect(osContacts.values.single['name']['first'], 'Alice');
-      osContacts.clear();
-      await projection.projectEnabled([]);
-      expect(osContacts, isEmpty);
+      expect(osCalls, isEmpty);
+      expect(osContacts.keys, ['native-kept']);
       expect(
           await const FlutterSecureStorage()
               .read(key: 'kamori.projection.contacts.items.$scope'),
-          '{}');
-      await projection.projectEnabled([item]);
-      osContacts.clear();
-      await projection.disableContacts('enabled', removeProjectedData: true);
-      expect((await projection.readSettings()).contactsCollectionIds, isEmpty);
-      expect(osCalls.where((method) => method.contains('permission')), isEmpty);
+          '{"enabled/kept.vcf":"native-kept"}');
+      expect((await projection.readSettings()).pausedContactsCollectionIds,
+          {'enabled'});
     });
 
-    test('missing-contact lookup preserves genuine provider failures',
-        () async {
+    test('a copy the owner deleted in Contacts is not created again', () async {
       final item = await contact('Alice');
       bridge.materializedItems = [item];
       expect(await run(), isTrue);
+      await projection.projectEnabled([item]);
+      await projection.projectEnabled([]);
+      expect(osContacts, isEmpty);
+      expect(osCalls, isEmpty);
+    });
+
+    test('paused contacts never reach a failing provider', () async {
+      final item = await contact('Alice');
+      bridge.materializedItems = [item];
       providerFails = true;
-      await expectLater(
-          projection.projectEnabled([item]),
-          throwsA(isA<PlatformException>()
-              .having((error) => error.code, 'code', 'provider-unavailable')));
-      expect(osContacts, hasLength(1));
-      expect((await projection.readSettings()).contactsCollectionIds,
+      expect(await run(), isTrue);
+      await projection.projectEnabled([item]);
+      expect(osCalls, isEmpty);
+      expect((await projection.readSettings()).pausedContactsCollectionIds,
           contains('enabled'));
     });
 
@@ -2872,7 +3169,9 @@ void backgroundTests() {
     test('persists rotated credential before independent provider failure',
         () async {
       bridge.materializedItems = [await contact('Alice')];
-      providerFails = true;
+      // Contacts are no longer projected, so a calendar provider stands in
+      // for the failing system store.
+      projection = _FailingCalendarProjection();
       final previousDebugPrint = debugPrint;
       final messages = <String>[];
       debugPrint = (String? message, {int? wrapWidth}) {
@@ -2880,7 +3179,7 @@ void backgroundTests() {
       };
       addTearDown(() => debugPrint = previousDebugPrint);
       expect(await run(), isTrue);
-      expect(osCalls, contains('crud.create'));
+      expect(osCalls, isEmpty);
       final stored = await tokens.readCredential(cloudBaseUrl: base);
       expect(stored?.refreshToken, 'after');
       expect(stored?.rotationRequestId, 'after-request');

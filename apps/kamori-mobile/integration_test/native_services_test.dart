@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:kamori_mobile/src/models/bridge_models.dart';
@@ -74,7 +75,8 @@ void main() {
     try {
       final settings = await fixture.service.readSettings();
       expect(settings.calendarCollectionIds, isEmpty);
-      expect(settings.contactsCollectionIds, isEmpty);
+      expect(settings.pausedContactsCollectionIds, isEmpty);
+      expect(settings.pausedCalendarSource, isNull);
       await fixture.service
           .projectEnabled([fixture.contact(), fixture.event()]);
       expect(await FlutterContacts.permissions.check(PermissionType.readWrite),
@@ -89,65 +91,68 @@ void main() {
     }
   });
 
-  testWidgets('opt-in production Contacts projection creates updates deletes',
+  testWidgets('Contacts projection is refused without a prompt or a write',
+      (tester) async {
+    final before =
+        await FlutterContacts.permissions.check(PermissionType.readWrite);
+    final fixture = _ProjectionFixture(storage, iosOptions);
+    try {
+      await expectLater(
+          fixture.service
+              .enableContacts(fixture.collection, [fixture.contact()]),
+          throwsA(isA<SystemProjectionRefusal>()));
+      expect(await FlutterContacts.permissions.check(PermissionType.readWrite),
+          before);
+      expect(
+          await storage.read(
+              key: fixture.scoped('kamori.projection.contacts.items'),
+              iOptions: iosOptions),
+          isNull);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  testWidgets('paused contact copies are removed only when verifiable',
       (tester) async {
     expect(await FlutterContacts.permissions.check(PermissionType.readWrite),
         PermissionStatus.granted);
     final fixture = _ProjectionFixture(storage, iosOptions);
     try {
-      await fixture.service
-          .enableContacts(fixture.collection, [fixture.contact()]);
-      final id = await fixture.mappedId('kamori.projection.contacts.items');
-      expect(id, isNotEmpty);
-      final created = await FlutterContacts.get(id,
-          properties: {ContactProperty.name, ContactProperty.email});
-      expect(created?.name?.first, 'Synthetic');
-      expect(created?.emails.single.address, 'native-test@example.invalid');
-      expect((await fixture.service.readSettings()).contactsCollectionIds,
-          contains(fixture.collection));
+      // A copy an earlier version wrote into the default contacts account.
+      final item = fixture.contact();
+      final id = await FlutterContacts.create(Contact(
+        name: Name(first: item.givenName, last: item.familyName),
+        emails: [Email(address: item.emails.single.value)],
+      ));
+      await storage.write(
+          key: fixture.scoped('kamori.projection.contacts.items'),
+          value:
+              jsonEncode({'${fixture.collection}/native-test-projection': id}),
+          iOptions: iosOptions);
+      await storage.write(
+          key: fixture.scoped('kamori.projection.contacts.collections.v2'),
+          value: jsonEncode([fixture.collection]),
+          iOptions: iosOptions);
+      expect((await fixture.service.readSettings()).pausedContactsCollectionIds,
+          {fixture.collection});
       await fixture.service.projectEnabled([fixture.contact(updated: true)]);
-      expect(await fixture.mappedId('kamori.projection.contacts.items'), id);
-      final updated = await FlutterContacts.get(id,
-          properties: {ContactProperty.name, ContactProperty.email});
-      expect(updated?.name?.first, 'Updated');
-      expect(updated?.emails.single.address, 'updated@example.invalid');
-      await fixture.service
-          .disableContacts(fixture.collection, removeProjectedData: true);
-      expect(
-        await FlutterContacts.getAll(filter: ContactFilter.ids([id])),
-        isEmpty,
-      );
-      expect((await fixture.service.readSettings()).contactsCollectionIds,
-          isEmpty);
-    } finally {
-      await fixture.cleanup();
-    }
-  }, skip: !projectionEnabled);
+      final untouched =
+          await FlutterContacts.get(id, properties: {ContactProperty.name});
+      expect(untouched?.name?.first, 'Synthetic');
 
-  testWidgets('contact reconciliation repairs externally deleted projections',
-      (tester) async {
-    final fixture = _ProjectionFixture(storage, iosOptions);
-    try {
-      await fixture.service
-          .enableContacts(fixture.collection, [fixture.contact()]);
-      final original =
-          await fixture.mappedId('kamori.projection.contacts.items');
-      await FlutterContacts.delete(original);
-      await fixture.service.projectEnabled([fixture.contact(updated: true)]);
-      final replacement =
-          await fixture.mappedId('kamori.projection.contacts.items');
-      expect(replacement, isNot(original));
-      expect(
-          (await FlutterContacts.get(replacement,
-                  properties: {ContactProperty.name}))
-              ?.name
-              ?.first,
-          'Updated');
-      await FlutterContacts.delete(replacement);
-      await fixture.service
-          .disableContacts(fixture.collection, removeProjectedData: true);
-      expect((await fixture.service.readSettings()).contactsCollectionIds,
-          isEmpty);
+      final report = await fixture.service.removePausedContactCopies([item]);
+      if (Platform.isAndroid) {
+        expect(report.removed, 1);
+        expect(await FlutterContacts.getAll(filter: ContactFilter.ids([id])),
+            isEmpty);
+      } else {
+        // iOS cannot show whether a card was linked; nothing is deleted.
+        expect(report.removed, 0);
+        expect(report.keptNames, hasLength(1));
+        expect(await FlutterContacts.getAll(filter: ContactFilter.ids([id])),
+            hasLength(1));
+      }
     } finally {
       await fixture.cleanup();
     }
@@ -161,6 +166,13 @@ void main() {
       await fixture.service
           .enableCalendar(fixture.collection, [fixture.event()]);
       final id = await fixture.mappedId('kamori.projection.calendar.events');
+      final calendarId = await storage.read(
+          key: fixture.scoped('kamori.projection.calendar.id'),
+          iOptions: iosOptions);
+      final kamoriCalendar = (await calendar.listCalendars())
+          .singleWhere((entry) => entry.id == calendarId);
+      // Never in iCloud or a synced account: the on-device source only.
+      expect(kamoriCalendar.accountType?.toLowerCase(), 'local');
       final created = await calendar.getEvent(id);
       expect(created?.title, 'Synthetic native event');
       expect(created?.location, 'Synthetic room');
@@ -274,6 +286,7 @@ class _ProjectionFixture {
       'kamori.projection.calendar.collections.v2',
       'kamori.projection.contacts.collections.v2',
       'kamori.projection.calendar.id',
+      'kamori.projection.calendar.paused',
       'kamori.projection.calendar.events',
       'kamori.projection.contacts.items',
     ]) {

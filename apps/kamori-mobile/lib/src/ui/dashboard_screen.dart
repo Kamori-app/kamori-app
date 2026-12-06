@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:kamori_mobile/src/i18n/app_localizations.dart';
 import 'package:kamori_mobile/src/models/bridge_models.dart';
+import 'package:kamori_mobile/src/services/system_projection_service.dart';
 import 'package:kamori_mobile/src/state/bridge_controller.dart';
 import 'package:kamori_mobile/src/state/locale_controller.dart';
 import 'package:kamori_mobile/src/ui/brand_mark.dart';
@@ -72,6 +73,30 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               _ErrorBanner(message: error),
               const SizedBox(height: 12),
             ],
+            if (state.pausedCalendarSource case final source?) ...[
+              _ProjectionNotice(
+                title: context.strings.text('calendarPaused.title'),
+                body: context.strings
+                    .format('calendarPaused.body', {'source': source}),
+                keepLabel: context.strings.text('keepCalendar'),
+                removeLabel: context.strings.text('deleteCalendar'),
+                onKeep: state.isBusy ? null : controller.keepPausedCalendar,
+                onRemove:
+                    state.isBusy ? null : () => _removePausedCalendar(source),
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (state.pausedContactsCollectionIds.isNotEmpty) ...[
+              _ProjectionNotice(
+                title: context.strings.text('contactsPaused.title'),
+                body: context.strings.text('contactsPaused.body'),
+                keepLabel: context.strings.text('keepCopies'),
+                removeLabel: context.strings.text('removeCopies'),
+                onKeep: state.isBusy ? null : controller.keepContactCopies,
+                onRemove: state.isBusy ? null : _removeContactCopies,
+              ),
+              const SizedBox(height: 12),
+            ],
             _PimOverviewCard(
               items: state.pimItems,
               onOpen: (kind) => Navigator.of(context).push(
@@ -122,11 +147,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             _SystemIntegrationCard(
               collections: state.collections,
               calendarCollectionIds: state.calendarProjectionCollectionIds,
-              contactsCollectionIds: state.contactsProjectionCollectionIds,
+              isIos: ref.watch(mobilePlatformProvider) == 'ios',
+              // While the Kamori calendar is paused, the notice decides first.
               onCalendarChanged:
-                  state.isBusy ? null : _changeCalendarProjection,
-              onContactsChanged:
-                  state.isBusy ? null : _changeContactsProjection,
+                  state.isBusy || state.pausedCalendarSource != null
+                      ? null
+                      : _changeCalendarProjection,
             ),
           ],
         ),
@@ -169,30 +195,98 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  Future<void> _changeContactsProjection(
-    CollectionEntry collection,
-    bool enabled,
-  ) async {
-    final controller = ref.read(bridgeControllerProvider.notifier);
-    if (enabled) {
-      if (!await _confirmProjectionEnable(
-        '${context.strings.text('contacts')} — ${collection.name}',
-      )) {
-        return;
-      }
-      await controller.setContactsProjectionEnabled(collection.id, true);
-      return;
-    }
-    final remove = await _chooseProjectionRemoval(
-      '${context.strings.text('contacts')} — ${collection.name}',
+  Future<void> _removeContactCopies() async {
+    final isIos = ref.read(mobilePlatformProvider) == 'ios';
+    final confirmed = await _confirm(
+      title: context.strings.text('contactsRemove.title'),
+      body: context.strings
+          .text(isIos ? 'contactsRemove.ios' : 'contactsRemove.android'),
+      action: context.strings.text(isIos ? 'continue' : 'removeCopies'),
     );
-    if (remove == null) {
-      return;
-    }
-    await controller.setContactsProjectionEnabled(
-      collection.id,
-      false,
-      removeProjectedData: remove,
+    if (!confirmed || !mounted) return;
+    final report =
+        await ref.read(bridgeControllerProvider.notifier).removeContactCopies();
+    if (report == null || !mounted) return;
+    final strings = context.strings;
+    await _showReport(
+      title: strings.text('contactsRemoved.title'),
+      lines: [
+        if (report.removed > 0)
+          strings.plural('contactsRemoved.removed', report.removed),
+        if (report.notFound > 0)
+          strings.plural('contactsRemoved.notFound', report.notFound),
+        if (report.keptNames.isNotEmpty) ...[
+          strings.text('contactsRemoved.kept'),
+          ...report.keptNames.map((name) => '• $name'),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _removePausedCalendar(String source) async {
+    final confirmed = await _confirm(
+      title: context.strings.text('calendarDelete.title'),
+      body: context.strings.format('calendarDelete.body', {'source': source}),
+      action: context.strings.text('deleteCalendar'),
+    );
+    if (!confirmed || !mounted) return;
+    final CalendarRemoval? report = await ref
+        .read(bridgeControllerProvider.notifier)
+        .removePausedCalendar();
+    if (report == null || !mounted) return;
+    final strings = context.strings;
+    await _showReport(
+      title: strings.text('calendarRemoved.title'),
+      lines: [
+        report.calendarDeleted
+            ? strings.text('calendarRemoved.deleted')
+            : strings.format('calendarRemoved.kept', {'n': report.eventsKept}),
+      ],
+    );
+  }
+
+  Future<bool> _confirm({
+    required String title,
+    required String body,
+    required String action,
+  }) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(title),
+            content: SingleChildScrollView(child: Text(body)),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: Text(context.strings.text('cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: Text(action),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  Future<void> _showReport({
+    required String title,
+    required List<String> lines,
+  }) async {
+    if (lines.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(child: Text(lines.join('\n'))),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(context.strings.text('ok')),
+          ),
+        ],
+      ),
     );
   }
 
@@ -201,7 +295,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           context: context,
           builder: (dialogContext) => AlertDialog(
             title: Text('${context.strings.text('showData')} $category?'),
-            content: Text(context.strings.text('projectionWarning')),
+            content: SingleChildScrollView(
+              child: Text(context.strings.text(
+                  ref.read(mobilePlatformProvider) == 'ios'
+                      ? 'projectionWarning.ios'
+                      : 'projectionWarning.android')),
+            ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(dialogContext, false),
@@ -253,7 +352,61 @@ class _ErrorBanner extends StatelessWidget {
       color: Theme.of(context).colorScheme.errorContainer,
       child: Padding(
         padding: const EdgeInsets.all(12),
-        child: Text(message),
+        // A projection refusal arrives as a key; other errors keep their text.
+        child: Text(context.strings.text(message)),
+      ),
+    );
+  }
+}
+
+/// A notice that stays until the owner keeps or removes paused system copies.
+class _ProjectionNotice extends StatelessWidget {
+  const _ProjectionNotice({
+    required this.title,
+    required this.body,
+    required this.keepLabel,
+    required this.removeLabel,
+    required this.onKeep,
+    required this.onRemove,
+  });
+
+  final String title;
+  final String body;
+  final String keepLabel;
+  final String removeLabel;
+  final VoidCallback? onKeep;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: Theme.of(context).colorScheme.tertiaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            Text(body),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                alignment: WrapAlignment.end,
+                children: [
+                  TextButton(onPressed: onKeep, child: Text(keepLabel)),
+                  FilledButton(onPressed: onRemove, child: Text(removeLabel)),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -576,19 +729,21 @@ class _SystemIntegrationCard extends StatelessWidget {
   const _SystemIntegrationCard({
     required this.collections,
     required this.calendarCollectionIds,
-    required this.contactsCollectionIds,
+    required this.isIos,
     required this.onCalendarChanged,
-    required this.onContactsChanged,
   });
 
   final List<CollectionEntry> collections;
   final Set<String> calendarCollectionIds;
-  final Set<String> contactsCollectionIds;
+  final bool isIos;
   final Future<void> Function(CollectionEntry, bool)? onCalendarChanged;
-  final Future<void> Function(CollectionEntry, bool)? onContactsChanged;
 
   @override
   Widget build(BuildContext context) {
+    final calendarNote = [
+      context.strings.text('calendarPermission'),
+      if (isIos) context.strings.text('calendarLocalOnly'),
+    ].join('\n');
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -624,20 +779,16 @@ class _SystemIntegrationCard extends StatelessWidget {
                           : (enabled) =>
                               onCalendarChanged!(collection, enabled),
                       title: Text(context.strings.text('calendarProjection')),
-                      subtitle: Text(
-                        context.strings.text('calendarPermission'),
-                      ),
+                      subtitle: Text(calendarNote),
                     ),
+                    // Paused until Kamori has a contacts store of its own.
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
-                      value: contactsCollectionIds.contains(collection.id),
-                      onChanged: onContactsChanged == null
-                          ? null
-                          : (enabled) =>
-                              onContactsChanged!(collection, enabled),
+                      value: false,
+                      onChanged: null,
                       title: Text(context.strings.text('contactsProjection')),
                       subtitle: Text(
-                        context.strings.text('contactsPermission'),
+                        context.strings.text('contactsUnavailable'),
                       ),
                     ),
                   ],

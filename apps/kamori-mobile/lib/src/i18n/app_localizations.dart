@@ -114,12 +114,56 @@ class AppLocalizations {
       'calendarProjection': 'Show events in Calendar',
       'calendarPermission': 'Requires full Calendar permission.',
       'contactsProjection': 'Show people in Contacts',
-      'contactsPermission': 'Requires Contacts permission.',
       'tasksStay':
           'Tasks remain inside Kamori in this release. System copies are one-way projections; edit the encrypted source in Kamori.',
       'showData': 'Show Kamori data in',
-      'projectionWarning':
-          'This creates decrypted copies in the phone database. Device backups and other permitted apps may be able to read them. Kamori remains fully usable if you decline.',
+      'projectionWarning.android':
+          'This creates decrypted copies in a calendar that stays on this phone and is not synced to any account. They are included in the phone\'s backups: with Google backup on, Google stores them. Other apps with Calendar access can read them. Kamori stays fully usable if you decline.',
+      'projectionWarning.ios':
+          'This creates decrypted copies in a calendar that stays on this iPhone; Kamori never writes them to iCloud. They are included in the iPhone\'s backups: an iCloud backup keeps them with Apple, end-to-end encrypted only when Advanced Data Protection is on. Other apps with Calendar access can read them. Kamori stays fully usable if you decline.',
+      'calendarLocalOnly':
+          'Kamori creates its calendar only on this iPhone, never in iCloud. With iCloud Calendar on, an iPhone may offer no such place, and then this option is unavailable.',
+      'contactsUnavailable':
+          'Not available yet. Copies would go to the phone\'s contacts account, which syncs to Google or iCloud. Kamori will show people in Contacts once it has a separate store of its own on the phone.',
+      'contactsPaused.title': 'Contact copies are no longer updated',
+      'contactsPaused.body':
+          'Kamori stopped writing to the phone\'s Contacts. The copies it made earlier are still in the phone\'s default contacts account and may have reached Google or iCloud. Your data in Kamori is not affected. Keep the copies or remove them?',
+      'contactsRemove.title': 'Remove contact copies?',
+      'contactsRemove.android':
+          'Kamori will ask the phone to delete only cards that hold nothing but its own copy. Cards merged with your own contacts or changed since are left alone, and you will get their names. The deletion reaches a synced account on its next sync, and removal from the cloud is not guaranteed: Google, for example, keeps deleted contacts in its trash for 30 days. Changes you made to these copies in Contacts will be lost.',
+      'contactsRemove.ios':
+          'On iPhone, Kamori cannot tell whether a copy was linked with one of your own contacts, so it deletes nothing itself. You will get the names of the cards to delete in Contacts. With iCloud Contacts on, that deletion reaches iCloud too, but removal from the cloud is not guaranteed.',
+      'contactsRemoved.title': 'Contact copies',
+      'contactsRemoved.removed_one': '{n} copy was removed.',
+      'contactsRemoved.removed_other': '{n} copies were removed.',
+      'contactsRemoved.notFound_one':
+          '{n} copy was not found; it may have been merged into another card.',
+      'contactsRemoved.notFound_other':
+          '{n} copies were not found; they may have been merged into other cards.',
+      'contactsRemoved.kept': 'Delete these cards in Contacts yourself:',
+      'calendarPaused.title': 'Kamori calendar is no longer updated',
+      'calendarPaused.body':
+          'The Kamori calendar on this phone is now in “{source}”, not only on the device. Kamori stopped writing to it so that your data does not go to a cloud. Your data in Kamori is not affected. Keep that calendar or delete it?',
+      'keepCalendar': 'Keep calendar',
+      'deleteCalendar': 'Delete calendar',
+      'calendarDelete.title': 'Delete the Kamori calendar?',
+      'calendarDelete.body':
+          'Kamori will delete the events it wrote, then the calendar itself if nothing else is left in it. Events you added or changed stay. The deletion reaches “{source}” on its next sync, and removal from the cloud is not guaranteed: the service may keep a copy, for example in an archive.',
+      'calendarRemoved.title': 'Kamori calendar',
+      'calendarRemoved.deleted': 'The calendar was deleted.',
+      'calendarRemoved.kept':
+          'The calendar was kept: it holds events that Kamori did not write or that you changed. Events left: {n}.',
+      'ok': 'OK',
+      'projection.contactsUnavailable':
+          'Contacts are not available yet: copies would go to an account that syncs to Google or iCloud.',
+      'projection.contactsPermission':
+          'Kamori needs access to Contacts to find its copies. Nothing was deleted.',
+      'projection.noLocalCalendarSource':
+          'This phone has no calendar that stays on the device only; with iCloud Calendar on, an iPhone usually has none. Kamori does not write to iCloud, so events are not shown in Calendar. Everything stays available in Kamori.',
+      'projection.calendarNotLocal':
+          'The Kamori calendar is no longer on this device only. Kamori stopped writing to it; see the notice above.',
+      'projection.calendarPaused':
+          'First choose what to do with the Kamori calendar in the notice above.',
       'notNow': 'Not now',
       'continue': 'Continue',
       'disableIntegration': 'Disable system integration?',
@@ -336,12 +380,59 @@ class AppLocalizations {
       'calendarProjection': 'Показывать события в Календаре',
       'calendarPermission': 'Нужен полный доступ к Календарю.',
       'contactsProjection': 'Показывать людей в Контактах',
-      'contactsPermission': 'Нужен доступ к Контактам.',
       'tasksStay':
           'В этой версии задачи остаются внутри Kamori. Системные копии односторонние; редактируйте зашифрованный оригинал в Kamori.',
       'showData': 'Показать данные Kamori в',
-      'projectionWarning':
-          'На телефоне появятся расшифрованные копии. Их смогут читать резервные копии устройства и другие приложения с разрешением. Если отказаться, Kamori продолжит работать полностью.',
+      'projectionWarning.android':
+          'На телефоне появятся расшифрованные копии в календаре, который хранится только на устройстве и не синхронизируется ни с одним аккаунтом. Они попадают в резервные копии телефона: если включено резервное копирование Google, их хранит Google. Другие приложения с доступом к Календарю могут их читать. Если отказаться, Kamori продолжит работать полностью.',
+      'projectionWarning.ios':
+          'На iPhone появятся расшифрованные копии в календаре, который хранится только на этом устройстве; в iCloud Kamori их не записывает. Они попадают в резервные копии iPhone: резервная копия в iCloud хранит их у Apple, со сквозным шифрованием только при включённой «Расширенной защите данных». Другие приложения с доступом к Календарю могут их читать. Если отказаться, Kamori продолжит работать полностью.',
+      'calendarLocalOnly':
+          'Kamori создаёт свой календарь только на этом iPhone, никогда в iCloud. Если включены календари iCloud, такого места на iPhone может не быть, и тогда эта функция недоступна.',
+      'contactsUnavailable':
+          'Пока недоступно. Копии попали бы в аккаунт контактов телефона, а он синхронизируется с Google или iCloud. Kamori покажет людей в Контактах, когда у него появится собственное отдельное хранилище на телефоне.',
+      'contactsPaused.title': 'Копии контактов больше не обновляются',
+      'contactsPaused.body':
+          'Kamori больше не записывает данные в Контакты телефона. Созданные раньше копии остались в аккаунте контактов по умолчанию и могли попасть в Google или iCloud. Ваши данные в Kamori не затронуты. Сохранить копии или удалить их?',
+      'contactsRemove.title': 'Удалить копии контактов?',
+      'contactsRemove.android':
+          'Kamori попросит телефон удалить только карточки, в которых нет ничего, кроме его копии. Карточки, объединённые с вашими контактами или изменённые после копирования, останутся, и вы получите их список. Удаление дойдёт до синхронизируемого аккаунта при следующей синхронизации, но удаление из облака не гарантировано: например, Google хранит удалённые контакты в корзине 30 дней. Изменения, которые вы вносили в эти копии в Контактах, пропадут.',
+      'contactsRemove.ios':
+          'На iPhone Kamori не может определить, связана ли копия с вашим собственным контактом, поэтому сам ничего не удаляет. Вы получите список карточек, которые нужно удалить в Контактах. Если включены контакты iCloud, удаление дойдёт и до iCloud, но удаление из облака не гарантировано.',
+      'contactsRemoved.title': 'Копии контактов',
+      'contactsRemoved.removed_one': 'Удалена {n} копия.',
+      'contactsRemoved.removed_few': 'Удалены {n} копии.',
+      'contactsRemoved.removed_many': 'Удалено {n} копий.',
+      'contactsRemoved.notFound_one':
+          'Не найдена {n} копия: возможно, она объединена с другой карточкой.',
+      'contactsRemoved.notFound_few':
+          'Не найдены {n} копии: возможно, они объединены с другими карточками.',
+      'contactsRemoved.notFound_many':
+          'Не найдено {n} копий: возможно, они объединены с другими карточками.',
+      'contactsRemoved.kept': 'Удалите эти карточки в Контактах сами:',
+      'calendarPaused.title': 'Календарь Kamori больше не обновляется',
+      'calendarPaused.body':
+          'Календарь Kamori на этом телефоне теперь находится в «{source}», а не только на устройстве. Kamori перестал в него записывать, чтобы ваши данные не уходили в облако. Ваши данные в Kamori не затронуты. Оставить этот календарь или удалить его?',
+      'keepCalendar': 'Оставить календарь',
+      'deleteCalendar': 'Удалить календарь',
+      'calendarDelete.title': 'Удалить календарь Kamori?',
+      'calendarDelete.body':
+          'Kamori удалит записанные им события, а затем и сам календарь, если в нём больше ничего не останется. Добавленные или изменённые вами события останутся. Удаление дойдёт до «{source}» при следующей синхронизации, но удаление из облака не гарантировано: сервис может сохранить копию, например в архиве.',
+      'calendarRemoved.title': 'Календарь Kamori',
+      'calendarRemoved.deleted': 'Календарь удалён.',
+      'calendarRemoved.kept':
+          'Календарь оставлен: в нём есть события, которые Kamori не записывал или которые вы изменили. Осталось событий: {n}.',
+      'ok': 'ОК',
+      'projection.contactsUnavailable':
+          'Контакты пока недоступны: копии попали бы в аккаунт, который синхронизируется с Google или iCloud.',
+      'projection.contactsPermission':
+          'Чтобы найти свои копии, Kamori нужен доступ к Контактам. Ничего не удалено.',
+      'projection.noLocalCalendarSource':
+          'На этом телефоне нет календаря, который хранится только на устройстве; при включённых календарях iCloud на iPhone его обычно нет. Kamori не записывает данные в iCloud, поэтому события не появятся в Календаре. В Kamori всё остаётся доступным.',
+      'projection.calendarNotLocal':
+          'Календарь Kamori больше не хранится только на этом устройстве. Kamori перестал в него записывать; подробнее — в уведомлении выше.',
+      'projection.calendarPaused':
+          'Сначала выберите в уведомлении выше, что сделать с календарём Kamori.',
       'notNow': 'Не сейчас',
       'continue': 'Продолжить',
       'disableIntegration': 'Отключить системную интеграцию?',

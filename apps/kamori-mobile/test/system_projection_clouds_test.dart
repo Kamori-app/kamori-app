@@ -1,0 +1,747 @@
+// System copies must never be written into iCloud or another third-party
+// cloud by Kamori itself. These tests drive the real projection service through
+// the installed plugin channels, without native OS access.
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:device_calendar_plus_android/device_calendar_plus_android.dart';
+import 'package:device_calendar_plus_ios/device_calendar_plus_ios.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kamori_mobile/src/models/bridge_models.dart';
+import 'package:kamori_mobile/src/services/system_projection_service.dart';
+
+const _base = 'https://synthetic.example.invalid';
+final _scope = sha256.convert(utf8.encode('$_base\nalice')).toString();
+final _calendarName = 'Kamori ${_scope.substring(0, 8).toUpperCase()}';
+final _calendarIdKey = 'kamori.projection.calendar.id.$_scope';
+final _eventMapKey = 'kamori.projection.calendar.events.$_scope';
+final _calendarSetKey = 'kamori.projection.calendar.collections.v2.$_scope';
+final _contactSetKey = 'kamori.projection.contacts.collections.v2.$_scope';
+final _contactMapKey = 'kamori.projection.contacts.items.$_scope';
+const _storage = FlutterSecureStorage();
+
+PimItem _event({String space = 'work', String id = 'meeting.ics'}) => PimItem(
+      spaceId: space,
+      resourceId: id,
+      projectionId: id,
+      headOperationId: 'head',
+      kind: PimItemKind.calendarEvent,
+      title: 'Meeting',
+      completed: false,
+      startsAt: const PimTemporal(kind: 'utc', utc: '20261023T120000Z'),
+      endsAt: const PimTemporal(kind: 'utc', utc: '20261023T130000Z'),
+    );
+
+PimItem _contact(String id, String title,
+        {String space = 'people', List<PimLabeledValue> phones = const []}) =>
+    PimItem(
+      spaceId: space,
+      resourceId: id,
+      projectionId: id,
+      headOperationId: 'head',
+      kind: PimItemKind.contact,
+      title: title,
+      completed: false,
+      phones: phones,
+    );
+
+/// A calendar provider behind either plugin channel.
+class _CalendarProvider {
+  _CalendarProvider(this.channel);
+
+  final MethodChannel channel;
+  final calls = <MethodCall>[];
+  final calendars = <Map<String, dynamic>>[];
+  final sources = <Map<String, dynamic>>[];
+  final events = <String, Map<String, dynamic>>{};
+
+  /// What the OS does with a calendar created in [sourceId], if not obeyed.
+  String Function(Map<String, dynamic> args)? createdAccountType;
+
+  List<String> get methods => calls.map((call) => call.method).toList();
+
+  static Map<String, dynamic> calendar(String id, String name,
+          {required String accountType,
+          String accountName = 'On My iPhone',
+          bool readOnly = false}) =>
+      {
+        'id': id,
+        'name': name,
+        'readOnly': readOnly,
+        'accountType': accountType,
+        'accountName': accountName,
+      };
+
+  static Map<String, dynamic> event(String id, String calendarId,
+          {String description = 'Kamori encrypted projection'}) =>
+      {
+        'eventId': id,
+        'instanceId': id,
+        'calendarId': calendarId,
+        'title': 'Copy',
+        'description': description,
+        'startDate': DateTime.utc(2026, 10, 23, 12).millisecondsSinceEpoch,
+        'endDate': DateTime.utc(2026, 10, 23, 13).millisecondsSinceEpoch,
+        'isAllDay': false,
+        'availability': 'busy',
+        'status': 'confirmed',
+        'isRecurring': false,
+      };
+
+  void install() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      final args = call.arguments == null
+          ? <String, dynamic>{}
+          : Map<String, dynamic>.from(call.arguments as Map);
+      switch (call.method) {
+        case 'requestPermissions':
+        case 'hasPermissions':
+          return 'granted';
+        case 'listCalendars':
+          return calendars;
+        case 'listSources':
+          return sources;
+        case 'createCalendar':
+          final id = 'created-${calendars.length}';
+          final source = sources
+              .where((entry) => entry['id'] == args['sourceId'])
+              .firstOrNull;
+          final type = createdAccountType?.call(args) ??
+              (channel.name.endsWith('android')
+                  ? (args['accountType'] as String? ?? 'LOCAL')
+                  : source?['accountType'] as String? ?? 'caldav');
+          calendars.add(calendar(id, args['name'] as String,
+              accountType: type,
+              accountName: source?['accountName'] as String? ?? 'local'));
+          return id;
+        case 'deleteCalendar':
+          calendars.removeWhere((entry) => entry['id'] == args['calendarId']);
+          events.removeWhere(
+              (_, event) => event['calendarId'] == args['calendarId']);
+          return null;
+        case 'getEvent':
+          return events[args['eventId']];
+        case 'listEvents':
+          final ids = (args['calendarIds'] as List?)?.cast<String>();
+          return events.values
+              .where(
+                  (event) => ids == null || ids.contains(event['calendarId']))
+              .toList();
+        case 'createEvent':
+          final id = 'event-${events.length}';
+          events[id] = {
+            ...event(id, args['calendarId'] as String),
+            ...args,
+            'eventId': id,
+            'instanceId': id,
+          };
+          return id;
+        case 'updateEvent':
+          events[args['eventId']]!.addAll(Map.fromEntries(
+              args.entries.where((entry) => entry.value != null)));
+          return null;
+        case 'deleteEvent':
+          events.remove(args['eventId']);
+          return null;
+        default:
+          throw StateError('Unexpected calendar call ${call.method}');
+      }
+    });
+  }
+
+  void uninstall() =>
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+}
+
+/// The phone's contacts store: unified cards made of raw contacts.
+class _ContactsProvider {
+  static const channel = MethodChannel('flutter_contacts');
+  final calls = <MethodCall>[];
+  final cards = <String, Map<String, dynamic>>{};
+  String permission = 'granted';
+
+  List<String> get methods => calls.map((call) => call.method).toList();
+
+  void card(String id, String first,
+      {int rawContacts = 1, List<String> phones = const []}) {
+    cards[id] = {
+      'id': id,
+      'displayName': first,
+      'name': {'first': first},
+      'phones': [
+        for (final number in phones)
+          {
+            'number': number,
+            'label': {'label': 'mobile'}
+          }
+      ],
+      'android': {
+        'identifiers': {
+          'lookupKey': 'lookup-$id',
+          'rawContacts': [
+            for (var index = 0; index < rawContacts; index++)
+              {
+                'rawContactId': '$id-raw-$index',
+                'account': {
+                  'id': '',
+                  'name': 'owner@example.invalid',
+                  'type': 'com.google'
+                }
+              }
+          ],
+        },
+      },
+    };
+  }
+
+  void install() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      final args = call.arguments == null
+          ? <String, dynamic>{}
+          : Map<String, dynamic>.from(call.arguments as Map);
+      switch (call.method) {
+        case 'permissions.check':
+        case 'permissions.request':
+          return permission;
+        case 'crud.getAll':
+          final ids = ((args['filter'] as Map)['id'] as List).cast<String>();
+          return ids.where(cards.containsKey).map((id) => cards[id]).toList();
+        case 'crud.delete':
+          cards.remove(args['id']);
+          return null;
+        default:
+          throw StateError('Contacts must not be written: ${call.method}');
+      }
+    });
+  }
+
+  void uninstall() =>
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+}
+
+Future<Map<String, dynamic>> _readJson(String key) async =>
+    jsonDecode((await _storage.read(key: key)) ?? '{}') as Map<String, dynamic>;
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late _ContactsProvider contacts;
+
+  NativeSystemProjectionService service(ProjectionPlatform platform) =>
+      NativeSystemProjectionService(platform: platform)
+        ..configureAccount(cloudBaseUrl: _base, username: 'alice');
+
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+    contacts = _ContactsProvider()..install();
+  });
+  tearDown(() => contacts.uninstall());
+
+  group('contacts are paused, not removed', () {
+    for (final platform in ProjectionPlatform.values) {
+      test('${platform.name}: sync never writes a contact copy', () async {
+        await _storage.write(key: _contactSetKey, value: '["people"]');
+        await _storage.write(
+            key: _contactMapKey, value: '{"people/ann.vcf":"card-ann"}');
+        contacts.card('card-ann', 'Ann');
+
+        await service(platform).projectEnabled([
+          _contact('ann.vcf', 'Ann Renamed'),
+          _contact('bob.vcf', 'Bob'),
+        ]);
+        await service(platform).projectEnabled([]);
+
+        expect(contacts.calls, isEmpty);
+        expect(contacts.cards['card-ann']!['name']['first'], 'Ann');
+        expect(await _readJson(_contactMapKey), {'people/ann.vcf': 'card-ann'});
+        final settings = await service(platform).readSettings();
+        expect(settings.pausedContactsCollectionIds, {'people'});
+      });
+
+      test('${platform.name}: enabling contacts is refused before any prompt',
+          () async {
+        await expectLater(
+            service(platform).enableContacts('people', [_contact('a', 'A')]),
+            throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+                'code', SystemProjectionRefusalCode.contactsUnavailable)));
+        expect(contacts.calls, isEmpty);
+        expect(
+            (await service(platform).readSettings())
+                .pausedContactsCollectionIds,
+            isEmpty);
+      });
+    }
+
+    test('keep forgets the pause and leaves every copy in place', () async {
+      await _storage.write(key: _contactSetKey, value: '["people"]');
+      await _storage.write(
+          key: _contactMapKey, value: '{"people/ann.vcf":"card-ann"}');
+      contacts.card('card-ann', 'Ann');
+
+      await service(ProjectionPlatform.android).keepPausedContactCopies();
+
+      expect(contacts.calls, isEmpty);
+      expect(contacts.cards, contains('card-ann'));
+      expect(
+          (await service(ProjectionPlatform.android).readSettings())
+              .pausedContactsCollectionIds,
+          isEmpty);
+    });
+
+    test('android removal deletes only a card made of the one Kamori copy',
+        () async {
+      await _storage.write(key: _contactSetKey, value: '["people"]');
+      await _storage.write(
+          key: _contactMapKey,
+          value: jsonEncode({
+            'people/ann.vcf': 'card-ann',
+            'people/bob.vcf': 'card-bob',
+            'people/eve.vcf': 'card-eve',
+            'people/gone.vcf': 'card-gone',
+            'people/old.vcf': 'card-old',
+            'other/keep.vcf': 'card-other',
+          }));
+      // Ann is a lone Kamori copy. Bob was merged with the owner's own card.
+      // Eve's card now holds someone else's single raw contact. Old is no
+      // longer in Kamori, so nothing proves the card is a Kamori copy.
+      contacts
+        ..card('card-ann', 'Ann', phones: ['+1 555 0100'])
+        ..card('card-bob', 'Bob', rawContacts: 2)
+        ..card('card-eve', 'Eve Owner')
+        ..card('card-old', 'Old')
+        ..card('card-other', 'Other');
+
+      final report =
+          await service(ProjectionPlatform.android).removePausedContactCopies([
+        _contact('ann.vcf', 'Ann', phones: const [
+          PimLabeledValue(label: 'mobile', value: '+1 555 0100')
+        ]),
+        _contact('bob.vcf', 'Bob'),
+        _contact('eve.vcf', 'Eve'),
+        _contact('gone.vcf', 'Gone'),
+      ]);
+
+      expect(report.removed, 1);
+      expect(report.notFound, 1);
+      expect(report.keptNames, unorderedEquals(['Bob', 'Eve Owner', 'Old']));
+      expect(contacts.cards.keys,
+          unorderedEquals(['card-bob', 'card-eve', 'card-old', 'card-other']));
+      expect(
+          contacts.calls
+              .where((call) => call.method == 'crud.delete')
+              .map((call) => (call.arguments as Map)['id']),
+          ['card-ann']);
+      expect(await _readJson(_contactMapKey), {
+        'people/bob.vcf': 'card-bob',
+        'people/eve.vcf': 'card-eve',
+        'people/old.vcf': 'card-old',
+        'other/keep.vcf': 'card-other',
+      });
+      // Copies that need the owner's hand keep the notice on screen.
+      expect(
+          (await service(ProjectionPlatform.android).readSettings())
+              .pausedContactsCollectionIds,
+          {'people'});
+      final getAll = contacts.calls
+          .firstWhere((call) => call.method == 'crud.getAll')
+          .arguments as Map;
+      expect(getAll['properties'], contains('identifiers'));
+    });
+
+    test('android removal ends the pause once nothing is left', () async {
+      await _storage.write(key: _contactSetKey, value: '["people"]');
+      await _storage.write(
+          key: _contactMapKey, value: '{"people/ann.vcf":"card-ann"}');
+      contacts.card('card-ann', 'Ann');
+
+      final report = await service(ProjectionPlatform.android)
+          .removePausedContactCopies([_contact('ann.vcf', 'Ann')]);
+
+      expect(report.removed, 1);
+      expect(report.keptNames, isEmpty);
+      expect(contacts.cards, isEmpty);
+      expect(
+          (await service(ProjectionPlatform.android).readSettings())
+              .pausedContactsCollectionIds,
+          isEmpty);
+    });
+
+    test('ios removal deletes nothing and lists every card to remove by hand',
+        () async {
+      await _storage.write(key: _contactSetKey, value: '["people"]');
+      await _storage.write(
+          key: _contactMapKey, value: '{"people/ann.vcf":"card-ann"}');
+      contacts.card('card-ann', 'Ann');
+
+      final report = await service(ProjectionPlatform.ios)
+          .removePausedContactCopies([_contact('ann.vcf', 'Ann')]);
+
+      expect(report.removed, 0);
+      expect(report.keptNames, ['Ann']);
+      expect(contacts.methods, isNot(contains('crud.delete')));
+      expect(contacts.cards, contains('card-ann'));
+    });
+
+    test('removal without contacts permission deletes nothing', () async {
+      await _storage.write(key: _contactSetKey, value: '["people"]');
+      await _storage.write(
+          key: _contactMapKey, value: '{"people/ann.vcf":"card-ann"}');
+      contacts
+        ..card('card-ann', 'Ann')
+        ..permission = 'denied';
+
+      await expectLater(
+          service(ProjectionPlatform.android)
+              .removePausedContactCopies([_contact('ann.vcf', 'Ann')]),
+          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+              'code', SystemProjectionRefusalCode.contactsPermission)));
+      expect(contacts.cards, contains('card-ann'));
+      expect(await _readJson(_contactMapKey), {'people/ann.vcf': 'card-ann'});
+    });
+  });
+
+  group('ios calendar lives only in the local source', () {
+    late _CalendarProvider provider;
+    final icloud = {
+      'id': 'source-icloud',
+      'accountName': 'iCloud',
+      'accountType': 'caldav',
+      'type': 'calDav',
+      'supportsCalendarCreation': true,
+    };
+    final local = {
+      'id': 'source-local',
+      'accountName': 'On My iPhone',
+      'accountType': 'local',
+      'type': 'local',
+      'supportsCalendarCreation': true,
+    };
+    setUp(() {
+      DeviceCalendarPlusIos.registerWith();
+      provider =
+          _CalendarProvider(const MethodChannel('device_calendar_plus_ios'))
+            ..install();
+    });
+    tearDown(() => provider.uninstall());
+
+    test('only iCloud: refuses and creates nothing', () async {
+      provider.sources.add(icloud);
+
+      await expectLater(
+          service(ProjectionPlatform.ios).enableCalendar('work', [_event()]),
+          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+              'code', SystemProjectionRefusalCode.noLocalCalendarSource)));
+
+      expect(provider.methods, isNot(contains('createCalendar')));
+      expect(provider.methods, isNot(contains('createEvent')));
+      expect(provider.calendars, isEmpty);
+      expect(
+          (await service(ProjectionPlatform.ios).readSettings())
+              .calendarCollectionIds,
+          isEmpty);
+      expect(await _storage.read(key: _calendarIdKey), isNull);
+    });
+
+    for (final sources in [
+      ['iCloud', 'local'],
+      ['local'],
+    ]) {
+      test('${sources.join(' + ')}: creates the calendar in the local source',
+          () async {
+        provider.sources.addAll([
+          if (sources.contains('iCloud')) icloud,
+          local,
+        ]);
+
+        await service(ProjectionPlatform.ios)
+            .enableCalendar('work', [_event()]);
+
+        final create = provider.calls
+            .singleWhere((call) => call.method == 'createCalendar')
+            .arguments as Map;
+        expect(create['sourceId'], 'source-local');
+        expect(create['name'], _calendarName);
+        // The new calendar is read back before it is trusted.
+        final createIndex = provider.methods.indexOf('createCalendar');
+        expect(provider.methods.sublist(createIndex + 1),
+            contains('listCalendars'));
+        final calendarId = await _storage.read(key: _calendarIdKey);
+        expect(provider.events.values.single['calendarId'], calendarId);
+        expect(
+            (await service(ProjectionPlatform.ios).readSettings())
+                .calendarCollectionIds,
+            {'work'});
+      });
+    }
+
+    test('calendar the OS saved outside the local source is deleted again',
+        () async {
+      provider
+        ..sources.addAll([icloud, local])
+        ..createdAccountType = (_) => 'caldav';
+
+      await expectLater(
+          service(ProjectionPlatform.ios).enableCalendar('work', [_event()]),
+          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+              'code', SystemProjectionRefusalCode.noLocalCalendarSource)));
+
+      expect(provider.methods, contains('deleteCalendar'));
+      expect(provider.calendars, isEmpty);
+      expect(provider.events, isEmpty);
+      expect(await _storage.read(key: _calendarIdKey), isNull);
+      expect(
+          (await service(ProjectionPlatform.ios).readSettings())
+              .calendarCollectionIds,
+          isEmpty);
+    });
+
+    test('never adopts a calendar by its name', () async {
+      provider
+        ..sources.add(icloud)
+        ..calendars.add(_CalendarProvider.calendar(
+            'icloud-kamori', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'));
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+
+      await expectLater(
+          service(ProjectionPlatform.ios).projectEnabled([_event()]),
+          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+              'code', SystemProjectionRefusalCode.noLocalCalendarSource)));
+
+      expect(provider.methods, isNot(contains('createEvent')));
+      expect(provider.methods, isNot(contains('updateEvent')));
+      expect(provider.methods, isNot(contains('createCalendar')));
+      expect(provider.events, isEmpty);
+      expect(await _storage.read(key: _calendarIdKey), isNull);
+    });
+
+    test('calendar merged into iCloud under a new identifier pauses projection',
+        () async {
+      provider
+        ..sources.addAll([icloud, local])
+        ..calendars.add(_CalendarProvider.calendar('merged', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'));
+      await _storage.write(key: _calendarIdKey, value: 'vanished-local');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+
+      await service(ProjectionPlatform.ios).projectEnabled([_event()]);
+
+      expect(provider.methods, ['listCalendars']);
+      expect(provider.calendars, hasLength(1));
+      expect(
+          (await service(ProjectionPlatform.ios).readSettings())
+              .pausedCalendarSource,
+          'iCloud');
+    });
+
+    test('Kamori calendar found in iCloud pauses projection without writes',
+        () async {
+      provider
+        ..sources.addAll([icloud, local])
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'moved')
+        ..events['stale'] = _CalendarProvider.event('stale', 'moved');
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey,
+          value: jsonEncode(
+              {'work/meeting.ics': 'copy', 'work/stale.ics': 'stale'}));
+
+      await service(ProjectionPlatform.ios).projectEnabled([_event()]);
+
+      expect(provider.methods, ['listCalendars']);
+      expect(provider.events.keys, unorderedEquals(['copy', 'stale']));
+      final settings = await service(ProjectionPlatform.ios).readSettings();
+      expect(settings.pausedCalendarSource, 'iCloud');
+      expect(settings.calendarCollectionIds, {'work'});
+
+      // While paused, a run touches no calendar at all.
+      provider.calls.clear();
+      await service(ProjectionPlatform.ios).projectEnabled([_event()]);
+      expect(provider.calls, isEmpty);
+      await expectLater(
+          service(ProjectionPlatform.ios).enableCalendar('home', const []),
+          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+              'code', SystemProjectionRefusalCode.calendarPaused)));
+      expect(provider.methods, isNot(contains('createCalendar')));
+    });
+
+    test(
+        'a local calendar that later moves to iCloud is caught on the next run',
+        () async {
+      provider.sources.addAll([local]);
+      final projection = service(ProjectionPlatform.ios);
+      await projection.enableCalendar('work', [_event()]);
+      final calendarId = (await _storage.read(key: _calendarIdKey))!;
+      // The owner turns on iCloud Calendar and merges local calendars.
+      provider.calendars.single
+        ..['accountType'] = 'caldav'
+        ..['accountName'] = 'iCloud';
+      provider.calls.clear();
+
+      await projection.projectEnabled([
+        _event(),
+        _event(id: 'second.ics'),
+      ]);
+
+      expect(provider.methods, ['listCalendars']);
+      expect(provider.events.values.map((event) => event['calendarId']),
+          everyElement(calendarId));
+      expect(provider.events, hasLength(1));
+      expect((await projection.readSettings()).pausedCalendarSource, 'iCloud');
+    });
+
+    test('keep ends the pause and forgets the cloud calendar', () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'moved');
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey, value: '{"work/meeting.ics":"copy"}');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+      provider.calls.clear();
+
+      await projection.keepPausedCalendar();
+
+      expect(provider.calls, isEmpty);
+      expect(provider.events, contains('copy'));
+      final settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, isNull);
+      expect(settings.calendarCollectionIds, isEmpty);
+      expect(await _storage.read(key: _calendarIdKey), isNull);
+      expect(await _readJson(_eventMapKey), isEmpty);
+    });
+
+    test('delete removes Kamori copies and the calendar once it is empty',
+        () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'moved');
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey, value: '{"work/meeting.ics":"copy"}');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+
+      final report = await projection.removePausedCalendar();
+
+      expect(report.calendarDeleted, isTrue);
+      expect(report.eventsRemoved, 1);
+      expect(report.eventsKept, 0);
+      expect(provider.calendars, isEmpty);
+      final settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, isNull);
+      expect(settings.calendarCollectionIds, isEmpty);
+    });
+
+    test('delete keeps the calendar when it holds events Kamori did not write',
+        () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'moved')
+        ..events['edited'] =
+            _CalendarProvider.event('edited', 'moved', description: 'mine')
+        ..events['owner'] =
+            _CalendarProvider.event('owner', 'moved', description: 'dentist');
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey,
+          value: '{"work/meeting.ics":"copy","work/edited.ics":"edited"}');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+
+      final report = await projection.removePausedCalendar();
+
+      expect(report.calendarDeleted, isFalse);
+      expect(report.eventsRemoved, 1);
+      expect(report.eventsKept, 2);
+      expect(provider.calendars, hasLength(1));
+      expect(provider.events.keys, unorderedEquals(['edited', 'owner']));
+      expect(provider.methods, isNot(contains('deleteCalendar')));
+      expect((await projection.readSettings()).pausedCalendarSource, isNull);
+    });
+  });
+
+  group('android calendar', () {
+    late _CalendarProvider provider;
+    setUp(() {
+      DeviceCalendarPlusAndroid.registerWith();
+      provider =
+          _CalendarProvider(const MethodChannel('device_calendar_plus_android'))
+            ..install();
+    });
+    tearDown(() => provider.uninstall());
+
+    test('creates the calendar in ACCOUNT_TYPE_LOCAL explicitly', () async {
+      await service(ProjectionPlatform.android)
+          .enableCalendar('work', [_event()]);
+
+      final create = provider.calls
+          .singleWhere((call) => call.method == 'createCalendar')
+          .arguments as Map;
+      expect(create['accountType'], 'LOCAL');
+      expect(create['accountName'], isNotNull);
+      expect(provider.methods, isNot(contains('listSources')));
+      expect(provider.events, hasLength(1));
+    });
+
+    test('a synced calendar from an earlier version pauses projection',
+        () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('google', _calendarName,
+            accountType: 'com.google', accountName: 'owner@example.invalid'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'google');
+      await _storage.write(key: _calendarIdKey, value: 'google');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey, value: '{"work/meeting.ics":"copy"}');
+
+      await service(ProjectionPlatform.android).projectEnabled([_event()]);
+
+      expect(provider.methods, ['listCalendars']);
+      expect(
+          (await service(ProjectionPlatform.android).readSettings())
+              .pausedCalendarSource,
+          'owner@example.invalid');
+    });
+
+    test('never updates or deletes a mapped event outside its calendar',
+        () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('kamori', _calendarName,
+            accountType: 'LOCAL', accountName: 'local'))
+        ..events['moved'] = _CalendarProvider.event('moved', 'elsewhere')
+        ..events['gone'] = _CalendarProvider.event('gone', 'elsewhere');
+      await _storage.write(key: _calendarIdKey, value: 'kamori');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey,
+          value: '{"work/meeting.ics":"moved","work/old.ics":"gone"}');
+
+      await service(ProjectionPlatform.android).projectEnabled([_event()]);
+
+      expect(provider.events['moved']!['title'], 'Copy');
+      expect(provider.events, contains('gone'));
+      final mapping = await _readJson(_eventMapKey);
+      expect(mapping.keys, ['work/meeting.ics']);
+      expect(provider.events[mapping['work/meeting.ics']]!['calendarId'],
+          'kamori');
+    });
+  });
+}

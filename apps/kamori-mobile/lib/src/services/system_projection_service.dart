@@ -2,21 +2,97 @@ import 'package:kamori_mobile/src/services/secure_storage_options.dart';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:device_calendar_plus/device_calendar_plus.dart' hide Event;
+import 'package:flutter/foundation.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'package:kamori_mobile/src/models/bridge_models.dart';
 
+/// The phone platform whose system stores receive the copies.
+enum ProjectionPlatform { android, ios }
+
+/// Why Kamori refused to write or remove a system copy. The app shows a
+/// translated explanation for each code.
+enum SystemProjectionRefusalCode {
+  /// Contact copies are paused until Kamori has a store of its own (stage 5):
+  /// the default contacts account syncs to Google or iCloud.
+  contactsUnavailable,
+
+  /// Removing paused contact copies needs the Contacts permission.
+  contactsPermission,
+
+  /// The phone offers no on-device calendar source. Typical for an iPhone
+  /// with iCloud Calendar turned on.
+  noLocalCalendarSource,
+
+  /// The Kamori calendar is no longer on the device only; projection paused.
+  calendarNotLocal,
+
+  /// Projection is paused until the owner keeps or deletes that calendar.
+  calendarPaused,
+}
+
+class SystemProjectionRefusal implements Exception {
+  const SystemProjectionRefusal(this.code);
+
+  final SystemProjectionRefusalCode code;
+
+  @override
+  String toString() => 'SystemProjectionRefusal(${code.name})';
+}
+
 class SystemProjectionSettings {
   const SystemProjectionSettings({
     required this.calendarCollectionIds,
-    required this.contactsCollectionIds,
+    required this.pausedContactsCollectionIds,
+    this.pausedCalendarSource,
   });
 
   final Set<String> calendarCollectionIds;
-  final Set<String> contactsCollectionIds;
+
+  /// Spaces whose contact copies stay on the phone but are no longer updated.
+  final Set<String> pausedContactsCollectionIds;
+
+  /// Where the Kamori calendar was found outside the device (for example
+  /// "iCloud"); null while calendar projection is not paused.
+  final String? pausedCalendarSource;
+}
+
+/// What happened to paused contact copies when the owner asked to remove them.
+class ContactCopyRemoval {
+  const ContactCopyRemoval({
+    required this.removed,
+    required this.keptNames,
+    required this.notFound,
+  });
+
+  /// Cards that consisted of the single Kamori copy and were deleted.
+  final int removed;
+
+  /// Cards left for the owner to remove by hand: merged with other contacts,
+  /// changed since, or not verifiable on this platform.
+  final List<String> keptNames;
+
+  /// Copies no longer found under their card; they may have been merged.
+  final int notFound;
+}
+
+/// What happened when the owner asked to delete the paused Kamori calendar.
+class CalendarRemoval {
+  const CalendarRemoval({
+    required this.calendarDeleted,
+    required this.eventsRemoved,
+    required this.eventsKept,
+  });
+
+  final bool calendarDeleted;
+  final int eventsRemoved;
+
+  /// Events left in the calendar because Kamori cannot prove it wrote them.
+  final int eventsKept;
 }
 
 abstract class SystemProjectionService {
@@ -29,6 +105,7 @@ abstract class SystemProjectionService {
 
   Future<void> enableCalendar(String collectionId, List<PimItem> items);
 
+  /// Always refuses until stage 5; kept so every entry point is blocked here.
   Future<void> enableContacts(String collectionId, List<PimItem> items);
 
   Future<void> disableCalendar(
@@ -36,10 +113,18 @@ abstract class SystemProjectionService {
     required bool removeProjectedData,
   });
 
-  Future<void> disableContacts(
-    String collectionId, {
-    required bool removeProjectedData,
-  });
+  /// Ends the contacts pause and leaves every copy where it is.
+  Future<void> keepPausedContactCopies();
+
+  /// Deletes only cards that consist of one verified Kamori copy.
+  Future<ContactCopyRemoval> removePausedContactCopies(List<PimItem> items);
+
+  /// Ends the calendar pause; the calendar and its events stay where they are.
+  Future<void> keepPausedCalendar();
+
+  /// Deletes Kamori's events from the paused calendar, and the calendar itself
+  /// once nothing else is left in it.
+  Future<CalendarRemoval> removePausedCalendar();
 
   Future<void> projectEnabled(List<PimItem> items);
 }
@@ -49,23 +134,39 @@ abstract class SystemProjectionService {
 /// The system stores contain plaintext by design. They are never treated as the
 /// sync source of truth and no permission prompt is shown until an explicit
 /// enable action reaches this service.
+///
+/// Kamori itself never writes into iCloud or another third-party cloud: the
+/// calendar is created only in the on-device source and checked on every run,
+/// and contact copies are paused because the default contacts account syncs.
 class NativeSystemProjectionService implements SystemProjectionService {
-  NativeSystemProjectionService({FlutterSecureStorage? storage})
-      : _storage = storage ?? const FlutterSecureStorage();
+  NativeSystemProjectionService({
+    FlutterSecureStorage? storage,
+    ProjectionPlatform? platform,
+  })  : _storage = storage ?? const FlutterSecureStorage(),
+        _platform = platform ??
+            (Platform.isIOS
+                ? ProjectionPlatform.ios
+                : ProjectionPlatform.android);
 
   static const _calendarCollectionsKey =
       'kamori.projection.calendar.collections.v2';
+  // Holds the spaces whose contact copies are paused on the phone.
   static const _contactsCollectionsKey =
       'kamori.projection.contacts.collections.v2';
   static const _calendarIdKey = 'kamori.projection.calendar.id';
+  static const _calendarPauseKey = 'kamori.projection.calendar.paused';
   static const _eventMapKey = 'kamori.projection.calendar.events';
   static const _contactMapKey = 'kamori.projection.contacts.items';
   static const _descriptionPrefix = 'Kamori encrypted projection';
+  // CalendarContract.ACCOUNT_TYPE_LOCAL: never synced by any account.
+  static const _androidLocalAccountType = 'LOCAL';
+  static const _androidLocalAccountName = 'local';
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
 
   final FlutterSecureStorage _storage;
+  final ProjectionPlatform _platform;
   final DeviceCalendar _calendar = DeviceCalendar.instance;
   String? _accountScope;
 
@@ -83,7 +184,8 @@ class NativeSystemProjectionService implements SystemProjectionService {
   Future<SystemProjectionSettings> readSettings() async {
     return SystemProjectionSettings(
       calendarCollectionIds: await _readSet(_calendarCollectionsKey),
-      contactsCollectionIds: await _readSet(_contactsCollectionsKey),
+      pausedContactsCollectionIds: await _readSet(_contactsCollectionsKey),
+      pausedCalendarSource: (await _readCalendarPause())?.source,
     );
   }
 
@@ -92,7 +194,20 @@ class NativeSystemProjectionService implements SystemProjectionService {
     String collectionId,
     List<PimItem> items,
   ) async {
-    await _rejectUnsupportedRecurrenceSets(items, {collectionId});
+    // A lossy recurrence set is refused before any prompt or provider call.
+    final unsupported = items.firstWhereOrNull((item) =>
+        item.spaceId == collectionId &&
+        item.kind == PimItemKind.calendarEvent &&
+        !item.conflict &&
+        _hasUnsupportedRecurrenceSet(item));
+    if (unsupported != null) {
+      throw FormatException(
+          'Cannot project “${unsupported.title}”: imported recurrence exceptions are not supported by the system calendar. Original calendar data remains in Kamori.');
+    }
+    if (await _readCalendarPause() != null) {
+      throw const SystemProjectionRefusal(
+          SystemProjectionRefusalCode.calendarPaused);
+    }
     final status = await _calendar.requestPermissions(
       level: CalendarAccessLevel.full,
     );
@@ -108,6 +223,9 @@ class NativeSystemProjectionService implements SystemProjectionService {
     )) {
       _parseSystemRecurrence(item);
     }
+    // The on-device calendar must exist before the space counts as enabled,
+    // so a refused enable never leaves a switch on that every sync retries.
+    await _resolveCalendarId(create: true);
     final enabled = await _readSet(_calendarCollectionsKey);
     enabled.add(collectionId);
     await _writeSet(_calendarCollectionsKey, enabled);
@@ -119,17 +237,11 @@ class NativeSystemProjectionService implements SystemProjectionService {
     String collectionId,
     List<PimItem> items,
   ) async {
-    final status = await FlutterContacts.permissions.request(
-      PermissionType.readWrite,
-    );
-    if (status != PermissionStatus.granted &&
-        status != PermissionStatus.limited) {
-      throw StateError('Contacts permission was not granted.');
-    }
-    final enabled = await _readSet(_contactsCollectionsKey);
-    enabled.add(collectionId);
-    await _writeSet(_contactsCollectionsKey, enabled);
-    await _projectContacts(items, {collectionId});
+    // The default contacts account syncs to Google or iCloud, and Android may
+    // merge a copy with the owner's own card. Until Kamori has a contacts store
+    // of its own (stage 5), no contact copy is written.
+    throw const SystemProjectionRefusal(
+        SystemProjectionRefusalCode.contactsUnavailable);
   }
 
   @override
@@ -139,13 +251,18 @@ class NativeSystemProjectionService implements SystemProjectionService {
   }) async {
     final mapping = await _readMap(_eventMapKey);
     if (removeProjectedData) {
+      final calendarId = await _read(_calendarIdKey);
       final keys = mapping.keys
           .where((key) => key.startsWith('$collectionId/'))
           .toList(growable: false);
       for (final key in keys) {
         final id = mapping[key];
-        if (id != null && await _calendar.getEvent(id) != null) {
-          await _calendar.deleteEvent(eventId: id);
+        if (id != null && calendarId != null) {
+          final existing = await _calendar.getEvent(id);
+          // Only an event still in the Kamori calendar is Kamori's to delete.
+          if (existing != null && existing.calendarId == calendarId) {
+            await _calendar.deleteEvent(eventId: id);
+          }
         }
         mapping.remove(key);
         await _writeMap(_eventMapKey, mapping);
@@ -157,37 +274,187 @@ class NativeSystemProjectionService implements SystemProjectionService {
   }
 
   @override
-  Future<void> disableContacts(
-    String collectionId, {
-    required bool removeProjectedData,
-  }) async {
+  Future<void> keepPausedContactCopies() =>
+      _writeSet(_contactsCollectionsKey, <String>{});
+
+  @override
+  Future<ContactCopyRemoval> removePausedContactCopies(
+    List<PimItem> items,
+  ) async {
+    final paused = await _readSet(_contactsCollectionsKey);
     final mapping = await _readMap(_contactMapKey);
-    if (removeProjectedData) {
-      final keys = mapping.keys
-          .where((key) => key.startsWith('$collectionId/'))
-          .toList(growable: false);
+    bool isPaused(String key) =>
+        paused.any((collectionId) => key.startsWith('$collectionId/'));
+    final keys = mapping.keys.where(isPaused).toList(growable: false);
+    var removed = 0;
+    var notFound = 0;
+    final kept = <String>[];
+    if (keys.isNotEmpty) {
+      final status = await FlutterContacts.permissions.request(
+        PermissionType.readWrite,
+      );
+      if (status != PermissionStatus.granted &&
+          status != PermissionStatus.limited) {
+        throw const SystemProjectionRefusal(
+            SystemProjectionRefusalCode.contactsPermission);
+      }
+      final itemsByKey = {
+        for (final item in items)
+          if (item.kind == PimItemKind.contact && !item.conflict)
+            _itemKey(item): item,
+      };
       for (final key in keys) {
-        final id = mapping[key];
-        if (id != null && await _findContact(id) != null) {
-          await FlutterContacts.delete(id);
+        final contactId = mapping[key]!;
+        final card = await _findContact(
+          contactId,
+          properties: const {
+            ContactProperty.name,
+            ContactProperty.phone,
+            ContactProperty.email,
+            ContactProperty.identifiers,
+          },
+        );
+        if (card == null) {
+          notFound += 1;
+          mapping.remove(key);
+          await _writeMap(_contactMapKey, mapping);
+          continue;
         }
-        mapping.remove(key);
-        await _writeMap(_contactMapKey, mapping);
+        if (_isSoleKamoriCopy(card, itemsByKey[key])) {
+          await FlutterContacts.delete(contactId);
+          removed += 1;
+          mapping.remove(key);
+          await _writeMap(_contactMapKey, mapping);
+          continue;
+        }
+        kept.add(_cardName(card));
       }
     }
-    final enabled = await _readSet(_contactsCollectionsKey);
-    enabled.remove(collectionId);
-    await _writeSet(_contactsCollectionsKey, enabled);
+    // A space stays paused, and the notice stays visible, while any of its
+    // copies still waits for the owner.
+    paused.removeWhere((collectionId) =>
+        !mapping.keys.any((key) => key.startsWith('$collectionId/')));
+    await _writeSet(_contactsCollectionsKey, paused);
+    return ContactCopyRemoval(
+      removed: removed,
+      keptNames: kept,
+      notFound: notFound,
+    );
+  }
+
+  /// Whether deleting [card] removes exactly one raw contact that holds what
+  /// Kamori wrote for [item], and nothing of the owner's.
+  bool _isSoleKamoriCopy(Contact card, PimItem? item) {
+    // iOS links cards without saying which contacts a card is made of, so a
+    // delete could take the owner's own contact with it. Only Android lists
+    // the raw contacts of a card.
+    if (_platform != ProjectionPlatform.android || item == null) return false;
+    final rawContacts = card.android?.identifiers?.rawContacts;
+    if (rawContacts == null || rawContacts.length != 1) return false;
+    // Copies carry no owner mark. The name and contact methods Kamori wrote
+    // are the evidence that the single raw contact is still the Kamori copy,
+    // not the owner's card that took over its identifier.
+    String text(String? value) => (value ?? '').trim();
+    Set<String> values(Iterable<String> entries) => entries
+        .map((value) => value.trim())
+        .where((value) => value.isNotEmpty)
+        .toSet();
+    const equality = SetEquality<String>();
+    final first = item.givenName.isEmpty ? item.title : item.givenName;
+    return text(card.name?.first) == text(first) &&
+        text(card.name?.last) == text(item.familyName) &&
+        equality.equals(
+          values(card.phones.map((phone) => phone.number)),
+          values(item.phones.map((phone) => phone.value)),
+        ) &&
+        equality.equals(
+          values(card.emails.map((email) => email.address)),
+          values(item.emails.map((email) => email.value)),
+        );
+  }
+
+  String _cardName(Contact card) {
+    final display = card.displayName?.trim();
+    if (display != null && display.isNotEmpty) return display;
+    final name = [card.name?.first, card.name?.last]
+        .whereType<String>()
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .join(' ');
+    return name.isEmpty ? '—' : name;
+  }
+
+  @override
+  Future<void> keepPausedCalendar() => _clearCalendarState();
+
+  @override
+  Future<CalendarRemoval> removePausedCalendar() async {
+    final pause = await _readCalendarPause();
+    final calendarId = pause?.calendarId ?? await _read(_calendarIdKey);
+    var removed = 0;
+    var kept = 0;
+    var deleted = false;
+    if (calendarId != null) {
+      final calendars = await _calendar.listCalendars();
+      if (calendars.any((entry) => entry.id == calendarId)) {
+        final mapping = await _readMap(_eventMapKey);
+        for (final entry in mapping.entries.toList(growable: false)) {
+          final event = await _calendar.getEvent(entry.value);
+          // Events the owner edited lose the Kamori mark and are kept.
+          if (event != null &&
+              event.calendarId == calendarId &&
+              event.description?.startsWith(_descriptionPrefix) == true) {
+            await _calendar.deleteEvent(eventId: entry.value);
+            removed += 1;
+          }
+          mapping.remove(entry.key);
+          await _writeMap(_eventMapKey, mapping);
+        }
+        final remaining = await _calendar.listEvents(
+          DateTime.utc(1900),
+          DateTime.utc(2200),
+          calendarIds: [calendarId],
+        );
+        kept = remaining.map((event) => event.eventId).toSet().length;
+        if (kept == 0) {
+          await _calendar.deleteCalendar(calendarId);
+          deleted = true;
+        }
+      }
+    }
+    await _clearCalendarState();
+    return CalendarRemoval(
+      calendarDeleted: deleted,
+      eventsRemoved: removed,
+      eventsKept: kept,
+    );
+  }
+
+  // The pause is cleared last: an interrupted call leaves the notice showing.
+  Future<void> _clearCalendarState() async {
+    await _writeSet(_calendarCollectionsKey, <String>{});
+    await _writeMap(_eventMapKey, <String, String>{});
+    await _delete(_calendarIdKey);
+    await _delete(_calendarPauseKey);
   }
 
   @override
   Future<void> projectEnabled(List<PimItem> items) async {
+    // Contact copies are paused: a run never reaches the contacts store.
     final settings = await readSettings();
     await _runIndependentProjections([
       for (final collectionId in settings.calendarCollectionIds)
-        () => _projectCalendar(items, {collectionId}),
-      for (final collectionId in settings.contactsCollectionIds)
-        () => _projectContacts(items, {collectionId}),
+        () async {
+          if (await _readCalendarPause() != null) return;
+          try {
+            await _projectCalendar(items, {collectionId});
+          } on SystemProjectionRefusal catch (refusal) {
+            // The pause is stored and shown by the app; it is not a failure.
+            if (refusal.code != SystemProjectionRefusalCode.calendarNotLocal) {
+              rethrow;
+            }
+          }
+        },
     ]);
   }
 
@@ -223,6 +490,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
   Future<void> _rejectUnsupportedRecurrenceSets(
     List<PimItem> items,
     Set<String> collectionIds,
+    String? calendarId,
   ) async {
     final unsupported = items
         .where((item) =>
@@ -233,7 +501,6 @@ class NativeSystemProjectionService implements SystemProjectionService {
         .toList();
     if (unsupported.isEmpty) return;
     final mapping = await _readMap(_eventMapKey);
-    final calendarId = await _read(_calendarIdKey);
     for (final item in unsupported) {
       final key = _itemKey(item);
       final eventId = mapping[key];
@@ -261,15 +528,40 @@ class NativeSystemProjectionService implements SystemProjectionService {
     List<PimItem> items,
     Set<String> enabledCollectionIds,
   ) async {
+    final mapping = await _readMap(_eventMapKey);
+    final calendarItems = items
+        .where((item) =>
+            item.kind == PimItemKind.calendarEvent &&
+            !item.conflict &&
+            enabledCollectionIds.contains(item.spaceId))
+        .toList(growable: false);
+    final activeKeys = calendarItems.map(_itemKey).toSet();
+    final staleKeys = mapping.keys.where((key) =>
+        !activeKeys.contains(key) &&
+        enabledCollectionIds
+            .any((collectionId) => key.startsWith('$collectionId/')));
+    final hasSupported =
+        calendarItems.any((item) => !_hasUnsupportedRecurrenceSet(item));
+    final hasMappedUnsupported = calendarItems.any((item) =>
+        _hasUnsupportedRecurrenceSet(item) &&
+        mapping.containsKey(_itemKey(item)));
+    // Every run that touches the provider first proves that the Kamori
+    // calendar is still on the device only, before any write or delete.
+    final calendarId =
+        hasSupported || hasMappedUnsupported || staleKeys.isNotEmpty
+            ? await _resolveCalendarId(create: hasSupported)
+            : null;
     await _runIndependentProjections([
-      () => _rejectUnsupportedRecurrenceSets(items, enabledCollectionIds),
-      () => _projectSupportedCalendar(items, enabledCollectionIds),
+      () => _rejectUnsupportedRecurrenceSets(
+          items, enabledCollectionIds, calendarId),
+      () => _projectSupportedCalendar(items, enabledCollectionIds, calendarId),
     ]);
   }
 
   Future<void> _projectSupportedCalendar(
     List<PimItem> items,
     Set<String> enabledCollectionIds,
+    String? calendarId,
   ) async {
     final mapping = await _readMap(_eventMapKey);
     final calendarItems = items
@@ -301,15 +593,21 @@ class NativeSystemProjectionService implements SystemProjectionService {
         .toSet();
     for (final staleKey in managedKeys.difference(activeKeys)) {
       final eventId = mapping[staleKey];
-      if (eventId != null && await _calendar.getEvent(eventId) != null) {
-        await _calendar.deleteEvent(eventId: eventId);
+      if (eventId != null && calendarId != null) {
+        final existing = await _calendar.getEvent(eventId);
+        // An event outside the verified Kamori calendar is never touched.
+        if (existing != null && existing.calendarId == calendarId) {
+          await _calendar.deleteEvent(eventId: eventId);
+        }
       }
       mapping.remove(staleKey);
       await _writeMap(_eventMapKey, mapping);
     }
 
     if (events.isEmpty) return;
-    final calendarId = await _getOrCreateCalendarId();
+    if (calendarId == null) {
+      throw StateError('The Kamori calendar was not resolved.');
+    }
     for (final item in events) {
       final start = item.startsAt?.toDateTime();
       final explicitEnd = item.endsAt?.toDateTime();
@@ -333,62 +631,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
       final reminders = item.reminderMinutes == null
           ? null
           : [Duration(minutes: item.reminderMinutes!)];
-      final key = _itemKey(item);
-      final existingId = mapping[key];
-      if (existingId == null) {
-        mapping[key] = await _calendar.createEvent(
-          calendarId: calendarId,
-          title: item.title,
-          startDate: start,
-          endDate: end,
-          isAllDay: isAllDay,
-          description: description,
-          location: item.location,
-          timeZone: timezone,
-          recurrenceRule: recurrenceRule,
-          reminders: reminders,
-        );
-        await _writeMap(_eventMapKey, mapping);
-      } else {
-        final existing = await _calendar.getEvent(existingId);
-        if (existing != null) {
-          final desiredRecurrence = item.recurrenceRule;
-          final storedRecurrence = existing.recurrenceRule?.rruleString;
-          if (_normalizeRrule(desiredRecurrence) !=
-              _normalizeRrule(storedRecurrence)) {
-            await _calendar.deleteEvent(eventId: existingId);
-            mapping[key] = await _calendar.createEvent(
-              calendarId: calendarId,
-              title: item.title,
-              startDate: start,
-              endDate: end,
-              isAllDay: isAllDay,
-              description: description,
-              location: item.location,
-              timeZone: timezone,
-              recurrenceRule: recurrenceRule,
-              reminders: reminders,
-            );
-            await _writeMap(_eventMapKey, mapping);
-          } else {
-            await _calendar.updateEvent(
-              eventId: existingId,
-              title: item.title,
-              startDate: start,
-              endDate: end,
-              isAllDay: isAllDay,
-              description: Patch.set(description),
-              location: item.location == null
-                  ? const Patch.clear()
-                  : Patch.set(item.location!),
-              timeZone: timezone,
-              reminders: reminders == null
-                  ? const Patch.clear()
-                  : Patch.set(reminders),
-            );
-          }
-        } else {
-          mapping[key] = await _calendar.createEvent(
+      Future<String> create() => _calendar.createEvent(
             calendarId: calendarId,
             title: item.title,
             startDate: start,
@@ -400,163 +643,44 @@ class NativeSystemProjectionService implements SystemProjectionService {
             recurrenceRule: recurrenceRule,
             reminders: reminders,
           );
-          await _writeMap(_eventMapKey, mapping);
-        }
+      final key = _itemKey(item);
+      final existingId = mapping[key];
+      final existing =
+          existingId == null ? null : await _calendar.getEvent(existingId);
+      // A mapped event that left the Kamori calendar stays where it is; the
+      // copy is written anew in the verified calendar.
+      if (existingId == null ||
+          existing == null ||
+          existing.calendarId != calendarId) {
+        mapping[key] = await create();
+        await _writeMap(_eventMapKey, mapping);
+        continue;
+      }
+      final desiredRecurrence = item.recurrenceRule;
+      final storedRecurrence = existing.recurrenceRule?.rruleString;
+      if (_normalizeRrule(desiredRecurrence) !=
+          _normalizeRrule(storedRecurrence)) {
+        await _calendar.deleteEvent(eventId: existingId);
+        mapping[key] = await create();
+        await _writeMap(_eventMapKey, mapping);
+      } else {
+        await _calendar.updateEvent(
+          eventId: existingId,
+          title: item.title,
+          startDate: start,
+          endDate: end,
+          isAllDay: isAllDay,
+          description: Patch.set(description),
+          location: item.location == null
+              ? const Patch.clear()
+              : Patch.set(item.location!),
+          timeZone: timezone,
+          reminders:
+              reminders == null ? const Patch.clear() : Patch.set(reminders),
+        );
       }
     }
     await _writeMap(_eventMapKey, mapping);
-  }
-
-  Future<void> _projectContacts(
-    List<PimItem> items,
-    Set<String> enabledCollectionIds,
-  ) async {
-    final mapping = await _readMap(_contactMapKey);
-    final contacts = items
-        .where(
-          (item) =>
-              item.kind == PimItemKind.contact &&
-              !item.conflict &&
-              enabledCollectionIds.contains(item.spaceId),
-        )
-        .toList(growable: false);
-    final activeKeys = contacts.map(_itemKey).toSet();
-
-    final managedKeys = mapping.keys
-        .where(
-          (key) => enabledCollectionIds.any(
-            (collectionId) => key.startsWith('$collectionId/'),
-          ),
-        )
-        .toSet();
-    for (final staleKey in managedKeys.difference(activeKeys)) {
-      final contactId = mapping[staleKey];
-      if (contactId != null && await _findContact(contactId) != null) {
-        await FlutterContacts.delete(contactId);
-      }
-      mapping.remove(staleKey);
-      await _writeMap(_contactMapKey, mapping);
-    }
-
-    for (final item in contacts) {
-      final key = _itemKey(item);
-      final existingId = mapping[key];
-      final phones = item.phones
-          .where((value) => value.value.trim().isNotEmpty)
-          .map((value) => Phone(
-                number: value.value.trim(),
-                label: _phoneLabel(value.label),
-              ))
-          .toList(growable: false);
-      final emails = item.emails
-          .where((value) => value.value.trim().isNotEmpty)
-          .map((value) => Email(
-                address: value.value.trim(),
-                label: _emailLabel(value.label),
-              ))
-          .toList(growable: false);
-      final addresses = item.addresses
-          .map((value) => Address(
-                street: value.street,
-                city: value.locality,
-                state: value.region,
-                postalCode: value.postalCode,
-                country: value.country,
-                label: _addressLabel(value.label),
-              ))
-          .toList(growable: false);
-      final organizations = item.organization?.trim().isNotEmpty == true ||
-              item.jobTitle?.trim().isNotEmpty == true
-          ? <Organization>[
-              Organization(name: item.organization, jobTitle: item.jobTitle),
-            ]
-          : const <Organization>[];
-      final websites = item.url?.trim().isNotEmpty == true
-          ? <Website>[Website(url: item.url!.trim())]
-          : const <Website>[];
-      // iOS contact notes require a separately approved entitlement. Keep the
-      // encrypted note in Kamori and project it only where the OS permits it.
-      final notes = !Platform.isIOS && item.notes?.trim().isNotEmpty == true
-          ? <Note>[Note(note: item.notes!.trim())]
-          : const <Note>[];
-      final birthday = DateTime.tryParse(item.birthday ?? '');
-      final contactEvents = birthday == null
-          ? const <Event>[]
-          : <Event>[
-              Event(
-                year: birthday.year,
-                month: birthday.month,
-                day: birthday.day,
-                label: const Label(EventLabel.birthday),
-              ),
-            ];
-      final name = Name(
-        first: item.givenName.isEmpty ? item.title : item.givenName,
-        middle: item.middleName.isEmpty ? null : item.middleName,
-        last: item.familyName.isEmpty ? null : item.familyName,
-        prefix: item.namePrefix.isEmpty ? null : item.namePrefix,
-        suffix: item.nameSuffix.isEmpty ? null : item.nameSuffix,
-      );
-      if (existingId == null) {
-        mapping[key] = await FlutterContacts.create(
-          Contact(
-            name: name,
-            phones: phones,
-            emails: emails,
-            addresses: addresses,
-            organizations: organizations,
-            websites: websites,
-            events: contactEvents,
-            notes: notes,
-          ),
-        );
-        await _writeMap(_contactMapKey, mapping);
-        continue;
-      }
-
-      final existing = await _findContact(
-        existingId,
-        properties: const {
-          ContactProperty.name,
-          ContactProperty.phone,
-          ContactProperty.email,
-          ContactProperty.address,
-          ContactProperty.organization,
-          ContactProperty.website,
-          ContactProperty.event,
-          ContactProperty.note,
-        },
-      );
-      if (existing == null) {
-        mapping[key] = await FlutterContacts.create(
-          Contact(
-            name: name,
-            phones: phones,
-            emails: emails,
-            addresses: addresses,
-            organizations: organizations,
-            websites: websites,
-            events: contactEvents,
-            notes: notes,
-          ),
-        );
-        await _writeMap(_contactMapKey, mapping);
-      } else {
-        await FlutterContacts.update(
-          existing.copyWith(
-            name: name,
-            phones: phones,
-            emails: emails,
-            addresses: addresses,
-            organizations: organizations,
-            websites: websites,
-            events: contactEvents,
-            notes: notes,
-          ),
-        );
-      }
-    }
-    await _writeMap(_contactMapKey, mapping);
   }
 
   Future<Contact?> _findContact(
@@ -572,24 +696,102 @@ class NativeSystemProjectionService implements SystemProjectionService {
     return contacts.isEmpty ? null : contacts.single;
   }
 
-  Future<String> _getOrCreateCalendarId() async {
-    final stored = await _read(_calendarIdKey);
-    final calendars = await _calendar.listCalendars();
-    if (stored != null && calendars.any((entry) => entry.id == stored)) {
-      return stored;
+  bool _isLocal(Calendar calendar) =>
+      (calendar.accountType ?? '').toLowerCase() == 'local';
+
+  /// Returns the Kamori calendar after proving it lives in the on-device
+  /// source. Never adopts a calendar by its name and never creates one
+  /// anywhere but in the local source.
+  Future<String?> _resolveCalendarId({required bool create}) async {
+    if (await _readCalendarPause() != null) {
+      throw const SystemProjectionRefusal(
+          SystemProjectionRefusalCode.calendarPaused);
     }
-    for (final entry in calendars) {
-      if (entry.name == _calendarName && !entry.readOnly) {
-        await _write(_calendarIdKey, entry.id);
-        return entry.id;
+    final calendars = await _calendar.listCalendars();
+    final stored = await _read(_calendarIdKey);
+    final current = stored == null
+        ? null
+        : calendars.firstWhereOrNull((entry) => entry.id == stored);
+    if (current != null && _isLocal(current)) {
+      if (current.readOnly) {
+        throw StateError('The Kamori calendar on this phone is read-only.');
       }
+      return current.id;
+    }
+    // An earlier version may have created the calendar in a cloud account, and
+    // iOS may move local calendars into iCloud when iCloud Calendar is turned
+    // on, possibly under a new identifier. Found that way, it is never written:
+    // projection pauses until the owner keeps or deletes it.
+    final inCloud = current ??
+        (stored == null
+            ? null
+            : calendars.firstWhereOrNull(
+                (entry) => entry.name == _calendarName && !_isLocal(entry)));
+    if (inCloud != null) {
+      await _write(
+        _calendarPauseKey,
+        jsonEncode({
+          'calendarId': inCloud.id,
+          'source': inCloud.accountName ?? inCloud.accountType ?? '',
+        }),
+      );
+      throw const SystemProjectionRefusal(
+          SystemProjectionRefusalCode.calendarNotLocal);
+    }
+    if (!create) return null;
+    return _createLocalCalendar();
+  }
+
+  Future<String> _createLocalCalendar() async {
+    final CreateCalendarPlatformOptions options;
+    if (_platform == ProjectionPlatform.ios) {
+      // Without a source the plugin picks iCloud first; never call it so.
+      final sources = await _calendar.listSources();
+      final local = sources.firstWhereOrNull((source) =>
+          source.type == CalendarSourceType.local &&
+          source.supportsCalendarCreation);
+      if (local == null) {
+        throw const SystemProjectionRefusal(
+            SystemProjectionRefusalCode.noLocalCalendarSource);
+      }
+      options = CreateCalendarOptionsIos(sourceId: local.id);
+    } else {
+      options = const CreateCalendarOptionsAndroid(
+        accountName: _androidLocalAccountName,
+        accountType: _androidLocalAccountType,
+      );
     }
     final created = await _calendar.createCalendar(
       name: _calendarName,
       colorHex: '#0A7F73',
+      platformOptions: options,
     );
+    // Read it back: with iCloud on, iOS may list a local source yet save the
+    // calendar elsewhere or not show it at all.
+    final saved = (await _calendar.listCalendars())
+        .firstWhereOrNull((entry) => entry.id == created);
+    if (saved == null || !_isLocal(saved) || saved.readOnly) {
+      try {
+        // Empty: Kamori has only just created it.
+        await _calendar.deleteCalendar(created);
+      } on Exception catch (error) {
+        debugPrint('Kamori could not remove an unusable new calendar: $error');
+      }
+      throw const SystemProjectionRefusal(
+          SystemProjectionRefusalCode.noLocalCalendarSource);
+    }
     await _write(_calendarIdKey, created);
     return created;
+  }
+
+  Future<({String calendarId, String source})?> _readCalendarPause() async {
+    final encoded = await _read(_calendarPauseKey);
+    if (encoded == null || encoded.isEmpty) return null;
+    final decoded = jsonDecode(encoded) as Map<String, dynamic>;
+    return (
+      calendarId: decoded['calendarId'] as String,
+      source: decoded['source'] as String? ?? '',
+    );
   }
 
   String get _calendarName {
@@ -621,32 +823,6 @@ class NativeSystemProjectionService implements SystemProjectionService {
         ? trimmed.substring(6)
         : trimmed;
   }
-
-  Label<EmailLabel> _emailLabel(String value) => switch (value.toLowerCase()) {
-        'home' => const Label(EmailLabel.home),
-        'work' => const Label(EmailLabel.work),
-        'mobile' => const Label(EmailLabel.mobile),
-        'school' => const Label(EmailLabel.school),
-        'other' || '' => const Label(EmailLabel.other),
-        _ => Label(EmailLabel.custom, value),
-      };
-
-  Label<PhoneLabel> _phoneLabel(String value) => switch (value.toLowerCase()) {
-        'home' => const Label(PhoneLabel.home),
-        'work' => const Label(PhoneLabel.work),
-        'mobile' || 'cell' => const Label(PhoneLabel.mobile),
-        'fax' => const Label(PhoneLabel.workFax),
-        'other' || '' => const Label(PhoneLabel.other),
-        _ => Label(PhoneLabel.custom, value),
-      };
-
-  Label<AddressLabel> _addressLabel(String value) =>
-      switch (value.toLowerCase()) {
-        'home' => const Label(AddressLabel.home),
-        'work' => const Label(AddressLabel.work),
-        'other' || '' => const Label(AddressLabel.other),
-        _ => Label(AddressLabel.custom, value),
-      };
 
   Future<Set<String>> _readSet(String key) async {
     final encoded = await _read(key);
@@ -683,6 +859,12 @@ class NativeSystemProjectionService implements SystemProjectionService {
   }
 
   Future<String?> _read(String key) => _storage.read(
+        key: _scopedKey(key),
+        aOptions: kSecureAndroidOptions,
+        iOptions: _iosOptions,
+      );
+
+  Future<void> _delete(String key) => _storage.delete(
         key: _scopedKey(key),
         aOptions: kSecureAndroidOptions,
         iOptions: _iosOptions,
