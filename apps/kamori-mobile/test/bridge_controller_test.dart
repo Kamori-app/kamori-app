@@ -20,6 +20,7 @@ import 'package:kamori_mobile/src/services/token_storage_service.dart';
 import 'package:kamori_mobile/src/state/bridge_controller.dart';
 import 'package:kamori_mobile/src/state/bridge_state.dart';
 import 'package:kamori_mobile/src/ui/dashboard_screen.dart';
+import 'package:kamori_mobile/src/ui/held_edits_screen.dart';
 import 'package:kamori_mobile/src/ui/pim_screen.dart';
 
 class _FakeRustBridgeApi implements RustBridgeApi {
@@ -2658,6 +2659,41 @@ void main() {
             findsOneWidget);
         expect(find.textContaining('projection.'), findsNothing);
       });
+
+      for (final screen in ['organizer', 'held edits']) {
+        testWidgets('a refusal from a sync is translated on the $screen screen',
+            (tester) async {
+          final (container, _) = await openDashboard(tester,
+              setUp: (projection) => projection.enableCalendarError =
+                  const SystemProjectionRefusal(
+                      SystemProjectionRefusalCode.noLocalCalendarSource));
+          final controller = container.read(bridgeControllerProvider.notifier);
+          await controller.setCalendarProjectionEnabled(
+              container.read(bridgeControllerProvider).collections.single.id,
+              true);
+          expect(container.read(bridgeControllerProvider).error,
+              'projection.noLocalCalendarSource');
+          await tester.pumpWidget(UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              localizationsDelegates: const [AppLocalizations.delegate],
+              home: screen == 'organizer'
+                  ? const PimScreen()
+                  : HeldEditsScreen(
+                      spaceId: container
+                          .read(bridgeControllerProvider)
+                          .collections
+                          .single
+                          .id),
+            ),
+          ));
+          await tester.pumpAndSettle();
+          expect(
+              find.textContaining('no calendar that stays on the device only'),
+              findsOneWidget);
+          expect(find.textContaining('projection.'), findsNothing);
+        });
+      }
 
       testWidgets('paused contact copies stay until the owner decides',
           (tester) async {

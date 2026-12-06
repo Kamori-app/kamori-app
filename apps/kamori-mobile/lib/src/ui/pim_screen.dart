@@ -156,7 +156,8 @@ class _PimScreenState extends ConsumerState<PimScreen> {
             ),
           if (state.error case final error?)
             MaterialBanner(
-              content: Text(error),
+              // A projection refusal arrives as a key; other errors keep text.
+              content: Text(context.strings.text(error)),
               actions: [
                 TextButton(
                   onPressed:

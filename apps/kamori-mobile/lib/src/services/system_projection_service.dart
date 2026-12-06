@@ -250,7 +250,10 @@ class NativeSystemProjectionService implements SystemProjectionService {
     required bool removeProjectedData,
   }) async {
     final mapping = await _readMap(_eventMapKey);
-    if (removeProjectedData) {
+    // While paused, the calendar is outside the device: only the owner's
+    // choice in the notice may delete from it, and it still finds the copies.
+    final paused = await _readCalendarPause() != null;
+    if (removeProjectedData && !paused) {
       final calendarId = await _read(_calendarIdKey);
       final keys = mapping.keys
           .where((key) => key.startsWith('$collectionId/'))

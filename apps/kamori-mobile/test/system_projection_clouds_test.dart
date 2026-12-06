@@ -600,6 +600,33 @@ void main() {
       expect((await projection.readSettings()).pausedCalendarSource, 'iCloud');
     });
 
+    test('turning a space off while paused touches no calendar', () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'moved');
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: _eventMapKey, value: '{"work/meeting.ics":"copy"}');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+      provider.calls.clear();
+
+      // Trashing the space asks for removal; the owner has not chosen yet.
+      await projection.disableCalendar('work', removeProjectedData: true);
+
+      expect(provider.calls, isEmpty);
+      expect(provider.events, contains('copy'));
+      expect(await _readJson(_eventMapKey), {'work/meeting.ics': 'copy'});
+      final settings = await projection.readSettings();
+      expect(settings.calendarCollectionIds, isEmpty);
+      expect(settings.pausedCalendarSource, 'iCloud');
+      // The notice's delete still finds the copy.
+      final report = await projection.removePausedCalendar();
+      expect(report.eventsRemoved, 1);
+    });
+
     test('keep ends the pause and forgets the cloud calendar', () async {
       provider
         ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
