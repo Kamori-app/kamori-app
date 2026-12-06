@@ -210,6 +210,10 @@ export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
     en: "Another Kamori tab did not let go of the data in time. Try again, or close the other tab.",
     ru: "Другая вкладка Kamori не освободила данные вовремя. Повторите попытку или закройте другую вкладку.",
   },
+  api_origin_refused: {
+    en: "This page's server address is not the one this Kamori app is built for. Reload Kamori from its own address.",
+    ru: "Адрес сервера на этой странице не тот, для которого собрано это приложение Kamori. Откройте Kamori заново с его собственного адреса.",
+  },
   internal: {
     en: "Kamori could not finish this because of an internal error.",
     ru: "Kamori не удалось выполнить это действие из-за внутренней ошибки.",

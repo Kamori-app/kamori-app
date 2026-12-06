@@ -682,6 +682,19 @@ async function closedPort(): Promise<number> {
   return port;
 }
 
+test("the_engine_opens_only_for_the_api_origin_of_its_build", async ({ page }) => {
+  const owner = account();
+  await page.goto(origin);
+  // The stand's build is for a loopback API: another origin is refused before the
+  // engine is opened, with nothing written for it.
+  const refused = await refusal(page, "open", { ...openOptions(owner), cloudBaseUrl: "https://api.example.invalid" });
+  expect(refused.code).toBe("api_origin_refused");
+  expect(refused.message).toContain("https://api.example.invalid");
+  expect(await files(page, "exists", `kamori-web/${owner.scope}`)).toBe(false);
+  // The stand's own API opens.
+  await call(page, "open", openOptions(owner));
+});
+
 test("a_hanging_engine_request_times_out_after_20_seconds", async ({ page }) => {
   test.setTimeout(60_000);
   const { home } = await engineWithASpace(page);

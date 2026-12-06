@@ -30,6 +30,8 @@ export type EngineErrorCode =
   | "engine_restarted"
   // A call that needs this tab to own the engine, and the owner tab did not let go in 10 s.
   | "handover_failed"
+  // The page asked the engine to open for another API than its build's (`apiOrigin.ts`).
+  | "api_origin_refused"
   | "internal";
 
 export interface EngineError {

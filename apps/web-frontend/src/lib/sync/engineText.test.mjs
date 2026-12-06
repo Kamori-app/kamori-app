@@ -21,7 +21,7 @@ const ENGINE_CODES = [
   "access_lost", "space_trashed", "missing_key", "invalid_history", "storage",
   "cache_unreadable", "storage_unavailable", "account_changed", "protocol_mismatch",
   "not_approved", "branch_changed", "edit_changed", "not_restorable", "engine_restarted",
-  "handover_failed", "internal",
+  "handover_failed", "api_origin_refused", "internal",
 ];
 const STOP_REASONS = [
   "offline", "rate_limited", "unavailable", "session_ended", "access_refused",

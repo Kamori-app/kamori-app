@@ -3,6 +3,7 @@
 // cache lives in OPFS, which only a dedicated worker can open synchronously.
 import initEngine, { engine_version, WebEngine } from "#lib/wasm/kamori-engine/kamori_engine.js";
 import type { EngineError, EngineMethod, EngineMethods, PageMessage, WorkerMessage } from "./protocol";
+import { configuredCloudBaseUrl, engineMayReach } from "./apiOrigin";
 import { engineTokenRequests } from "./tokens";
 import { isTrap } from "./trap";
 
@@ -50,6 +51,12 @@ const handlers: Handlers = {
   version: () => engine_version(),
   open: async (options) => {
     if (engine) throw { code: "internal", message: "the engine is already open" } satisfies EngineError;
+    if (!engineMayReach(options.cloudBaseUrl)) {
+      throw {
+        code: "api_origin_refused",
+        message: `the engine opens only for this build's API (${new URL(configuredCloudBaseUrl).origin}), not ${options.cloudBaseUrl}`,
+      } satisfies EngineError;
+    }
     engine = await WebEngine.open(options, (rejected: string | null) => accessTokens.ask(rejected));
     return null;
   },

@@ -1,6 +1,8 @@
 import { browser } from "$app/env";
 import { writable } from "svelte/store";
 import { normalizeCloudBaseUrl } from "#lib/endpoint.ts";
+// One source for the build's API, which the engine worker also checks against.
+import { configuredCloudBaseUrl } from "#lib/engine/apiOrigin.ts";
 
 /** In-memory encrypted-space descriptor hydrated from the vault/cloud. */
 export interface SpaceEntry {
@@ -31,9 +33,6 @@ export interface AppState {
 
 const STORAGE_KEY = "kamori.web-frontend.app-state.v1";
 
-const configuredCloudBaseUrl =
-  (import.meta.env.VITE_KAMORI_API_BASE_URL as string | undefined)?.trim() ||
-  "http://127.0.0.1:3000";
 
 const defaultState: AppState = {
   cloudBaseUrl: configuredCloudBaseUrl,
