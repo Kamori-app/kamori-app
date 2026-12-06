@@ -5,7 +5,7 @@ import { get } from "svelte/store";
 
 import { cloudApi } from "../api/cloud";
 import type { SpaceStatus } from "../engine/protocol";
-import type { EngineClient } from "../engine/client";
+import { signedOutScope, type EngineClient } from "../engine/client";
 import { accountScope, activeWebVaultScope, forgetMasterKeyForLocalUnlock, lockWebVault } from "../cryptoVault";
 import { locale } from "../i18n";
 import { appState } from "../stores/app";
@@ -73,6 +73,8 @@ export async function signOutOfAccount(): Promise<{ confirmed: boolean }> {
         onAccessTokenRotated: () => {},
       }),
   });
+  // A sign-in came meanwhile (in this tab or another): the notice would be stale.
+  if (scope && signedOutScope() !== scope) return { confirmed };
   const language = get(locale);
   // Kept until the user hides it or signs in: it says what the next sign-in here needs.
   showLogoutNotice(logoutText(confirmed, unsent, language), confirmed ? "success" : "warning");

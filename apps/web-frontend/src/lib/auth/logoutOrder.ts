@@ -31,10 +31,16 @@ export interface LogoutSteps {
 /** Runs the log out in its order and answers whether the server confirmed it. */
 export async function logOutInOrder(steps: LogoutSteps): Promise<boolean> {
   const { scope, storage } = steps;
+  const stillSignedOut = () => !scope || signedOutScope(storage) === scope;
+  if (!stillSignedOut()) {
+    // A sign-in came while the engine closed: the device's state and the cookie are
+    // the new session's. This page lets go of its own session and touches neither.
+    steps.endLocally();
+    return false;
+  }
   if (scope) recordLogoutPending(scope, storage);
   await steps.forgetLocalUnlock().catch(() => {});
   steps.endLocally();
-  const stillSignedOut = () => !scope || signedOutScope(storage) === scope;
   const confirmed = await steps.logout(stillSignedOut).catch(() => false);
   if (confirmed && scope && logoutPendingScope(storage) === scope) clearLogoutPending(storage);
   return confirmed;

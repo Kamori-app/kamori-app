@@ -841,6 +841,7 @@ test("a logout whose request hangs keeps its promises at once and never undoes a
   const scope = await page.evaluate(base => (window as any).durability.scope(base, "alice"), origin);
   let held: Route | undefined;
   await page.route("**/auth/logout", route => { held = route; });
+  const before = await notifications(page);
   const signingOut = page.evaluate(() => (window as any).durability.signOut());
   await expect.poll(() => held !== undefined).toBe(true);
 
@@ -855,7 +856,9 @@ test("a logout whose request hangs keeps its promises at once and never undoes a
   await held!.abort();
   expect(await signingOut).toEqual({ confirmed: false });
 
-  // The late answer undoes nothing of the new session.
+  // The late answer undoes nothing of the new session, and says nothing stale: the
+  // local unlock of the new session works, the logout is not pending.
+  expect(added(before, await notifications(page)).filter(notice => notice.message.startsWith("Logged out"))).toEqual([]);
   expect(await second.evaluate(() => (window as any).durability.device.logoutPending())).toBeNull();
   expect(await second.evaluate(() => (window as any).durability.device.signedOut())).toBeNull();
   expect(await second.evaluate(base => (window as any).durability.vault.unlockWebVaultFromLocalUnlock(base, "alice"), origin)).not.toBeNull();
