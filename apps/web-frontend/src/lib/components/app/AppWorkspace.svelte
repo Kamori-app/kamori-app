@@ -836,10 +836,18 @@
         if (!client) {
             return Promise.reject(new Error(localized("Sign in first.", "Сначала войдите.")));
         }
-        const call = callAgain(() => client.call(method, args)).catch((error: unknown) => {
-            storageGone(error);
-            throw error;
-        });
+        const call = callAgain(() => client.call(method, args)).then(
+            (value) => {
+                // Storage that was busy (another worker still held its files) is back:
+                // the data screen comes back without a reload.
+                if (storageUnavailable && isWorkspaceCurrent()) storageUnavailable = false;
+                return value;
+            },
+            (error: unknown) => {
+                storageGone(error);
+                throw error;
+            },
+        );
         if (!EDITS.has(method)) return inWorkspace(call);
         return inWorkspace(trackEdit(call.catch((error: unknown) => {
             reportUnsavedEdit(error);

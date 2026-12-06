@@ -84,9 +84,11 @@ describe("the phrases of the engine's codes", () => {
   test("a_401_after_a_good_refresh_is_said_in_words", () => {
     // The server's own message is English; the page says it in the user's language.
     const refused = new HttpStatusError("invalid access token", 401, { code: "unauthorized", request_id: "r" });
-    expect(engineErrorText(refused, "en")).toBe("The server refused access. Kamori will try again; sign in again if this repeats.");
-    expect(engineErrorText(refused, "ru")).toBe("Сервер отказал в доступе. Kamori попробует снова; если это повторится, войдите снова.");
-    expect(engineErrorText(new HttpStatusError("Service Unavailable", 503), "ru")).toBe("Сервер не отвечает. Kamori попробует снова.");
+    expect(engineErrorText(refused, "en")).toBe("The server refused access. Try again; if this repeats, sign in again.");
+    expect(engineErrorText(refused, "ru")).toBe("Сервер отказал в доступе. Повторите попытку; если это повторится, войдите снова.");
+    expect(engineErrorText(new HttpStatusError("Service Unavailable", 503), "ru")).toBe("Сервер не отвечает. Повторите попытку позже.");
+    // A one-shot action is not retried by itself: no phrase promises that.
+    for (const phrase of Object.values(ENGINE_ERROR_TEXT)) expect(phrase.en).not.toContain("will try again");
   });
 
   test("a_plain_error_keeps_its_message", () => {

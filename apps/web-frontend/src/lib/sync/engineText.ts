@@ -48,13 +48,14 @@ export const STORAGE_UNAVAILABLE_TEXT: Phrase = {
 
 /** Every code of the engine protocol, as an error of a call says it: one sentence each. */
 export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
-  offline: { en: "There is no connection. Kamori will try again.", ru: "Нет соединения. Kamori попробует снова." },
-  rate_limited: { en: "The server asks to wait. Kamori will try again.", ru: "Сервер просит подождать. Kamori попробует снова." },
-  unavailable: { en: "The server is not responding. Kamori will try again.", ru: "Сервер не отвечает. Kamori попробует снова." },
+  // No promise of a retry: these also answer one-shot actions (a space created, an invite).
+  offline: { en: "There is no connection. Try again later.", ru: "Нет соединения. Повторите попытку позже." },
+  rate_limited: { en: "The server asks to wait. Try again later.", ru: "Сервер просит подождать. Повторите попытку позже." },
+  unavailable: { en: "The server is not responding. Try again later.", ru: "Сервер не отвечает. Повторите попытку позже." },
   session_ended: { en: "Your session has ended. Sign in again.", ru: "Сеанс завершён. Войдите снова." },
   access_refused: {
-    en: "The server refused access. Kamori will try again; sign in again if this repeats.",
-    ru: "Сервер отказал в доступе. Kamori попробует снова; если это повторится, войдите снова.",
+    en: "The server refused access. Try again; if this repeats, sign in again.",
+    ru: "Сервер отказал в доступе. Повторите попытку; если это повторится, войдите снова.",
   },
   access_lost: { en: "Access to the space was removed.", ru: "Доступ к пространству закрыт." },
   space_trashed: { en: "The space is in the trash.", ru: "Пространство в корзине." },

@@ -1152,8 +1152,8 @@ async function chooseLanguage(page: Page, language: "EN" | "RU"): Promise<void> 
 const heading = (page: Page, title: string) => page.getByRole("heading", { name: title, exact: true });
 
 /**
- * The invite button in either language: this section's labels follow a language
- * switch only when the page renders again for another reason.
+ * The invite button in either language: since Task 9 its label follows a language
+ * switch at once, and the Task 8 tests switch back and forth.
  */
 const generateButton = (page: Page) => page.getByRole("button", { name: /^(Generate Invite Code|Создать код приглашения)$/ });
 
@@ -1560,6 +1560,8 @@ test("space_states_show_each_reason", async ({ browser }) => {
   // The same states follow a switch of the language at once, without a reload.
   await chooseLanguage(owner.page, "RU");
   await expect(spaceState(owner.page, synced)).toContainText("Синхронизировано");
+  // The workspace's own labels follow too.
+  await expect(owner.page.getByRole("button", { name: "Создать пространство", exact: true })).toBeVisible();
   await expect(spaceState(owner.page, unsent)).toContainText("Не отправлено: 1");
   await expect(spaceState(owner.page, silent)).toContainText("Остановлено: Сервер не отвечает");
   // No code is shown raw.
