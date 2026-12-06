@@ -24,6 +24,10 @@ let bootstraps: { session: string; cookie: string }[];
 let rotations: Map<string, string>;
 let failure: "none" | "lost" | "partial";
 let holdRefresh: (() => Promise<void>) | undefined;
+/** While set, the catalog's requests wait for it before their access token is read. */
+let holdCatalog: Promise<void> | undefined;
+/** The catalog requests the peer has taken, held or not. */
+let catalogRequests: number;
 
 // The API peer of the engine and the catalog at the origin's root, per endpoint (its
 // host: `origin` or `otherOrigin`) and account. The account of a request is the one
@@ -145,6 +149,10 @@ test.beforeAll(async () => {
           "connection": "close", ...(outcome === "lost" ? {} : { "set-cookie": `refresh=${next}; HttpOnly; SameSite=Strict; Path=/${cookieSession ?? ""}` }) });
         response.end(outcome !== "none" ? encoded.slice(0, 2) : encoded); return;
       }
+      if (path === "/spaces") {
+        catalogRequests += 1;
+        if (holdCatalog) await holdCatalog;
+      }
       const token = (request.headers.authorization ?? "").replace(/^Bearer /, "");
       const account = tokens.get(token);
       if (!account) { fail(response, 401, "unauthenticated", "The access token is not valid"); return; }
@@ -261,6 +269,7 @@ test.afterEach(async ({}, info) => {
 });
 test.beforeEach(() => {
   refreshes = []; logouts = []; bootstraps = []; rotations = new Map(); failure = "none"; holdRefresh = undefined;
+  holdCatalog = undefined; catalogRequests = 0;
   clouds = new Map(); tokens = new Map([["synthetic-alice", "alice"], ["synthetic-bob", "bob"]]);
   apiSession = null; online = false; rules = []; logRequests = []; failures = [];
 });
@@ -374,8 +383,8 @@ async function switchLater(page: Page, account: string, endpoint = origin, keyBy
     },
   };
 }
-/** The notice of an edit that a sign-out ended before it was written. It names nothing of the edit. */
-const EDIT_NOT_SAVED = "An edit was not saved because the session ended.";
+/** The notice of an edit that the end of the session may have cut off. It names nothing of the edit. */
+const EDIT_NOT_SAVED = "An edit may not have been saved because the session ended. Check it after you sign in again.";
 /** How a save that waits for the engine ends when the account signs out meanwhile. */
 const waitingSaveEnds = {
   "it is written before the sign-out goes on": "written",
@@ -623,6 +632,41 @@ for (const [when, outcome] of Object.entries(waitingSaveEnds)) {
     expect(storedIds("alice")).toHaveLength(outcome === "written" ? 2 : 1);
   });
 }
+
+test("a save waiting for the engine in a tab whose session the server ends is reported", async ({ page, context }) => {
+  await open(page); const { scope } = await start(page);
+  await open(page);
+  const blocker = await context.newPage(); await open(blocker);
+  const lock = await holdEngineLock(blocker, scope);
+  // The workspace's first catalog request waits at the server.
+  let answerCatalog!: () => void;
+  holdCatalog = new Promise<void>(resolve => { answerCatalog = resolve; });
+  const catalogsBefore = catalogRequests;
+  await start(page, "alice", origin, 7, { ready: false });
+  await expect.poll(() => catalogRequests).toBeGreaterThan(catalogsBefore);
+  const editor = await submit(page, "Saved while the server ends the session");
+  await expect(editor.getByRole("button", { name: "Saving…", exact: true })).toBeVisible();
+  const before = await notifications(page);
+  // The server ends the session: the catalog's token is refused, and the refresh
+  // answers Kamori's 401.
+  tokens.delete("synthetic-alice");
+  apiSession = null;
+  const refreshed = refreshes.length;
+  holdCatalog = undefined;
+  answerCatalog();
+  // The page has no session: the layout shows the sign-in.
+  await expect.poll(async () => { const { accessToken, token } = await session(page); return { accessToken, token }; })
+    .toEqual({ accessToken: null, token: null });
+  expect(refreshes.length).toBeGreaterThan(refreshed);
+  await expect.poll(() => page.evaluate(() => (window as any).durability.mounted())).toBe(false);
+  await expect.poll(async () => added(before, await notifications(page)).filter(notice => notice.message === EDIT_NOT_SAVED))
+    .toEqual([expect.objectContaining({ kind: "error", persistent: true })]);
+  // The next sign-in finds what the engine has: the save never reached it.
+  await lock.release();
+  tokens.set("synthetic-alice", "alice");
+  await open(page); await start(page);
+  expect(await snapshot(page)).toEqual({ items: [], pending: 0 });
+});
 
 test("a save waiting for the engine in a tab that another tab signs out is reported", async ({ page, context }) => {
   await open(page); const { scope } = await start(page);
