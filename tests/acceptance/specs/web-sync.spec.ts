@@ -1582,8 +1582,8 @@ test("an_edit_saved_while_a_rotation_prepares_stops_it", async ({ browser }) => 
 
 const SYNC_REQUIRED_EN = "A complete sync is required before key rotation.";
 const SYNC_REQUIRED_RU = "Перед сменой ключа нужна полная синхронизация.";
-const WAITING_EN = "An edit made during the key change is waiting for the new keys. Kamori will send it automatically.";
-const WAITING_RU = "Правка, сделанная во время смены ключей, ждёт новых ключей. Kamori отправит её сама.";
+const WAITING_EN = "An edit made during the key change is waiting for the new keys. It stays on this device and has not been sent.";
+const WAITING_RU = "Правка, сделанная во время смены ключей, ждёт новых ключей. Она сохранена на этом устройстве и пока не отправлена.";
 
 test("rotation_refuses_without_a_complete_sync", async ({ browser }) => {
   const { page, proxy } = await device(browser);

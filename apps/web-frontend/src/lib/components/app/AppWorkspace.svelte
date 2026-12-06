@@ -1922,8 +1922,9 @@
         // The user is told, without the edit's content.
         if ((await editsWaitingForKeys(collection.id)) > waitingBefore) {
             setNotice(localized(
-                "An edit made during the key change is waiting for the new keys. Kamori will send it automatically.",
-                "Правка, сделанная во время смены ключей, ждёт новых ключей. Kamori отправит её сама.",
+                // No promise that it goes out by itself: that comes with stage 4.
+                "An edit made during the key change is waiting for the new keys. It stays on this device and has not been sent.",
+                "Правка, сделанная во время смены ключей, ждёт новых ключей. Она сохранена на этом устройстве и пока не отправлена.",
             ), { kind: "warning", source: "Kamori", persistent: true });
         }
         if (catalogFetchedAt === fetchedAfterRotation) {
