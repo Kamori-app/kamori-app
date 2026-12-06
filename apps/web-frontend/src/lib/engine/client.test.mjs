@@ -689,4 +689,28 @@ describe("the engine client", () => {
     await until(() => first.events.some(([name]) => name === "stopped"), "the stop");
     expect(first.events).toContainEqual(["stopped", { reason: "account_changed" }]);
   });
+
+  test("a_sign_in_that_never_finished_does_not_stop_a_later_tab", async () => {
+    const world = new World();
+    // A sign-in to another account was announced, and then failed (a wrong password).
+    world.signIn(OTHER_SCOPE);
+    const tab = world.tab();
+    await until(() => tab.client.isLeader, "the lead");
+
+    tab.worker.askForToken();
+    await until(() => tab.worker.tokens.length === 1, "the token");
+    expect(tab.worker.tokens[0]).toMatchObject({ token: "access" });
+    // Back from the back-forward cache, it takes the engine again.
+    tab.page.fire("pagehide");
+    tab.page.fire("pageshow", true);
+    await until(() => tab.workers.length === 2 && tab.client.isLeader, "the lead after the return");
+    expect(tab.events.filter(([name]) => name === "stopped")).toEqual([]);
+
+    // A sign-in announced after this tab started still stops it, even to the same other account.
+    world.signIn(OTHER_SCOPE);
+    for (const channel of tab.channels) channel.muted = true;
+    tab.worker.askForToken();
+    await until(() => tab.worker.tokens.length === 1, "the refusal");
+    expect(tab.worker.tokens[0]).toMatchObject({ code: "unavailable" });
+  });
 });

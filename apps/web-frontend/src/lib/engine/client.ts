@@ -91,7 +91,10 @@ export interface SignInStorage {
   setItem(key: string, value: string): void;
 }
 
-/** The `localStorage` key of the scope (a hash, never an address) signed in last on this origin. */
+/**
+ * The `localStorage` key of the sign-in announced last on this origin: its scope
+ * (a hash, never an address), a space, and an id of that announcement.
+ */
 export const SIGNED_IN_KEY = "kamori-web-engine:signed-in";
 
 export interface EngineClient {
@@ -140,7 +143,7 @@ export function announceSignIn(
   storage: SignInStorage | null = browserStorage(),
 ): void {
   try {
-    storage?.setItem(SIGNED_IN_KEY, scope);
+    storage?.setItem(SIGNED_IN_KEY, `${scope} ${crypto.randomUUID()}`);
   } catch {
     // Storage is full or blocked: the tabs that hear the message still stop.
   }
@@ -200,6 +203,8 @@ class TabEngineClient implements EngineClient {
   readonly #accounts: TabChannel;
   readonly #owner: EngineOwner;
   readonly #storage: SignInStorage | null;
+  /** The sign-in announced last when this client started: only a later one can stop it. */
+  readonly #signInAtStart: string | null;
   readonly #handlers: Handlers = {
     changed: new Set(),
     status: new Set(),
@@ -230,6 +235,7 @@ class TabEngineClient implements EngineClient {
     this.#timers = options.timers ?? browserTimers;
     this.#page = options.page ?? browserPage();
     this.#storage = options.storage ?? browserStorage();
+    this.#signInAtStart = this.#lastSignIn();
     const open = options.openChannel ?? defaultChannel;
     this.#channel = open(engineChannelName(options.scope));
     this.#accounts = open(ENGINE_ACCOUNTS_CHANNEL);
@@ -454,15 +460,24 @@ class TabEngineClient implements EngineClient {
     this.#post({ kind: "hello" });
   }
 
-  /** Whether another account signed in last on this origin; if so, this client stops. */
-  #accountChanged(): boolean {
-    let signedIn: string | null = null;
+  #lastSignIn(): string | null {
     try {
-      signedIn = this.#storage?.getItem(SIGNED_IN_KEY) ?? null;
+      return this.#storage?.getItem(SIGNED_IN_KEY) ?? null;
     } catch {
       // Storage is blocked: only the sign-in message stops this client.
+      return null;
     }
-    if (signedIn === null || signedIn === this.#scope) return false;
+  }
+
+  /**
+   * Whether a sign-in to another account was announced after this client
+   * started; if so, it stops. One announced before is not counted: it may have
+   * failed, and this client started with the account the page has.
+   */
+  #accountChanged(): boolean {
+    const signedIn = this.#lastSignIn();
+    if (signedIn === null || signedIn === this.#signInAtStart) return false;
+    if (signedIn.split(" ")[0] === this.#scope) return false;
     void this.#stop("account_changed");
     return true;
   }
