@@ -14,10 +14,15 @@
     import { onMount } from "svelte";
     import Card from "#lib/components/ui/Card.svelte";
     import { locale } from "#lib/i18n.ts";
-    import { STORAGE_UNAVAILABLE_TEXT } from "#lib/sync/engineText.ts";
+    import { STORAGE_FAULT_TEXT, STORAGE_UNAVAILABLE_TEXT } from "#lib/sync/engineText.ts";
 
     /** The engine answered `storage_unavailable` before it ever served this page. */
     export let unavailable = false;
+    /**
+     * Why: the window has no private file system ("window", as in a private window),
+     * or the device's storage failed under the cache ("fault"), which may pass.
+     */
+    export let kind: "window" | "fault" = "window";
 
     const copies = {
         en: {
@@ -67,8 +72,12 @@
 {#if unavailable}
     <Card>
         <div role="alert">
-            <h1 class="font-heading text-2xl font-semibold text-slate">{copy.unavailableTitle}</h1>
-            <p class="mt-3 max-w-2xl text-sm leading-6 text-slate/80">{copy.unavailable}</p>
+            <h1 class="font-heading text-2xl font-semibold text-slate">
+                {kind === "fault" ? STORAGE_FAULT_TEXT[$locale].title : copy.unavailableTitle}
+            </h1>
+            <p class="mt-3 max-w-2xl text-sm leading-6 text-slate/80">
+                {kind === "fault" ? STORAGE_FAULT_TEXT[$locale].body : copy.unavailable}
+            </p>
         </div>
     </Card>
 {:else if refused && !hidden}

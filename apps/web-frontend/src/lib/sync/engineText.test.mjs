@@ -9,7 +9,9 @@ import {
   heldReasonText,
   inviteRedeemErrorText,
   logoutText,
+  STORAGE_FAULT_TEXT,
   stopReasonText,
+  storageFaultKind,
 } from "./engineText.ts";
 
 // Every code of the engine protocol (`protocol.ts`, `EngineErrorCode`) and every
@@ -196,5 +198,29 @@ describe("what a log out says", () => {
     // When the engine could not say, the page says that some may stay.
     expect(logoutText(true, "unknown", "en")).toContain("if there are any, stay on this device");
     expect(logoutText(true, "unknown", "ru")).toContain("если они есть, остаются на этом устройстве");
+  });
+});
+
+describe("what the page says when the engine cannot use the storage", () => {
+  test("only_a_window_without_a_private_file_system_is_told_to_open_a_normal_window", () => {
+    for (const message of [
+      "open the cache: the browser has no storage manager",
+      "the browser has no private file system",
+      "open the private file system: SecurityError: The operation is insecure.",
+    ]) expect(storageFaultKind({ code: "storage_unavailable", message })).toBe("window");
+    for (const message of [
+      "grow the cache storage: QuotaExceededError: the disk is full",
+      "open the cache storage: UnknownError: refused",
+      "look for the cache: NotReadableError: I/O",
+      "",
+    ]) expect(storageFaultKind({ code: "storage_unavailable", message })).toBe("fault");
+  });
+
+  test("a_fault_is_told_as_one_that_kamori_tries_again_in_both_languages", () => {
+    expect(STORAGE_FAULT_TEXT.en.title).toBe("Kamori cannot use this device's storage right now");
+    expect(STORAGE_FAULT_TEXT.en.body).toContain("Kamori tries again by itself");
+    expect(STORAGE_FAULT_TEXT.en.body).not.toContain("private window");
+    expect(STORAGE_FAULT_TEXT.ru.title).toBe("Kamori сейчас не может использовать хранилище этого устройства");
+    expect(STORAGE_FAULT_TEXT.ru.body).toContain("Kamori повторяет попытку сама");
   });
 });

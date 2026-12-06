@@ -17,6 +17,8 @@ let origin: string;
 let otherOrigin: string;
 let bundle: string;
 let engineWorker: string;
+/** What the server serves, by path; a test may patch the worker for its own run. */
+let files: Record<string, { type: string; body: string | Buffer }>;
 
 // The refresh peer of the cookie tests: under `/alice` and `/bob`, each path names a session.
 let refreshes: { session: string; cookie: string; csrf: string; id: string }[];
@@ -96,7 +98,7 @@ test.beforeAll(async () => {
   // The web app's engine worker as it is; its glue fetches the engine module beside it.
   engineWorker = build("webEngine.bundle.mjs", "app-worker");
   const wasm = new URL("../../../apps/web-frontend/src/lib/wasm/", import.meta.url);
-  const files: Record<string, { type: string; body: string | Buffer }> = {
+  files = {
     "/fixture.js": { type: "text/javascript", body: bundle },
     "/worker.ts": { type: "text/javascript", body: engineWorker },
     // Reads and writes the engine's files in OPFS for the tests (`opfsHelper.ts`).
@@ -846,6 +848,35 @@ test("a confirmed logout forgets the local unlock and keeps the engine's cache",
   expect(await opfs(page, "exists", `kamori-web/${scope}`)).toBe(true);
   await open(page); await start(page, "alice", origin, 7, { ready: false });
   await expect(page.getByText("Kept for the next sign-in", { exact: true })).toBeVisible();
+});
+
+const FAULT_TITLE = "Kamori cannot use this device's storage right now";
+const PRIVATE_WINDOW_SAYS = "as in a private window";
+
+test("a storage fault that passes is told as a fault and the data comes back without a reload", async ({ page }) => {
+  await open(page); await start(page); await save(page, "Kept through the fault");
+  await page.evaluate(() => (window as any).durability.signOut());
+  // From now on, for twelve seconds, the browser refuses every access to the cache's files.
+  const liftAt = Date.now() + 12_000;
+  files["/worker.ts"] = { type: "text/javascript", body: `const access = FileSystemFileHandle.prototype.createSyncAccessHandle;
+FileSystemFileHandle.prototype.createSyncAccessHandle = function () {
+  if (Date.now() < ${liftAt}) return Promise.reject(new DOMException("refused by the test", "UnknownError"));
+  return access.call(this);
+};
+${engineWorker}` };
+  try {
+    await open(page); await switchTo(page, "alice", origin, 7);
+    const notice = page.getByRole("alert").filter({ hasText: FAULT_TITLE });
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("Kamori tries again by itself");
+    await expect(page.getByText(PRIVATE_WINDOW_SAYS)).toHaveCount(0);
+    await expect(page.getByText("Kept through the fault", { exact: true })).toHaveCount(0);
+    // The fault passes: the page comes back to its data by itself.
+    await expect(page.getByText("Kept through the fault", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(notice).toHaveCount(0);
+  } finally {
+    files["/worker.ts"] = { type: "text/javascript", body: engineWorker };
+  }
 });
 
 test("a lost acknowledgement is sent again under the same id and stored once", async ({ page }) => {

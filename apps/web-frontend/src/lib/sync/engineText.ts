@@ -69,6 +69,33 @@ export const STORAGE_UNAVAILABLE_TEXT: Phrase = {
 };
 
 /**
+ * What a page shows in place of its data screen when the engine could open this
+ * window's private file system but not use the cache in it: the disk is full, or
+ * the browser's storage failed. That may pass: the page tries again by itself.
+ */
+export const STORAGE_FAULT_TEXT: Record<TextLocale, { title: string; body: string }> = {
+  en: {
+    title: "Kamori cannot use this device's storage right now",
+    body: "Kamori could not read or write its data on this device: the disk may be full, or the browser's storage failed. Kamori tries again by itself, and your data stays where it is.",
+  },
+  ru: {
+    title: "Kamori сейчас не может использовать хранилище этого устройства",
+    body: "Kamori не удалось прочитать или записать свои данные на этом устройстве: возможно, диск заполнен или хранилище браузера дало сбой. Kamori повторяет попытку сама, а ваши данные остаются на месте.",
+  },
+};
+
+/**
+ * Why the engine could not use this window's storage (`storage_unavailable`): the
+ * window has no private file system for it, as in a private window ("window"), or
+ * the device's storage failed under a cache it could reach ("fault").
+ */
+export function storageFaultKind(error: { message?: string }): "window" | "fault" {
+  return /no storage manager|no private file system|open the private file system/.test(error.message ?? "")
+    ? "window"
+    : "fault";
+}
+
+/**
  * The notice of a cache that was set aside, in every tab of the account until the
  * user hides it. The engine cannot read a set-aside cache, so it cannot tell whether
  * edits waited in it: "may".

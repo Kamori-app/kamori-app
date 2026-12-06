@@ -52,6 +52,7 @@
         catalogStopText,
         inviteRedeemErrorText,
         stopReasonText,
+        storageFaultKind,
         type CatalogStopCode,
     } from "#lib/sync/engineText.ts";
     import {
@@ -193,6 +194,11 @@
      * screen, nothing in memory. Only before the engine has served this page a call.
      */
     let storageUnavailable = false;
+    /** Why: no private file system for this window, or a fault of the device's storage. */
+    let storageFault: "window" | "fault" = "window";
+    /** While the storage is unavailable, the page asks the engine again on this timer. */
+    let storageRetry: ReturnType<typeof setTimeout> | null = null;
+    const STORAGE_RETRY_MS = 5_000;
     /** The engine has answered a call of this page: its storage exists. */
     let engineServed = false;
     /** This workspace's account (its scope), once its engine client starts: its set-aside and sign-out. */
@@ -842,9 +848,14 @@
             (value) => {
                 if (isWorkspaceCurrent()) {
                     engineServed = true;
-                    // Storage that was only busy at the start is back: the data screen
-                    // comes back without a reload.
-                    storageUnavailable = false;
+                    // Storage that was busy or failing at the start is back: the data
+                    // screen comes back, with its data, without a reload.
+                    if (storageUnavailable) {
+                        storageUnavailable = false;
+                        void readStates().catch(() => {});
+                        void loadView().catch(() => {});
+                        void fullSync();
+                    }
                 }
                 return value;
             },
@@ -869,8 +880,26 @@
      */
     const storageGone = (error: unknown): boolean => {
         if (engineServed || !isEngineError(error) || error.code !== "storage_unavailable") return false;
-        if (isWorkspaceCurrent()) storageUnavailable = true;
+        if (isWorkspaceCurrent()) {
+            storageUnavailable = true;
+            storageFault = storageFaultKind(error);
+            retryStorageSoon();
+        }
         return true;
+    };
+
+    /**
+     * Asks the engine again, until it can use the storage: a full disk or a passing
+     * fault of the browser's storage needs no reload. (The engine retries its start
+     * on a call made after its own pause.)
+     */
+    const retryStorageSoon = () => {
+        if (storageRetry) return;
+        storageRetry = setTimeout(() => {
+            storageRetry = null;
+            if (!isWorkspaceCurrent() || !storageUnavailable || !engine) return;
+            void engineCall("spaceStatuses", []).catch(() => {});
+        }, STORAGE_RETRY_MS);
     };
 
     /** Runs syncs one after another, so that two never fetch the catalog at once. */
@@ -1661,7 +1690,6 @@
         void fullSync();
     };
 
-    /** A page back from the back-forward cache may have missed a sign-out: ask the server. */
     /**
      * The page goes into the back-forward cache: it keeps no key there. Its engine
      * client ends and its vault locks, so that a page brought back, even without a
@@ -2234,6 +2262,7 @@
     onDestroy(() => {
         workspaceDestroyed = true;
         if (catalogRetry) clearTimeout(catalogRetry);
+        if (storageRetry) clearTimeout(storageRetry);
         stopManualSyncRegistration();
         if (typeof window !== "undefined") {
             window.removeEventListener("online", onOnline);
@@ -2258,7 +2287,7 @@
 
 <SetAsideNotice record={setAside} onDismiss={hideSetAside} />
 
-<StorageNotice unavailable={storageUnavailable} />
+<StorageNotice unavailable={storageUnavailable} kind={storageFault} />
 
 {#if deviceAuthorizationCode}
     <Card>
