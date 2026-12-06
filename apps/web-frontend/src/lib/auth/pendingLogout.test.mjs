@@ -67,6 +67,24 @@ describe("a logout the server has not confirmed", () => {
     expect(storage.items.has(LOGOUT_PENDING_KEY)).toBe(false);
   });
 
+  test("a_sign_in_during_the_refresh_is_never_logged_out", async () => {
+    // The sign-in lands after the refresh answered and before the logout: the cookie
+    // is the new session's now, and the logout would end it.
+    const storage = memoryStorage();
+    recordSignOut(ALICE, storage);
+    recordLogoutPending(ALICE, storage);
+    const cloud = server();
+    const refresh = cloud.refresh;
+    cloud.refresh = async () => {
+      const answer = await refresh();
+      announceSignIn(ALICE, () => ({ postMessage() {}, addEventListener() {}, close() {} }), storage);
+      return answer;
+    };
+    expect(await finishPendingLogout({ ...cloud, storage })).toBe(true);
+    expect(cloud.calls).toEqual(["refresh"]);
+    expect(storage.items.has(LOGOUT_PENDING_KEY)).toBe(false);
+  });
+
   test("a_logout_that_fails_again_stays_pending", async () => {
     for (const cloud of [
       server({ refreshed: new TypeError("Failed to fetch") }),

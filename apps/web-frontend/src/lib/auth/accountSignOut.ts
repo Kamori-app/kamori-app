@@ -5,7 +5,7 @@ import { get } from "svelte/store";
 
 import { cloudApi } from "../api/cloud";
 import type { SpaceStatus } from "../engine/protocol";
-import { clearLogoutPending, recordLogoutPending, type EngineClient } from "../engine/client";
+import type { EngineClient } from "../engine/client";
 import { accountScope, activeWebVaultScope, forgetMasterKeyForLocalUnlock, lockWebVault } from "../cryptoVault";
 import { locale } from "../i18n";
 import { appState } from "../stores/app";
@@ -14,6 +14,7 @@ import { signOutEngine } from "../sync/engineSession";
 import { logoutText, type UnsentAtLogout } from "../sync/engineText";
 import { bestEffortLogoutWithRefresh } from "./session-flow.js";
 import { showLogoutNotice } from "./logoutNotice";
+import { logOutInOrder } from "./logoutOrder";
 import { finishPendingLogout } from "./pendingLogout";
 import { tokenStore } from "./tokenStore";
 
@@ -37,32 +38,41 @@ export async function signOutOfAccount(): Promise<{ confirmed: boolean }> {
       unsent = await unsentEditsOf(client);
     },
   });
-  const confirmed = await bestEffortLogoutWithRefresh({
-    accessToken: tokenStore.getAccessToken(),
-    logout: (accessToken: string) => cloudApi.logout(cloudBaseUrl, accessToken),
-    refresh: () => cloudApi.refresh(cloudBaseUrl),
-    onAccessTokenRotated: (accessToken: string) => tokenStore.setAccessToken(accessToken),
+  // The token of the session to end, taken before this page lets go of it.
+  const accessToken = tokenStore.getAccessToken();
+  const confirmed = await logOutInOrder({
+    scope,
+    // An explicit log out forgets the key that unlocks this browser's data without a
+    // password (the owner's choice): the next sign-in here needs the password or the
+    // Data Recovery Kit, and the message says so. The engine's cache in OPFS stays on
+    // purpose. It is encrypted, and it reopens after the next sign-in of the account,
+    // so that edits not sent yet are not lost.
+    forgetLocalUnlock: async () => {
+      if (username) await forgetMasterKeyForLocalUnlock(cloudBaseUrl, username);
+    },
+    endLocally: () => {
+      tokenStore.clear();
+      lockWebVault();
+      resetSyncState();
+      appState.update((state) => ({
+        ...state,
+        currentUsername: "",
+        accessToken: null,
+        totpContinuationToken: null,
+        collections: [],
+      }));
+    },
+    logout: (stillSignedOut) =>
+      bestEffortLogoutWithRefresh({
+        accessToken,
+        logout: (token: string) => cloudApi.logout(cloudBaseUrl, token),
+        // A refresh after a later sign-in would name the new session: not sent.
+        refresh: () =>
+          stillSignedOut() ? cloudApi.refresh(cloudBaseUrl) : Promise.reject(new Error("a sign-in came after the log out")),
+        // The refreshed token ends the session and is never kept.
+        onAccessTokenRotated: () => {},
+      }),
   });
-  if (scope) {
-    if (confirmed) clearLogoutPending();
-    else recordLogoutPending(scope);
-  }
-  // An explicit log out forgets the key that unlocks this browser's data without a
-  // password (the owner's choice): the next sign-in here needs the password or the
-  // Data Recovery Kit, and the message says so. The
-  // engine's cache in OPFS stays on purpose. It is encrypted, and it reopens after
-  // the next sign-in of the account, so that edits not sent yet are not lost.
-  if (username) await forgetMasterKeyForLocalUnlock(cloudBaseUrl, username).catch(() => {});
-  tokenStore.clear();
-  lockWebVault();
-  resetSyncState();
-  appState.update((state) => ({
-    ...state,
-    currentUsername: "",
-    accessToken: null,
-    totpContinuationToken: null,
-    collections: [],
-  }));
   const language = get(locale);
   // Kept until the user hides it or signs in: it says what the next sign-in here needs.
   showLogoutNotice(logoutText(confirmed, unsent, language), confirmed ? "success" : "warning");

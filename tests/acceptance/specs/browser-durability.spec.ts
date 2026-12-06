@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -832,6 +832,38 @@ test("a logout the server does not confirm signs out on this device and is sent 
   // The next sign-in starts afresh, with Alice's cache as it was.
   await open(page); await start(page);
   expect(await page.evaluate(() => (window as any).durability.device.restoreAllowed())).toBe(true);
+});
+
+test("a logout whose request hangs keeps its promises at once and never undoes a later sign-in", async ({ page, context }) => {
+  await open(page); await start(page);
+  apiSession = "alice";
+  await page.evaluate(base => (window as any).durability.vault.rememberMasterKeyForLocalUnlock(base, "alice", new Uint8Array(32).fill(7)), origin);
+  const scope = await page.evaluate(base => (window as any).durability.scope(base, "alice"), origin);
+  let held: Route | undefined;
+  await page.route("**/auth/logout", route => { held = route; });
+  const signingOut = page.evaluate(() => (window as any).durability.signOut());
+  await expect.poll(() => held !== undefined).toBe(true);
+
+  // The server request hangs: the device already keeps the pending logout, and the
+  // key of the local unlock is already gone, so a tab closed now leaves neither behind.
+  expect(await page.evaluate(() => (window as any).durability.device.logoutPending())).toBe(scope);
+  expect(await page.evaluate(base => (window as any).durability.vault.unlockWebVaultFromLocalUnlock(base, "alice"), origin)).toBeNull();
+
+  // Alice signs in again in another tab, and keeps the local unlock, before the request gives up.
+  const second = await context.newPage(); await open(second); await start(second, "alice", origin, 7, { ready: false });
+  await second.evaluate(base => (window as any).durability.vault.rememberMasterKeyForLocalUnlock(base, "alice", new Uint8Array(32).fill(7)), origin);
+  await held!.abort();
+  expect(await signingOut).toEqual({ confirmed: false });
+
+  // The late answer undoes nothing of the new session.
+  expect(await second.evaluate(() => (window as any).durability.device.logoutPending())).toBeNull();
+  expect(await second.evaluate(() => (window as any).durability.device.signedOut())).toBeNull();
+  expect(await second.evaluate(base => (window as any).durability.vault.unlockWebVaultFromLocalUnlock(base, "alice"), origin)).not.toBeNull();
+  // And the background retry does not end it.
+  expect(await second.evaluate(base => (window as any).durability.device.finishLogout(base), origin)).toBe(true);
+  expect(logouts).toEqual([]);
+  expect(apiSession).toBe("alice");
+  expect(await session(second)).not.toEqual(signedOut);
 });
 
 test("a confirmed logout forgets the local unlock and keeps the engine's cache", async ({ page }) => {

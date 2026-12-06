@@ -61,6 +61,9 @@ async function endPendingSession(server: PendingLogoutServer): Promise<boolean> 
     clearLogoutPending(server.storage);
     return true;
   }
+  // A sign-in during the refresh cleared the pending logout: the cookie is the new
+  // session's, and the logout would end it.
+  if (logoutPendingScope(server.storage) !== pending) return true;
   try {
     await server.logout(rotated.access_token);
   } catch {
