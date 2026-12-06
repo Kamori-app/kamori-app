@@ -26,6 +26,7 @@
     import { appState } from "#lib/stores/app.ts";
     import { notify } from "#lib/stores/notifications.ts";
     import { requestManualSync, resetSyncState } from "#lib/stores/sync.ts";
+    import { signOutEngine } from "#lib/sync/engineSession.ts";
 
     const copy = {
         en: {
@@ -173,6 +174,8 @@
 
     const logout = async () => {
         mobileMenuOpen = false;
+        // The engine stops in every tab of the account first; its files stay.
+        await signOutEngine();
         await bestEffortLogoutWithRefresh({
             accessToken: tokenStore.getAccessToken(),
             logout: (accessToken: string) =>

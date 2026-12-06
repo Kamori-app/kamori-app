@@ -7,7 +7,34 @@
     import { decode, encode } from "@msgpack/msgpack";
     import { normalizeByteArray } from "#lib/binary.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
-    import { runWithAccessRefreshRetry } from "#lib/auth/session-flow.js";
+    import { refreshFailure, runWithAccessRefreshRetry } from "#lib/auth/session-flow.js";
+    import { engineClient, RELOAD_TEXT, UNRESPONSIVE_TEXT, type EngineClient } from "#lib/engine/client.ts";
+    import { accessTokenAnswers } from "#lib/engine/tokens.ts";
+    import type {
+        EngineMethod,
+        EngineMethods,
+        RememberedSpace,
+        SpaceStatus,
+        SpaceSyncReport,
+        StopReason,
+    } from "#lib/engine/protocol.ts";
+    import {
+        applyCatalog,
+        bootstrapEngine,
+        callAgain,
+        engineErrorText,
+        RegisteredKeys,
+        replaceSpaces,
+        trashEntry,
+        viewItem,
+        type EngineCatalog,
+        type TrashEntry,
+    } from "#lib/sync/engineSync.ts";
+    import {
+        currentEngine,
+        nextEngineLifetime,
+        setCurrentEngine,
+    } from "#lib/sync/engineSession.ts";
     import {
         generateInviteCode,
         hashInviteCode,
@@ -18,8 +45,11 @@
     } from "#lib/inviteCodeCrypto.ts";
     import { appState, type SpaceEntry } from "#lib/stores/app.ts";
     import {
+        accountScope,
+        activeWebVaultScope,
         getActiveWebDevice,
         captureWebVaultLifetime,
+        lockWebVault,
         commitLocalPimOperation,
         listQueuedOperationEnvelopes,
         loadMaterializedPimState,
@@ -70,11 +100,6 @@
     import CalendarWorkspace from "#lib/components/app/CalendarWorkspace.svelte";
     import ContactsWorkspace from "#lib/components/app/ContactsWorkspace.svelte";
     import TrashWorkspace from "#lib/components/app/TrashWorkspace.svelte";
-    import {
-        buildRestorePimOperation,
-        listDeletedPimItems,
-        type DeletedPimItem,
-    } from "#lib/pimHistory.ts";
     import { locale } from "#lib/i18n.ts";
     import { notify } from "#lib/stores/notifications.ts";
     import {
@@ -82,13 +107,10 @@
         markSyncSuccess,
         markSyncing,
         registerManualSync,
+        resetSyncState,
         setPendingOperations,
         syncState,
     } from "#lib/stores/sync.ts";
-    import {
-        AutoSyncCoordinator,
-        type SyncReason,
-    } from "#lib/sync/autoSyncCoordinator.ts";
 
     const ruCopy: Record<string, string> = {
         "Confirm this code in your desktop app": "Сверьте этот код с кодом в приложении для компьютера",
@@ -132,6 +154,24 @@
     const signingKeysBySpace = new Map<string, Map<string, Uint8Array>>();
     let syncCursors: Record<string, number> = {};
     let trashedCollections: SpaceEntry[] = [];
+
+    // The core engine: one tab of the account owns it, the others call it there.
+    let engine: EngineClient | null = null;
+    /** The keys the engine of this tab has registered, when this tab owns it. */
+    const engineKeys = new RegisteredKeys();
+    /** This tab's catalog as the engine takes it, once fetched in this unlock lifetime. */
+    let engineCatalog: EngineCatalog | null = null;
+    let catalogFetchedAt = 0;
+    let deletedItems: TrashEntry[] = [];
+    let visibleItems: MaterializedPimItem[] = [];
+    let visibleDeletedItems: TrashEntry[] = [];
+    /** Another tab owns the engine and has not taken this tab's calls for 10 s. */
+    let engineUnresponsive = false;
+    let syncTail: Promise<unknown> = Promise.resolve();
+    let viewTail: Promise<unknown> = Promise.resolve();
+    /** How often the owner tab syncs, and how old the catalog may get before it is fetched again. */
+    const AUTO_SYNC_INTERVAL_MS = 30_000;
+    const CATALOG_MAX_AGE_MS = 5 * 60_000;
 
     let inviteTtlMinutes = "60";
     let inviteRole: "editor" | "reader" = "editor";
@@ -405,6 +445,16 @@
                 ),
             ));
             await inWorkspace(storeSpaceKey(spaceId, 1, spaceKey));
+            // The user saves into the new space next: the engine gets its key now,
+            // in the owner tab, which this tab becomes if it is not.
+            await inWorkspace(registerSpaceNow({
+                spaceId,
+                name,
+                keyEpoch: 1,
+                key: spaceKey,
+                syncStartSeq: "0",
+                readOnly: false,
+            }));
             const entry: SpaceEntry = {
                 id: spaceId,
                 name,
@@ -1033,7 +1083,6 @@
         const flushed = (await inWorkspace(flushOutbox())) > 0;
         const pending = (await inWorkspace(listQueuedOperationEnvelopes())).length;
         setPendingOperations(pending);
-        autoSync.request("local-change");
         return flushed;
     });
 
@@ -1074,14 +1123,75 @@
         return JSON.stringify(left.value) === JSON.stringify(right.value);
     };
 
+    /** The space a save goes to, if this account may write to it; the core does not check roles of its own saves. */
+    const requireWritable = (spaceId: string): SpaceEntry => {
+        const collection = $appState.collections.find((item) => item.id === spaceId);
+        if (!collection) {
+            throw new Error(localized("Choose a collection first.", "Сначала выберите пространство."));
+        }
+        if (collection.role === "reader") {
+            throw new Error(localized(
+                "Reader access does not allow changes.",
+                "Доступ только для чтения не разрешает изменения.",
+            ));
+        }
+        if (!collection.keyAvailable) {
+            throw new Error("This device has no key for the selected collection.");
+        }
+        return collection;
+    };
+
+    /**
+     * Sends the queued edits in the background, after a save has ended with its
+     * local write, and says whether this space's edits reached the server.
+     */
+    const sendInBackground = (spaceId: string, announce: boolean) => {
+        const queued = () => {
+            if (announce) {
+                setNotice(localized(
+                    "Changes saved to the encrypted offline outbox.",
+                    "Изменения сохранены в зашифрованной офлайн-очереди.",
+                ));
+            }
+        };
+        if (!navigator.onLine) {
+            queued();
+            return;
+        }
+        void (async () => {
+            try {
+                await engineCall("sendPending", []);
+                const statuses = await engineCall("spaceStatuses", []);
+                showStatuses(statuses);
+                const status = statuses.find((entry) => entry.spaceId === spaceId);
+                if (status && status.pending === 0) {
+                    if (announce) {
+                        setNotice(localized(
+                            "Changes encrypted and synced.",
+                            "Изменения зашифрованы и синхронизированы.",
+                        ));
+                    }
+                } else {
+                    queued();
+                }
+            } catch {
+                if (isWorkspaceCurrent()) queued();
+            }
+        })();
+    };
+
     const savePimItem = async (
         kind: PimResourceKind,
         item: MaterializedPimItem | undefined,
         requestedFields: Record<string, PimValue>,
     ) => {
         if (item) selectedCollectionId = item.spaceId;
+        const spaceId = item?.spaceId ?? selectedCollectionId;
+        // Once per submit: a call the engine restarted under repeats it.
+        const clientOpId = crypto.randomUUID();
         setLoading("pim-save");
         try {
+            requireWritable(spaceId);
             const fields = item
                 ? Object.fromEntries(
                       Object.entries(requestedFields).filter(
@@ -1095,21 +1205,24 @@
                     value: dateToIcalendarUtc(new Date()),
                 };
             }
-            const flushed = await inWorkspace(commitPimOperation(
-                makeUpsert(
+            await engineCall("upsertItem", [
+                spaceId,
+                {
+                    itemId: item?.resourceId,
                     kind,
-                    item?.resourceId ?? crypto.randomUUID(),
+                    projectionId: item?.projectionId,
+                    expectedHeadOperationId: item?.headOperationId,
                     fields,
-                    item ? [item.headOperationId] : [],
-                ),
-            ));
-            setNotice(flushed
-                ? localized("Changes encrypted and synced.", "Изменения зашифрованы и синхронизированы.")
-                : localized("Changes saved to the encrypted offline outbox.", "Изменения сохранены в зашифрованной офлайн-очереди."));
+                },
+                clientOpId,
+            ]);
+            await inWorkspace(loadView([spaceId]));
+            sendInBackground(spaceId, true);
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = engineErrorText(error, $locale);
             setNotice(message, { kind: "error", source: localized("Editor", "Редактор") });
-            throw error;
+            // The editor stays open and shows the message.
+            throw error instanceof Error ? error : new Error(message);
         } finally {
             clearLoading();
         }
@@ -1120,28 +1233,34 @@
         completed: boolean,
     ) => {
         selectedCollectionId = item.spaceId;
+        const clientOpId = crypto.randomUUID();
         setLoading(`task-${item.resourceId}`);
         try {
-            await inWorkspace(commitPimOperation(
-                makeUpsert(
-                    "task",
-                    item.resourceId,
-                    {
+            requireWritable(item.spaceId);
+            await engineCall("upsertItem", [
+                item.spaceId,
+                {
+                    itemId: item.resourceId,
+                    kind: "task",
+                    projectionId: item.projectionId,
+                    expectedHeadOperationId: item.headOperationId,
+                    fields: {
                         completed: { type: "boolean", value: completed },
                         completed_at: completed
                             ? { type: "text", value: dateToIcalendarUtc(new Date()) }
                             : { type: "null" },
                         dtstamp: { type: "text", value: dateToIcalendarUtc(new Date()) },
                     },
-                    [item.headOperationId],
-                ),
-            ));
+                },
+                clientOpId,
+            ]);
+            await inWorkspace(loadView([item.spaceId]));
+            sendInBackground(item.spaceId, false);
             setNotice(completed
                 ? localized("Task completed.", "Задача выполнена.")
                 : localized("Task reopened.", "Задача снова открыта."));
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            setNotice(`${localized("Task update failed", "Не удалось обновить задачу")}: ${message}`);
+            setNotice(`${localized("Task update failed", "Не удалось обновить задачу")}: ${engineErrorText(error, $locale)}`);
         } finally {
             clearLoading();
         }
@@ -1149,33 +1268,42 @@
 
     const deletePimItem = async (item: MaterializedPimItem) => {
         selectedCollectionId = item.spaceId;
+        const clientOpId = crypto.randomUUID();
         setLoading(`delete-${item.resourceId}`);
         try {
-            await inWorkspace(commitPimOperation({
-                operation: "delete",
-                schema_version: CURRENT_PIM_SCHEMA_VERSION,
-                resource_kind: item.kind,
-                resource_id: item.resourceId,
-                dependencies: [item.headOperationId],
-                projection_resource_id: null,
-            }));
+            requireWritable(item.spaceId);
+            await engineCall("deleteItem", [
+                item.spaceId,
+                {
+                    itemId: item.resourceId,
+                    kind: item.kind,
+                    projectionId: item.projectionId,
+                    expectedHeadOperationId: item.headOperationId,
+                },
+                clientOpId,
+            ]);
+            await inWorkspace(loadView([item.spaceId]));
+            sendInBackground(item.spaceId, false);
             setNotice(localized(
                 "Item moved to Trash. You can restore it from the Trash section.",
                 "Элемент перемещён в корзину. Его можно восстановить в разделе «Корзина».",
             ));
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            setNotice(`${localized("Delete failed", "Не удалось удалить")}: ${message}`);
+            setNotice(`${localized("Delete failed", "Не удалось удалить")}: ${engineErrorText(error, $locale)}`);
         } finally {
             clearLoading();
         }
     };
 
-    const restorePimItem = async (item: DeletedPimItem) => {
+    const restorePimItem = async (item: TrashEntry) => {
         selectedCollectionId = item.spaceId;
+        const clientOpId = crypto.randomUUID();
         setLoading(`restore-${item.tombstoneOperationId}`);
         try {
-            await inWorkspace(commitPimOperation(buildRestorePimOperation(item)));
+            requireWritable(item.spaceId);
+            await engineCall("restoreItem", [item.spaceId, item.tombstoneOperationId, clientOpId]);
+            await inWorkspace(loadView([item.spaceId]));
+            sendInBackground(item.spaceId, false);
             notify(
                 localized(
                     "Item restored from Trash.",
@@ -1187,9 +1315,8 @@
                 },
             );
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
             setNotice(
-                `${localized("Restore failed", "Не удалось восстановить")}: ${message}`,
+                `${localized("Restore failed", "Не удалось восстановить")}: ${engineErrorText(error, $locale)}`,
                 {
                     kind: "error",
                     source: localized("Trash", "Корзина"),
@@ -1199,7 +1326,6 @@
             clearLoading();
         }
     };
-
 
     const requestCollectionDelete = (collectionId: string) => {
         pendingDeleteCollectionId = collectionId;
@@ -1239,19 +1365,7 @@
             if (removed) {
                 trashedCollections = [removed, ...trashedCollections];
             }
-            pimItems = pimItems.filter((item) => item.spaceId !== collectionId);
-            operationStates = operationStates.filter(
-                (state) => state.spaceId !== collectionId,
-            );
-            const remainingCursors = { ...syncCursors };
-            delete remainingCursors[collectionId];
-            syncCursors = remainingCursors;
-            signingKeysBySpace.delete(collectionId);
-            await inWorkspace(storeMaterializedPimState(
-                pimItems,
-                operationStates,
-                syncCursors,
-            ));
+            // The next full sync forgets its key; its unsent edits stay held in the engine.
             if (selectedCollectionId === collectionId) {
                 selectedCollectionId = "";
             }
@@ -1603,33 +1717,546 @@
         }
     };
 
-    const syncNow = (): Promise<boolean> =>
-        runDataPlaneExclusive(() =>
-            syncNowUnlocked({ announce: true, showLoading: true }),
-        );
+    // --- Sync and view through the core engine ------------------------------------
 
-    const runAutomaticSyncInThisTab = (reason: SyncReason): Promise<boolean> =>
-        runDataPlaneExclusive(() =>
-            reason === "initial" ||
-            $appState.collections.length === 0 ||
-            Date.now() - lastMetadataSyncAt >= 5 * 60_000
-                ? syncNowUnlocked()
-                : syncOperationDeltasUnlocked(),
-        );
-
-    const runAutomaticSync = async (reason: SyncReason): Promise<boolean> => {
-        if (!navigator.locks) return runAutomaticSyncInThisTab(reason);
-        return navigator.locks.request(
-            "kamori-web-auto-sync-v1",
-            { ifAvailable: true },
-            (lock) => lock ? runAutomaticSyncInThisTab(reason) : true,
-        );
+    /** Calls the engine; a call the engine restarted under is made again with the same arguments. */
+    const engineCall = <M extends EngineMethod>(
+        method: M,
+        args: EngineMethods[M]["args"],
+    ): Promise<EngineMethods[M]["result"]> => {
+        const client = engine;
+        if (!client) {
+            return Promise.reject(new Error(localized("Sign in first.", "Сначала войдите.")));
+        }
+        return inWorkspace(callAgain(() => client.call(method, args)));
     };
 
-    const autoSync = new AutoSyncCoordinator({
-        run: runAutomaticSync,
-        ready: () => Boolean(tokenStore.getAccessToken()),
+    /** Runs syncs one after another, so that two never fetch the catalog at once. */
+    const serialized = <T>(run: () => Promise<T>): Promise<T> => {
+        const next = syncTail.then(run, run);
+        syncTail = next.catch(() => {});
+        return next;
+    };
+
+    /** The spaces whose keys the engine has, as of its last statuses. */
+    let availableSpaces = "";
+
+    const showStatuses = (statuses: SpaceStatus[]) => {
+        if (!isWorkspaceCurrent()) return;
+        setPendingOperations(statuses.reduce((sum, status) => sum + status.pending, 0));
+        // The engine lists the items of the spaces it knows: when the owner tab has
+        // registered or forgotten a key, every tab reads its items again.
+        const available = statuses
+            .filter((status) => status.available)
+            .map((status) => status.spaceId)
+            .sort()
+            .join(",");
+        if (available !== availableSpaces) {
+            availableSpaces = available;
+            void loadView().catch(() => {});
+        }
+    };
+
+    /**
+     * Reads the items and the trash of `spaceIds` (every space without them) and the
+     * counters from the engine. Reads run one after another, so an older answer never
+     * replaces a newer one.
+     */
+    const loadView = (spaceIds?: string[]): Promise<void> => {
+        const run = async () => {
+            if (!engine) return;
+            if (spaceIds) {
+                for (const spaceId of spaceIds) {
+                    const [items, deleted] = await Promise.all([
+                        engineCall("listItems", [spaceId]),
+                        engineCall("listDeletedItems", [spaceId]),
+                    ]);
+                    pimItems = replaceSpaces(pimItems, [spaceId], items.map(viewItem));
+                    deletedItems = replaceSpaces(deletedItems, [spaceId], deleted.map(trashEntry));
+                }
+            } else {
+                const [items, deleted] = await Promise.all([
+                    engineCall("listItems", []),
+                    engineCall("listDeletedItems", []),
+                ]);
+                pimItems = items.map(viewItem);
+                deletedItems = deleted.map(trashEntry);
+            }
+            const counts = await engineCall("itemCounts", []);
+            const bySpace = new Map(counts.map((count) => [count.spaceId, count.items]));
+            appState.update((state) => ({
+                ...state,
+                collections: state.collections.map((collection) => ({
+                    ...collection,
+                    syncedItems: bySpace.get(collection.id) ?? 0,
+                })),
+                syncedItemsTotal: counts.reduce((sum, count) => sum + count.items, 0),
+            }));
+        };
+        const next = viewTail.then(run, run);
+        viewTail = next.catch(() => {});
+        return next;
+    };
+
+    /**
+     * Fetches the catalog: the spaces, their roles, key packages and names, the
+     * trashed spaces and the members of owned spaces. Keys come from this device's
+     * package or the account's recovery package, as before.
+     */
+    const refreshCatalog = async (): Promise<EngineCatalog> => {
+        const response = await inWorkspace(withAccessRetry((accessToken) =>
+            cloudApi.listSpaces($appState.cloudBaseUrl, accessToken),
+        ));
+        const recoveryResponse = await inWorkspace(withAccessRetry((accessToken) =>
+            cloudApi.listRecoveryKeyPackages(
+                $appState.cloudBaseUrl,
+                accessToken,
+            ),
+        ));
+        const recoveryPackages = new Map(
+            recoveryResponse.packages.map((item) => [
+                `${item.space_id}:${item.key_epoch}`,
+                item.encrypted_key_package,
+            ]),
+        );
+        const trashResponse = await inWorkspace(withAccessRetry((accessToken) =>
+            cloudApi.listTrashedSpaces(
+                $appState.cloudBaseUrl,
+                accessToken,
+            ),
+        ));
+        const device = getActiveWebDevice();
+        const collections: SpaceEntry[] = [];
+        const remembered: RememberedSpace[] = [];
+        const nextSpaceMembers: Record<string, SpaceMemberSummary[]> = {};
+        for (const space of response.spaces) {
+            if (space.role === "owner") {
+                const memberDirectory = await inWorkspace(withAccessRetry((accessToken) =>
+                    cloudApi.listSpaceMembers(
+                        $appState.cloudBaseUrl,
+                        space.space_id,
+                        accessToken,
+                    ),
+                ));
+                nextSpaceMembers[space.space_id] = memberDirectory.members;
+            }
+            let key = await inWorkspace(loadSpaceKey(space.space_id, space.key_epoch));
+            if (!key) {
+                const recoveryPackage = recoveryPackages.get(
+                    `${space.space_id}:${space.key_epoch}`,
+                );
+                if (recoveryPackage) {
+                    key = await inWorkspace(withActiveMasterKey((masterKey) =>
+                        unwrapSpaceKeyFromAccountRecovery(
+                            masterKey,
+                            decode(recoveryPackage),
+                        ),
+                    ));
+                    if (key.length !== 32) {
+                        throw new Error(
+                            `Invalid recovery key package for space ${space.space_id}`,
+                        );
+                    }
+                    await inWorkspace(storeSpaceKey(space.space_id, space.key_epoch, key));
+                }
+            }
+            const packageForThisDevice = space.device_key_packages.find(
+                (item) =>
+                    item.device_id === device.deviceId &&
+                    item.key_epoch === space.key_epoch,
+            );
+            if (!key && packageForThisDevice) {
+                key = await inWorkspace(unwrapSpaceKeyForDevice(
+                    decode(packageForThisDevice.encrypted_key_package),
+                    device.identity.hpke_private_key,
+                ));
+                await inWorkspace(storeSpaceKey(space.space_id, space.key_epoch, key));
+            }
+            if (key && !packageForThisDevice) {
+                const encryptedDevicePackage = encode(
+                    await inWorkspace(wrapSpaceKeyForDevice(
+                        key,
+                        device.identity.hpke_public_key,
+                    )),
+                );
+                await inWorkspace(withAccessRetry((accessToken) =>
+                    cloudApi.putDeviceKeyPackage(
+                        $appState.cloudBaseUrl,
+                        space.space_id,
+                        {
+                            device_id: device.deviceId,
+                            key_epoch: space.key_epoch,
+                            encrypted_key_package: encryptedDevicePackage,
+                        },
+                        accessToken,
+                    ),
+                ));
+            }
+            if (
+                key &&
+                !recoveryPackages.has(`${space.space_id}:${space.key_epoch}`)
+            ) {
+                const spaceKey = key;
+                const recoveryPackage = await inWorkspace(withActiveMasterKey(
+                    async (masterKey) =>
+                        encode(await inWorkspace(wrapSpaceKeyForAccountRecovery(masterKey, spaceKey))),
+                ));
+                await inWorkspace(withAccessRetry((accessToken) =>
+                    cloudApi.putRecoveryKeyPackage(
+                        $appState.cloudBaseUrl,
+                        space.space_id,
+                        space.key_epoch,
+                        recoveryPackage,
+                        accessToken,
+                    ),
+                ));
+            }
+            const name = await spaceName(space.space_id, key, space.encrypted_metadata);
+            collections.push({
+                id: space.space_id,
+                name,
+                keyAvailable: Boolean(key),
+                keyEpoch: space.key_epoch,
+                role: space.role,
+                syncedItems: 0,
+            });
+            if (key) {
+                remembered.push({
+                    spaceId: space.space_id,
+                    name,
+                    keyEpoch: space.key_epoch,
+                    key,
+                    // Where this account's view of the log starts: its membership,
+                    // or the last complete snapshot of the current key.
+                    syncStartSeq: String(Math.max(space.history_start_seq, space.current_state_start_seq)),
+                    readOnly: space.role === "reader",
+                });
+            }
+        }
+
+        const trash: SpaceEntry[] = [];
+        for (const space of trashResponse.spaces) {
+            const key = await inWorkspace(loadSpaceKey(space.space_id, space.key_epoch));
+            trash.push({
+                id: space.space_id,
+                name: await spaceName(space.space_id, key, space.encrypted_metadata),
+                keyAvailable: Boolean(key),
+                keyEpoch: space.key_epoch,
+                role: space.role,
+                syncedItems: 0,
+            });
+        }
+        trashedCollections = trash;
+        spaceMembers = nextSpaceMembers;
+        const previous = new Map($appState.collections.map((collection) => [collection.id, collection.syncedItems]));
+        for (const collection of collections) {
+            collection.syncedItems = previous.get(collection.id) ?? 0;
+        }
+        appState.update((state) => ({ ...state, collections }));
+        const catalog: EngineCatalog = {
+            spaces: remembered,
+            listedIds: response.spaces.map((space) => space.space_id),
+        };
+        engineCatalog = catalog;
+        catalogFetchedAt = Date.now();
+        lastMetadataSyncAt = catalogFetchedAt;
+        return catalog;
+    };
+
+    const spaceName = async (
+        spaceId: string,
+        key: Uint8Array | null,
+        encryptedMetadata: Uint8Array,
+    ): Promise<string> => {
+        const fallback = `Space ${spaceId.slice(0, 8)}`;
+        if (!key) return fallback;
+        try {
+            const metadata = decode(
+                await inWorkspace(decryptVaultBytes(key, encryptedMetadata)),
+            ) as { name?: string };
+            return metadata.name?.trim() || fallback;
+        } catch {
+            requireWorkspaceCurrent();
+            // Preserve an opaque fallback name for corrupt/old metadata.
+            return fallback;
+        }
+    };
+
+    /** The spaces a sync pass stopped in, with the reason, as the sync status says it. */
+    const stoppedText = (reports: Record<string, SpaceSyncReport>): string => {
+        const names = new Map($appState.collections.map((collection) => [collection.id, collection.name]));
+        return Object.entries(reports)
+            .filter(([, report]) => report.stopped)
+            .map(([spaceId, report]) => `${names.get(spaceId) ?? spaceId.slice(0, 8)}: ${report.stopped?.reason}`)
+            .join("; ");
+    };
+
+    const appliedCount = (reports: Record<string, SpaceSyncReport>): number =>
+        Object.values(reports).reduce((sum, report) => sum + Number(report.applied), 0);
+
+    /** After a pass: the statuses, and whether a space stopped. */
+    const finishPass = async (reports: Record<string, SpaceSyncReport>): Promise<boolean> => {
+        const statuses = await engineCall("spaceStatuses", []);
+        showStatuses(statuses);
+        const pending = statuses.reduce((sum, status) => sum + status.pending, 0);
+        const stopped = stoppedText(reports);
+        if (stopped) {
+            markSyncFailure(
+                `${localized("Some spaces did not sync", "Некоторые пространства не синхронизировались")}: ${stopped}`,
+                !navigator.onLine,
+            );
+            setPendingOperations(pending);
+            return false;
+        }
+        markSyncSuccess(pending);
+        return true;
+    };
+
+    interface FullSyncOptions {
+        announce?: boolean;
+        showLoading?: boolean;
+        /** Also sync in a tab that does not own the engine (the owner runs it). */
+        evenAsFollower?: boolean;
+    }
+
+    /**
+     * Fetches the catalog; the owner tab then gives the engine its keys in order
+     * (new keys, vanished spaces, remembered spaces, held edits) and syncs every
+     * space. One space that stops does not stop the others.
+     */
+    const fullSyncNow = async (options: FullSyncOptions = {}): Promise<boolean> => {
+        if (!navigator.onLine) {
+            markSyncFailure(localized("You are offline.", "Нет подключения к сети."), true);
+            return false;
+        }
+        if (options.showLoading) setLoading("sync-now");
+        markSyncing();
+        try {
+            const catalog = await refreshCatalog();
+            const client = engine;
+            let reports: Record<string, SpaceSyncReport> = {};
+            if (client && (await inWorkspace(applyCatalog(client, engineKeys, catalog)))) {
+                reports = await engineCall("syncSpaces", []);
+            } else if (client && options.evenAsFollower) {
+                reports = await engineCall("syncSpaces", []);
+            }
+            const synced = await finishPass(reports);
+            if (options.announce) {
+                const stopped = stoppedText(reports);
+                notify(
+                    localized(
+                        `Sync completed: ${appliedCount(reports)} operations received.${stopped ? ` Not synced: ${stopped}.` : ""}`,
+                        `Синхронизация завершена: получено операций — ${appliedCount(reports)}.${stopped ? ` Не синхронизированы: ${stopped}.` : ""}`,
+                    ),
+                    { kind: synced ? "success" : "warning", source: localized("Sync", "Синхронизация") },
+                );
+            }
+            return synced;
+        } catch (error) {
+            if (!isWorkspaceCurrent()) return false;
+            const message = engineErrorText(error, $locale);
+            markSyncFailure(message, !navigator.onLine);
+            if (options.announce) {
+                notify(`${localized("Sync failed", "Ошибка синхронизации")}: ${message}`, {
+                    kind: "error",
+                    source: localized("Sync", "Синхронизация"),
+                    persistent: true,
+                });
+            }
+            return false;
+        } finally {
+            if (options.showLoading) clearLoading();
+        }
+    };
+
+    const fullSync = (options: FullSyncOptions = {}): Promise<boolean> =>
+        serialized(() => fullSyncNow(options));
+
+    const syncNow = (): Promise<boolean> =>
+        fullSync({ announce: true, showLoading: true, evenAsFollower: true });
+
+    /**
+     * The owner tab's automatic cycle: the catalog when it is old, else the keys it
+     * has not registered yet, then every space.
+     */
+    const automaticCycle = (): Promise<boolean> => serialized(async () => {
+        if (!engineCatalog || Date.now() - catalogFetchedAt >= CATALOG_MAX_AGE_MS) {
+            return fullSyncNow();
+        }
+        const client = engine;
+        if (!client || !navigator.onLine) return false;
+        try {
+            if (!(await inWorkspace(applyCatalog(client, engineKeys, engineCatalog)))) return false;
+            markSyncing();
+            return await finishPass(await engineCall("syncSpaces", []));
+        } catch (error) {
+            if (isWorkspaceCurrent()) markSyncFailure(engineErrorText(error, $locale), !navigator.onLine);
+            return false;
+        }
     });
+
+    /**
+     * Gives the engine the key of a space the user has just made or joined, before the
+     * next full sync: the save that follows needs it. A tab that does not own the
+     * engine takes it over for this, as for any call with a key.
+     */
+    const registerSpaceNow = async (space: RememberedSpace): Promise<void> => {
+        if (engineCatalog) {
+            engineCatalog = {
+                spaces: [...engineCatalog.spaces.filter((entry) => entry.spaceId !== space.spaceId), space],
+                listedIds: [...new Set([...engineCatalog.listedIds, space.spaceId])],
+            };
+        }
+        if (engineKeys.epochOf(space.spaceId) === space.keyEpoch && engine?.isLeader) return;
+        await engineCall("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]);
+        engineKeys.registered(space.spaceId, space.keyEpoch);
+    };
+
+    /** The session ended (Kamori's 401 on a refresh): the page signs in again. */
+    const endSession = () => {
+        tokenStore.clear();
+        appState.update((state) => ({
+            ...state,
+            accessToken: null,
+            totpContinuationToken: null,
+        }));
+    };
+
+    /** Another tab signed out, or into another account: this one is signed out too. */
+    const showSignedOut = (notice: string) => {
+        tokenStore.clear();
+        lockWebVault();
+        resetSyncState();
+        appState.update((state) => ({
+            ...state,
+            currentUsername: "",
+            accessToken: null,
+            totpContinuationToken: null,
+            collections: [],
+        }));
+        notify(notice, { kind: "warning", source: "Kamori" });
+    };
+
+    const onEngineStopped = (client: EngineClient, reason: StopReason) => {
+        // A sign-out from this page's layout has already let go of the client.
+        if (!isWorkspaceCurrent() || currentEngine() !== client) return;
+        if (reason === "protocol_mismatch") {
+            notify(RELOAD_TEXT[$locale], { kind: "error", source: "Kamori", persistent: true });
+            return;
+        }
+        setCurrentEngine(null);
+        showSignedOut(reason === "signed_out"
+            ? localized("You signed out in another tab.", "Вы вышли из аккаунта в другой вкладке.")
+            : localized("Another account signed in in another tab.", "В другой вкладке выполнен вход в другой аккаунт."));
+    };
+
+    /**
+     * Starts this tab's engine client. Only for the account the page has confirmed:
+     * the session's account (from the sign-in or the refresh) is the vault's.
+     */
+    const startEngine = async () => {
+        const isCurrent = isWorkspaceCurrent;
+        const cloudBaseUrl = $appState.cloudBaseUrl;
+        const username = $appState.currentUsername;
+        const scope = await accountScope(cloudBaseUrl, username);
+        if (!isCurrent()) return;
+        if (!username || scope !== activeWebVaultScope()) {
+            setNotice(localized(
+                "This browser's encrypted data belongs to another account. Sign in again.",
+                "Зашифрованные данные этого браузера принадлежат другому аккаунту. Войдите снова.",
+            ), { kind: "error" });
+            return;
+        }
+        const client = engineClient({
+            scope,
+            lifetime: nextEngineLifetime(),
+            bootstrap: (local) => {
+                const device = getActiveWebDevice();
+                return withActiveMasterKey((masterKey) => bootstrapEngine(local, {
+                    open: {
+                        scope,
+                        masterKey,
+                        cloudBaseUrl,
+                        deviceIdentity: {
+                            deviceId: device.deviceId,
+                            signingPrivateKey: device.identity.signing_private_key,
+                        },
+                        account: username,
+                        accessToken: tokenStore.getAccessToken() ?? undefined,
+                    },
+                    catalog: engineCatalog,
+                    keys: engineKeys,
+                    onSetAside: () => setNotice(localized(
+                        "The local copy of your data could not be read. It was set aside and is being rebuilt from the server.",
+                        "Локальную копию данных не удалось прочитать. Она отложена, данные заново загружаются с сервера.",
+                    ), { kind: "warning" }),
+                }));
+            },
+            accessTokens: accessTokenAnswers({
+                getAccessToken: () => tokenStore.getAccessToken(),
+                refresh: () => cloudApi.refresh(cloudBaseUrl),
+                onAccessTokenRotated: (accessToken) => {
+                    if (isCurrent()) persistRotatedAccessToken(accessToken);
+                },
+                onSessionEnded: () => {
+                    if (isCurrent()) endSession();
+                },
+            }, { scope, scopeOf: (name) => accountScope(cloudBaseUrl, name) }),
+        });
+        engine = client;
+        setCurrentEngine(client);
+        client.on("changed", ({ spaceIds }) => {
+            if (isCurrent()) void loadView(spaceIds).catch(() => {});
+        });
+        client.on("status", ({ statuses }) => showStatuses(statuses));
+        client.on("unresponsive", ({ waiting }) => {
+            engineUnresponsive = waiting;
+        });
+        client.on("stopped", ({ reason }) => onEngineStopped(client, reason));
+        client.startAutoSync(AUTO_SYNC_INTERVAL_MS, () => automaticCycle());
+        void loadView().catch((error) => {
+            if (isCurrent()) setNotice(engineErrorText(error, $locale), { kind: "error" });
+        });
+        // Every tab fetches its own catalog for names and roles; the owner also syncs.
+        void fullSync();
+    };
+
+    /** A page back from the back-forward cache may have missed a sign-out: ask the server. */
+    const onPageShow = (event: PageTransitionEvent) => {
+        const client = engine;
+        if (!event.persisted || !client) return;
+        const cloudBaseUrl = $appState.cloudBaseUrl;
+        void (async () => {
+            try {
+                const rotated = await cloudApi.refresh(cloudBaseUrl);
+                const username = rotated.username?.trim() ?? "";
+                const scope = await accountScope(cloudBaseUrl, $appState.currentUsername);
+                if (!username || (await accountScope(cloudBaseUrl, username)) !== scope) {
+                    setCurrentEngine(null);
+                    await client.close();
+                    if (isWorkspaceCurrent()) showSignedOut(localized(
+                        "Another account signed in in another tab.",
+                        "В другой вкладке выполнен вход в другой аккаунт.",
+                    ));
+                    return;
+                }
+                if (isWorkspaceCurrent()) persistRotatedAccessToken(rotated.access_token);
+            } catch (error) {
+                if (refreshFailure(error) !== "session_ended") return;
+                setCurrentEngine(null);
+                await client.close();
+                if (isWorkspaceCurrent()) showSignedOut(localized(
+                    "Your session ended. Sign in again.",
+                    "Сеанс завершён. Войдите снова.",
+                ));
+            }
+        })();
+    };
+
+    /** Back online: the owner sends what waited. */
+    const onOnline = () => {
+        if (engine?.isLeader) void engineCall("sendPending", []).catch(() => {});
+    };
 
     const accountRecoveryPublicKey = (
         member: SpaceMemberSummary,
@@ -1733,9 +2360,10 @@
     const rotateSpaceKeyForMembershipChange = async (
         collection: SpaceEntry,
         target?: SpaceMemberSummary,
-    ): Promise<{ keyEpoch: number; rotationId: string; spaceKey: Uint8Array }> =>
-    runDataPlaneExclusive(async () => {
-        if (!(await inWorkspace(syncNowUnlocked()))) {
+    ): Promise<{ keyEpoch: number; rotationId: string; spaceKey: Uint8Array }> => {
+        const fetchedBefore = catalogFetchedAt;
+        await inWorkspace(fullSync());
+        if (catalogFetchedAt === fetchedBefore) {
             throw new Error("A complete sync is required before key rotation.");
         }
         const refreshedCollection = $appState.collections.find(
@@ -1744,13 +2372,18 @@
         if (!refreshedCollection || refreshedCollection.role !== "owner") {
             throw new Error("Only the current space owner can rotate membership keys.");
         }
-        const queued = (await inWorkspace(listQueuedOperationEnvelopes())).filter(
-            (envelope) => envelope.space_id === collection.id,
+        const synced = await engineCall("syncSpace", [collection.id]);
+        if (synced.stopped) {
+            throw new Error("A complete sync is required before key rotation.");
+        }
+        // Only this device's own unsent edits stop a rotation (Task 8 adds the
+        // rules for held edits and the RU/EN text).
+        const status = (await engineCall("spaceStatuses", [])).find(
+            (entry) => entry.spaceId === collection.id,
         );
-        if (queued.length > 0) {
+        if (status && status.pending > 0) {
             throw new Error("The encrypted outbox must be empty before key rotation.");
         }
-        const baseSpaceSeq = syncCursors[collection.id] ?? 0;
         const [membersResponse, devicesResponse] = await inWorkspace(Promise.all([
             withAccessRetry((accessToken) =>
                 cloudApi.listSpaceMembers(
@@ -1809,23 +2442,13 @@
                 ),
             })),
         ));
-        const snapshots = await inWorkspace(buildRotationSnapshots(
-            collection.id,
-            newKeyEpoch,
-            newSpaceKey,
-            baseSpaceSeq,
-        ));
-        const snapshotStreams = new Set(
-            snapshots.map((snapshot) => snapshot.stream_id),
-        );
-        const quarantinedStreams = [
-            ...new Set(
-                (await inWorkspace(listQuarantinedOperationRecords(collection.id)))
-                    .filter((record) => record.space_seq <= baseSpaceSeq)
-                    .map((record) => record.envelope.stream_id)
-                    .filter((streamId) => !snapshotStreams.has(streamId)),
-            ),
-        ].sort();
+        // One read of the engine's cache: how far the log was received, a signed
+        // snapshot of each item known in full through it, and the items known in part.
+        // It carries the new key, so it runs in the tab that owns the engine.
+        const inputs = await engineCall("rotationInputs", [collection.id, newKeyEpoch, newSpaceKey]);
+        const baseSpaceSeq = Number(inputs.base);
+        const snapshots = inputs.snapshots;
+        const quarantinedStreams = inputs.quarantinedStreams;
         const rotationId = crypto.randomUUID();
         const payload = {
             rotation_id: rotationId,
@@ -1862,13 +2485,18 @@
             ));
         }
         await inWorkspace(storeSpaceKey(collection.id, newKeyEpoch, newSpaceKey));
-        if (!(await inWorkspace(syncNowUnlocked()))) {
+        // The new key reads the log from the rotation's base on, as on the phone.
+        await engineCall("registerSpaceKey", [collection.id, newKeyEpoch, newSpaceKey, inputs.base]);
+        engineKeys.registered(collection.id, newKeyEpoch);
+        const fetchedAfterRotation = catalogFetchedAt;
+        await inWorkspace(fullSync());
+        if (catalogFetchedAt === fetchedAfterRotation) {
             throw new Error(
                 "The key rotated successfully, but refreshing local state failed. Sync again to recover it.",
             );
         }
         return { keyEpoch: newKeyEpoch, rotationId, spaceKey: newSpaceKey };
-    });
+    };
 
     const revokeSpaceMember = async (
         collection: SpaceEntry,
@@ -2091,6 +2719,15 @@
 
             inviteCodeToRedeem = "";
             inviteRedeemedNote = decryptedInviteNote;
+            // The catalog gives the joined space its log start; then the engine gets
+            // its key at once, as for a space the user creates.
+            void (async () => {
+                await fullSync();
+                const joined = engineCatalog?.spaces.find((space) => space.spaceId === redeemed.space_id);
+                if (joined) await registerSpaceNow(joined);
+            })().catch((error) => {
+                setNotice(engineErrorText(error, $locale), { kind: "error", source: localized("Sharing", "Доступ") });
+            });
         } catch (error) {
             const message =
                 error instanceof Error ? error.message : String(error);
@@ -2111,7 +2748,14 @@
         selectedCollection.keyAvailable &&
         selectedCollection.role !== "reader",
     );
-    $: deletedPimItems = listDeletedPimItems(operationStates);
+    // Only the spaces of the catalog: the engine also keeps the edits of spaces the
+    // account left or trashed.
+    $: visibleItems = pimItems.filter((item) =>
+        $appState.collections.some((collection) => collection.id === item.spaceId),
+    );
+    $: visibleDeletedItems = deletedItems.filter((item) =>
+        $appState.collections.some((collection) => collection.id === item.spaceId),
+    );
     $: requestedSpaceId = $page.url.searchParams.get("space") ?? "";
     $: if (
         view === "spaces" &&
@@ -2137,36 +2781,38 @@
                 .get("device_code")
                 ?.trim()
                 .toUpperCase() ?? "";
-        void (async () => {
-            try {
-                const materialized = await loadMaterializedPimState();
-                if (!isCurrent()) return;
-                pimItems = materialized.items;
-                operationStates = materialized.operations;
-                syncCursors = materialized.cursors;
-            } catch (error) {
-                const message =
-                    error instanceof Error ? error.message : String(error);
-                if (isCurrent()) {
-                    setNotice(`${localized("Encrypted offline state could not be opened", "Не удалось открыть зашифрованные офлайн-данные")}: ${message}`);
-                }
-            } finally {
-                if (isCurrent()) {
-                    stopManualSyncRegistration = registerManualSync(() => {
-                        void syncNow();
-                    });
-                    autoSync.start(window, document);
-                }
-            }
-        })();
+        stopManualSyncRegistration = registerManualSync(() => {
+            void syncNow();
+        });
+        window.addEventListener("online", onOnline);
+        window.addEventListener("pageshow", onPageShow);
+        void startEngine().catch((error) => {
+            if (isCurrent()) setNotice(engineErrorText(error, $locale), { kind: "error" });
+        });
     });
 
     onDestroy(() => {
         workspaceDestroyed = true;
-        autoSync.stop();
         stopManualSyncRegistration();
+        if (typeof window !== "undefined") {
+            window.removeEventListener("online", onOnline);
+            window.removeEventListener("pageshow", onPageShow);
+        }
+        const client = engine;
+        engine = null;
+        if (client) {
+            if (currentEngine() === client) setCurrentEngine(null);
+            // After a sign-out this does nothing more.
+            void client.close();
+        }
     });
 </script>
+
+{#if engineUnresponsive}
+    <p class="mb-4 border-l-4 border-gold bg-sand/45 p-3 text-sm text-slate" role="status">
+        {UNRESPONSIVE_TEXT[$locale]}
+    </p>
+{/if}
 
 {#if deviceAuthorizationCode}
     <Card>
@@ -2246,15 +2892,15 @@
         </h1>
         <div class="mt-5 grid gap-3 sm:grid-cols-3">
             <a class="border border-slate/15 bg-white/70 p-4 hover:bg-sand/40" href="/app/tasks">
-                <strong class="block text-2xl text-slate">{pimItems.filter((item) => item.kind === "task" && !item.completed).length}</strong>
+                <strong class="block text-2xl text-slate">{visibleItems.filter((item) => item.kind === "task" && !item.completed).length}</strong>
                 <span class="text-sm text-slate/65">{$locale === "ru" ? "открытых задач" : "open tasks"}</span>
             </a>
             <a class="border border-slate/15 bg-white/70 p-4 hover:bg-sand/40" href="/app/calendar">
-                <strong class="block text-2xl text-slate">{pimItems.filter((item) => item.kind === "calendar_event").length}</strong>
+                <strong class="block text-2xl text-slate">{visibleItems.filter((item) => item.kind === "calendar_event").length}</strong>
                 <span class="text-sm text-slate/65">{$locale === "ru" ? "событий" : "events"}</span>
             </a>
             <a class="border border-slate/15 bg-white/70 p-4 hover:bg-sand/40" href="/app/contacts">
-                <strong class="block text-2xl text-slate">{pimItems.filter((item) => item.kind === "contact").length}</strong>
+                <strong class="block text-2xl text-slate">{visibleItems.filter((item) => item.kind === "contact").length}</strong>
                 <span class="text-sm text-slate/65">{$locale === "ru" ? "контактов" : "contacts"}</span>
             </a>
         </div>
@@ -2356,7 +3002,7 @@
             spaces={$appState.collections}
             bind:selectedSpaceId={selectedCollectionId}
             canWrite={canWriteSelectedCollection}
-            items={pimItems}
+            items={visibleItems}
             busy={loadingAction}
             onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => savePimItem("task", item, fields)}
             onToggle={setTaskCompleted}
@@ -2371,7 +3017,7 @@
             spaces={$appState.collections}
             bind:selectedSpaceId={selectedCollectionId}
             canWrite={canWriteSelectedCollection}
-            items={pimItems}
+            items={visibleItems}
             busy={loadingAction}
             onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => savePimItem("calendar_event", item, fields)}
             onDelete={deletePimItem}
@@ -2385,7 +3031,7 @@
             spaces={$appState.collections}
             bind:selectedSpaceId={selectedCollectionId}
             canWrite={canWriteSelectedCollection}
-            items={pimItems}
+            items={visibleItems}
             busy={loadingAction}
             onSave={(item: MaterializedPimItem | undefined, fields: Record<string, PimValue>) => savePimItem("contact", item, fields)}
             onDelete={deletePimItem}
@@ -2397,7 +3043,7 @@
     <Card>
         <TrashWorkspace
             spaces={$appState.collections}
-            items={deletedPimItems}
+            items={visibleDeletedItems}
             busy={loadingAction}
             onRestore={restorePimItem}
         />

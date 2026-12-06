@@ -266,6 +266,9 @@ export const captureWebVaultLifetime = (): (() => boolean) => {
   return () => activeMasterKey === masterKey && activeAccountScope === scope;
 };
 
+/** The account scope of the unlocked vault, or an empty string while it is locked. */
+export const activeWebVaultScope = (): string => (activeMasterKey ? activeAccountScope : "");
+
 /** Keep lookup scope and key paired across encryption and database awaits. */
 const captureVaultAccess = () => {
   const masterKey = requireMasterKey();

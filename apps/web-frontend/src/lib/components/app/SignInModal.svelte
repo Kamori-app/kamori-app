@@ -11,7 +11,9 @@
         unwrapAccountMasterKey,
         encryptVaultBytes,
     } from "#lib/opaqueClient.ts";
+    import { announceSignIn } from "#lib/engine/client.ts";
     import {
+        accountScope,
         forgetMasterKeyForLocalUnlock,
         lockWebVault,
         rememberMasterKeyForLocalUnlock,
@@ -208,6 +210,11 @@
         }
     };
 
+    /** Tells every tab that this one has signed in to `username`. */
+    const announceAccount = async (username: string) => {
+        announceSignIn(await accountScope($appState.cloudBaseUrl, username));
+    };
+
     const completePasswordSignin = async (
         username: string,
         response: Awaited<ReturnType<typeof cloudApi.signinFinish>>,
@@ -216,6 +223,9 @@
         if (!response.access_token) {
             throw new Error(copy.passwordFailed);
         }
+        // The session cookie belongs to this account now: the engines of other
+        // accounts stop in every tab before any of them asks for a token.
+        await announceAccount(username);
         if (!response.device_enrollment_token) {
             throw new Error("Device enrollment capability is missing.");
         }
@@ -327,6 +337,8 @@
                 payload,
                 start.flow_id,
             );
+            // A passkey names the account only now, after the cookie changed.
+            await announceAccount(finish.username);
 
             const localDevice = await unlockWebVaultFromLocalUnlock(
                 $appState.cloudBaseUrl,

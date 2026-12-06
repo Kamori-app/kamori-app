@@ -1,0 +1,474 @@
+// The web app's sync through the core engine, against the acceptance stack's
+// API behind a proxy (`support/apiProxy.ts`): the engine runs in a worker, whose
+// requests `page.route` does not see. The pages point at the proxy, which is
+// not in the CSP's `connect-src`, so these contexts bypass the CSP; the smoke
+// spec shows that the engine runs under the real one.
+import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+
+import { ApiProxy, appends, logReads, type ProxiedRequest } from "../support/apiProxy";
+import {
+  createCollection,
+  createTask,
+  openAppSection,
+  signIn,
+  signupAndSignIn,
+  syncNow,
+  uniqueAccount,
+  type AcceptanceAccount,
+} from "./helpers";
+
+const webUrl = process.env.KAMORI_ACCEPTANCE_WEB_URL ?? "http://127.0.0.1:14173";
+const inviteCodePattern = /^[A-Z0-9]{4}(?:-[A-Z0-9]{4}){3}$/;
+
+let proxies: ApiProxy[] = [];
+let contexts: BrowserContext[] = [];
+
+test.afterEach(async () => {
+  await Promise.all(contexts.map((context) => context.close()));
+  await Promise.all(proxies.map((proxy) => proxy.close()));
+  contexts = [];
+  proxies = [];
+});
+
+/** A browser (one device) whose app talks to the API through its own proxy. */
+async function device(browser: Browser): Promise<{ context: BrowserContext; page: Page; proxy: ApiProxy }> {
+  const proxy = await ApiProxy.start();
+  proxies.push(proxy);
+  const context = await browser.newContext({ baseURL: webUrl, bypassCSP: true });
+  contexts.push(context);
+  // Set before the app reads it: the account's scope is bound to the API's URL.
+  await context.addInitScript((origin) => {
+    const key = "kamori.web-frontend.app-state.v1";
+    let stored: Record<string, unknown> = {};
+    try {
+      stored = JSON.parse(localStorage.getItem(key) ?? "{}");
+    } catch {
+      stored = {};
+    }
+    if (stored.cloudBaseUrl !== origin) localStorage.setItem(key, JSON.stringify({ ...stored, cloudBaseUrl: origin }));
+  }, proxy.origin);
+  return { context, page: await context.newPage(), proxy };
+}
+
+const syncButton = (page: Page) => page.getByRole("button", { name: "Sync now", exact: true });
+
+/** How many edits wait in the outbox, as the sync button shows it. */
+async function pendingCount(page: Page): Promise<number> {
+  const badge = syncButton(page).locator("span.rounded-full");
+  if ((await badge.count()) === 0) return 0;
+  return Number(await badge.innerText());
+}
+
+async function editTask(page: Page, from: string, to: string): Promise<void> {
+  const card = page.locator("article").filter({ has: page.getByRole("heading", { name: from, exact: true }) });
+  await card.getByRole("button", { name: "Edit", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "Edit task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill(to);
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(editor).toBeHidden();
+  await expect(page.getByRole("heading", { name: to, exact: true })).toBeVisible();
+}
+
+async function deleteTask(page: Page, title: string): Promise<void> {
+  page.once("dialog", (dialog) => void dialog.accept());
+  const card = page.locator("article").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
+  await card.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(page.getByRole("heading", { name: title, exact: true })).toHaveCount(0);
+}
+
+/** The owner invites `role` into the selected space and the member redeems the code. */
+async function invite(owner: Page, member: Page, spaceName: string, role: "editor" | "reader"): Promise<void> {
+  await openAppSection(owner, "Spaces");
+  await owner
+    .locator("[data-space-id]")
+    .filter({ has: owner.getByText(spaceName, { exact: true }) })
+    .getByRole("link", { name: "Members and access" })
+    .click();
+  await owner.getByLabel("Invite role").selectOption(role);
+  await owner.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect(owner.getByText("Invite code generated.")).toBeVisible();
+  const code = (await owner.getByText(inviteCodePattern, { exact: true }).textContent())?.trim() ?? "";
+  await openAppSection(member, "Spaces");
+  await member.getByRole("link", { name: "Redeem invite code" }).click();
+  await member.getByPlaceholder("ABCD-EFGH-JKLM-NPQR").fill(code);
+  await member.getByRole("button", { name: "Redeem Code" }).click();
+  await expect(member.getByText(/Invite redeemed for space/)).toBeVisible();
+  await syncNow(member);
+}
+
+/** The owner rotates the key of `spaceName` by issuing an invite nobody redeems. */
+async function rotate(owner: Page, spaceName: string): Promise<void> {
+  await openAppSection(owner, "Spaces");
+  await owner
+    .locator("[data-space-id]")
+    .filter({ has: owner.getByText(spaceName, { exact: true }) })
+    .getByRole("link", { name: "Members and access" })
+    .click();
+  await owner.getByRole("button", { name: "Generate Invite Code" }).click();
+  await expect(owner.getByText("Invite code generated.")).toBeVisible();
+}
+
+/**
+ * The engine's worker in this tab made the requests: it read the log, and with
+ * `sent`, appended to it, both through the proxy. The worker's own resource
+ * timing says so; the old page code made these requests from the page.
+ */
+async function expectEngineRequests(page: Page, proxy: ApiProxy, sent = false): Promise<void> {
+  const worker = page.workers().find((candidate) => candidate.url().includes("/_app/immutable/workers/"));
+  expect(worker, "the engine worker runs").toBeTruthy();
+  const fetched = await worker!.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
+  expect(fetched.some((name) => name.startsWith(`${proxy.origin}/operations?`))).toBe(true);
+  if (sent) expect(fetched).toContain(`${proxy.origin}/operations`);
+}
+
+const okAppends = (proxy: ApiProxy, spaceId?: string): ProxiedRequest[] =>
+  proxy.seen(appends(spaceId)).filter((request) => request.outcome === 200);
+
+test("trash_lists_and_restores_an_item", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("trash"));
+  const spaceId = await createCollection(page, "Trash space");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Trashed task");
+  await deleteTask(page, "Trashed task");
+  await openAppSection(page, "Trash");
+  const entry = page.locator("article").filter({ has: page.getByRole("heading", { name: "Trashed task", exact: true }) });
+  await expect(entry).toBeVisible();
+  await entry.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(entry).toHaveCount(0);
+  await openAppSection(page, "Tasks");
+  await expect(page.getByRole("heading", { name: "Trashed task", exact: true })).toBeVisible();
+  // The engine sent the creation, the deletion and the restoration itself.
+  await expect.poll(() => okAppends(proxy, spaceId).length).toBe(3);
+  await expect.poll(() => pendingCount(page)).toBe(0);
+  await expectEngineRequests(page, proxy, true);
+});
+
+test("a_reader_cannot_save", async ({ browser }) => {
+  const owner = await device(browser);
+  const reader = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("owner"));
+  await createCollection(owner.page, "Read only space");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Owner task");
+  await signupAndSignIn(reader.page, uniqueAccount("reader"));
+  await invite(owner.page, reader.page, "Read only space", "reader");
+  await openAppSection(reader.page, "Tasks");
+  // The engine received the owner's task, and the reader has no way to change it.
+  await expect(reader.page.getByRole("heading", { name: "Owner task", exact: true })).toBeVisible();
+  await expect(reader.page.getByRole("button", { name: "New task", exact: true })).toBeDisabled();
+  const card = reader.page.locator("article").filter({ has: reader.page.getByRole("heading", { name: "Owner task", exact: true }) });
+  await expect(card.getByRole("button", { name: "Edit", exact: true })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
+  await expect(card.getByRole("checkbox", { name: "Complete task" })).toBeDisabled();
+  expect(reader.proxy.seen(logReads()).some((request) => request.outcome === 200 && request.bearer)).toBe(true);
+  expect(reader.proxy.seen(appends())).toEqual([]);
+  await expectEngineRequests(reader.page, reader.proxy);
+});
+
+test("one_broken_space_does_not_stop_the_others", async ({ browser }) => {
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("broken"));
+  const broken = await createCollection(first.page, "Broken space");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Task in the broken space");
+  const healthy = await createCollection(first.page, "Healthy space");
+  await openAppSection(first.page, "Tasks");
+  await first.page.getByRole("combobox", { name: "Space" }).selectOption(healthy);
+  await createTask(first.page, "Task in the healthy space");
+
+  // A second browser of the account reads both logs for the first time; one fails.
+  const second = await device(browser);
+  const refusal = second.proxy.refuse(logReads(broken), 503);
+  await signIn(second.page, account);
+  await expect.poll(() => second.proxy.seen(logReads(healthy)).some((request) => request.outcome === 200)).toBe(true);
+  await openAppSection(second.page, "Tasks");
+  await second.page.getByRole("combobox", { name: "Space" }).selectOption(healthy);
+  await expect(second.page.getByRole("heading", { name: "Task in the healthy space", exact: true })).toBeVisible();
+  expect(second.proxy.seen(logReads(broken)).every((request) => request.outcome === 503)).toBe(true);
+
+  refusal.allow();
+  await syncNow(second.page);
+  await second.page.getByRole("combobox", { name: "Space" }).selectOption(broken);
+  await expect(second.page.getByRole("heading", { name: "Task in the broken space", exact: true })).toBeVisible();
+});
+
+/** Saves a new task and answers how long the editor took to close with the task shown. */
+async function timedCreate(page: Page, title: string): Promise<number> {
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill(title);
+  const started = Date.now();
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible({ timeout: 5_000 });
+  await expect(editor).toBeHidden();
+  return Date.now() - started;
+}
+
+test("save_does_not_wait_for_a_hanging_request", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("hanging"));
+  const spaceId = await createCollection(page, "Hanging space");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Before the hang");
+
+  // A second tab of the same browser: its calls go to the first tab's engine.
+  const other = await context.newPage();
+  await signIn(other, account);
+  await openAppSection(other, "Tasks");
+
+  const hold = proxy.hold(logReads(spaceId));
+  await syncButton(page).click();
+  await expect.poll(() => hold.count).toBeGreaterThan(0);
+
+  expect(await timedCreate(page, "Saved in the owner tab")).toBeLessThan(1_000);
+  expect(await timedCreate(other, "Saved in the other tab")).toBeLessThan(1_000);
+  expect(hold.count).toBeGreaterThan(0);
+
+  hold.release();
+  await expect(page.getByText(/Sync completed:/)).toBeVisible();
+  await syncNow(other);
+  await expect.poll(() => okAppends(proxy, spaceId).length).toBe(3);
+  await expect.poll(() => pendingCount(page)).toBe(0);
+});
+
+test("reload_during_first_sync_loses_nothing", async ({ browser }) => {
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("reload"));
+  const spaceId = await createCollection(first.page, "Reload space");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Task from the first browser");
+
+  const second = await device(browser);
+  const hold = second.proxy.hold(logReads(spaceId));
+  await signIn(second.page, account);
+  await expect.poll(() => hold.count).toBeGreaterThan(0);
+  // An edit made while the first sync hangs is kept in the engine's cache.
+  await openAppSection(second.page, "Tasks");
+  await second.page.getByRole("button", { name: "New task", exact: true }).click();
+  const editor = second.page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Task saved during the first sync");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  await expect(second.page.getByRole("heading", { name: "Task saved during the first sync", exact: true })).toBeVisible();
+
+  await second.page.reload();
+  hold.release();
+  await signIn(second.page, account);
+  await openAppSection(second.page, "Tasks");
+  await expect(second.page.getByRole("heading", { name: "Task from the first browser", exact: true })).toBeVisible();
+  await expect(second.page.getByRole("heading", { name: "Task saved during the first sync", exact: true })).toBeVisible();
+  await expect.poll(() => pendingCount(second.page)).toBe(0);
+
+  await syncNow(first.page);
+  await expect(first.page.getByRole("heading", { name: "Task saved during the first sync", exact: true })).toBeVisible();
+});
+
+test("a_503_during_the_first_sync_keeps_the_session", async ({ browser }) => {
+  const first = await device(browser);
+  const account = await signupAndSignIn(first.page, uniqueAccount("unavailable"));
+  const spaceId = await createCollection(first.page, "Unavailable space");
+  await openAppSection(first.page, "Tasks");
+  await createTask(first.page, "Task behind a 503");
+
+  const second = await device(browser);
+  const refusal = second.proxy.refuse(logReads(spaceId), 503);
+  await signIn(second.page, account);
+  await expect.poll(() => second.proxy.seen(logReads(spaceId)).some((request) => request.outcome === 503)).toBe(true);
+  await expect(syncButton(second.page)).toContainText("Sync failed");
+  // The session stays: the page is still signed in, and nothing asked to sign in again.
+  await expect(second.page.getByRole("button", { name: "Log out" })).toBeVisible();
+  await expect(second.page.getByRole("region", { name: "Sign in" })).toHaveCount(0);
+  expect(second.proxy.seen((request) => request.path.startsWith("/auth/logout"))).toEqual([]);
+
+  refusal.allow();
+  await syncNow(second.page);
+  await openAppSection(second.page, "Tasks");
+  await expect(second.page.getByRole("heading", { name: "Task behind a 503", exact: true })).toBeVisible();
+  await expectEngineRequests(second.page, second.proxy);
+});
+
+test("a_snapshot_item_has_the_same_name_as_on_another_device", async ({ browser }) => {
+  const owner = await device(browser);
+  const member = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("snapshot"));
+  await createCollection(owner.page, "Snapshot space");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Draft title");
+  await editTask(owner.page, "Draft title", "Snapshot task");
+
+  // The invite rotates the key: the member reads the space from the rotation's snapshots.
+  await signupAndSignIn(member.page, uniqueAccount("joiner"));
+  await invite(owner.page, member.page, "Snapshot space", "editor");
+  expect(member.proxy.seen(logReads()).some((request) => /since=0(&|$)/.test(request.path))).toBe(false);
+  await openAppSection(owner.page, "Tasks");
+  await openAppSection(member.page, "Tasks");
+  const ownerCard = owner.page.locator("article[data-item-id]").filter({ hasText: "Snapshot task" });
+  const memberCard = member.page.locator("article[data-item-id]").filter({ hasText: "Snapshot task" });
+  await expect(memberCard).toHaveCount(1);
+  expect(await memberCard.getAttribute("data-item-id")).toBe(await ownerCard.getAttribute("data-item-id"));
+  expect(await memberCard.getAttribute("data-projection-id")).toBe(await ownerCard.getAttribute("data-projection-id"));
+
+  // An edit of the snapshot item is the same item on the owner's device.
+  await editTask(member.page, "Snapshot task", "Edited by the member");
+  await syncNow(owner.page);
+  await expect(owner.page.getByRole("heading", { name: "Edited by the member", exact: true })).toBeVisible();
+  await expect(owner.page.locator("article[data-item-id]")).toHaveCount(1);
+});
+
+/** Selects `spaceId` in the task list. */
+const showSpace = (page: Page, spaceId: string) =>
+  page.getByRole("combobox", { name: "Space" }).selectOption(spaceId);
+
+test("an_unsent_edit_in_a_trashed_space_does_not_block_sync", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("trashed"));
+  const trashed = await createCollection(page, "Space to trash");
+  const kept = await createCollection(page, "Space to keep");
+  await openAppSection(page, "Tasks");
+  await showSpace(page, trashed);
+  // The server does not take this edit now; it waits in the outbox.
+  const refusal = proxy.refuse(appends(trashed), 503);
+  await createTask(page, "Unsent in the trashed space", { offline: true });
+  await expect.poll(() => pendingCount(page)).toBe(1);
+
+  await openAppSection(page, "Spaces");
+  await page.locator("[data-space-id]").filter({ has: page.getByText("Space to trash", { exact: true }) }).getByRole("button", { name: "Delete" }).click();
+  await page.getByRole("button", { name: "Move to Trash" }).click();
+  await expect(page.getByText("Space moved to trash for 30 days.")).toBeVisible();
+  refusal.allow();
+
+  await syncNow(page);
+  await openAppSection(page, "Tasks");
+  await showSpace(page, kept);
+  await createTask(page, "Sent in the kept space");
+  await syncNow(page);
+  await expect(syncButton(page)).not.toContainText("Sync failed");
+  expect(okAppends(proxy, kept).length).toBe(1);
+  // The edit of the trashed space is held, not sent into a space the server no longer lists.
+  expect(okAppends(proxy, trashed)).toEqual([]);
+});
+
+test("an_unsent_edit_in_a_space_the_user_left_does_not_block_sync", async ({ browser }) => {
+  const owner = await device(browser);
+  const member = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("owner"));
+  const shared = await createCollection(owner.page, "Space to leave");
+  const memberAccount = await signupAndSignIn(member.page, uniqueAccount("leaver"));
+  const own = await createCollection(member.page, "Member's own space");
+  await invite(owner.page, member.page, "Space to leave", "editor");
+
+  await openAppSection(member.page, "Tasks");
+  await showSpace(member.page, shared);
+  const refusal = member.proxy.refuse(appends(shared), 503);
+  await createTask(member.page, "Unsent in the left space", { offline: true });
+  await expect.poll(() => pendingCount(member.page)).toBe(1);
+
+  // The owner removes the member, which rotates the key without them.
+  await syncNow(owner.page);
+  await openAppSection(owner.page, "Spaces");
+  await owner.page.locator("[data-space-id]").filter({ has: owner.page.getByText("Space to leave", { exact: true }) }).getByRole("link", { name: "Members and access" }).click();
+  owner.page.once("dialog", (dialog) => void dialog.accept());
+  await owner.page.getByText(memberAccount.username, { exact: false }).locator("..").getByRole("button", { name: "Remove access" }).click();
+  await expect(owner.page.getByText(`${memberAccount.username} was removed and the space key was rotated.`)).toBeVisible();
+  refusal.allow();
+
+  await syncNow(member.page);
+  await openAppSection(member.page, "Tasks");
+  await showSpace(member.page, own);
+  await createTask(member.page, "Sent in the member's own space");
+  await syncNow(member.page);
+  await expect(syncButton(member.page)).not.toContainText("Sync failed");
+  expect(okAppends(member.proxy, own).length).toBe(1);
+  expect(okAppends(member.proxy, shared)).toEqual([]);
+});
+
+test("an_edit_on_a_stuck_one_waits_and_an_independent_one_is_sent", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("stuck"));
+  const spaceId = await createCollection(page, "Stuck space");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Stuck task");
+  const stream = okAppends(proxy, spaceId)[0].envelope!.streamId;
+  await createTask(page, "Independent task");
+
+  // The server refuses the next edit of the first task: it is stuck.
+  const ofStuck = (request: ProxiedRequest) => appends(spaceId)(request) && request.envelope?.streamId === stream;
+  proxy.refuse(ofStuck, 422, "invalid_operation");
+  await editTask(page, "Stuck task", "Stuck task, first edit");
+  await expect.poll(() => proxy.seen(ofStuck).filter((request) => request.outcome === 422).length).toBe(1);
+
+  // An edit made on top of the stuck one waits; an edit of another task is sent.
+  await editTask(page, "Stuck task, first edit", "Stuck task, second edit");
+  await editTask(page, "Independent task", "Independent task, edited");
+  await syncNow(page);
+  await expect.poll(() => okAppends(proxy, spaceId).filter((request) => request.envelope?.streamId !== stream).length).toBe(2);
+  // The task's creation, then the refused edit; the edit on top of it was never sent.
+  expect(proxy.seen(ofStuck).map((request) => request.outcome)).toEqual([200, 422]);
+});
+
+test("a_lost_answer_then_a_rotation_leaves_nothing_queued", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("lost"));
+  const spaceId = await createCollection(page, "Lost answer space");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task before the loss");
+
+  // The server stores the edit, and its answer never reaches the browser.
+  proxy.loseAnswers(appends(spaceId));
+  await editTask(page, "Task before the loss", "Edit whose answer was lost");
+  await expect.poll(() => proxy.seen(appends(spaceId)).some((request) => request.outcome === "lost")).toBe(true);
+  const lost = proxy.seen(appends(spaceId)).find((request) => request.outcome === "lost")!.envelope!.clientOpId;
+
+  await rotate(page, "Lost answer space");
+  await openAppSection(page, "Tasks");
+  await expect(page.getByRole("heading", { name: "Edit whose answer was lost", exact: true })).toBeVisible();
+  await syncNow(page);
+  expect(await pendingCount(page)).toBe(0);
+  // The edit stayed the one the server has: sent again at most as it was, with the
+  // old key, which the server takes as a duplicate. The rotation queued nothing new.
+  const sent = proxy.seen(appends(spaceId)).filter((request) => request.envelope?.clientOpId === lost);
+  expect(sent.every((request) => request.envelope?.keyEpoch === 1)).toBe(true);
+  expect(sent.slice(1).every((request) => request.outcome === 200)).toBe(true);
+  const afterRotation = proxy.log.length;
+  await syncNow(page);
+  expect(proxy.log.slice(afterRotation).filter(appends(spaceId))).toEqual([]);
+  expect(await pendingCount(page)).toBe(0);
+  await expectEngineRequests(page, proxy, true);
+});
+
+test("an_unsent_edit_and_a_foreign_rotation_show_both_versions", async ({ browser }) => {
+  const owner = await device(browser);
+  const member = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("rotator"));
+  const spaceId = await createCollection(owner.page, "Rotated space");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Shared task");
+  await signupAndSignIn(member.page, uniqueAccount("editor"));
+  await invite(owner.page, member.page, "Rotated space", "editor");
+  await openAppSection(member.page, "Tasks");
+  await expect(member.page.getByRole("heading", { name: "Shared task", exact: true })).toBeVisible();
+
+  // The member's edit does not reach the server; the owner edits the same task and rotates.
+  const refusal = member.proxy.refuse(appends(spaceId), 503);
+  await editTask(member.page, "Shared task", "Member's version");
+  await expect.poll(() => pendingCount(member.page)).toBe(1);
+  await openAppSection(owner.page, "Tasks");
+  await editTask(owner.page, "Shared task", "Owner's version");
+  await rotate(owner.page, "Rotated space");
+  refusal.allow();
+
+  await syncNow(member.page);
+  await syncNow(member.page);
+  await openAppSection(member.page, "Tasks");
+  await expect(member.page.getByRole("heading", { name: "Owner's version", exact: true })).toBeVisible();
+  await expect(member.page.getByRole("heading", { name: "Member's version", exact: true })).toBeVisible();
+
+  // Without the member's branch the owner's version stays, and the owner's next edits arrive.
+  await deleteTask(member.page, "Member's version");
+  await expect(member.page.getByRole("heading", { name: "Owner's version", exact: true })).toBeVisible();
+  await openAppSection(owner.page, "Tasks");
+  await editTask(owner.page, "Owner's version", "Owner's next edit");
+  await syncNow(member.page);
+  await expect(member.page.getByRole("heading", { name: "Owner's next edit", exact: true })).toBeVisible();
+  await expectEngineRequests(member.page, member.proxy, true);
+});

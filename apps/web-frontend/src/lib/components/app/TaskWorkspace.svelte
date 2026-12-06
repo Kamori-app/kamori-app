@@ -177,7 +177,7 @@
     {:else}
         <div class="space-y-2">
             {#each openItems as item}
-                <article class="grid gap-3 border border-slate/15 bg-white/70 p-4 sm:grid-cols-[auto_1fr_auto]">
+                <article class="grid gap-3 border border-slate/15 bg-white/70 p-4 sm:grid-cols-[auto_1fr_auto]" data-item-id={item.resourceId} data-projection-id={item.projectionId}>
                     <input class="mt-1 size-5 accent-emerald-700" type="checkbox" checked={false} aria-label={tr("Complete task", "Выполнить задачу")} disabled={!canWrite || busy === `task-${item.resourceId}`} on:change={() => onToggle(item, true)} />
                     <div class="min-w-0">
                         <h2 class="font-semibold text-slate">{item.title}</h2>
@@ -203,7 +203,7 @@
             <h2 class="font-heading text-lg font-semibold text-slate">{tr("Completed", "Выполненные")}</h2>
             <div class="mt-2 space-y-2">
                 {#each completedItems as item}
-                    <article class="flex items-center gap-3 border border-slate/10 bg-sand/35 p-3">
+                    <article class="flex items-center gap-3 border border-slate/10 bg-sand/35 p-3" data-item-id={item.resourceId} data-projection-id={item.projectionId}>
                         <input class="size-5 accent-emerald-700" type="checkbox" checked aria-label={tr("Reopen task", "Вернуть задачу")} disabled={!canWrite} on:change={() => onToggle(item, false)} />
                         <div class="min-w-0 flex-1"><p class="truncate text-slate/60 line-through">{item.title}</p></div>
                         <Button variant="ghost" on:click={() => openEdit(item)} disabled={!canWrite}>{tr("Edit", "Изменить")}</Button>

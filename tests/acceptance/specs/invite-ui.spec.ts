@@ -20,13 +20,11 @@ for (const minutes of [15, 10080]) {
     const invites: any[] = [];
     const rotations: any[] = [];
     const requests: { path: string; authorization?: string; contentType?: string }[] = [];
-    await page.route(`${host.origin}/**`, async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      if (path === "/fixture.js" || path === "/crypto_core_lib_bg.wasm" || path === "/") { await route.continue(); return; }
-      const raw = request.postDataBuffer();
-      const payload: any = raw ? decode(raw) : undefined;
-      requests.push({ path, authorization: request.headers().authorization, contentType: request.headers()["content-type"] });
+    // The page and its engine worker both reach the host: `page.route` does not see the worker.
+    host.failures.length = 0;
+    host.api = async ({ path, headers, body }) => {
+      const payload: any = body.length ? decode(body) : undefined;
+      requests.push({ path, authorization: headers.authorization, contentType: headers["content-type"] });
       let response: any;
       if (path === "/spaces") response = { spaces: [{ space_id: space, key_epoch: epoch, role: "owner", history_start_seq: 0, current_state_start_seq: 0, encrypted_metadata: metadata, device_key_packages: devicePackages.has(epoch) ? [devicePackages.get(epoch)] : [] }] };
       else if (path === "/spaces/recovery-key-packages") response = { packages: recoveryPackages.has(epoch) ? [{ space_id: space, key_epoch: epoch, encrypted_key_package: recoveryPackages.get(epoch) }] : [] };
@@ -42,9 +40,9 @@ for (const minutes of [15, 10080]) {
         recoveryPackages.set(epoch, payload.remaining_recovery_packages[0].encrypted_key_package);
         response = { rotated: true, key_epoch: epoch };
       } else if (path === "/invite-codes") { invites.push(payload); response = { created: true, expires_at_unix_ms: 2000000000000 }; }
-      else throw new Error(`Unexpected sharing HTTP ${request.method()} ${path}`);
-      await route.fulfill({ status: 200, contentType: "application/msgpack", body: Buffer.from(encode(response)) });
-    });
+      else throw new Error(`Unexpected sharing HTTP ${path}`);
+      return encode(response);
+    };
     await page.evaluate(() => (window as any).inviteUi.mount());
     const expiry = page.getByLabel("Invite expiry");
     await expect(expiry).toBeVisible();
@@ -69,5 +67,7 @@ for (const minutes of [15, 10080]) {
     expect(Buffer.from(payload.encrypted_note).includes(Buffer.from("Synthetic encrypted welcome"))).toBe(false);
     expect(requests.find(request => request.path === "/invite-codes")).toEqual({ path: "/invite-codes", authorization: "Bearer synthetic-owner-access", contentType: "application/msgpack" });
     expect(rotations[0]).toMatchObject({ expected_key_epoch: 1, new_key_epoch: 2, base_space_seq: 0 });
+    expect(requests.some(request => request.path === "/operations" && request.authorization === "Bearer synthetic-owner-access")).toBe(true);
+    expect(host.failures).toEqual([]);
   });
 }

@@ -23,11 +23,12 @@ describe("service worker precache", () => {
   });
 
   test("sorts the names a real build emits", () => {
-    // `vite build` with the app creating the engine worker (2026-12-06): the
-    // engine's glue is inlined into the worker chunk, its module sits beside it.
+    // `vite build` of the app that syncs through the engine (Task 7a, 2026-12-06):
+    // the engine's glue is inlined into the worker chunk, its module sits beside
+    // it, and no other chunk carries engine code.
     for (const path of [
-      "/_app/immutable/workers/worker-BlFDD40f.js",
-      "/_app/immutable/workers/assets/kamori_engine_bg-B-_dEdBv.wasm",
+      "/_app/immutable/workers/worker-aTlmKtyf.js",
+      "/_app/immutable/workers/assets/kamori_engine_bg-DE1e88If.wasm",
     ]) expect(isEngineAsset(path)).toBe(true);
     expect(isEngineAsset("/_app/immutable/assets/crypto_core_lib_bg.nP1WzRV-.wasm")).toBe(false);
   });

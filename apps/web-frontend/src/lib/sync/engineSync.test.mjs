@@ -1,0 +1,252 @@
+import { describe, expect, test } from "bun:test";
+
+import {
+  RegisteredKeys,
+  applyCatalog,
+  bootstrapEngine,
+  callAgain,
+  engineErrorText,
+  replaceSpaces,
+  trashEntry,
+  viewItem,
+} from "./engineSync.ts";
+
+const SPACE_A = "00000000-0000-4000-8000-00000000000a";
+const SPACE_B = "00000000-0000-4000-8000-00000000000b";
+const SPACE_C = "00000000-0000-4000-8000-00000000000c";
+
+const space = (spaceId, keyEpoch = 1, syncStartSeq = "0") => ({
+  spaceId,
+  name: `Space ${spaceId.slice(-1)}`,
+  keyEpoch,
+  key: new Uint8Array(32).fill(keyEpoch),
+  syncStartSeq,
+  readOnly: false,
+});
+
+/** An engine client whose calls are logged; `leader` says whether this tab owns the engine. */
+function fakeClient({ leader = true, answers = {} } = {}) {
+  const calls = [];
+  const client = {
+    leader,
+    get isLeader() {
+      return client.leader;
+    },
+    async call(method, args) {
+      calls.push([method, args]);
+      const answer = answers[method];
+      if (typeof answer === "function") return answer(...args);
+      return answer ?? null;
+    },
+  };
+  return { client, calls, methods: () => calls.map(([method]) => method) };
+}
+
+describe("the catalog in the engine", () => {
+  test("the owner registers new keys, forgets vanished spaces, remembers, holds, in that order", async () => {
+    const keys = new RegisteredKeys();
+    const { client, calls, methods } = fakeClient();
+    await applyCatalog(client, keys, { spaces: [space(SPACE_A), space(SPACE_B)], listedIds: [SPACE_A, SPACE_B] });
+    expect(methods()).toEqual(["registerSpaceKey", "registerSpaceKey", "rememberSpaces", "holdEditsOfMissingSpaces"]);
+    expect(calls[0][1]).toEqual([SPACE_A, 1, space(SPACE_A).key, "0"]);
+
+    calls.length = 0;
+    // B left the account, A rotated its key, C is listed without a key on this device.
+    await applyCatalog(client, keys, {
+      spaces: [space(SPACE_A, 2, "17")],
+      listedIds: [SPACE_A, SPACE_C],
+    });
+    expect(methods()).toEqual(["registerSpaceKey", "unregisterSpaceKey", "rememberSpaces", "holdEditsOfMissingSpaces"]);
+    expect(calls[0][1]).toEqual([SPACE_A, 2, space(SPACE_A, 2).key, "17"]);
+    expect(calls[1][1]).toEqual([SPACE_B]);
+    expect(calls[2][1]).toEqual([[space(SPACE_A, 2, "17")]]);
+    expect(calls[3][1]).toEqual([[SPACE_A, SPACE_C]]);
+  });
+
+  test("an unchanged key is not registered again", async () => {
+    const keys = new RegisteredKeys();
+    const { client, methods, calls } = fakeClient();
+    const catalog = { spaces: [space(SPACE_A)], listedIds: [SPACE_A] };
+    await applyCatalog(client, keys, catalog);
+    calls.length = 0;
+    await applyCatalog(client, keys, catalog);
+    expect(methods()).toEqual(["rememberSpaces", "holdEditsOfMissingSpaces"]);
+  });
+
+  test("a follower tab touches no key and asks for no handover", async () => {
+    const keys = new RegisteredKeys();
+    const { client, methods } = fakeClient({ leader: false });
+    const applied = await applyCatalog(client, keys, { spaces: [space(SPACE_A)], listedIds: [SPACE_A] });
+    expect(applied).toBe(false);
+    expect(methods()).toEqual([]);
+  });
+
+  test("a tab that lets go of the engine midway stops before the next key", async () => {
+    const keys = new RegisteredKeys();
+    const { client, methods } = fakeClient();
+    client.call = ((call) => async (method, args) => {
+      const result = await call(method, args);
+      client.leader = false;
+      return result;
+    })(client.call);
+    const applied = await applyCatalog(client, keys, {
+      spaces: [space(SPACE_A), space(SPACE_B)],
+      listedIds: [SPACE_A, SPACE_B],
+    });
+    expect(applied).toBe(false);
+    expect(methods()).toEqual(["registerSpaceKey"]);
+  });
+});
+
+describe("the bootstrap", () => {
+  const openOptions = { scope: "scope", masterKey: new Uint8Array(32), cloudBaseUrl: "http://127.0.0.1:1", deviceIdentity: { deviceId: "d", signingPrivateKey: new Uint8Array(32) }, account: "alice" };
+
+  test("opens the engine, registers the catalog's keys, then remembers its spaces", async () => {
+    const keys = new RegisteredKeys();
+    const { client: engine, methods } = fakeClient();
+    await bootstrapEngine(engine, { open: openOptions, catalog: { spaces: [space(SPACE_A)], listedIds: [SPACE_A] }, keys, onSetAside() {} });
+    expect(methods()).toEqual(["open", "registerSpaceKey", "rememberSpaces"]);
+    expect(keys.epochOf(SPACE_A)).toBe(1);
+  });
+
+  test("without a catalog it only opens the engine", async () => {
+    const keys = new RegisteredKeys();
+    keys.registered(SPACE_B, 3);
+    const { client: engine, methods } = fakeClient();
+    await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside() {} });
+    expect(methods()).toEqual(["open"]);
+    // A new engine knows no key yet.
+    expect(keys.epochOf(SPACE_B)).toBe(undefined);
+  });
+
+  test("an unreadable cache is set aside and opened again, and the page is told", async () => {
+    const keys = new RegisteredKeys();
+    let opens = 0;
+    let told = 0;
+    const { client: engine, methods, calls } = fakeClient({
+      answers: {
+        open: () => {
+          opens += 1;
+          if (opens === 1) throw { code: "cache_unreadable", message: "the key does not open the cache" };
+          return null;
+        },
+        setAsideUnreadable: () => ({ generation: "1" }),
+      },
+    });
+    await bootstrapEngine(engine, { open: openOptions, catalog: null, keys, onSetAside: () => (told += 1) });
+    expect(methods()).toEqual(["open", "setAsideUnreadable", "open"]);
+    expect(calls[1][1]).toEqual([{ scope: "scope", masterKey: openOptions.masterKey }]);
+    expect(told).toBe(1);
+  });
+
+  test("another failure to open is the bootstrap's failure", async () => {
+    const { client: engine } = fakeClient({
+      answers: { open: () => { throw { code: "storage_unavailable", message: "no OPFS" }; } },
+    });
+    await expect(
+      bootstrapEngine(engine, { open: openOptions, catalog: null, keys: new RegisteredKeys(), onSetAside() {} }),
+    ).rejects.toEqual({ code: "storage_unavailable", message: "no OPFS" });
+  });
+});
+
+describe("a call the engine restarted under", () => {
+  test("is made again with the same arguments", async () => {
+    const seen = [];
+    let failures = 2;
+    const result = await callAgain(async () => {
+      seen.push("call");
+      if (failures-- > 0) throw { code: "engine_restarted", message: "call again" };
+      return "saved";
+    });
+    expect(result).toBe("saved");
+    expect(seen.length).toBe(3);
+  });
+
+  test("gives up after a few times, so a call that traps every time cannot loop", async () => {
+    let calls = 0;
+    await expect(callAgain(async () => {
+      calls += 1;
+      throw { code: "engine_restarted", message: "call again" };
+    })).rejects.toMatchObject({ code: "engine_restarted" });
+    expect(calls).toBe(3);
+  });
+
+  test("any other error is not repeated", async () => {
+    let calls = 0;
+    await expect(callAgain(async () => {
+      calls += 1;
+      throw { code: "missing_key", message: "no key" };
+    })).rejects.toMatchObject({ code: "missing_key" });
+    expect(calls).toBe(1);
+  });
+});
+
+describe("what the view shows", () => {
+  test("a branch becomes an item of the editors", () => {
+    expect(viewItem({
+      spaceId: SPACE_A,
+      itemId: "item",
+      projectionId: "branch",
+      headOperationId: "head",
+      kind: "task",
+      fields: { title: { type: "text", value: "Buy milk" }, completed: { type: "boolean", value: true } },
+      payload: "BEGIN:VCALENDAR",
+      conflict: true,
+    })).toEqual({
+      spaceId: SPACE_A,
+      resourceId: "item",
+      projectionId: "branch",
+      kind: "task",
+      title: "Buy milk",
+      completed: true,
+      fields: { title: { type: "text", value: "Buy milk" }, completed: { type: "boolean", value: true } },
+      headOperationId: "head",
+      conflict: true,
+    });
+  });
+
+  test("a branch whose text the core cannot read is still listed", () => {
+    const item = viewItem({
+      spaceId: SPACE_A, itemId: "item", projectionId: "item", headOperationId: "head",
+      kind: "contact", fields: null, payload: null, conflict: false,
+    });
+    expect(item.fields).toEqual({});
+    expect(item.title).toBe("");
+    expect(item.completed).toBe(false);
+  });
+
+  test("a deleted branch becomes a trash entry", () => {
+    expect(trashEntry({
+      spaceId: SPACE_A, itemId: "item", projectionId: "item", kind: "contact",
+      tombstoneOperationId: "tomb", restorable: true,
+      fields: { title: { type: "text", value: "Ada" } }, deletedAtMs: null,
+    })).toEqual({
+      spaceId: SPACE_A, itemId: "item", projectionId: "item", kind: "contact",
+      title: "Ada", tombstoneOperationId: "tomb", restorable: true,
+    });
+  });
+
+  test("the items of changed spaces are replaced and the others kept", () => {
+    const current = [{ spaceId: SPACE_A, id: 1 }, { spaceId: SPACE_B, id: 2 }, { spaceId: SPACE_A, id: 3 }];
+    expect(replaceSpaces(current, [SPACE_A], [{ spaceId: SPACE_A, id: 4 }])).toEqual([
+      { spaceId: SPACE_B, id: 2 },
+      { spaceId: SPACE_A, id: 4 },
+    ]);
+  });
+});
+
+describe("engine errors on the page", () => {
+  test("a newer Kamori in another tab asks for a reload", () => {
+    expect(engineErrorText({ code: "protocol_mismatch", message: "x" }, "en")).toBe("Kamori was updated in another tab. Reload this page.");
+    expect(engineErrorText({ code: "protocol_mismatch", message: "x" }, "ru")).toBe("Kamori обновился в другой вкладке. Обновите страницу.");
+  });
+
+  test("another code gets a general phrase that names it", () => {
+    expect(engineErrorText({ code: "branch_changed", message: "moved" }, "en")).toBe("Kamori could not finish this (branch_changed).");
+    expect(engineErrorText({ code: "branch_changed", message: "moved" }, "ru")).toBe("Kamori не удалось выполнить это действие (branch_changed).");
+  });
+
+  test("a plain error keeps its message", () => {
+    expect(engineErrorText(new Error("Reader access does not allow changes."), "en")).toBe("Reader access does not allow changes.");
+  });
+});
