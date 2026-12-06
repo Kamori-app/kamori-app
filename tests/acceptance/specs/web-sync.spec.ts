@@ -1899,3 +1899,27 @@ test("a_wrong_invite_code_is_said_in_words", async ({ browser }) => {
   await page.getByRole("button", { name: /^(Redeem Code|Принять код)$/ }).click();
   await expect(page.getByText("Не удалось принять приглашение: Код приглашения неверен или истёк.", { exact: true })).toBeVisible();
 });
+
+test("the_owner_redeeming_their_own_invite_is_told_they_own_the_space", async ({ browser }) => {
+  // The server refuses with `conflict` only for the owner (`AlreadyOwner`); "sync and try again" would be wrong.
+  const { page } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("ownredeem"));
+  await createCollection(page, "Space the owner invites to");
+  await openMembers(page, "Space the owner invites to");
+  await generateButton(page).click();
+  await expect(page.getByText("Invite code generated.")).toBeVisible();
+  const code = (await page.getByText(inviteCodePattern, { exact: true }).textContent())?.trim() ?? "";
+  await openAppSection(page, "Spaces");
+  await page.getByRole("link", { name: "Redeem invite code" }).click();
+  await page.getByPlaceholder("ABCD-EFGH-JKLM-NPQR").fill(code);
+  await page.getByRole("button", { name: "Redeem Code" }).click();
+  await expect(
+    page.getByText("Invite redemption failed: You are the owner of this space. Its invite codes are for other people.", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText(/Sync and try again/)).toHaveCount(0);
+  await chooseLanguage(page, "RU");
+  await page.getByRole("button", { name: /^(Redeem Code|Принять код)$/ }).click();
+  await expect(
+    page.getByText("Не удалось принять приглашение: Вы владелец этого пространства. Его коды приглашения — для других людей.", { exact: true }),
+  ).toBeVisible();
+});

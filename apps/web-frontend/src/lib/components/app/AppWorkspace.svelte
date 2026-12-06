@@ -39,7 +39,7 @@
         editNotSavedText,
         isEngineError,
     } from "#lib/sync/engineSync.ts";
-    import { bothLanguages, stopReasonText } from "#lib/sync/engineText.ts";
+    import { bothLanguages, inviteRedeemErrorText, stopReasonText } from "#lib/sync/engineText.ts";
     import {
         currentEngine,
         nextEngineLifetime,
@@ -639,7 +639,7 @@
                 clientOpId,
             ]));
             submitAttempts.settled(attempt);
-                sendInBackground(item.spaceId, false);
+            sendInBackground(item.spaceId, false);
             setNotice(completed
                 ? localized("Task completed.", "Задача выполнена.")
                 : localized("Task reopened.", "Задача снова открыта."));
@@ -668,7 +668,7 @@
                 clientOpId,
             ]));
             submitAttempts.settled(attempt);
-                sendInBackground(item.spaceId, false);
+            sendInBackground(item.spaceId, false);
             setNotice(localized(
                 "Item moved to Trash. You can restore it from the Trash section.",
                 "Элемент перемещён в корзину. Его можно восстановить в разделе «Корзина».",
@@ -691,7 +691,7 @@
                 engineCall("restoreItem", [item.spaceId, item.tombstoneOperationId, clientOpId]),
             );
             submitAttempts.settled(attempt);
-                sendInBackground(item.spaceId, false);
+            sendInBackground(item.spaceId, false);
             notify(
                 localized(
                     "Item restored from Trash.",
@@ -2031,10 +2031,7 @@
             // The other tabs, and the catalog of this one, learn of the space.
             spacesChangedHere();
         } catch (error) {
-            // The server answers a wrong or expired code with `invalid_request`.
-            const message = (error as { code?: unknown })?.code === "invalid_request"
-                ? localized("The invite code is invalid or has expired.", "Код приглашения неверен или истёк.")
-                : engineErrorText(error, $locale);
+            const message = inviteRedeemErrorText(error, $locale);
             setNotice(`${localized("Invite redemption failed", "Не удалось принять приглашение")}: ${message}`);
         } finally {
             clearLoading();

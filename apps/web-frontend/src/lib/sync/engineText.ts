@@ -2,7 +2,7 @@
 // codes of the engine protocol, the reasons a space stopped syncing, and the
 // server's reasons for refusing an edit. The meaning follows the desktop app's
 // dictionary. An unknown code gets the general phrase with the code.
-import { RequestTimeoutError } from "../api/msgpack";
+import { HttpStatusError, RequestTimeoutError } from "../api/msgpack";
 import { RELOAD_TEXT } from "../engine/client";
 import type { EngineError, EngineErrorCode } from "../engine/protocol";
 
@@ -247,6 +247,34 @@ export function engineErrorText(error: unknown, locale: TextLocale): string {
     return generalText(`HTTP ${refusal.status}`, locale);
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The server's codes when it refuses to redeem an invite, where the generic text
+ * would mislead. `invalid_request` is a wrong, used up or expired code. `conflict`
+ * is only the owner of the space redeeming its own invite (`AlreadyOwner`), so
+ * "sync and try again" would be wrong advice there.
+ */
+export const INVITE_REDEEM_TEXT: Record<string, Phrase> = {
+  invalid_request: {
+    en: "The invite code is invalid or has expired.",
+    ru: "Код приглашения неверен или истёк.",
+  },
+  conflict: {
+    en: "You are the owner of this space. Its invite codes are for other people.",
+    ru: "Вы владелец этого пространства. Его коды приглашения — для других людей.",
+  },
+};
+
+/**
+ * Why redeeming an invite failed, as the page says it. Only a refusal of the server
+ * (`HttpStatusError`) is read by its code; any other failure gets `engineErrorText`.
+ */
+export function inviteRedeemErrorText(error: unknown, locale: TextLocale): string {
+  if (error instanceof HttpStatusError && error.code && has(INVITE_REDEEM_TEXT, error.code)) {
+    return INVITE_REDEEM_TEXT[error.code][locale];
+  }
+  return engineErrorText(error, locale);
 }
 
 /** The same text in both languages, for a store that the page shows later. */

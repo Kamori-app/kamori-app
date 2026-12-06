@@ -7,6 +7,7 @@ import {
   bothLanguages,
   engineErrorText,
   heldReasonText,
+  inviteRedeemErrorText,
   stopReasonText,
 } from "./engineText.ts";
 
@@ -131,5 +132,41 @@ describe("the phrases of the engine's codes", () => {
 
   test("both_languages_are_kept_for_a_later_switch", () => {
     expect(bothLanguages((locale) => stopReasonText("offline", locale))).toEqual({ en: "No connection", ru: "Нет соединения" });
+  });
+});
+
+describe("inviteRedeemErrorText", () => {
+  const refusal = (status, code) =>
+    new HttpStatusError("server text", status, { code, request_id: "r" });
+
+  test("a_wrong_or_expired_code_is_said_as_such", () => {
+    expect(inviteRedeemErrorText(refusal(400, "invalid_request"), "en")).toBe("The invite code is invalid or has expired.");
+    expect(inviteRedeemErrorText(refusal(400, "invalid_request"), "ru")).toBe("Код приглашения неверен или истёк.");
+  });
+
+  test("the_owner_redeeming_their_own_invite_is_told_they_own_the_space", () => {
+    const en = inviteRedeemErrorText(refusal(409, "conflict"), "en");
+    const ru = inviteRedeemErrorText(refusal(409, "conflict"), "ru");
+    expect(en).toBe("You are the owner of this space. Its invite codes are for other people.");
+    expect(ru).toBe("Вы владелец этого пространства. Его коды приглашения — для других людей.");
+    expect(en).not.toContain("Sync");
+    expect(ru).not.toContain("Синхронизируйте");
+  });
+
+  test("other_actions_keep_the_generic_conflict_text", () => {
+    expect(engineErrorText(refusal(409, "conflict"), "en")).toContain("Sync and try again");
+  });
+
+  test("only_a_refusal_of_the_server_is_read_by_its_code", () => {
+    // A thing that only looks like a refusal is said as any other error.
+    const lookalike = Object.assign(new Error("local failure"), { code: "conflict" });
+    expect(inviteRedeemErrorText(lookalike, "en")).toBe("local failure");
+    expect(inviteRedeemErrorText({ code: "invalid_request" }, "en")).not.toBe("The invite code is invalid or has expired.");
+  });
+
+  test("any_other_refusal_says_what_the_generic_text_says", () => {
+    const tooMany = refusal(429, "rate_limited");
+    expect(inviteRedeemErrorText(tooMany, "ru")).toBe(engineErrorText(tooMany, "ru"));
+    expect(inviteRedeemErrorText(new RequestTimeoutError(), "en")).toBe(engineErrorText(new RequestTimeoutError(), "en"));
   });
 });
