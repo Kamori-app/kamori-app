@@ -1771,7 +1771,6 @@ fn pim_kind(kind: DavResourceKind, payload: &str) -> Result<PimResourceKind> {
     }
 }
 
-/// Name of a security space's cursor.
 /// One signed snapshot under the new key for each confirmed item.
 fn seal_rotation_snapshots(
     space_id: Uuid,
@@ -1830,6 +1829,7 @@ fn seal_rotation_snapshots(
         .collect()
 }
 
+/// Name of a security space's cursor.
 fn sync_scope(space_id: Uuid) -> String {
     format!("space:{space_id}")
 }
