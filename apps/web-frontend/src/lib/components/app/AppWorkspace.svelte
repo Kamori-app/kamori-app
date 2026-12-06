@@ -2229,7 +2229,11 @@
                         account: username,
                         accessToken: tokenStore.getAccessToken() ?? undefined,
                     },
-                    catalog: engineCatalog,
+                    // No catalog here: one this tab kept as a follower can be old, and a
+                    // bootstrap never holds spaces as missing on it. The engine starts
+                    // from the spaces its cache remembers; the pass that follows the
+                    // `leader` event fetches the catalog and holds what it no longer lists.
+                    catalog: null,
                     keys: engineKeys,
                     onRemembered: (spaces) => {
                         // Until a catalog comes, the spaces the cache remembers are the list.

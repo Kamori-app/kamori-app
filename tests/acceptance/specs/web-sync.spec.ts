@@ -521,16 +521,19 @@ test("a_space_joined_in_another_tab_is_registered_by_the_owner", async ({ browse
   await showSpace(follower, shared);
   await expect(follower.getByRole("heading", { name: "Task of the joined space", exact: true })).toBeVisible();
 
-  // The owner tab's worker read the joined space; the follower's never read anything,
-  // so the follower neither registered the key nor took the engine over.
-  const ownerWorker = member.page.workers().find((worker) => worker.url().includes("/_app/immutable/workers/"));
-  expect(ownerWorker, "the owner tab's engine worker").toBeTruthy();
-  const ownerReads = await ownerWorker!.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
-  expect(ownerReads.some((name) => name.startsWith(`${member.proxy.origin}/operations?space_id=${shared}`))).toBe(true);
-  for (const worker of follower.workers()) {
-    const reads = await worker.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
-    expect(reads.filter((name) => name.startsWith(`${member.proxy.origin}/operations`))).toEqual([]);
-  }
+  // Every tab has a worker; only the owner's has the lock and an engine. The owner
+  // tab's worker read the joined space. The follower's worker, still waiting for the
+  // lock, read nothing: the follower neither registered the key nor took the engine
+  // over, so the owner never changed.
+  const engineWorkers = (page: Page) => page.workers().filter((worker) => worker.url().includes("/_app/immutable/workers/"));
+  const reads = async (page: Page) => {
+    const workers = engineWorkers(page);
+    expect(workers, "one engine worker per tab").toHaveLength(1);
+    const names = await workers[0].evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
+    return names.filter((name) => name.startsWith(`${member.proxy.origin}/operations`));
+  };
+  expect((await reads(member.page)).some((name) => name.startsWith(`${member.proxy.origin}/operations?space_id=${shared}`))).toBe(true);
+  expect(await reads(follower)).toEqual([]);
 });
 
 test("cached_spaces_stay_usable_when_the_catalog_cannot_be_fetched", async ({ browser }) => {
