@@ -136,11 +136,13 @@ export const editedFields = (
 };
 
 /**
- * The form's fields, where each one the user did not touch is its stored value (a
- * cleared field for one the core does not list). A form shows a field in its own
- * way: it trims text, joins categories with commas and splits them again, shows a
- * priority it cannot read as none. Saved as the form made it, such a field would
- * change what the user did not change. `shown` is what the form made of the stored
+ * The form's fields, where each one the user did not touch is its stored value. A
+ * form shows a field in its own way: it trims text, joins categories with commas and
+ * splits them again, shows a priority it cannot read as none. Saved as the form made
+ * it, such a field would change what the user did not change. An untouched field the
+ * core does not list (it could not read the line, or there is none) is left out: an
+ * edit that carries the whole form on top of a stored version (`saveAttempt`) would
+ * remove that line with a cleared field. `shown` is what the form made of the stored
  * version when it opened; without it, every field is the user's.
  */
 export const keepUntouched = (
@@ -149,12 +151,13 @@ export const keepUntouched = (
   stored: Record<string, PimValue>,
 ): Record<string, PimValue> => {
   if (!shown) return submitted;
-  return Object.fromEntries(Object.entries(submitted).map(([name, value]) => [
-    name,
-    name in shown && JSON.stringify(shown[name]) === JSON.stringify(value)
-      ? stored[name] ?? { type: "null" }
-      : value,
-  ]));
+  const kept: Record<string, PimValue> = {};
+  for (const [name, value] of Object.entries(submitted)) {
+    const untouched = name in shown && JSON.stringify(shown[name]) === JSON.stringify(value);
+    if (!untouched) kept[name] = value;
+    else if (stored[name] !== undefined) kept[name] = stored[name];
+  }
+  return kept;
 };
 
 export const localDateTimeToTemporal = (

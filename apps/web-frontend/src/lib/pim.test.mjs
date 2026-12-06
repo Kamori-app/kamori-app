@@ -71,11 +71,12 @@ describe("PIM edits", () => {
       priority: { type: "integer", value: 0 },
     };
     const submitted = { ...shown, title: text("New") };
+    // An untouched field the core does not list is left out: a cleared one would
+    // remove the line the core could not read when an edit carries the whole form.
     expect(keepUntouched(submitted, shown, stored)).toEqual({
       title: text("New"),
       categories: stored.categories,
       notes: stored.notes,
-      priority: cleared,
     });
     // A field the user changed is the user's, even back to what the form showed first.
     expect(keepUntouched({ ...shown, notes: text("Changed") }, shown, stored).notes).toEqual(text("Changed"));

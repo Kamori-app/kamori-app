@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { editedFields, keepUntouched } from "../pim.ts";
 import {
   RegisteredKeys,
   SubmitAttempts,
@@ -289,6 +290,30 @@ describe("a resubmit with other fields", () => {
     await saveAttempt(attempts, "editor-1", edit("Second"), core.upsert);
     expect(core.calls).toHaveLength(1);
     expect(core.calls[0].edit).toEqual(edit("Second"));
+  });
+
+  test("the edit on top of a stored version leaves out a line the core cannot read and the user did not touch", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    const field = (value) => ({ type: "text", value });
+    const existing = { itemId: "item-1", projectionId: "p", expectedHeadOperationId: "head-0" };
+    // The core left out PRIORITY:9007199254740993; the task editor shows it as none.
+    const stored = { title: field("A") };
+    const shown = { title: field("A"), priority: { type: "integer", value: 0 } };
+    // As AppWorkspace saves an editor's fields.
+    const submit = (title) => {
+      const form = keepUntouched({ ...shown, title: field(title) }, shown, stored);
+      return saveAttempt(attempts, "editor-1", { kind: "task", ...existing, fields: editedFields("task", stored, form) },
+        core.upsert, form);
+    };
+    core.loseNextAnswer();
+    await expect(submit("B")).rejects.toBeDefined();
+
+    await submit("C");
+
+    // A cleared priority on top would remove the line the user never saw.
+    expect(core.calls).toHaveLength(3);
+    expect(core.calls[2].edit.fields).toEqual({ title: field("C") });
   });
 
   test("an edit whose changes were taken back carries them back on top of the stored version", async () => {
