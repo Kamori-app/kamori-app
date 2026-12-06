@@ -1236,6 +1236,7 @@
                     fields,
                 },
                 (edit, clientOpId) => engineCall("upsertItem", [spaceId, edit, clientOpId]),
+                { ...requestedFields, ...(fields.dtstamp ? { dtstamp: fields.dtstamp } : {}) },
             ));
         } catch (error) {
             const message = engineErrorText(error, $locale);
@@ -2224,9 +2225,12 @@
         if (!client?.isLeader) return;
         if (engineKeys.epochOf(space.spaceId) === space.keyEpoch) return;
         try {
-            await callAgain(() =>
-                client.call("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]),
-            );
+            await callAgain(() => {
+                // Asked again before every try: a tab that lost the engine meanwhile
+                // would take it back with a key.
+                if (!client.isLeader) throw new Error("This tab no longer owns the engine.");
+                return client.call("registerSpaceKey", [space.spaceId, space.keyEpoch, space.key, space.syncStartSeq]);
+            });
             engineKeys.registered(space.spaceId, space.keyEpoch);
         } catch (error) {
             // The space exists on the server: the catalog fetched next registers it.

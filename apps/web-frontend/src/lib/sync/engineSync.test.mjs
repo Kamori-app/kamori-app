@@ -273,6 +273,30 @@ describe("a resubmit with other fields", () => {
     expect(core.calls[0].edit).toEqual(edit("Second"));
   });
 
+  test("an edit whose changes were taken back carries them back on top of the stored version", async () => {
+    const attempts = new SubmitAttempts();
+    const core = engine();
+    const field = (value) => ({ type: "text", value });
+    const existing = { itemId: "item-1", projectionId: "p", expectedHeadOperationId: "head-0" };
+    // Attempt 1 changes the title A -> B: only the changed field is sent, and the answer is lost.
+    core.loseNextAnswer();
+    await expect(saveAttempt(attempts, "editor-1", { kind: "task", ...existing, fields: { title: field("B") } }, core.upsert, {
+      title: field("B"),
+      notes: { type: "null" },
+    })).rejects.toBeDefined();
+
+    // Attempt 2 sets the title back to A and adds a note: its changes say nothing of the title.
+    await saveAttempt(attempts, "editor-1", { kind: "task", ...existing, fields: { notes: field("X") } }, core.upsert, {
+      title: field("A"),
+      notes: field("X"),
+    });
+
+    // The stored version has title B: the edit on top of it carries every field of the form.
+    expect(core.calls).toHaveLength(3);
+    expect(core.calls[2].edit.fields).toEqual({ title: field("A"), notes: field("X") });
+    expect(core.calls[2].edit.expectedHeadOperationId).toBe(core.calls[0].clientOpId);
+  });
+
   test("a follow-up whose answer is lost is repeated, and later fields go on top again", async () => {
     const attempts = new SubmitAttempts();
     const core = engine();

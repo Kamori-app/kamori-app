@@ -207,12 +207,17 @@ export class SubmitAttempts {
  * engine answers the edit an earlier submit wrote, if one did: when that edit carried
  * other fields, the current ones are saved on top of it under an id of their own,
  * which a later resubmit repeats in turn. One item, holding the latest fields.
+ *
+ * `form` is every field of the form (a cleared one as null). `edit.fields` may hold
+ * only what changed from the version the editor opened; the edit on top of a stored
+ * version carries the whole form, so that a change taken back is taken back there too.
  */
 export async function saveAttempt(
   attempts: SubmitAttempts,
   attempt: string,
   edit: ItemEdit,
   upsert: (edit: ItemEdit, clientOpId: string) => Promise<SavedUpsert>,
+  form: ItemEdit["fields"] = edit.fields,
 ): Promise<SavedUpsert> {
   // The time stamp of each submit is not a change of the user's.
   const { dtstamp: _stamp, ...compared } = edit.fields;
@@ -229,7 +234,7 @@ export async function saveAttempt(
       kind: edit.kind,
       projectionId: saved.projectionId,
       expectedHeadOperationId: saved.operationId,
-      fields: edit.fields,
+      fields: form,
     };
   }
 }
