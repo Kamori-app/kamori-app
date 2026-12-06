@@ -27,6 +27,7 @@
     import { notify } from "#lib/stores/notifications.ts";
     import { requestManualSync, resetSyncState } from "#lib/stores/sync.ts";
     import { signOutEngine } from "#lib/sync/engineSession.ts";
+    import { retryPendingRemovalsOnce } from "#lib/engine/files.ts";
 
     const copy = {
         en: {
@@ -199,6 +200,8 @@
     };
 
     onMount(() => {
+        // Engine files that an account deletion could not remove go now.
+        void retryPendingRemovalsOnce();
         if (!$appState.accessToken) {
             void (async () => {
                 try {

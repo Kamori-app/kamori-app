@@ -60,3 +60,96 @@ export async function removeEngineFiles(scope: string): Promise<void> {
     await removeDirectory(storage, scope);
   }
 }
+
+// --- Files a removal left behind ----------------------------------------------------
+
+/**
+ * The `localStorage` key of the accounts whose engine files a removal could not
+ * delete: a list of scopes (hashes), nothing else. The next start removes them.
+ */
+export const PENDING_REMOVALS_KEY = "kamori-web-engine:pending-removals";
+
+/** The part of `localStorage` the pending removals use. */
+export interface RemovalStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+const SCOPE_PATTERN = /^[0-9a-f]{64}$/;
+
+const browserStorage = (): RemovalStorage | null => {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    // Storage is blocked for this page.
+    return null;
+  }
+};
+
+function pendingScopes(storage: RemovalStorage): string[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(storage.getItem(PENDING_REMOVALS_KEY) ?? "[]");
+  } catch {
+    return [];
+  }
+  return Array.isArray(value)
+    ? [...new Set(value.filter((scope): scope is string => typeof scope === "string" && SCOPE_PATTERN.test(scope)))]
+    : [];
+}
+
+function keepPendingScopes(storage: RemovalStorage, scopes: string[]): void {
+  if (scopes.length === 0) storage.removeItem(PENDING_REMOVALS_KEY);
+  else storage.setItem(PENDING_REMOVALS_KEY, JSON.stringify(scopes));
+}
+
+/** Records that `scope`'s engine files are still there, for the next start to remove. */
+export function rememberPendingRemoval(scope: string, storage: RemovalStorage | null = browserStorage()): void {
+  if (!storage) return;
+  try {
+    const scopes = pendingScopes(storage);
+    if (!scopes.includes(scope)) keepPendingScopes(storage, [...scopes, scope]);
+  } catch {
+    // Storage is full or blocked: the files stay until the account's data is deleted again.
+  }
+}
+
+/**
+ * Removes the engine files a removal left behind, one account after another, and
+ * forgets each one it removed; the others wait for the next start.
+ */
+export async function retryPendingRemovals(
+  remove: (scope: string) => Promise<void> = removeEngineFiles,
+  storage: RemovalStorage | null = browserStorage(),
+): Promise<void> {
+  if (!storage) return;
+  let scopes: string[];
+  try {
+    scopes = pendingScopes(storage);
+    // Drop what is not a list of scopes.
+    keepPendingScopes(storage, scopes);
+  } catch {
+    return;
+  }
+  for (const scope of scopes) {
+    try {
+      await remove(scope);
+    } catch {
+      continue;
+    }
+    try {
+      keepPendingScopes(storage, pendingScopes(storage).filter((pending) => pending !== scope));
+    } catch {
+      return;
+    }
+  }
+}
+
+let retried: Promise<void> | null = null;
+
+/** The removal of what an earlier removal left, once per page: the app's start runs it before any engine. */
+export function retryPendingRemovalsOnce(): Promise<void> {
+  retried ??= retryPendingRemovals().catch(() => {});
+  return retried;
+}

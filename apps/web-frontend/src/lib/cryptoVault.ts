@@ -2,7 +2,8 @@ import { browser } from "$app/env";
 import { decode, encode } from "@msgpack/msgpack";
 import { get } from "svelte/store";
 
-import { removeEngineFiles } from "#lib/engine/files.ts";
+import { announceSignOut, RELOAD_TEXT } from "#lib/engine/client.ts";
+import { rememberPendingRemoval, removeEngineFiles } from "#lib/engine/files.ts";
 import { locale } from "#lib/i18n.ts";
 import {
   decryptVaultBytes,
@@ -92,6 +93,25 @@ export const deriveDataRecoveryVerifier = async (
 
 /** The notice of an upgrade that a tab of an older version blocks, while it does. */
 let blockedNotice: string | null = null;
+/** Whether this page has said that a newer Kamori took the vault and it must reload. */
+let reloadAsked = false;
+
+const dismissBlockedNotice = () => {
+  if (blockedNotice) {
+    dismissNotification(blockedNotice);
+    blockedNotice = null;
+  }
+};
+
+/**
+ * A newer Kamori in another tab has upgraded the vault: this page's code no longer
+ * fits it, so it asks once, and for good, to be reloaded.
+ */
+const askToReload = () => {
+  if (reloadAsked) return;
+  reloadAsked = true;
+  notify(RELOAD_TEXT[get(locale)], { kind: "error", source: "Kamori", persistent: true });
+};
 
 const openDatabase = (): Promise<IDBDatabase> => {
   if (!browser || !window.indexedDB) {
@@ -130,16 +150,22 @@ const openDatabase = (): Promise<IDBDatabase> => {
       });
     };
     request.onsuccess = () => {
-      if (blockedNotice) {
-        dismissNotification(blockedNotice);
-        blockedNotice = null;
-      }
+      dismissBlockedNotice();
       const database = request.result;
-      // A newer version upgrades the vault: this connection does not block it.
-      database.onversionchange = () => database.close();
+      // A newer version upgrades the vault: this connection does not block it,
+      // and this page is now the old tab, which asks to be reloaded.
+      database.onversionchange = () => {
+        database.close();
+        askToReload();
+      };
       resolve(database);
     };
-    request.onerror = () => reject(request.error ?? new Error("Failed to open encrypted storage."));
+    request.onerror = () => {
+      dismissBlockedNotice();
+      // The vault is at a newer version than this page's code.
+      if (request.error?.name === "VersionError") askToReload();
+      reject(request.error ?? new Error("Failed to open encrypted storage."));
+    };
   });
 };
 
@@ -511,8 +537,10 @@ export const deleteWebVaultAccount = async (
 ): Promise<void> => {
   const scope = await accountScope(cloudBaseUrl, username);
   try {
-    // The page's engine is the unlocked vault's account.
-    if (activeMasterKey && activeAccountScope === scope) await signOutEngine();
+    // The page's engine is the unlocked vault's account; without it, the
+    // account's tabs are told all the same, so that its owner lets go of the files.
+    if (activeMasterKey && activeAccountScope === scope) await signOutEngine(scope);
+    else announceSignOut(scope);
     const database = await openDatabase();
     try {
       await new Promise<void>((resolve, reject) => {
@@ -545,7 +573,13 @@ export const deleteWebVaultAccount = async (
     } finally {
       database.close();
     }
-    await removeEngineFiles(scope);
+    try {
+      await removeEngineFiles(scope);
+    } catch (error) {
+      // The next start of the app removes them.
+      rememberPendingRemoval(scope);
+      throw error;
+    }
   } finally {
     lockWebVault();
   }

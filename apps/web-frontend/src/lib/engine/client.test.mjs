@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { announceSignIn, engineClient } from "./client.ts";
+import { announceSignIn, announceSignOut, engineClient } from "./client.ts";
 import { ENGINE_ACCOUNTS_CHANNEL, ENGINE_PROTOCOL_VERSION, engineChannelName } from "./protocol.ts";
 
 // The tabs of one browser, in one process: a BroadcastChannel bus, a lock
@@ -468,6 +468,26 @@ describe("the engine client", () => {
     await until(() => first.worker.ended, "the end of the leader's worker");
     expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
     expect(second.workers.every((worker) => worker.ended)).toBe(true);
+  });
+
+  test("a_sign_out_from_a_tab_without_a_client_stops_the_owner_and_frees_the_lock", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+
+    // Another account's sign-out does not touch this one.
+    announceSignOut(OTHER_SCOPE, (name) => world.bus.open(name));
+    await first.client.call("version", []);
+    expect(first.events.some(([name]) => name === "stopped")).toBe(false);
+
+    // A tab whose own client is gone (or never started) deletes the account's data.
+    announceSignOut(SCOPE, (name) => world.bus.open(name));
+
+    await until(() => first.events.some(([name]) => name === "stopped"), "the owner's stop");
+    expect(first.events).toContainEqual(["stopped", { reason: "signed_out" }]);
+    expect(first.worker.calls).toContain("signOut");
+    await until(() => first.worker.ended, "the end of the owner's worker");
+    expect(world.locks.holder(engineChannelName(SCOPE))).toBeNull();
   });
 
   test("signing_in_to_another_account_stops_this_one", async () => {

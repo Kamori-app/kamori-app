@@ -24,4 +24,28 @@ describe("the engine client of this page", () => {
     await signOutEngine();
     expect(currentEngine()).toBe(null);
   });
+
+  test("a_page_without_an_engine_tells_the_accounts_tabs_to_sign_out", async () => {
+    setCurrentEngine(null);
+    const posted = [];
+    const open = (name) => ({
+      postMessage: (message) => posted.push([name, message]),
+      addEventListener() {},
+      close() {},
+    });
+    await signOutEngine("c".repeat(64), open);
+    expect(posted).toEqual([[
+      `kamori-web-engine:${"c".repeat(64)}`,
+      { kind: "signOut", scope: "c".repeat(64), lifetime: 0, protocolVersion: 1, from: "sign-out" },
+    ]]);
+  });
+
+  test("a_page_with_an_engine_signs_out_through_it", async () => {
+    const signedOut = [];
+    const posted = [];
+    setCurrentEngine({ signOut: async () => signedOut.push("signOut") });
+    await signOutEngine("c".repeat(64), () => ({ postMessage: (message) => posted.push(message), addEventListener() {}, close() {} }));
+    expect(signedOut).toEqual(["signOut"]);
+    expect(posted).toEqual([]);
+  });
 });

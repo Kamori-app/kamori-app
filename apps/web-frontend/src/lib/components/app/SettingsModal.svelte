@@ -1250,7 +1250,14 @@
                     accessToken,
                 ),
             );
-            await deleteWebVaultAccount($appState.cloudBaseUrl, username);
+            // The server has deleted the account: from here on, this page is signed
+            // out whatever happens to the local data.
+            let localFailure = "";
+            try {
+                await deleteWebVaultAccount($appState.cloudBaseUrl, username);
+            } catch (error) {
+                localFailure = (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, "");
+            }
             tokenStore.clear();
             appState.update((state) => ({
                 ...state,
@@ -1261,10 +1268,17 @@
                 syncedItemsTotal: 0,
                 lastSyncedSeq: 0,
             }));
-            setNotice(localized(
-                "Account and local encrypted browser data deleted.",
-                "Аккаунт и локальные зашифрованные данные браузера удалены.",
-            ));
+            if (localFailure) {
+                notify(localized(
+                    `Account deleted. Local browser data could not be removed: ${localFailure}. Kamori will try again the next time it starts.`,
+                    `Аккаунт удалён. Локальные данные браузера удалить не удалось: ${localFailure}. Kamori попробует ещё раз при следующем запуске.`,
+                ), { kind: "warning", source: t("Web Settings"), persistent: true });
+            } else {
+                setNotice(localized(
+                    "Account and local encrypted browser data deleted.",
+                    "Аккаунт и локальные зашифрованные данные браузера удалены.",
+                ));
+            }
             accountDeletePassword = "";
             accountDeleteTotp = "";
             accountDeleteConfirmation = "";

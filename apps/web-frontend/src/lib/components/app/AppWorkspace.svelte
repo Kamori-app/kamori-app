@@ -9,6 +9,7 @@
     import { tokenStore } from "#lib/auth/tokenStore.ts";
     import { refreshFailure, runWithAccessRefreshRetry } from "#lib/auth/session-flow.js";
     import { engineClient, RELOAD_TEXT, UNRESPONSIVE_TEXT, type EngineClient } from "#lib/engine/client.ts";
+    import { retryPendingRemovalsOnce } from "#lib/engine/files.ts";
     import { accessTokenAnswers } from "#lib/engine/tokens.ts";
     import type {
         CachedSpace,
@@ -1302,6 +1303,8 @@
         const cloudBaseUrl = $appState.cloudBaseUrl;
         const username = $appState.currentUsername;
         const scope = await accountScope(cloudBaseUrl, username);
+        // Engine files that an account deletion left go before any engine opens.
+        await retryPendingRemovalsOnce();
         if (!isCurrent()) return;
         if (!username || scope !== activeWebVaultScope()) {
             setNotice(localized(

@@ -842,6 +842,31 @@ function engineFiles(page: Page, scope: string): Promise<string[] | null> {
   }, scope);
 }
 
+/** Puts an empty file at `path` in the origin's private file system. */
+function seedFile(page: Page, path: string): Promise<void> {
+  return page.evaluate(async (path) => {
+    const parts = path.split("/");
+    const name = parts.pop()!;
+    let directory = await navigator.storage.getDirectory();
+    for (const part of parts) directory = await directory.getDirectoryHandle(part, { create: true });
+    await directory.getFileHandle(name, { create: true });
+  }, path);
+}
+
+/** Deletes the signed-in account through Settings → Account. */
+async function deleteAccount(page: Page, account: AcceptanceAccount): Promise<void> {
+  await page.getByRole("link", { name: "Settings", exact: true }).filter({ visible: true }).click();
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Account", exact: true }).click();
+  const danger = page.locator("div").filter({ has: page.getByRole("button", { name: "Permanently delete account" }) }).last();
+  await danger.getByPlaceholder("Current password").fill(account.password);
+  await danger.getByPlaceholder(`Type DELETE ${account.username}`).fill(`DELETE ${account.username}`);
+  await danger.getByRole("button", { name: "Permanently delete account" }).click();
+}
+
+/** The scopes whose engine files a failed removal left for the next start. */
+const pendingRemovals = (page: Page) =>
+  page.evaluate(() => localStorage.getItem("kamori-web-engine:pending-removals"));
+
 test("deleting_local_data_removes_the_engine_files", async ({ browser }) => {
   const { context, page, proxy } = await device(browser);
   const account = await signupAndSignIn(page, uniqueAccount("deletelocal"));
@@ -855,12 +880,7 @@ test("deleting_local_data_removes_the_engine_files", async ({ browser }) => {
   // The account is deleted in a second tab, which does not own the engine.
   const other = await context.newPage();
   await signIn(other, account);
-  await other.getByRole("link", { name: "Settings", exact: true }).filter({ visible: true }).click();
-  await other.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Account", exact: true }).click();
-  const danger = other.locator("div").filter({ has: other.getByRole("button", { name: "Permanently delete account" }) }).last();
-  await danger.getByPlaceholder("Current password").fill(account.password);
-  await danger.getByPlaceholder(`Type DELETE ${account.username}`).fill(`DELETE ${account.username}`);
-  await danger.getByRole("button", { name: "Permanently delete account" }).click();
+  await deleteAccount(other, account);
   await expect(other.getByText("Account and local encrypted browser data deleted.")).toBeVisible({ timeout: 30_000 });
 
   // Every generation of the account's engine is gone, from either tab's view.
@@ -868,38 +888,120 @@ test("deleting_local_data_removes_the_engine_files", async ({ browser }) => {
   expect(await engineFiles(page, scope)).toBeNull();
 });
 
-test("an_old_tab_is_asked_to_reload_on_upgrade", async ({ browser }) => {
-  // The account comes from another browser, so that nothing opens this one's vault first.
-  const elsewhere = await device(browser);
-  const account = await signup(elsewhere.page, uniqueAccount("oldtab"));
-  const { context, page } = await device(browser);
+test("the_owner_tab_deletes_every_generation_of_its_account_and_nothing_else", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("deleteowner"));
+  await createCollection(page, "Space of the owner");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task of the owner");
+  const scope = accountScope(proxy.origin, account.username);
+  const otherScope = accountScope(proxy.origin, `${account.username}_other`);
+  await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
+  // A generation set aside earlier, and another account's engine.
+  await seedFile(page, `kamori-web/${scope}/1/x`);
+  await seedFile(page, `kamori-web/${otherScope}/x`);
 
-  // A tab of the previous version: it holds the vault open at version 7, with the
-  // stores of the TypeScript engine, and does not let go when asked.
-  const old = await context.newPage();
-  await old.goto("/site.webmanifest");
-  await old.evaluate(() => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open("kamori-web-vault", 7);
+  // This tab owns the engine and deletes the account itself.
+  await deleteAccount(page, account);
+  await expect(page.getByText("Account and local encrypted browser data deleted.")).toBeVisible({ timeout: 30_000 });
+
+  expect(await engineFiles(page, scope)).toBeNull();
+  expect(await engineFiles(page, otherScope)).toEqual(["x"]);
+  expect(await pendingRemovals(page)).toBeNull();
+});
+
+test("a_failed_local_removal_signs_out_and_a_later_start_removes_the_files", async ({ browser }) => {
+  const { context, page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("deleteheld"));
+  await createCollection(page, "Space of held files");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Task of held files");
+  const scope = accountScope(proxy.origin, account.username);
+  await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
+
+  // Another page of this browser holds a file in the account's directory open, and
+  // waits for the account's engine lock, which it then never lets go.
+  const holder = await context.newPage();
+  await holder.goto("/site.webmanifest");
+  await holder.evaluate((scope) => new Promise<void>((resolve, reject) => {
+    const code = `
+      onmessage = async ({ data: scope }) => {
+        try {
+          const root = await navigator.storage.getDirectory();
+          const directory = await (await root.getDirectoryHandle("kamori-web")).getDirectoryHandle(scope);
+          const file = await directory.getFileHandle("held", { create: true });
+          self.handle = await file.createSyncAccessHandle();
+          navigator.locks.request("kamori-web-engine:" + scope, () => new Promise(() => {}));
+          postMessage("held");
+        } catch (error) {
+          postMessage(String(error));
+        }
+      };`;
+    const worker = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+    (globalThis as { holder?: Worker }).holder = worker;
+    worker.onmessage = ({ data }) => (data === "held" ? resolve() : reject(new Error(data)));
+    worker.postMessage(scope);
+  }), scope);
+
+  await deleteAccount(page, account);
+  // The server deleted the account: the page says so, says what stayed, and signs out.
+  await expect(page.getByText(/^Account deleted\. Local browser data could not be removed: .+ Kamori will try again the next time it starts\.$/))
+    .toBeVisible({ timeout: 45_000 });
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  expect(await engineFiles(page, scope)).not.toBeNull();
+  expect(JSON.parse((await pendingRemovals(page)) ?? "[]")).toEqual([scope]);
+
+  // The other page goes; the next start of the app removes what was left.
+  await holder.close();
+  await page.goto("/app");
+  await expect.poll(() => engineFiles(page, scope), { timeout: 30_000 }).toBeNull();
+  await expect.poll(() => pendingRemovals(page)).toBeNull();
+});
+
+/** Opens the vault in `page` as a tab of another version would, at `version`, with `stores`. */
+function openVaultAt(page: Page, version: number, stores: string[], seed: Record<string, string> = {}): Promise<void> {
+  return page.evaluate(([version, stores, seed]) => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open("kamori-web-vault", version);
     request.onupgradeneeded = () => {
-      for (const name of ["devices", "space-keys", "outbox", "local-unlock", "pim-state", "quarantine", "meta"]) {
-        request.result.createObjectStore(name);
+      for (const name of stores) {
+        if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
       }
     };
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
       const database = request.result;
-      const transaction = database.transaction("outbox", "readwrite");
-      transaction.objectStore("outbox").put({ queued: true }, "scope:space:operation");
+      const names = Object.keys(seed);
+      if (names.length === 0) {
+        (globalThis as { oldVault?: IDBDatabase }).oldVault = database;
+        resolve();
+        return;
+      }
+      const transaction = database.transaction(names, "readwrite");
+      for (const name of names) transaction.objectStore(name).put({ seeded: name }, seed[name]);
       transaction.oncomplete = () => {
         (globalThis as { oldVault?: IDBDatabase }).oldVault = database;
         resolve();
       };
       transaction.onerror = () => reject(transaction.error);
     };
-  }));
+  }), [version, stores, seed] as const);
+}
 
-  // The sign-in in this version upgrades the vault; the old tab blocks it, and the
-  // page says to reload that tab.
+test("a_blocked_upgrade_waits_and_asks_to_reload_the_old_tab", async ({ browser }) => {
+  // The account comes from another browser, so that nothing opens this one's vault first.
+  const elsewhere = await device(browser);
+  const account = await signup(elsewhere.page, uniqueAccount("oldtab"));
+  const { context, page } = await device(browser);
+
+  // A tab of the previous version: it holds the vault open at version 7, with the
+  // stores of the TypeScript engine and a record in each, and does not let go when asked.
+  const old = await context.newPage();
+  await old.goto("/site.webmanifest");
+  const v7 = ["devices", "space-keys", "outbox", "local-unlock", "pim-state", "quarantine", "meta"];
+  await openVaultAt(old, 7, v7, Object.fromEntries(v7.map((name) => [name, `seeded:${name}`])));
+
+  // The sign-in in this version upgrades the vault; the old tab blocks it, so the
+  // sign-in waits, and the page says to reload that tab.
   await page.goto("/app/sign-in");
   const surface = page.getByRole("region", { name: "Sign in" });
   await surface.getByPlaceholder("Username").fill(account.username);
@@ -907,20 +1009,55 @@ test("an_old_tab_is_asked_to_reload_on_upgrade", async ({ browser }) => {
   await surface.getByRole("button", { name: "Sign in", exact: true }).click();
   const notice = page.getByText("Kamori is open in another tab with an older version. Reload that tab to continue.");
   await expect(notice).toBeVisible();
+  await page.waitForTimeout(1_000);
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
 
   // The old tab reloads: the upgrade goes on, the sign-in ends, and the notice goes.
   await old.reload();
   await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
   await expect(notice).toBeHidden();
-  const stores = await page.evaluate(() => new Promise<string[]>((resolve, reject) => {
+  const vault = await page.evaluate(() => new Promise<{ version: number; stores: Record<string, unknown> }>((resolve, reject) => {
     const request = indexedDB.open("kamori-web-vault");
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
-      const names = Array.from(request.result.objectStoreNames);
-      const version = request.result.version;
-      request.result.close();
-      resolve([String(version), ...names.sort()]);
+      const database = request.result;
+      const names = Array.from(database.objectStoreNames).sort();
+      const stores: Record<string, unknown> = {};
+      const transaction = database.transaction(names, "readonly");
+      for (const name of names) {
+        const read = transaction.objectStore(name).get(`seeded:${name}`);
+        read.onsuccess = () => { stores[name] = read.result; };
+      }
+      transaction.oncomplete = () => {
+        database.close();
+        resolve({ version: database.version, stores });
+      };
     };
   }));
-  expect(stores).toEqual(["8", "devices", "local-unlock", "space-keys"]);
+  // The engine's stores are gone; a record in each kept store is as it was.
+  expect(vault).toEqual({
+    version: 8,
+    stores: {
+      "devices": { seeded: "devices" },
+      "local-unlock": { seeded: "local-unlock" },
+      "space-keys": { seeded: "space-keys" },
+    },
+  });
+});
+
+test("this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault", async ({ browser }) => {
+  const { context, page } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("newertab"));
+  await createCollection(page, "Space before the upgrade");
+
+  // A tab of a newer version upgrades the vault.
+  const newer = await context.newPage();
+  await newer.goto("/site.webmanifest");
+  await openVaultAt(newer, 9, ["devices", "space-keys", "local-unlock"]);
+  await newer.evaluate(() => (globalThis as { oldVault?: IDBDatabase }).oldVault?.close());
+
+  // The next time this tab needs its vault (the catalog reads the space keys), it
+  // says that it must reload.
+  await page.getByRole("button", { name: "Sync now", exact: true }).click();
+  await expect(page.getByText("Kamori was updated in another tab. Reload this page.")).toBeVisible();
 });

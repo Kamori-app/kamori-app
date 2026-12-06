@@ -163,6 +163,17 @@ export function announceSignIn(
   channel.close();
 }
 
+/**
+ * Tells every tab of `scope` that the account signs out, from a tab that has no
+ * engine client of its own: the owner's engine stops and its worker ends, which
+ * frees the account's lock. A client signs out with {@link EngineClient.signOut}.
+ */
+export function announceSignOut(scope: string, openChannel: (name: string) => TabChannel = defaultChannel): void {
+  const channel = openChannel(engineChannelName(scope));
+  channel.postMessage({ kind: "signOut", scope, lifetime: 0, protocolVersion: ENGINE_PROTOCOL_VERSION, from: "sign-out" });
+  channel.close();
+}
+
 const browserPage = (): PageLifecycle => ({
   on(type, listener) {
     const target: EventTarget = type === "pagehide" || type === "pageshow" ? window : document;
