@@ -162,6 +162,11 @@
     let loadingAction = "";
     let deviceAuthorizationCode = "";
     let workspaceDestroyed = false;
+    /**
+     * This page signed its engine client out (the layout's sign-out): the workspace
+     * ends there, before the vault is locked, and what it was still doing shows nothing.
+     */
+    let signedOutHere = false;
 
     let deleteModalOpen = false;
     let pendingDeleteCollectionId = "";
@@ -204,7 +209,7 @@
         const isVaultCurrent = captureWebVaultLifetime();
         const username = $appState.currentUsername;
         const endpoint = $appState.cloudBaseUrl;
-        return () => !workspaceDestroyed && isVaultCurrent() &&
+        return () => !workspaceDestroyed && !signedOutHere && isVaultCurrent() &&
             $appState.currentUsername === username &&
             $appState.cloudBaseUrl === endpoint;
     };
@@ -1281,8 +1286,14 @@
     };
 
     const onEngineStopped = (client: EngineClient, reason: StopReason) => {
-        // A sign-out from this page's layout has already let go of the client.
-        if (!isWorkspaceCurrent() || currentEngine() !== client) return;
+        // A sign-out from this page's layout has already let go of the client. The
+        // calls it was waiting for fail after this: the workspace has ended, so that
+        // their errors are not shown to whoever signs in next.
+        if (currentEngine() !== client) {
+            if (client === engine) signedOutHere = true;
+            return;
+        }
+        if (!isWorkspaceCurrent()) return;
         if (reason === "protocol_mismatch") {
             notify(RELOAD_TEXT[$locale], { kind: "error", source: "Kamori", persistent: true });
             return;
