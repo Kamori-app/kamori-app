@@ -153,6 +153,24 @@ for web_suite_input in \
   tests/acceptance/fixtures/browserDurability.bundle.mjs; do
   assert_case "web sync suite input: $web_suite_input" "$web_suites" "$web_suite_input"
 done
+
+# `bun run --cwd tests/acceptance check` runs in server-image (and frontend):
+# every file it type-checks must select server, or a type error goes unchecked.
+for typed_input in \
+  tests/acceptance/tsconfig.json \
+  tests/acceptance/package.json \
+  tests/acceptance/playwright.config.ts \
+  tests/acceptance/ui-gates.config.ts \
+  tests/acceptance/web-engine.config.ts \
+  tests/acceptance/specs/helpers.ts \
+  tests/acceptance/specs/smoke.spec.ts \
+  tests/acceptance/specs/web-sync.spec.ts \
+  tests/acceptance/support/apiProxy.ts; do
+  if ! bash "$detector" -- "$typed_input" | grep -qx 'server=true'; then
+    echo "case failed: type-checked acceptance input selects no server: $typed_input" >&2
+    exit 1
+  fi
+done
 assert_case "shared mobile Dart" "$mobile_shared" apps/kamori-mobile/lib/main.dart
 assert_case "iOS platform" "$ios_only" apps/kamori-mobile/ios/Runner/Info.plist
 assert_case "cloud server" "$cloud" apps/cloud-server/src/main.rs
