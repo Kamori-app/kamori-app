@@ -19,6 +19,7 @@ axum = "0.8"
 tokio = { version = "1.53", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower-http = { version = "0.7", features = ["trace", "cors"] }
+tower = "0.5"
 axum-extra = { version = "0.12", features = ["typed-header"] }
 serde_urlencoded = "0.7"
 
@@ -55,4 +56,3 @@ webauthn = ["webauthn-rs"]
 
 [dev-dependencies]
 openssl = "0.10"
-tower = "0.5"

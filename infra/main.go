@@ -143,7 +143,6 @@ func renderCloudEnv(secrets cloudEnvSecrets, endpoint, region, bucket string) st
 		"KAMORI_CORS_ALLOW_METHODS=GET,POST,DELETE,OPTIONS\n" +
 		"KAMORI_CORS_ALLOW_HEADERS=authorization,content-type,accept,x-kamori-refresh-transport,x-kamori-csrf-token\n" +
 		"KAMORI_CORS_ALLOW_CREDENTIALS=true\n" +
-		"KAMORI_API_RATE_LIMIT_PER_MINUTE=10000\n" +
 		"KAMORI_SESSION_RATE_LIMIT_UNITS_PER_MINUTE=6000\n" +
 		"KAMORI_WEB_REFRESH_COOKIE_NAME=__Host-kamori_rt\n" +
 		"KAMORI_WEB_CSRF_COOKIE_NAME=__Host-kamori_csrf\n" +

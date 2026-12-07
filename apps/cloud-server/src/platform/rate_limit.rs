@@ -123,7 +123,9 @@ fn is_credential_endpoint(path: &str) -> bool {
         "/auth/signin/",
         "/auth/account-recovery/",
         "/auth/passkey/login/",
-        "/auth/device-authorization/",
+        "/auth/device-authorization/start",
+        "/auth/device-authorization/inspect",
+        "/auth/device-authorization/approve",
         "/auth/reauth/",
         "/auth/refresh",
         "/admin-api/bootstrap/",
@@ -280,6 +282,10 @@ mod tests {
         assert!(is_credential_endpoint("/auth/device-authorization/start"));
         assert!(is_credential_endpoint("/auth/reauth/start"));
         assert!(is_credential_endpoint("/admin-api/auth/start"));
+        assert!(is_credential_endpoint("/auth/device-authorization/inspect"));
+        assert!(is_credential_endpoint("/auth/device-authorization/approve"));
+        // The poll is limited per attempt in the handler, not per address.
+        assert!(!is_credential_endpoint("/auth/device-authorization/token"));
         assert!(!is_credential_endpoint("/auth/sessions"));
         assert!(!is_credential_endpoint("/operations"));
     }

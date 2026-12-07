@@ -1,6 +1,6 @@
 //! External-browser authorization for native desktop clients.
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use crypto_core_lib::CryptoEngine;
 use rand::RngExt;
@@ -26,12 +26,18 @@ use crate::{
         },
         transport::client_metadata_from_headers,
     },
-    features::common::{ApiError, authorize_session, bad_request, internal_error, unauthenticated},
+    features::common::{
+        ApiError, ErrorResponse, MsgPack, authorize_session, bad_request, internal_error,
+        unauthenticated,
+    },
     platform::state::AppState,
 };
 
 const FLOW_TTL: Duration = Duration::from_secs(10 * 60);
 const POLL_INTERVAL_SECONDS: u64 = 2;
+/// Polls one attempt may make per minute; a client polling every
+/// `POLL_INTERVAL_SECONDS` needs 30.
+const DEVICE_FLOW_POLLS_PER_MINUTE: u64 = 40;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct DeviceFlow {
@@ -262,6 +268,25 @@ pub(crate) async fn token(
     let flow: DeviceFlow = rmp_serde::from_slice(&flow_bytes).map_err(internal_error)?;
     if !secret_matches(&flow.secret_hash, &request.device_secret) {
         return Err(unauthenticated("invalid device authorization"));
+    }
+    // Counted only for an attempt that exists and whose secret matched, so a
+    // stranger guessing flow ids neither creates keys nor spends the budget.
+    let polls = state
+        .state_store
+        .increment(
+            &format!("rate:device-flow:{}", request.flow_id),
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(internal_error)?;
+    if polls > DEVICE_FLOW_POLLS_PER_MINUTE {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            MsgPack(ErrorResponse::new(
+                "rate_limited",
+                "device authorization polled too often",
+            )),
+        ));
     }
     let (Some(_), Some(_)) = (flow.approved_user_id, flow.approved_username.as_ref()) else {
         return Ok(DeviceAuthorizationTokenResponse {

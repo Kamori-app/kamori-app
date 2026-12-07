@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestLoadBalancerAlgorithmUsesProviderWireValue(t *testing.T) {
 	if loadBalancerAlgorithm != "least_connections" {
@@ -94,5 +97,18 @@ func TestDatabaseVolumeSizeCannotDropBelowRecoveryFloor(t *testing.T) {
 		if err := validateDatabaseVolumeSizeGB(size); err == nil {
 			t.Fatalf("unsafe database volume size %d accepted", size)
 		}
+	}
+}
+
+func TestApiRateLimitIsSetOnce(t *testing.T) {
+	env := renderCloudEnv(cloudEnvSecrets{}, "https://synthetic.test", "synthetic", "synthetic")
+	var lines []string
+	for _, line := range strings.Split(env, "\n") {
+		if strings.HasPrefix(line, "KAMORI_API_RATE_LIMIT_PER_MINUTE=") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || lines[0] != "KAMORI_API_RATE_LIMIT_PER_MINUTE=1200" {
+		t.Fatalf("API rate limit lines = %q, want exactly KAMORI_API_RATE_LIMIT_PER_MINUTE=1200", lines)
 	}
 }
