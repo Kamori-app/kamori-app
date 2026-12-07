@@ -2020,3 +2020,59 @@ async fn recovery_fix_account_deletion_and_device_revocation_do_not_deadlock() {
 
 #[path = "persistence_race_tests.rs"]
 mod persistence_race_tests;
+
+#[tokio::test]
+async fn refresh_works_while_valkey_is_down() {
+    use crate::platform::state_store::{ValkeyConfig, ValkeyStore};
+
+    let app = setup_test_app().await;
+    let username = format!("it-valkey-down-{}", Uuid::new_v4());
+    register_user(&app, &username, "P@ssword123!").await;
+    let signin = signin_user(&app, &username, "P@ssword123!", SigninTransport::Body).await;
+    let old_refresh = signin.refresh_token.expect("refresh token");
+
+    let down_store = Arc::new(
+        ValkeyStore::new(ValkeyConfig::new(
+            "valkey://127.0.0.1:1/0",
+            "kamori:test:down:",
+            Duration::from_secs(300),
+        ))
+        .expect("valkey store"),
+    );
+    let down_state = AppState::new(app.state.pool.clone(), app.state.config.clone(), down_store)
+        .expect("state with Valkey down");
+    let down_app = build_router(down_state).expect("router with Valkey down");
+
+    let response = post_msgpack(
+        &down_app,
+        "/auth/refresh",
+        &RefreshRequest {
+            refresh_token: Some(old_refresh.clone()),
+            rotation_request_id: Uuid::new_v4(),
+        },
+        &HeaderMap::new(),
+    )
+    .await;
+    let (status, _, body) = split_response(response).await;
+    assert_eq!(status, StatusCode::OK, "refresh must not need Valkey");
+    let refreshed: RefreshResponse = decode_msgpack(&body);
+    assert_ne!(
+        refreshed.refresh_token.expect("new refresh token"),
+        old_refresh
+    );
+    assert!(!refreshed.access_token.is_empty());
+
+    let response = post_msgpack(
+        &down_app,
+        "/auth/signin/start",
+        &SigninStartRequest {
+            username: username.clone(),
+            opaque_start_request: vec![0; 32],
+        },
+        &HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    app.shutdown().await;
+}

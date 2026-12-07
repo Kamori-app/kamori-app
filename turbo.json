@@ -40,7 +40,11 @@
     "cloud-server#test": {
       "dependsOn": ["^test"],
       "cache": false,
-      "passThroughEnv": ["KAMORI_DATABASE_URL", "DATABASE_URL"]
+      "passThroughEnv": [
+        "KAMORI_DATABASE_URL",
+        "DATABASE_URL",
+        "KAMORI_TEST_VALKEY_URL"
+      ]
     },
     "fast": {
       "outputs": []

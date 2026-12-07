@@ -42,7 +42,7 @@ chacha20poly1305 = "0.11"
 hex = "0.4"
 url = "2.5.8"
 jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
-redis = { version = "1.6", features = ["tokio-comp"] }
+redis = { version = "1.6", features = ["tokio-comp", "connection-manager"] }
 async-trait = "0.1"
 object_store = { version = "0.14.1", default-features = false, features = ["aws"] }
 futures-util = "0.3"

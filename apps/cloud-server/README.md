@@ -454,7 +454,21 @@ bun run test --filter=cloud-server
 
 Use a disposable database: tests apply the current migrations, write fixtures,
 and create/drop isolated schemas. The database user must have those permissions.
-No Valkey or object store is needed for these tests. Pure unit tests can still
+The Valkey tests need a separate Valkey: set a nonempty `KAMORI_TEST_VALKEY_URL`
+(for example `valkey://127.0.0.1:56379/0`); a missing value fails them with an
+actionable message. Each test writes under its own random key prefix and checks
+only its own connection (`CLIENT ID`, `CLIENT LIST ID`), so the tests run in
+parallel on one container and never use `FLUSHDB`, `INFO` or `CLIENT KILL TYPE`.
+A throwaway container:
+
+```bash
+podman run -d --name kamori-stage3-test-valkey -p 127.0.0.1:56379:6379 \
+  docker.io/valkey/valkey:9-alpine@sha256:ee91f7a174ac4d6a6b0685b3a60e321f0a9dbbb691f9b0e285be2ba1d1be8328 \
+  valkey-server --save "" --appendonly no
+export KAMORI_TEST_VALKEY_URL='valkey://127.0.0.1:56379/0'
+```
+
+No object store is needed for these tests. Pure unit tests can still
 run without PostgreSQL by selecting them, for example:
 
 ```bash
@@ -528,8 +542,18 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
 - The production image supports `cloud-server healthcheck` for an internal readiness probe without adding HTTP tools to the runtime image.
 - PostgreSQL stores blob authorization, integrity, and quota metadata only; ciphertext bytes live in the configured private S3-compatible bucket.
 - Blob downloads are served through the authenticated API so strict owner and global egress reservations happen before delivery.
+- The server keeps one shared Valkey connection that reconnects by itself
+  (connect timeout 1 s, reply timeout 500 ms); a failed connection attempt is
+  remembered for 2 s, so calls fail at once instead of queuing. A credential
+  request counts its IP counters in one script call.
+- `/health/ready` depends on PostgreSQL only (`SELECT 1`, 2 s limit): without
+  Valkey a node stays in rotation, because sync and token refresh still work.
+  `/metrics` reports `kamori_valkey_up` (0 or 1; one `PING`, 1 s limit), and the
+  `KamoriValkeyUnavailable` alert fires after 2 minutes of `max(...) == 0`.
 - Credential endpoints fail closed when the shared Valkey request guard is
-  unavailable. Authenticated sync fails open only at the rate-limit layer; its
+  unavailable, except `/auth/refresh`: it is bound to an existing session and a
+  single-use rotation token, so it keeps working and an outage does not sign
+  everyone out. Authenticated sync fails open only at the rate-limit layer; its
   PostgreSQL authorization, device signatures, payload bounds, and blob quota
   checks continue to apply. This keeps an ephemeral guard outage from taking
   offline-first synchronization down while never removing password/TOTP/passkey

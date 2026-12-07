@@ -1,5 +1,7 @@
 //! Health feature handlers.
 
+use std::time::Duration;
+
 use axum::{
     Json,
     extract::State,
@@ -21,12 +23,17 @@ pub async fn live() -> impl IntoResponse {
 
 /// Dependency readiness check used by the load balancer.
 pub async fn ready(State(state): State<AppState>) -> Response {
-    let postgres_ready = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok();
-    let valkey_ready = state.state_store.get("health:ready").await.is_ok();
-    let ready = postgres_ready && valkey_ready;
+    // Readiness depends on PostgreSQL only. Valkey is reported by the
+    // `kamori_valkey_up` metric: without it, sign-in is refused but encrypted
+    // sync and token refresh keep working, so the node must stay in rotation.
+    let ready = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),
+        )
+        .await,
+        Ok(Ok(_))
+    );
     (
         if ready {
             StatusCode::OK
@@ -112,9 +119,15 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         tracing::error!("effective metrics limits are incomplete");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let valkey_up = matches!(
+        tokio::time::timeout(Duration::from_secs(1), state.state_store.ping()).await,
+        Ok(Ok(()))
+    );
     let mut output = state.http_metrics.render();
     output.push_str(&format!(
         concat!(
+            "# TYPE kamori_valkey_up gauge\n",
+            "kamori_valkey_up {}\n",
             "# TYPE kamori_active_accounts gauge\n",
             "kamori_active_accounts {}\n",
             "# TYPE kamori_beta_account_limit gauge\n",
@@ -136,6 +149,7 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
             "# TYPE kamori_blob_replication_last_success_timestamp_seconds gauge\n",
             "kamori_blob_replication_last_success_timestamp_seconds {}\n",
         ),
+        u8::from(valkey_up),
         row.try_get::<i64, _>("active_accounts").unwrap_or_default(),
         beta_account_limit,
         row.try_get::<i64, _>("stored_blob_bytes")

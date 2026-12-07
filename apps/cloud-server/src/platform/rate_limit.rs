@@ -186,52 +186,63 @@ pub async fn enforce(State(state): State<AppState>, mut request: Request, next: 
     let credential_endpoint = is_credential_endpoint(&path);
     let ttl = Duration::from_secs(60);
     let global_key = format!("rate:api:{source}");
-    let global_count = match state.state_store.increment(&global_key, ttl).await {
-        Ok(count) => count,
-        Err(error) => {
-            tracing::error!(%error, "rate-limit backend unavailable");
-            if credential_endpoint {
-                return error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "authentication guard unavailable",
-                );
-            }
-            // Auth remains fail-closed because an outage must not remove the
-            // online guessing limit. Authenticated encrypted sync remains
-            // available: PostgreSQL authorization, signatures, operation size
-            // limits and blob quota admission still apply independently.
-            return next.run(request).await;
-        }
-    };
-    let limited = if global_count > state.config.api_rate_limit_per_minute {
-        true
-    } else if credential_endpoint {
+    let limited = if credential_endpoint {
         let auth_key = format!("rate:auth:{source}");
-        match state.state_store.increment(&auth_key, ttl).await {
-            Ok(count) => count > state.config.auth_rate_limit_per_minute,
-            Err(error) => {
-                tracing::error!(%error, "authentication rate-limit backend unavailable");
-                return error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "authentication guard unavailable",
-                );
-            }
-        }
-    } else if let Some(session) = authenticated_session_identifier(&state, &request) {
-        let key = format!("rate:session:{session}");
+        // Both counters take one call, so a credential request is one Valkey
+        // round trip and either both count or neither does.
         match state
             .state_store
-            .increment_by(&key, request_cost(request.method(), &path), ttl)
+            .increment_many(&[(global_key.as_str(), 1), (auth_key.as_str(), 1)], ttl)
             .await
         {
-            Ok(units) => units > state.config.session_rate_limit_units_per_minute,
+            Ok(counts) => {
+                counts[0] > state.config.api_rate_limit_per_minute
+                    || counts[1] > state.config.auth_rate_limit_per_minute
+            }
             Err(error) => {
-                tracing::error!(%error, "session rate-limit backend unavailable");
-                false
+                tracing::error!(%error, "authentication rate-limit backend unavailable");
+                // Refresh is bound to an existing session and its single-use
+                // rotation token, so it keeps working through an outage, which
+                // must not sign everyone out. Every other sign-in path stays
+                // fail-closed: an outage must not remove the online guessing
+                // limit.
+                if path == "/auth/refresh" {
+                    return next.run(request).await;
+                }
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authentication guard unavailable",
+                );
             }
         }
     } else {
-        false
+        match state.state_store.increment(&global_key, ttl).await {
+            Ok(count) if count > state.config.api_rate_limit_per_minute => true,
+            Ok(_) => match authenticated_session_identifier(&state, &request) {
+                Some(session) => {
+                    let key = format!("rate:session:{session}");
+                    match state
+                        .state_store
+                        .increment_by(&key, request_cost(request.method(), &path), ttl)
+                        .await
+                    {
+                        Ok(units) => units > state.config.session_rate_limit_units_per_minute,
+                        Err(error) => {
+                            tracing::error!(%error, "session rate-limit backend unavailable");
+                            false
+                        }
+                    }
+                }
+                None => false,
+            },
+            Err(error) => {
+                // Authenticated encrypted sync remains available: PostgreSQL
+                // authorization, signatures, operation size limits and blob
+                // quota admission still apply independently.
+                tracing::error!(%error, "rate-limit backend unavailable");
+                return next.run(request).await;
+            }
+        }
     };
     if limited {
         let mut response = error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");

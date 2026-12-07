@@ -5,7 +5,11 @@ use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 
-use crate::platform::{config::Config, state::AppState, state_store::InMemoryStore};
+use crate::platform::{
+    config::Config,
+    state::AppState,
+    state_store::{InMemoryStore, ValkeyConfig, ValkeyStore},
+};
 
 /// Requires a dedicated PostgreSQL database for integration tests.
 ///
@@ -29,6 +33,31 @@ fn resolve_test_database_url<'a>(
     explicit
         .filter(|url| !url.trim().is_empty())
         .or_else(|| fallback.filter(|url| !url.trim().is_empty()))
+}
+
+/// Requires a separate Valkey for integration tests: `KAMORI_TEST_VALKEY_URL`.
+///
+/// An empty or whitespace-only value counts as missing. Tests never use the
+/// address of a running server; they write under their own random key prefix.
+pub fn required_test_valkey_url() -> String {
+    let url = std::env::var("KAMORI_TEST_VALKEY_URL").unwrap_or_default();
+    assert!(
+        !url.trim().is_empty(),
+        "Valkey integration tests require a separate Valkey for tests: set a nonempty \
+         KAMORI_TEST_VALKEY_URL, for example valkey://127.0.0.1:6379/0; see \
+         apps/cloud-server/README.md"
+    );
+    url
+}
+
+/// A Valkey store on the test Valkey with its own random key prefix.
+pub fn test_valkey_store() -> ValkeyStore {
+    ValkeyStore::new(ValkeyConfig::new(
+        required_test_valkey_url(),
+        format!("kamori:test:{}:", uuid::Uuid::new_v4()),
+        Duration::from_secs(300),
+    ))
+    .expect("test valkey store")
 }
 
 /// Returns a stable config baseline for unit tests.

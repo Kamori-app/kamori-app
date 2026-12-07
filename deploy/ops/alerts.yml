@@ -9,6 +9,14 @@ groups:
         annotations:
           summary: Kamori application node is unavailable
 
+      - alert: KamoriValkeyUnavailable
+        expr: max(kamori_valkey_up) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Valkey is unreachable, so sign-in is refused while sync and token refresh keep working
+
       - alert: KamoriElevatedServerErrors
         expr: sum(increase(kamori_http_responses_5xx_total[10m])) / clamp_min(sum(increase(kamori_http_requests_total[10m])), 1) > 0.02
         for: 10m

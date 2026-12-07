@@ -327,6 +327,30 @@ func TestHostDiskAlertsHaveEarlyAndCriticalThresholds(t *testing.T) {
 	}
 }
 
+func TestValkeyAlertExists(t *testing.T) {
+	t.Parallel()
+	alerts, err := deploymentAsset("ops/alerts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"alert: KamoriValkeyUnavailable",
+		"expr: max(kamori_valkey_up) == 0",
+		"for: 2m",
+	} {
+		if !strings.Contains(alerts, required) {
+			t.Fatalf("Valkey alert rule is missing %q", required)
+		}
+	}
+	rule := alerts[strings.Index(alerts, "alert: KamoriValkeyUnavailable"):]
+	if end := strings.Index(rule, "\n\n"); end >= 0 {
+		rule = rule[:end]
+	}
+	if !strings.Contains(rule, "severity: critical") {
+		t.Fatalf("Valkey alert is not critical:\n%s", rule)
+	}
+}
+
 func TestPrometheusRetentionIsBoundedByTimeAndDisk(t *testing.T) {
 	t.Parallel()
 	compose, err := deploymentAsset("ops/compose.yaml")
