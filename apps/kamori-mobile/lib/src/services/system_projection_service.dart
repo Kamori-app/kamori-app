@@ -151,10 +151,14 @@ abstract class SystemProjectionService {
 
   /// Deletes Kamori's events from the paused calendar, and the calendar itself
   /// once nothing else is left in it.
-  Future<CalendarRemoval> removePausedCalendar();
+  /// [items] are Kamori's events: their dates show where copies are.
+  Future<CalendarRemoval> removePausedCalendar(List<PimItem> items);
 
   /// The same for a calendar kept earlier; it is forgotten afterwards.
-  Future<CalendarRemoval> removeKeptCalendar(String calendarId);
+  Future<CalendarRemoval> removeKeptCalendar(
+    String calendarId,
+    List<PimItem> items,
+  );
 
   Future<void> projectEnabled(List<PimItem> items);
 }
@@ -579,7 +583,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
   }
 
   @override
-  Future<CalendarRemoval> removePausedCalendar() async {
+  Future<CalendarRemoval> removePausedCalendar(List<PimItem> items) async {
     final pause = await _readCalendarPause();
     final calendarId = pause?.calendarId ?? await _read(_calendarIdKey);
     final report = calendarId == null
@@ -588,14 +592,18 @@ class NativeSystemProjectionService implements SystemProjectionService {
             calendarDeleted: false,
             eventsRemoved: 0,
             ownerEventsLeft: false)
-        : await _removeCalendar(calendarId, await _readMap(_eventMapKey));
+        : await _removeCalendar(
+            calendarId, await _readMap(_eventMapKey), items);
     await _clearCalendarState();
     return report;
   }
 
   @override
-  Future<CalendarRemoval> removeKeptCalendar(String calendarId) async {
-    final report = await _removeCalendar(calendarId, const {});
+  Future<CalendarRemoval> removeKeptCalendar(
+    String calendarId,
+    List<PimItem> items,
+  ) async {
+    final report = await _removeCalendar(calendarId, const {}, items);
     final kept = await _readKeptCalendars()
       ..removeWhere((entry) => entry.calendarId == calendarId);
     await _writeKeptCalendars(kept);
@@ -607,6 +615,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
   Future<CalendarRemoval> _removeCalendar(
     String calendarId,
     Map<String, String> mapping,
+    List<PimItem> items,
   ) async {
     final calendars = await _calendar.listCalendars();
     if (!calendars.any((entry) => entry.id == calendarId)) {
@@ -629,31 +638,53 @@ class NativeSystemProjectionService implements SystemProjectionService {
         removed += 1;
       }
     }
-    // A move to a cloud may give events new identifiers, so the calendar is
-    // also read year by year and every event with the Kamori mark deleted.
-    // Deleting a series by its event id removes all its occurrences, so a
-    // Kamori series is expanded once. The search stops at the first event
-    // that is not Kamori's: the calendar stays anyway, and reading on would
-    // expand that event's repeats across the remaining years.
+    // A move to a cloud may give events new identifiers, so copies are found
+    // by the Kamori mark. First every month that holds the start of a Kamori
+    // event is read in full, whatever else is there: deleting a series by its
+    // event id removes all its occurrences.
+    final deleted = <String>{};
+    Future<bool> sweep(DateTime start, DateTime end) async {
+      final events =
+          await _calendar.listEvents(start, end, calendarIds: [calendarId]);
+      var owner = false;
+      for (final event in events) {
+        if (deleted.contains(event.eventId)) continue;
+        if (isKamori(event)) {
+          await _calendar.deleteEvent(eventId: event.eventId);
+          deleted.add(event.eventId);
+          removed += 1;
+        } else {
+          owner = true;
+        }
+      }
+      return owner;
+    }
+
+    final months = <DateTime>{};
+    for (final item in items) {
+      if (item.kind != PimItemKind.calendarEvent) continue;
+      final start = item.startsAt?.toDateTime()?.toUtc();
+      if (start == null) continue;
+      // A day on either side covers all-day dates and time zone shifts.
+      for (final day in [
+        start.subtract(const Duration(days: 1)),
+        start.add(const Duration(days: 1)),
+      ]) {
+        months.add(DateTime.utc(day.year, day.month));
+      }
+    }
+    for (final month in months.toList()..sort()) {
+      await sweep(month, DateTime.utc(month.year, month.month + 1));
+    }
+    // Then the leftover check reads the calendar a year at a time, deletes
+    // marked copies of items Kamori no longer has, and stops at the first
+    // event that is not Kamori's: the calendar stays anyway, and reading on
+    // would expand that event's repeats across the remaining years.
     var ownerEventsLeft = false;
     for (var year = _scanFirstYear;
         year < _scanEndYear && !ownerEventsLeft;
         year++) {
-      final events = await _calendar.listEvents(
-        DateTime.utc(year),
-        DateTime.utc(year + 1),
-        calendarIds: [calendarId],
-      );
-      final seen = <String>{};
-      for (final event in events) {
-        if (!seen.add(event.eventId)) continue;
-        if (isKamori(event)) {
-          await _calendar.deleteEvent(eventId: event.eventId);
-          removed += 1;
-        } else {
-          ownerEventsLeft = true;
-        }
-      }
+      ownerEventsLeft = await sweep(DateTime.utc(year), DateTime.utc(year + 1));
     }
     if (!ownerEventsLeft) await _calendar.deleteCalendar(calendarId);
     return CalendarRemoval(
@@ -995,11 +1026,17 @@ class NativeSystemProjectionService implements SystemProjectionService {
     // iOS may move local calendars into iCloud when iCloud Calendar is turned
     // on, possibly under a new identifier. Found that way, it is never written:
     // projection pauses until the owner keeps or deletes it.
+    // A calendar the owner kept is known and never pauses projection again.
+    final kept = {
+      for (final entry in await _readKeptCalendars()) entry.calendarId,
+    };
     final inCloud = current ??
         (stored == null
             ? null
-            : calendars.firstWhereOrNull(
-                (entry) => entry.name == _calendarName && !_isLocal(entry)));
+            : calendars.firstWhereOrNull((entry) =>
+                entry.name == _calendarName &&
+                !_isLocal(entry) &&
+                !kept.contains(entry.id)));
     if (inCloud != null) {
       await _write(
         _calendarPauseKey,

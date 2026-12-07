@@ -1009,7 +1009,8 @@ class BridgeController extends Notifier<BridgeState> {
   Future<CalendarRemoval?> removePausedCalendar() => _withSession(() async {
         state = state.copyWith(isBusy: true, clearError: true);
         try {
-          final report = await _systemProjectionService.removePausedCalendar();
+          final report = await _systemProjectionService
+              .removePausedCalendar(state.pimItems);
           await _reloadProjectionSettings();
           state = state.copyWith(isBusy: false);
           return report;
@@ -1029,8 +1030,8 @@ class BridgeController extends Notifier<BridgeState> {
       _withSession(() async {
         state = state.copyWith(isBusy: true, clearError: true);
         try {
-          final report =
-              await _systemProjectionService.removeKeptCalendar(calendarId);
+          final report = await _systemProjectionService.removeKeptCalendar(
+              calendarId, state.pimItems);
           await _reloadProjectionSettings();
           state = state.copyWith(isBusy: false);
           return report;

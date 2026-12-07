@@ -761,7 +761,7 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   }
 
   @override
-  Future<CalendarRemoval> removePausedCalendar() async {
+  Future<CalendarRemoval> removePausedCalendar(List<PimItem> items) async {
     removeCalendarCalls += 1;
     pausedCalendarSource = null;
     calendarCollectionIds.clear();
@@ -773,7 +773,8 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   }
 
   @override
-  Future<CalendarRemoval> removeKeptCalendar(String calendarId) async {
+  Future<CalendarRemoval> removeKeptCalendar(
+      String calendarId, List<PimItem> items) async {
     removedKeptCalendars.add(calendarId);
     keptCalendars.removeWhere((kept) => kept.calendarId == calendarId);
     return const CalendarRemoval(
@@ -2796,7 +2797,7 @@ void main() {
           'stay in iCloud until you delete',
           'Delete',
           'Delete calendar',
-          'did not write',
+          'without Kamori\'s mark',
         ),
         (
           const Locale('ru'),
@@ -2804,7 +2805,7 @@ void main() {
           'остаются в iCloud, пока вы его не удалите',
           'Удалить',
           'Удалить календарь',
-          'не записывал',
+          'без метки Kamori',
         ),
       ]) {
         testWidgets(

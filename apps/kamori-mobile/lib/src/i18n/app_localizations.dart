@@ -118,7 +118,7 @@ class AppLocalizations {
           'Tasks remain inside Kamori in this release. System copies are one-way projections; edit the encrypted source in Kamori.',
       'showData': 'Show Kamori data in',
       'projectionWarning.android':
-          'This creates decrypted copies in a calendar that stays on this phone and is not synced to any account. They are included in the phone\'s backups: with Google backup on, Google stores them. Other apps with Calendar access can read them. Kamori stays fully usable if you decline.',
+          'This creates decrypted copies in a calendar that stays on this phone; Android does not sync it to any account, though phone makers\' own clouds are not checked yet. They are included in the phone\'s backups: with Google backup on, Google stores them. Other apps with Calendar access can read them. Kamori stays fully usable if you decline.',
       'projectionWarning.ios':
           'This creates decrypted copies in a calendar that stays on this iPhone; Kamori never writes them to iCloud. They are included in the iPhone\'s backups: an iCloud backup keeps them with Apple, end-to-end encrypted only when Advanced Data Protection is on. Other apps with Calendar access can read them. Kamori stays fully usable if you decline.',
       'calendarLocalOnly':
@@ -148,11 +148,11 @@ class AppLocalizations {
       'deleteCalendar': 'Delete calendar',
       'calendarDelete.title': 'Delete the Kamori calendar?',
       'calendarDelete.body':
-          'Kamori will delete the events it wrote, then the calendar itself if nothing else is left in it. Events you added or changed stay. The deletion reaches “{source}” on its next sync, and removal from the cloud is not guaranteed: the service may keep a copy, for example in an archive.',
+          'Kamori will delete every event that still carries its mark in the description, even if you moved or renamed it, then the calendar itself if nothing else is left in it. Events you added, and events whose description you changed, stay. The deletion reaches “{source}” on its next sync, and removal from the cloud is not guaranteed: the service may keep a copy, for example in an archive.',
       'calendarRemoved.title': 'Kamori calendar',
       'calendarRemoved.deleted': 'The calendar was deleted.',
       'calendarRemoved.kept':
-          'The calendar was kept: it holds an event that Kamori did not write or that you changed. Kamori stopped searching there, so some of its copies may remain; to remove everything, delete the calendar in the Calendar app.',
+          'The calendar was kept: it holds an event without Kamori\'s mark, one you added or whose description you changed. Kamori removed the copies of the events it still has and stopped searching at that event, so older copies may remain; to remove everything, delete the calendar in the Calendar app.',
       'calendarRemoved.missing':
           'The calendar is no longer on this phone; there was nothing to delete.',
       'calendarWaiting':
@@ -392,7 +392,7 @@ class AppLocalizations {
           'В этой версии задачи остаются внутри Kamori. Системные копии односторонние; редактируйте зашифрованный оригинал в Kamori.',
       'showData': 'Показать данные Kamori в',
       'projectionWarning.android':
-          'На телефоне появятся расшифрованные копии в календаре, который хранится только на устройстве и не синхронизируется ни с одним аккаунтом. Они попадают в резервные копии телефона: если включено резервное копирование Google, их хранит Google. Другие приложения с доступом к Календарю могут их читать. Если отказаться, Kamori продолжит работать полностью.',
+          'На телефоне появятся расшифрованные копии в календаре, который хранится только на устройстве; Android не синхронизирует его ни с одним аккаунтом, но собственные облака производителей телефонов ещё не проверены. Они попадают в резервные копии телефона: если включено резервное копирование Google, их хранит Google. Другие приложения с доступом к Календарю могут их читать. Если отказаться, Kamori продолжит работать полностью.',
       'projectionWarning.ios':
           'На iPhone появятся расшифрованные копии в календаре, который хранится только на этом устройстве; в iCloud Kamori их не записывает. Они попадают в резервные копии iPhone: резервная копия в iCloud хранит их у Apple, со сквозным шифрованием только при включённой «Расширенной защите данных». Другие приложения с доступом к Календарю могут их читать. Если отказаться, Kamori продолжит работать полностью.',
       'calendarLocalOnly':
@@ -425,11 +425,11 @@ class AppLocalizations {
       'deleteCalendar': 'Удалить календарь',
       'calendarDelete.title': 'Удалить календарь Kamori?',
       'calendarDelete.body':
-          'Kamori удалит записанные им события, а затем и сам календарь, если в нём больше ничего не останется. Добавленные или изменённые вами события останутся. Удаление дойдёт до «{source}» при следующей синхронизации, но удаление из облака не гарантировано: сервис может сохранить копию, например в архиве.',
+          'Kamori удалит все события, в описании которых осталась его метка, даже если вы их перенесли или переименовали, а затем и сам календарь, если в нём больше ничего не останется. Добавленные вами события и события, описание которых вы изменили, останутся. Удаление дойдёт до «{source}» при следующей синхронизации, но удаление из облака не гарантировано: сервис может сохранить копию, например в архиве.',
       'calendarRemoved.title': 'Календарь Kamori',
       'calendarRemoved.deleted': 'Календарь удалён.',
       'calendarRemoved.kept':
-          'Календарь оставлен: в нём есть событие, которое Kamori не записывал или которое вы изменили. На нём Kamori остановил поиск, поэтому часть его копий может остаться; чтобы удалить всё, удалите календарь в приложении «Календарь».',
+          'Календарь оставлен: в нём есть событие без метки Kamori — добавленное вами или с изменённым описанием. Kamori удалил копии событий, которые у него есть, и остановил поиск на этом событии, поэтому старые копии могут остаться; чтобы удалить всё, удалите календарь в приложении «Календарь».',
       'calendarRemoved.missing':
           'Календаря уже нет на этом телефоне, удалять нечего.',
       'calendarWaiting':

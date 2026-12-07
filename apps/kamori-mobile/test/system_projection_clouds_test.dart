@@ -22,7 +22,9 @@ final _contactSetKey = 'kamori.projection.contacts.collections.v2.$_scope';
 final _contactMapKey = 'kamori.projection.contacts.items.$_scope';
 const _storage = FlutterSecureStorage();
 
-PimItem _event({String space = 'work', String id = 'meeting.ics'}) => PimItem(
+PimItem _event(
+        {String space = 'work', String id = 'meeting.ics', int year = 2026}) =>
+    PimItem(
       spaceId: space,
       resourceId: id,
       projectionId: id,
@@ -30,8 +32,8 @@ PimItem _event({String space = 'work', String id = 'meeting.ics'}) => PimItem(
       kind: PimItemKind.calendarEvent,
       title: 'Meeting',
       completed: false,
-      startsAt: const PimTemporal(kind: 'utc', utc: '20261023T120000Z'),
-      endsAt: const PimTemporal(kind: 'utc', utc: '20261023T130000Z'),
+      startsAt: PimTemporal(kind: 'utc', utc: '${year}1023T120000Z'),
+      endsAt: PimTemporal(kind: 'utc', utc: '${year}1023T130000Z'),
     );
 
 PimItem _contact(String id, String title,
@@ -746,7 +748,7 @@ void main() {
       expect(settings.calendarCollectionIds, isEmpty);
       expect(settings.pausedCalendarSource, 'iCloud');
       // The notice's delete still finds the copy.
-      final report = await projection.removePausedCalendar();
+      final report = await projection.removePausedCalendar(const []);
       expect(report.eventsRemoved, 1);
     });
 
@@ -787,7 +789,7 @@ void main() {
       expect(deviceId, isNot('moved'));
 
       // The settings line deletes it at any time, and leaves the new one.
-      final report = await projection.removeKeptCalendar('moved');
+      final report = await projection.removeKeptCalendar('moved', const []);
       expect(report.calendarDeleted, isTrue);
       expect(report.eventsRemoved, 1);
       expect(provider.calendars.map((entry) => entry['id']), [deviceId]);
@@ -795,6 +797,32 @@ void main() {
       expect(settings.keptCalendars, isEmpty);
       expect(settings.calendarCollectionIds, {'work'});
       expect(await _storage.read(key: _calendarIdKey), deviceId);
+    });
+
+    test('a kept calendar never pauses the new one again', () async {
+      provider
+        ..sources.add(local)
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'));
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+      await projection.keepPausedCalendar();
+      await projection.enableCalendar('work', [_event()]);
+      // iCloud Calendar is turned on without merging: the new local calendar
+      // and the local source disappear; only the kept one has the name.
+      provider
+        ..calendars.removeWhere((entry) => entry['id'] != 'moved')
+        ..sources.clear()
+        ..sources.add(icloud);
+
+      await projection.projectEnabled([_event()]);
+
+      final settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, isNull);
+      expect(settings.calendarWaitingForLocalSource, isTrue);
+      expect(settings.keptCalendars, hasLength(1));
     });
 
     test('delete finds Kamori events by their mark when ids changed', () async {
@@ -813,7 +841,7 @@ void main() {
       final projection = service(ProjectionPlatform.ios);
       await projection.projectEnabled([_event()]);
 
-      final report = await projection.removePausedCalendar();
+      final report = await projection.removePausedCalendar(const []);
 
       expect(report.eventsRemoved, 2);
       expect(report.calendarDeleted, isTrue);
@@ -821,8 +849,9 @@ void main() {
       expect(provider.calendars, isEmpty);
     });
 
-    test('delete stops looking at the first event that is not Kamori\'s',
-        () async {
+    test(
+        'delete finds every copy of a Kamori item, but stops the leftover '
+        'check at the first event that is not Kamori\'s', () async {
       provider
         ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
             accountType: 'caldav', accountName: 'iCloud'))
@@ -837,22 +866,24 @@ void main() {
       await projection.projectEnabled([_event()]);
       provider.calls.clear();
 
-      final report = await projection.removePausedCalendar();
+      // Kamori still holds the 2100 item; the 1950 copy is an orphan.
+      final report = await projection
+          .removePausedCalendar([_event(id: 'late.ics', year: 2100)]);
 
       expect(report.calendarDeleted, isFalse);
       expect(report.ownerEventsLeft, isTrue);
-      expect(report.eventsRemoved, 1);
-      expect(provider.events.keys, unorderedEquals(['owner', 'late']));
-      final windows = provider.calls
+      expect(report.eventsRemoved, 2);
+      expect(provider.events.keys, ['owner']);
+      final ends = provider.calls
           .where((call) => call.method == 'listEvents')
           .map((call) => DateTime.fromMillisecondsSinceEpoch(
-                  (call.arguments as Map)['endDate'] as int,
-                  isUtc: true)
-              .year)
+              (call.arguments as Map)['endDate'] as int,
+              isUtc: true))
           .toList();
-      // No window after the owner's event is read, so nothing is expanded
-      // across the remaining centuries.
-      expect(windows.last, lessThanOrEqualTo(1951));
+      // One window around the Kamori item, then the year-by-year check that
+      // stops at the owner's event instead of reading the centuries after it.
+      expect(ends.first.year, 2100);
+      expect(ends.skip(1).map((end) => end.year), everyElement(lessThan(1952)));
       expect(provider.methods, isNot(contains('deleteCalendar')));
     });
 
@@ -865,7 +896,7 @@ void main() {
       await projection.projectEnabled([_event()]);
       provider.calendars.clear();
 
-      final report = await projection.removePausedCalendar();
+      final report = await projection.removePausedCalendar(const []);
 
       expect(report.calendarFound, isFalse);
       expect(report.calendarDeleted, isFalse);
@@ -917,7 +948,7 @@ void main() {
       final projection = service(ProjectionPlatform.ios);
       await projection.projectEnabled([_event()]);
 
-      final report = await projection.removePausedCalendar();
+      final report = await projection.removePausedCalendar(const []);
 
       expect(report.calendarDeleted, isTrue);
       expect(report.eventsRemoved, 1);
@@ -946,7 +977,7 @@ void main() {
       final projection = service(ProjectionPlatform.ios);
       await projection.projectEnabled([_event()]);
 
-      final report = await projection.removePausedCalendar();
+      final report = await projection.removePausedCalendar(const []);
 
       expect(report.calendarDeleted, isFalse);
       expect(report.eventsRemoved, 1);
