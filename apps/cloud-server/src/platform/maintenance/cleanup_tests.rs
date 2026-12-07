@@ -143,11 +143,18 @@ impl Fixture {
 }
 
 async fn cleanup_when_free(state: &AppState) -> CleanupReport {
+    cleanup_when_free_timed(state).await.0
+}
+
+/// Retries while another test holds the lock; returns the report and how long
+/// the one attempt that ran took (not the time queued behind other tests).
+async fn cleanup_when_free_timed(state: &AppState) -> (CleanupReport, Duration) {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
+            let started = std::time::Instant::now();
             let report = cleanup_expired_rows(state).await.unwrap();
             if !report.skipped {
-                return report;
+                return (report, started.elapsed());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -251,11 +258,14 @@ async fn cleanup_loses_to_an_old_token_presentation_instead_of_deadlocking() {
         .unwrap();
     // Cleanup skips x1, deletes x2, and its cascade needs x1: it must give up
     // quickly, without an error, and not leave the writer waiting for it.
-    let started = std::time::Instant::now();
-    let report = tokio::time::timeout(Duration::from_secs(5), f.cleanup())
-        .await
-        .expect("cleanup waited on a row lock");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let (report, attempt) =
+        tokio::time::timeout(Duration::from_secs(70), cleanup_when_free_timed(&f.state))
+            .await
+            .expect("cleanup waited on a row lock");
+    assert!(
+        attempt < Duration::from_secs(1),
+        "the attempt that ran gave up in {attempt:?}"
+    );
     assert_eq!(report.stopped, ["refresh_tokens"]);
     assert_eq!(report.refresh_tokens, 0);
     assert!(
