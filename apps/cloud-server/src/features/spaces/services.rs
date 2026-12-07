@@ -551,6 +551,10 @@ pub(crate) const SPACE_LIST_ENCODING_BOUND: u64 = 64;
 
 /// An upper bound of a space list's encoded size.
 pub(crate) fn space_list_estimate(size: &repositories::SpaceListSize) -> u64 {
+    // An empty list encodes in under `EMPTY_BODY_BYTES` and costs nothing.
+    if size.spaces == 0 {
+        return 0;
+    }
     size.payload_bytes
         .saturating_add(size.spaces.saturating_mul(SPACE_ENCODING_BOUND))
         .saturating_add(size.packages.saturating_mul(PACKAGE_ENCODING_BOUND))
@@ -669,7 +673,7 @@ mod tests {
             };
             let encoded = encode_msgpack(&list).unwrap().len() as u64;
             assert!(
-                encoded <= space_list_estimate(&size),
+                encoded <= crate::platform::response_budget::body_bound(space_list_estimate(&size)),
                 "{size:?}: {encoded} > {}",
                 space_list_estimate(&size)
             );

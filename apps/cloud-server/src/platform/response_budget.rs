@@ -11,8 +11,13 @@
 //! a task through a channel of one frame; the task holds the permits and
 //! gives them back when the last frame is taken, when the client goes away,
 //! or at a deadline: no frame taken for the idle timeout, or the whole body
-//! not taken within 90 s plus its size at 125 000 B/s (the request bodies'
-//! `BodyTimeouts`). A cut body ends with an error, never as a short page.
+//! not taken within 90 s plus its size at 40 000 B/s, at most
+//! `KAMORI_MAX_BODY_TIMEOUT_SECONDS` (`BodyTimeouts::response_deadline`). A
+//! cut body ends with an error, never as a short page.
+//!
+//! An empty page or list takes nothing of the budget. An account that holds
+//! no other response bytes may take one response above its share, up to the
+//! process's whole budget; a response above that budget is refused.
 
 use std::io;
 
@@ -37,8 +42,22 @@ use crate::{
 const PERMIT_BYTES: u64 = 64 * 1024;
 const FRAME_BYTES: usize = 64 * 1024;
 
+/// The encoding of an empty page or list is at most this, and is sent
+/// without taking anything of the budget: an empty poll costs nothing.
+const EMPTY_BODY_BYTES: u64 = 1024;
+
+/// The largest body a hold of `estimate` bytes sends without topping up: an
+/// estimate of zero, an empty page or list, covers `EMPTY_BODY_BYTES`.
+pub(crate) fn body_bound(estimate: u64) -> u64 {
+    if estimate == 0 {
+        EMPTY_BODY_BYTES
+    } else {
+        estimate
+    }
+}
+
 fn permits_for(bytes: u64) -> u64 {
-    bytes.div_ceil(PERMIT_BYTES).max(1)
+    bytes.div_ceil(PERMIT_BYTES)
 }
 
 fn share_refusal(refusal: ShareRefusal) -> ApiError {
@@ -69,13 +88,17 @@ pub(crate) fn take_read_slot(
 
 impl ReadSlot {
     /// Takes `bytes` of the account's share and of the process's budget for
-    /// the read's response, without waiting.
+    /// the read's response, without waiting. Zero bytes, an empty page or
+    /// list, take nothing. An account that holds no other response may take
+    /// one above its share, up to the whole process budget.
     pub(crate) fn reserve(self, state: &AppState, bytes: u64) -> Result<ResponseHold, ApiError> {
         let mut share = self.share;
-        share.add_bytes(bytes).map_err(share_refusal)?;
+        share
+            .add_bytes_alone_may_exceed(bytes)
+            .map_err(share_refusal)?;
         let permits = acquire(state, permits_for(bytes))?;
         Ok(ResponseHold {
-            _share: share,
+            share,
             permits,
             bytes,
         })
@@ -97,7 +120,7 @@ fn acquire(state: &AppState, permits: u64) -> Result<OwnedSemaphorePermit, ApiEr
 
 /// A response's bytes in its account's share and in the process's budget.
 pub struct ResponseHold {
-    _share: ShareHold,
+    share: ShareHold,
     permits: OwnedSemaphorePermit,
     bytes: u64,
 }
@@ -106,7 +129,7 @@ impl ResponseHold {
     /// Grows the hold to `bytes` when the encoded body came out larger than
     /// its estimate; the estimates are upper bounds, so this is a guard.
     fn cover(&mut self, state: &AppState, bytes: u64) -> Result<(), ApiError> {
-        if bytes <= self.bytes {
+        if bytes <= body_bound(self.bytes) {
             return Ok(());
         }
         tracing::warn!(
@@ -114,8 +137,8 @@ impl ResponseHold {
             encoded = bytes,
             "a response is larger than its estimate"
         );
-        self._share
-            .add_bytes(bytes - self.bytes)
+        self.share
+            .add_bytes_alone_may_exceed(bytes - self.bytes)
             .map_err(share_refusal)?;
         let missing = permits_for(bytes) - permits_for(self.bytes);
         if missing > 0 {
@@ -143,7 +166,7 @@ pub(crate) fn framed_msgpack<T: Serialize>(
     let length = body.len();
     let timeouts = state.config.body_timeouts;
     let idle = timeouts.idle;
-    let deadline = tokio::time::Instant::now() + timeouts.large_body_deadline(length as u64);
+    let deadline = tokio::time::Instant::now() + timeouts.response_deadline(length as u64);
     let (frames, received) = mpsc::channel::<Bytes>(1);
     tokio::spawn(async move {
         let _hold = hold;

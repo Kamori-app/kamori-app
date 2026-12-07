@@ -123,6 +123,24 @@ impl ShareHold {
         self.bytes += bytes;
         Ok(())
     }
+
+    /// As `add_bytes`, but a place whose account holds no bytes elsewhere may
+    /// grow above the account's share: one response of an account that holds
+    /// nothing else is limited only by the process's budget.
+    pub fn add_bytes_alone_may_exceed(&mut self, bytes: u64) -> Result<(), ShareRefusal> {
+        let mut table = self.ledger.table();
+        let account = table
+            .accounts
+            .get_mut(&self.account)
+            .expect("a held place has its account's entry");
+        let alone = account.bytes == self.bytes;
+        if !alone && account.bytes.saturating_add(bytes) > self.ledger.account_bytes {
+            return Err(ShareRefusal::AccountBytes);
+        }
+        account.bytes = account.bytes.saturating_add(bytes);
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
 }
 
 impl Drop for ShareHold {
@@ -187,6 +205,29 @@ mod tests {
         drop(first);
         second.add_bytes(60).unwrap();
         assert_eq!(second.add_bytes(1), Err(ShareRefusal::AccountBytes));
+    }
+
+    #[test]
+    fn a_place_alone_in_its_account_may_pass_the_share() {
+        let ledger = PrincipalLedger::new(4, u32::MAX, 100);
+        let account = Uuid::new_v4();
+        let mut first = ledger.take(Uuid::new_v4(), account, 0).unwrap();
+        let mut second = ledger.take(Uuid::new_v4(), account, 0).unwrap();
+        // Places without bytes do not count: `first` is alone.
+        first.add_bytes_alone_may_exceed(250).unwrap();
+        assert_eq!(
+            second.add_bytes_alone_may_exceed(1),
+            Err(ShareRefusal::AccountBytes)
+        );
+        drop(first);
+        second.add_bytes_alone_may_exceed(30).unwrap();
+        let mut third = ledger.take(Uuid::new_v4(), account, 0).unwrap();
+        // Beside 30 bytes, the share holds.
+        assert_eq!(
+            third.add_bytes_alone_may_exceed(71),
+            Err(ShareRefusal::AccountBytes)
+        );
+        third.add_bytes_alone_may_exceed(70).unwrap();
     }
 
     #[test]

@@ -1795,3 +1795,71 @@ async fn space_lists_are_bounded_by_the_response_budget() {
     assert_eq!(listed.spaces[0].space_id, trashed);
     assert_eq!(listed.spaces[0].encrypted_metadata.len(), 150 * 1024);
 }
+
+/// An empty poll costs nothing: it is served while the response budget is
+/// exhausted.
+#[tokio::test]
+async fn an_empty_poll_is_served_under_an_exhausted_budget() {
+    let pool = test_pool().await;
+    // Four permits: one 200 KiB page takes them all.
+    let api = reading_api(|config| config.max_inflight_response_bytes = 256 * 1024).await;
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 200 * 1024).await;
+    let owner = fixture.owner;
+    let held = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let free_while_held = api.state.response_byte_semaphore.available_permits();
+    let empty = read_answer(read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 2)).await).await;
+    drop(held);
+    fixture.remove(&pool).await;
+
+    assert_eq!(free_while_held, 0, "the page holds the whole budget");
+    assert_eq!(empty.0, StatusCode::OK, "{}", error_code(&empty.2));
+    let page: crate::features::operations::dto::ListOperationsResponse = decoded(&empty.2);
+    assert!(page.operations.is_empty());
+    assert_eq!(page.next_cursor, 2);
+}
+
+/// Spaces of `owner` with `metadata` bytes each: one active, beside the
+/// fixture's, so that `GET /spaces` carries both.
+async fn widen_space_list(pool: &PgPool, fixture: &Fixture, metadata: usize) {
+    sqlx::query("UPDATE security_spaces SET encrypted_metadata=$2 WHERE id=$1")
+        .bind(fixture.space())
+        .bind(vec![9_u8; metadata])
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An account that holds no other response may take one response above its
+/// share, from the process's budget; while it holds another, it may not.
+#[tokio::test]
+async fn one_response_may_pass_the_account_share_when_it_is_alone() {
+    let pool = test_pool().await;
+    let api = reading_api(|config| config.read_shares.account_bytes = 160 * 1024).await;
+    let all = api.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    // A 100 KiB page: within the share, two frames, so it stays held unread.
+    large_operation(&pool, &fixture, 100 * 1024).await;
+    // A 200 KiB list: over the share.
+    widen_space_list(&pool, &fixture, 200 * 1024).await;
+    let owner = fixture.owner;
+
+    let page = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let page_status = page.status();
+    let beside_page = read_answer(read(&api, owner, Uuid::new_v4(), "/spaces").await).await;
+    drop(page);
+    response_permits(&api, all, "after the page was dropped").await;
+    let alone = read(&api, owner, Uuid::new_v4(), "/spaces").await;
+    let alone_status = alone.status();
+    // While the over-share list is held, nothing else of the account fits.
+    let beside_list = read_answer(read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await).await;
+    let alone = read_answer(alone).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(page_status, StatusCode::OK);
+    assert_busy_with(&beside_page, "this account's share of the response budget is in use");
+    assert_eq!(alone_status, StatusCode::OK, "{}", error_code(&alone.2));
+    let listed: crate::features::spaces::dto::ListSpacesResponse = decoded(&alone.2);
+    assert_busy_with(&beside_list, "this account's share of the response budget is in use");
+    assert_eq!(listed.spaces[0].encrypted_metadata.len(), 200 * 1024);
+}

@@ -21,6 +21,8 @@ const LARGE_BODY_BASE: Duration = Duration::from_secs(90);
 /// The slowest link a large upload is planned for: 1 Mbit/s, 125 000 B/s,
 /// that is 8 microseconds per byte.
 const LARGE_BODY_MICROS_PER_BYTE: u64 = 8;
+/// A response's floor: 40 000 B/s.
+const RESPONSE_MICROS_PER_BYTE: u64 = 25;
 /// A body of at most this many bytes gets `small_total` on a large route too:
 /// at 70 kbit/s it arrives within 30 s.
 pub const SMALL_BODY_THRESHOLD: u64 = 256 * 1024;
@@ -31,6 +33,15 @@ impl BodyTimeouts {
     pub fn large_body_deadline(&self, content_length: u64) -> Duration {
         let transfer =
             Duration::from_micros(content_length.saturating_mul(LARGE_BODY_MICROS_PER_BYTE));
+        LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
+    }
+
+    /// The whole-body deadline of a framed response: 90 s plus its time at
+    /// 40 000 B/s, at most `max_total`. With the default 660 s cap, the
+    /// largest rotation row (about 26 MiB) must be taken at about 330 kbit/s
+    /// on average.
+    pub fn response_deadline(&self, length: u64) -> Duration {
+        let transfer = Duration::from_micros(length.saturating_mul(RESPONSE_MICROS_PER_BYTE));
         LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
     }
 
@@ -1074,6 +1085,42 @@ mod tests {
                 "{total:?} {session:?} {account:?}"
             );
         }
+    }
+
+    /// A response is cut when slower than 40 000 B/s on average (about
+    /// 330 kbit/s for a 26 MiB row, with the 660 s cap), after 90 s of grace.
+    #[test]
+    fn a_response_deadline_allows_40_kb_per_second() {
+        use super::BodyTimeouts;
+        use std::time::Duration;
+        let timeouts = BodyTimeouts {
+            idle: Duration::from_secs(30),
+            small_total: Duration::from_secs(30),
+            max_total: Duration::from_secs(660),
+        };
+        assert_eq!(timeouts.response_deadline(0), Duration::from_secs(90));
+        assert_eq!(timeouts.response_deadline(40_000), Duration::from_secs(91));
+        assert_eq!(
+            timeouts.response_deadline(8 * 1024 * 1024),
+            Duration::from_micros(90_000_000 + 8 * 1024 * 1024 * 25)
+        );
+        assert_eq!(
+            timeouts.response_deadline(22_800_000),
+            Duration::from_secs(660)
+        );
+        assert_eq!(
+            timeouts.response_deadline(27_262_976),
+            Duration::from_secs(660)
+        );
+        assert_eq!(
+            timeouts.response_deadline(u64::MAX),
+            Duration::from_secs(660)
+        );
+        // Uploads keep their own formula.
+        assert_eq!(
+            timeouts.large_body_deadline(8 * 1024 * 1024),
+            Duration::from_micros(90_000_000 + 8 * 1024 * 1024 * 8)
+        );
     }
 
     #[test]

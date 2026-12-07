@@ -37,6 +37,10 @@ const ROW_FIXED_PAYLOAD_BOUND: u64 = 24 + 64;
 /// An upper bound of a page's encoded size: `payload_bytes` are the nonces,
 /// ciphertexts and signatures of its `rows`.
 pub(crate) fn page_estimate(rows: u64, payload_bytes: u64) -> u64 {
+    // An empty page encodes in under `EMPTY_BODY_BYTES` and costs nothing.
+    if rows == 0 {
+        return 0;
+    }
     payload_bytes
         .saturating_add(rows.saturating_mul(PAGE_ROW_ENCODING_BOUND))
         .saturating_add(PAGE_ENCODING_BOUND)
@@ -390,7 +394,8 @@ mod tests {
             };
             let encoded = encode_msgpack(&page).unwrap().len() as u64;
             assert!(
-                encoded <= page_estimate(rows, payload),
+                encoded
+                    <= crate::platform::response_budget::body_bound(page_estimate(rows, payload)),
                 "{rows} rows: {encoded} > {}",
                 page_estimate(rows, payload)
             );
