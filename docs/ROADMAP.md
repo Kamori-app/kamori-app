@@ -29,14 +29,19 @@ Implemented PIM baseline for this milestone:
 
 ## After the completion stages
 
-Not part of completion stages 1–7, recorded so it is not lost (decisions 16
-and 23 of `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`):
+Not part of completion stages 1–7, recorded so it is not lost (decisions 16,
+23 and 27 of `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`):
 
 - direct desktop integration with system stores: GNOME EDS through a file of
   Kamori's own format (custom file), a KDE Akonadi resource, or a dedicated
   EDS backend. Until then, desktop works through the DAV bridge;
 - packages for Linux distributions;
 - desktop autostart in the background, as an opt-in setting.
+- separate WASM binding crates (`kamori-wasm-auth`, `kamori-wasm-engine`), if
+  rebuilding the crypto module on every engine change gets in the way (decision 27);
+- generating `engine/protocol.ts` from `web_api.rs`;
+- a separate DAV crate, only together with direct desktop integration with
+  system stores (decision 16).
 
 ## Post-MVP 1: hardened self-hosting
 
