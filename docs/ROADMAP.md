@@ -27,6 +27,17 @@ Implemented PIM baseline for this milestone:
 - one-way opt-in projection of rich calendar/contact fields into Android/iOS
   system stores.
 
+## After the completion stages
+
+Not part of completion stages 1–7, recorded so it is not lost (decisions 16
+and 23 of `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`):
+
+- direct desktop integration with system stores: GNOME EDS through a file of
+  Kamori's own format (custom file), a KDE Akonadi resource, or a dedicated
+  EDS backend. Until then, desktop works through the DAV bridge;
+- packages for Linux distributions;
+- desktop autostart in the background, as an opt-in setting.
+
 ## Post-MVP 1: hardened self-hosting
 
 Entry: hosted MVP protocol is stable.

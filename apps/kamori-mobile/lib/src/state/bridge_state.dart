@@ -1,4 +1,6 @@
 import 'package:kamori_mobile/src/models/bridge_models.dart';
+import 'package:kamori_mobile/src/services/system_projection_service.dart'
+    show KeptCalendar;
 
 const String kDefaultMobileSqlitePath = '.kamori/mobile-cache.sqlite3';
 const String kDefaultMobileCloudBaseUrl = String.fromEnvironment(
@@ -24,7 +26,11 @@ class BridgeState {
     this.syncedItemsTotal = 0,
     this.backgroundSyncEnabled = true,
     this.calendarProjectionCollectionIds = const <String>{},
-    this.contactsProjectionCollectionIds = const <String>{},
+    this.pausedContactsCollectionIds = const <String>{},
+    this.pausedCalendarSource,
+    this.keptCalendars = const <KeptCalendar>[],
+    this.calendarWaitingForLocalSource = false,
+    this.calendarCreateFailed = false,
   });
 
   factory BridgeState.initial() {
@@ -60,7 +66,23 @@ class BridgeState {
   final int syncedItemsTotal;
   final bool backgroundSyncEnabled;
   final Set<String> calendarProjectionCollectionIds;
-  final Set<String> contactsProjectionCollectionIds;
+
+  /// Spaces whose contact copies stay in the phone's Contacts but are no
+  /// longer updated, until the owner keeps or removes them.
+  final Set<String> pausedContactsCollectionIds;
+
+  /// Where the Kamori calendar was found outside the device ("iCloud"), while
+  /// calendar projection is paused; null otherwise.
+  final String? pausedCalendarSource;
+
+  /// Cloud calendars the owner kept; settings offer to delete them.
+  final List<KeptCalendar> keptCalendars;
+
+  /// Calendar projection waits for an on-device calendar source.
+  final bool calendarWaitingForLocalSource;
+
+  /// The last try to create the calendar failed for another reason.
+  final bool calendarCreateFailed;
 
   BridgeState copyWith({
     bool? isBusy,
@@ -83,7 +105,12 @@ class BridgeState {
     int? syncedItemsTotal,
     bool? backgroundSyncEnabled,
     Set<String>? calendarProjectionCollectionIds,
-    Set<String>? contactsProjectionCollectionIds,
+    Set<String>? pausedContactsCollectionIds,
+    String? pausedCalendarSource,
+    bool clearPausedCalendarSource = false,
+    List<KeptCalendar>? keptCalendars,
+    bool? calendarWaitingForLocalSource,
+    bool? calendarCreateFailed,
   }) {
     return BridgeState(
       isBusy: isBusy ?? this.isBusy,
@@ -105,9 +132,16 @@ class BridgeState {
       calendarProjectionCollectionIds: Set.unmodifiable(
         calendarProjectionCollectionIds ?? this.calendarProjectionCollectionIds,
       ),
-      contactsProjectionCollectionIds: Set.unmodifiable(
-        contactsProjectionCollectionIds ?? this.contactsProjectionCollectionIds,
+      pausedContactsCollectionIds: Set.unmodifiable(
+        pausedContactsCollectionIds ?? this.pausedContactsCollectionIds,
       ),
+      pausedCalendarSource: clearPausedCalendarSource
+          ? null
+          : (pausedCalendarSource ?? this.pausedCalendarSource),
+      keptCalendars: List.unmodifiable(keptCalendars ?? this.keptCalendars),
+      calendarWaitingForLocalSource:
+          calendarWaitingForLocalSource ?? this.calendarWaitingForLocalSource,
+      calendarCreateFailed: calendarCreateFailed ?? this.calendarCreateFailed,
     );
   }
 }

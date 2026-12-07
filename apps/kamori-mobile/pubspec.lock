@@ -105,7 +105,7 @@ packages:
     source: hosted
     version: "0.7.2"
   device_calendar_plus_ios:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: device_calendar_plus_ios
       sha256: e261e7238d46ca6d1f07fda86a3c4abdd0ff02cef08313c401a2eb203db30d62

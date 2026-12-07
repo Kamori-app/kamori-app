@@ -252,7 +252,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                   child: Padding(
                     padding: const EdgeInsets.all(16),
                     child: Text(
-                      state.error!,
+                      context.strings.text(state.error!),
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onErrorContainer,
                       ),

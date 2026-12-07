@@ -95,7 +95,15 @@ void main() {
           return 'granted';
         case 'listCalendars':
           return [
-            {'id': 'calendar', 'name': 'Existing Kamori', 'readOnly': false}
+            // The stored Kamori calendar is on the device only (Android
+            // ACCOUNT_TYPE_LOCAL); every run checks this before any write.
+            {
+              'id': 'calendar',
+              'name': 'Existing Kamori',
+              'readOnly': false,
+              'accountType': 'LOCAL',
+              'accountName': 'local',
+            }
           ];
         case 'getEvent':
           if (readFails) {
@@ -183,7 +191,9 @@ void main() {
         throwsA(isA<FormatException>()));
     expect(provider.keys, ['unrelated']);
     expect(await mapping(), {'other/sentinel.ics': 'unrelated'});
-    expect(calls.map((call) => call.method), ['getEvent', 'deleteEvent']);
+    // The calendar's location is proven before the owned master is touched.
+    expect(calls.map((call) => call.method),
+        ['listCalendars', 'getEvent', 'deleteEvent']);
     expect((await service.readSettings()).calendarCollectionIds, {'enabled'});
     expect(await storage.read(key: 'kamori.projection.contacts.items.$scope'),
         '{"contacts/sentinel":"untouched"}');
@@ -203,7 +213,8 @@ void main() {
         throwsA(isA<PlatformException>()));
     expect(provider.containsKey('owned'), isTrue);
     expect((await mapping())['enabled/imported.ics'], 'owned');
-    expect(calls.map((call) => call.method), ['getEvent', 'deleteEvent']);
+    expect(calls.map((call) => call.method),
+        ['listCalendars', 'getEvent', 'deleteEvent']);
     deleteFails = false;
     await expectLater(service.projectEnabled([event('overrides')]),
         throwsA(isA<FormatException>()));
@@ -217,7 +228,7 @@ void main() {
         throwsA(isA<PlatformException>()));
     expect(provider.keys.toSet(), {'owned', 'unrelated'});
     expect((await mapping())['enabled/imported.ics'], 'owned');
-    expect(calls.map((call) => call.method), ['getEvent']);
+    expect(calls.map((call) => call.method), ['listCalendars', 'getEvent']);
   });
   test('storage failure after deletion retries missing event mapping removal',
       () async {
@@ -234,7 +245,7 @@ void main() {
     await expectLater(service.projectEnabled([event('exdates')]),
         throwsA(isA<FormatException>()));
     expect(await mapping(), {'other/sentinel.ics': 'unrelated'});
-    expect(calls.map((call) => call.method), ['getEvent']);
+    expect(calls.map((call) => call.method), ['listCalendars', 'getEvent']);
   });
   test('mapped foreign provider entry is never deleted', () async {
     await existing();
@@ -243,11 +254,11 @@ void main() {
         service.projectEnabled([event('rdates')]), throwsA(isA<StateError>()));
     expect(provider.containsKey('owned'), isTrue);
     expect((await mapping())['enabled/imported.ics'], 'owned');
-    expect(calls.map((call) => call.method), ['getEvent']);
+    expect(calls.map((call) => call.method), ['listCalendars', 'getEvent']);
   });
   for (final failCleanup in [false, true]) {
     test(
-        'mixed reconciliation continues supported update/delete and contacts with cleanup failure=$failCleanup',
+        'mixed reconciliation continues supported update/delete, leaves paused contacts, cleanup failure=$failCleanup',
         () async {
       await existing();
       await storage.write(key: settingsKey, value: '["enabled","supported"]');
@@ -294,12 +305,13 @@ void main() {
               : isA<FormatException>()));
       expect(provider['supported']!['title'], 'Updated supported event');
       expect(provider.containsKey('stale'), isFalse);
-      expect(contactCalls.map((call) => call.method), contains('crud.create'));
-      expect(projectedContact!['name']['first'], 'Updated contact');
+      // Contact copies are paused: the contacts store is never reached.
+      expect(contactCalls, isEmpty);
+      expect(projectedContact, isNull);
       expect(
           jsonDecode((await storage.read(
               key: 'kamori.projection.contacts.items.$scope'))!),
-          {'contacts/contact.vcf': 'contact-owned'});
+          isEmpty);
       expect((await mapping()).containsKey('supported/stale.ics'), isFalse);
       expect(
           (await mapping()).containsKey('enabled/imported.ics'), failCleanup);
@@ -314,7 +326,7 @@ void main() {
       expect((await mapping()).containsKey('enabled/imported.ics'), isFalse);
       expect(provider.containsKey('owned'), isFalse);
       expect(calls.any((call) => call.method == 'updateEvent'), isTrue);
-      expect(contactCalls.map((call) => call.method), contains('crud.update'));
+      expect(contactCalls, isEmpty);
     });
   }
   test(
