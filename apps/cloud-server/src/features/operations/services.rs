@@ -5,8 +5,8 @@ use crypto_core_lib::operation_envelope::{EnvelopeKind, OperationEnvelopeV1};
 
 use crate::{
     features::common::{
-        ApiError, authorize_session, bad_request, internal_error, operation_id_conflict,
-        read_refusal_error, refusal_error,
+        ApiError, SpaceRefusal, authorize_session, bad_request, internal_error,
+        operation_id_conflict, read_refusal_error, refusal_error,
     },
     platform::state::AppState,
 };
@@ -48,15 +48,31 @@ pub(crate) async fn append(
     };
     validate_envelope(&envelope, runtime_limit("max_operation_bytes")?)?;
 
-    // Only the signature needs the pre-check. Role and epoch are judged under
-    // the locks, after an exact retry has been recognised.
-    let signing_public_key = repositories::load_append_signing_key(&state.pool, user_id, &envelope)
+    let precheck = repositories::load_append_signing_key(&state.pool, user_id, &envelope)
         .await
         .map_err(internal_error)?
         .map_err(refusal_error)?;
     envelope
-        .verify(&signing_public_key)
+        .verify(&precheck.signing_public_key)
         .map_err(|_| bad_request("operation signature is invalid"))?;
+
+    // A reader or an old epoch is refused without the space lock, unless the
+    // log may hold this operation already: an exact retry of an accepted one
+    // is judged under the locks and keeps its first sequence.
+    let refusal = if !precheck.can_write {
+        Some(SpaceRefusal::ReadOnly)
+    } else if precheck.current_key_epoch != envelope.key_epoch {
+        Some(SpaceRefusal::StaleEpoch)
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal
+        && !repositories::operation_exists(&state.pool, &envelope)
+            .await
+            .map_err(internal_error)?
+    {
+        return Err(refusal_error(refusal));
+    }
 
     match repositories::append_operation(
         &state.pool,

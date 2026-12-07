@@ -130,20 +130,52 @@ async fn load_append_state(
     .transpose()
 }
 
-/// Unlocked pre-check that yields the key to verify the signature with. Role
-/// and epoch are left to `append_operation`, because an exact retry of an
+/// What the unlocked pre-check knows about a write once membership, space and
+/// device have passed.
+pub(crate) struct AppendPrecheck {
+    pub(crate) signing_public_key: Vec<u8>,
+    pub(crate) can_write: bool,
+    pub(crate) current_key_epoch: u32,
+}
+
+/// Unlocked pre-check that yields the key to verify the signature with, and
+/// the role and epoch as committed. Role and epoch decide under the locks only
+/// for an operation the log may already hold, because an exact retry of an
 /// accepted operation must survive both changing.
 pub(crate) async fn load_append_signing_key(
     pool: &PgPool,
     user_id: Uuid,
     envelope: &OperationEnvelopeV1,
-) -> anyhow::Result<Result<Vec<u8>, SpaceRefusal>> {
+) -> anyhow::Result<Result<AppendPrecheck, SpaceRefusal>> {
     let Some(state) = load_append_state(pool, user_id, envelope).await? else {
         return Ok(Err(SpaceRefusal::NoAccess));
     };
-    Ok(state
-        .check_membership()
-        .and_then(|()| state.signing_public_key.ok_or(SpaceRefusal::NoAccess)))
+    if let Err(refusal) = state.check_membership() {
+        return Ok(Err(refusal));
+    }
+    let Some(signing_public_key) = state.signing_public_key else {
+        return Ok(Err(SpaceRefusal::NoAccess));
+    };
+    Ok(Ok(AppendPrecheck {
+        signing_public_key,
+        can_write: matches!(state.role.as_str(), "owner" | "editor"),
+        current_key_epoch: u32::try_from(state.current_key_epoch)?,
+    }))
+}
+
+/// Whether the log already holds an operation with this id, read without a
+/// lock. An insert still in flight is not seen.
+pub(crate) async fn operation_exists(
+    pool: &PgPool,
+    envelope: &OperationEnvelopeV1,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM operation_log WHERE space_id = $1 AND client_op_id = $2)",
+    )
+    .bind(envelope.space_id)
+    .bind(envelope.client_op_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 pub(crate) async fn append_operation(
@@ -318,8 +350,8 @@ pub(crate) async fn list_operations(
     limit: u16,
     max_page_bytes: u64,
 ) -> anyhow::Result<Result<OperationPage, SpaceRefusal>> {
-    let mut transaction = pool.begin().await?;
-    let history_start_seq = match lock_read_access(&mut transaction, user_id, space_id).await? {
+    let mut transaction = begin_read_snapshot(pool).await?;
+    let history_start_seq = match read_access(&mut transaction, user_id, space_id).await? {
         Ok(history_start_seq) => history_start_seq,
         Err(refusal) => {
             transaction.rollback().await?;
@@ -370,30 +402,25 @@ pub(crate) async fn list_operations(
     }))
 }
 
-/// Share-locks the caller's membership and the space for a read and returns
-/// the first sequence the member may see.
-pub(crate) async fn lock_read_access(
+/// Opens a read-only transaction whose every statement sees one snapshot. It
+/// takes no row lock, so a rotation or redemption holding the space does not
+/// delay it; it answers from what was committed when its first query ran.
+pub(crate) async fn begin_read_snapshot(
+    pool: &PgPool,
+) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    Ok(pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await?)
+}
+
+/// Decides a read in the snapshot of `begin_read_snapshot` and returns the
+/// first sequence the member may see. The refusals come in the order of the
+/// writes: never listed, membership ended, space trashed.
+pub(crate) async fn read_access(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
     space_id: Uuid,
 ) -> anyhow::Result<Result<i64, SpaceRefusal>> {
-    // Space before member, as in invite redemption and maintenance; the order
-    // of a join's FOR SHARE list does not decide it. The plain read first keeps
-    // an outsider from locking anything.
-    let is_listed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM security_space_members WHERE space_id = $1 AND user_id = $2)",
-    )
-    .bind(space_id)
-    .bind(user_id)
-    .fetch_one(&mut **transaction)
-    .await?;
-    if !is_listed {
-        return Ok(Err(SpaceRefusal::NoAccess));
-    }
-    sqlx::query("SELECT id FROM security_spaces WHERE id = $1 FOR SHARE")
-        .bind(space_id)
-        .execute(&mut **transaction)
-        .await?;
     let row = sqlx::query(
         r#"
         SELECT sm.history_start_seq, sm.status AS member_status, s.status AS space_status
@@ -401,7 +428,6 @@ pub(crate) async fn lock_read_access(
         JOIN security_spaces s ON s.id = sm.space_id
         WHERE sm.space_id = $1
           AND sm.user_id = $2
-        FOR SHARE OF sm
         "#,
     )
     .bind(space_id)

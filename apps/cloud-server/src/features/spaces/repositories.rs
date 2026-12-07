@@ -9,7 +9,10 @@ use super::dto::{
     CreateSpaceRequest, DeviceKeyPackage, MemberRecoveryKeyPackage, RecoverySpaceKeyPackage,
     SpaceDeviceSummary, SpaceMemberSummary, SpaceRole, SpaceSummary,
 };
-use crate::features::{common::SpaceRefusal, operations::repositories::lock_read_access};
+use crate::features::{
+    common::SpaceRefusal,
+    operations::repositories::{begin_read_snapshot, read_access},
+};
 use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
 
 pub(crate) enum CreateSpaceResult {
@@ -443,22 +446,9 @@ pub(crate) async fn list_members(
     actor_id: Uuid,
     space_id: Uuid,
 ) -> anyhow::Result<Option<Vec<SpaceMemberSummary>>> {
-    let mut tx = pool.begin().await?;
-    let actor_can_read: Option<i32> = sqlx::query_scalar(
-        r#"
-        SELECT 1
-        FROM security_space_members member
-        JOIN security_spaces space ON space.id = member.space_id
-        WHERE member.space_id = $1 AND member.user_id = $2
-          AND member.status = 'active' AND space.status = 'active'
-        FOR SHARE OF member, space
-        "#,
-    )
-    .bind(space_id)
-    .bind(actor_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if actor_can_read.is_none() {
+    let mut tx = begin_read_snapshot(pool).await?;
+    // Every refusal keeps this endpoint's single answer.
+    if read_access(&mut tx, actor_id, space_id).await?.is_err() {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -494,45 +484,75 @@ pub(crate) async fn list_members(
     Ok(Some(members))
 }
 
+/// The devices a member must know in a space: `$1` is the space, `$2` the
+/// member's `history_start_seq`. Both halves start from the space, so their
+/// cost follows the space and not the number of devices or operations:
+/// - the authors of operations after `$2`, revoked or not: the recursion steps
+///   from one author to the next through `idx_operation_log_space_device_seq`
+///   (a loose index scan), and each author is kept when the same index holds
+///   an operation of theirs after `$2`;
+/// - the active devices of active members, through `idx_devices_user_active`.
+pub(crate) const SPACE_DEVICES_QUERY: &str = r#"
+        WITH RECURSIVE authors(device_id) AS (
+            (
+                SELECT operation.author_device_id
+                FROM operation_log operation
+                WHERE operation.space_id = $1
+                ORDER BY operation.author_device_id
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT (
+                SELECT operation.author_device_id
+                FROM operation_log operation
+                WHERE operation.space_id = $1
+                  AND operation.author_device_id > authors.device_id
+                ORDER BY operation.author_device_id
+                LIMIT 1
+            )
+            FROM authors
+            WHERE authors.device_id IS NOT NULL
+        )
+        SELECT d.id, d.user_id, d.status = 'active' AS active,
+               d.signing_public_key, d.hpke_public_key
+        FROM authors
+        JOIN devices d ON d.id = authors.device_id
+        WHERE (
+            SELECT true
+            FROM operation_log operation
+            WHERE operation.space_id = $1
+              AND operation.author_device_id = authors.device_id
+              AND operation.space_seq > $2
+            LIMIT 1
+        )
+        UNION
+        SELECT d.id, d.user_id, true AS active,
+               d.signing_public_key, d.hpke_public_key
+        FROM security_space_members member
+        JOIN devices d ON d.user_id = member.user_id AND d.status = 'active'
+        WHERE member.space_id = $1
+          AND member.status = 'active'
+        ORDER BY id
+        "#;
+
 pub(crate) async fn list_space_devices(
     pool: &PgPool,
     actor_id: Uuid,
     space_id: Uuid,
 ) -> anyhow::Result<Result<Vec<SpaceDeviceSummary>, SpaceRefusal>> {
-    let mut tx = pool.begin().await?;
-    let history_start_seq = match lock_read_access(&mut tx, actor_id, space_id).await? {
+    let mut tx = begin_read_snapshot(pool).await?;
+    let history_start_seq = match read_access(&mut tx, actor_id, space_id).await? {
         Ok(history_start_seq) => history_start_seq,
         Err(refusal) => {
             tx.rollback().await?;
             return Ok(Err(refusal));
         }
     };
-    let rows = sqlx::query(
-        r#"
-        SELECT DISTINCT d.id, d.user_id, d.status = 'active' AS active,
-               d.signing_public_key, d.hpke_public_key
-        FROM devices d
-        WHERE EXISTS (
-            SELECT 1
-            FROM operation_log operation
-            WHERE operation.space_id = $1
-              AND operation.author_device_id = d.id
-              AND operation.space_seq > $2
-        ) OR EXISTS (
-            SELECT 1
-            FROM security_space_members member
-            WHERE member.space_id = $1
-              AND member.user_id = d.user_id
-              AND member.status = 'active'
-              AND d.status = 'active'
-        )
-        ORDER BY d.id
-        "#,
-    )
-    .bind(space_id)
-    .bind(history_start_seq)
-    .fetch_all(&mut *tx)
-    .await?;
+    let rows = sqlx::query(SPACE_DEVICES_QUERY)
+        .bind(space_id)
+        .bind(history_start_seq)
+        .fetch_all(&mut *tx)
+        .await?;
     let devices = rows
         .iter()
         .map(|row| {
