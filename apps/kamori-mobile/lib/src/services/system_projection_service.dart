@@ -285,7 +285,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
     }
     // The on-device calendar must exist before the space counts as enabled,
     // so a refused enable never leaves a switch on that every sync retries.
-    await _resolveCalendarId(create: true);
+    await _resolveCalendarId(create: true, items: items);
     final enabled = await _readSet(_calendarCollectionsKey);
     enabled.add(collectionId);
     await _writeSet(_calendarCollectionsKey, enabled);
@@ -692,20 +692,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
       return owner;
     }
 
-    final months = <DateTime>{};
-    for (final item in items) {
-      if (item.kind != PimItemKind.calendarEvent) continue;
-      final start = item.startsAt?.toDateTime()?.toUtc();
-      if (start == null) continue;
-      // A day on either side covers all-day dates and time zone shifts.
-      for (final day in [
-        start.subtract(const Duration(days: 1)),
-        start.add(const Duration(days: 1)),
-      ]) {
-        months.add(DateTime.utc(day.year, day.month));
-      }
-    }
-    for (final month in months.toList()..sort()) {
+    for (final month in _itemMonths(items)) {
       await sweep(month, DateTime.utc(month.year, month.month + 1));
     }
     // Then the leftover check reads the calendar a year at a time, deletes
@@ -725,6 +712,56 @@ class NativeSystemProjectionService implements SystemProjectionService {
       eventsRemoved: removed,
       ownerEventsLeft: ownerEventsLeft,
     );
+  }
+
+  /// The months, sorted, that hold the start of one of Kamori's events, with
+  /// a day on either side for all-day dates and time zone shifts.
+  List<DateTime> _itemMonths(List<PimItem> items) {
+    final months = <DateTime>{};
+    for (final item in items) {
+      if (item.kind != PimItemKind.calendarEvent) continue;
+      final start = item.startsAt?.toDateTime()?.toUtc();
+      if (start == null) continue;
+      for (final day in [
+        start.subtract(const Duration(days: 1)),
+        start.add(const Duration(days: 1)),
+      ]) {
+        months.add(DateTime.utc(day.year, day.month));
+      }
+    }
+    return months.toList()..sort();
+  }
+
+  /// A cloud calendar named "Kamori" that holds an event with the Kamori mark,
+  /// other than one the owner kept. Only the months of Kamori's own events are
+  /// read, and the search stops at the first marked event.
+  Future<Calendar?> _findMovedCalendar(
+    List<Calendar> calendars,
+    List<PimItem> items,
+  ) async {
+    final kept = {
+      for (final entry in await _readKeptCalendars()) entry.calendarId,
+    };
+    final candidates = {
+      for (final entry in calendars)
+        if (entry.name == _calendarName &&
+            !_isLocal(entry) &&
+            !kept.contains(entry.id))
+          entry.id: entry,
+    };
+    if (candidates.isEmpty) return null;
+    for (final month in _itemMonths(items)) {
+      final events = await _calendar.listEvents(
+        month,
+        DateTime.utc(month.year, month.month + 1),
+        calendarIds: candidates.keys.toList(),
+      );
+      final marked = events.firstWhereOrNull((event) =>
+          event.description?.startsWith(_descriptionPrefix) == true &&
+          candidates.containsKey(event.calendarId));
+      if (marked != null) return candidates[marked.calendarId];
+    }
+    return null;
   }
 
   static const _scanFirstYear = 1900;
@@ -887,7 +924,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
     // calendar is still on the device only, before any write or delete.
     final calendarId =
         hasSupported || hasMappedUnsupported || staleKeys.isNotEmpty
-            ? await _resolveCalendarId(create: hasSupported)
+            ? await _resolveCalendarId(create: hasSupported, items: items)
             : null;
     await _runIndependentProjections([
       () => _rejectUnsupportedRecurrenceSets(
@@ -1040,7 +1077,10 @@ class NativeSystemProjectionService implements SystemProjectionService {
   /// Returns the Kamori calendar after proving it lives in the on-device
   /// source. Never adopts a calendar by its name and never creates one
   /// anywhere but in the local source.
-  Future<String?> _resolveCalendarId({required bool create}) async {
+  Future<String?> _resolveCalendarId({
+    required bool create,
+    required List<PimItem> items,
+  }) async {
     if (await _readCalendarPause() != null) {
       throw const SystemProjectionRefusal(
           SystemProjectionRefusalCode.calendarPaused);
@@ -1060,9 +1100,13 @@ class NativeSystemProjectionService implements SystemProjectionService {
     // An earlier version may have created the calendar in a cloud account, and
     // iOS may move local calendars into iCloud when iCloud Calendar is turned
     // on. Found that way, it is never written: projection pauses until the
-    // owner keeps or deletes it. Calendars are known only by their saved id:
-    // every Kamori calendar is named "Kamori", so a name proves nothing.
-    final inCloud = current;
+    // owner keeps or deletes it. Calendars are known by their saved id; a name
+    // alone proves nothing, since every Kamori calendar is named "Kamori".
+    // When the saved id has vanished, iOS may have moved the calendar under a
+    // new id: a cloud calendar named "Kamori" that holds a Kamori-marked event
+    // is recognised as that calendar. It is never adopted or written to.
+    final inCloud = current ??
+        (stored == null ? null : await _findMovedCalendar(calendars, items));
     if (inCloud != null) {
       // The notice now explains the state; the waiting note would contradict it.
       await _delete(_calendarWaitingKey);

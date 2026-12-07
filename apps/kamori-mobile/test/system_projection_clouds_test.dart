@@ -687,6 +687,66 @@ void main() {
       expect(provider.events.values.single['calendarId'], created);
     });
 
+    test('a calendar moved to iCloud under a new id is recognised by its marks',
+        () async {
+      provider
+        ..sources.addAll([icloud, local])
+        ..calendars.add(_CalendarProvider.calendar('moved-new', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['copy'] = _CalendarProvider.event('copy', 'moved-new');
+      await _storage.write(key: _calendarIdKey, value: 'vanished-local');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      final projection = service(ProjectionPlatform.ios);
+
+      await projection.projectEnabled([_event()]);
+
+      var settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, 'iCloud');
+      // Recognised, never adopted: nothing is written anywhere.
+      for (final write in [
+        'createCalendar',
+        'createEvent',
+        'updateEvent',
+        'deleteEvent',
+        'deleteCalendar',
+      ]) {
+        expect(provider.methods, isNot(contains(write)));
+      }
+      expect(provider.events.keys, ['copy']);
+
+      // Kept, it stays deletable from settings.
+      await projection.keepPausedCalendar();
+      settings = await projection.readSettings();
+      expect(
+          settings.keptCalendars.map((kept) => (kept.calendarId, kept.source)),
+          [('moved-new', 'iCloud')]);
+    });
+
+    test('a calendar named Kamori without Kamori events is ignored', () async {
+      provider
+        ..sources.addAll([icloud, local])
+        ..calendars.add(_CalendarProvider.calendar('mine', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['dentist'] =
+            _CalendarProvider.event('dentist', 'mine', description: 'dentist');
+      await _storage.write(key: _calendarIdKey, value: 'vanished-local');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      final projection = service(ProjectionPlatform.ios);
+
+      await projection.projectEnabled([_event()]);
+
+      final settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, isNull);
+      expect(settings.keptCalendars, isEmpty);
+      expect(provider.events['dentist']!['calendarId'], 'mine');
+      final created = await _storage.read(key: _calendarIdKey);
+      expect(created, isNot('mine'));
+      expect(
+          provider.events.values
+              .where((event) => event['calendarId'] == 'mine'),
+          hasLength(1));
+    });
+
     test('two accounts on one phone get two calendars named Kamori', () async {
       provider.sources.add(local);
       final alice = service(ProjectionPlatform.ios);
