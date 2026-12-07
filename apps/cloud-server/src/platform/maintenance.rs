@@ -125,6 +125,9 @@ pub struct CleanupReport {
     pub egress_quarter_hour_buckets: u64,
     pub egress_month_buckets: u64,
     pub security_events: u64,
+    /// Tables whose pass stopped early on a lock conflict (the cleanup lost
+    /// to a concurrent writer and leaves the rest to the next pass).
+    pub stopped: Vec<&'static str>,
     /// Delete statements run in this pass.
     pub batches: u32,
     /// Most rows one delete statement removed (never above 1000).
@@ -211,8 +214,15 @@ const SECURITY_EVENTS: &str = r#"
         FOR UPDATE SKIP LOCKED)"#;
 
 /// Deletes one table's expired rows in batches of 1000, at most 10 batches.
+///
+/// Each batch is its own transaction with a short lock timeout, well below
+/// `deadlock_timeout`: the foreign-key cascade of `replaced_by_token_id` can
+/// wait on a row a concurrent writer holds, and that writer (reuse detection,
+/// logout-all, reset) must never be the one PostgreSQL aborts. On a lock
+/// conflict the cleanup gives up on this table for this pass.
 async fn clean_table(
     state: &AppState,
+    table: &'static str,
     statement: &'static str,
     report: &mut CleanupReport,
 ) -> anyhow::Result<u64> {
@@ -221,11 +231,24 @@ async fn clean_table(
         if state.lifecycle.is_shutting_down() {
             break;
         }
-        let deleted = sqlx::query(statement)
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *tx)
+            .await?;
+        let deleted = match sqlx::query(statement)
             .bind(CLEANUP_BATCH)
-            .execute(&state.pool)
-            .await?
-            .rows_affected();
+            .execute(&mut *tx)
+            .await
+        {
+            Ok(done) => done.rows_affected(),
+            Err(error) if is_lock_conflict(&error) => {
+                // The transaction rolls back when dropped.
+                report.stopped.push(table);
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        tx.commit().await?;
         report.batches += 1;
         report.largest_batch = report.largest_batch.max(deleted);
         total += deleted;
@@ -234,6 +257,14 @@ async fn clean_table(
         }
     }
     Ok(total)
+}
+
+/// `lock_not_available` or `deadlock_detected`.
+fn is_lock_conflict(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .is_some_and(|code| code == "55P03" || code == "40P01")
 }
 
 /// Deletes rows past their cleanup windows from the growing tables. Runs on one
@@ -252,15 +283,36 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
     }
     let mut report = CleanupReport::default();
     let result = async {
-        report.refresh_tokens = clean_table(state, REFRESH_TOKENS, &mut report).await?;
-        report.admin_sessions = clean_table(state, ADMIN_SESSIONS, &mut report).await?;
-        report.invites = clean_table(state, INVITES, &mut report).await?;
-        report.signup_completions = clean_table(state, SIGNUP_COMPLETIONS, &mut report).await?;
-        report.egress_reservations = clean_table(state, EGRESS_RESERVATIONS, &mut report).await?;
-        report.egress_quarter_hour_buckets =
-            clean_table(state, EGRESS_QUARTER_HOUR_BUCKETS, &mut report).await?;
-        report.egress_month_buckets = clean_table(state, EGRESS_MONTH_BUCKETS, &mut report).await?;
-        report.security_events = clean_table(state, SECURITY_EVENTS, &mut report).await?;
+        report.refresh_tokens =
+            clean_table(state, "refresh_tokens", REFRESH_TOKENS, &mut report).await?;
+        report.admin_sessions =
+            clean_table(state, "admin_sessions", ADMIN_SESSIONS, &mut report).await?;
+        report.invites = clean_table(state, "invites", INVITES, &mut report).await?;
+        report.signup_completions =
+            clean_table(state, "signup_completions", SIGNUP_COMPLETIONS, &mut report).await?;
+        report.egress_reservations = clean_table(
+            state,
+            "egress_reservations",
+            EGRESS_RESERVATIONS,
+            &mut report,
+        )
+        .await?;
+        report.egress_quarter_hour_buckets = clean_table(
+            state,
+            "egress_quarter_hour_buckets",
+            EGRESS_QUARTER_HOUR_BUCKETS,
+            &mut report,
+        )
+        .await?;
+        report.egress_month_buckets = clean_table(
+            state,
+            "egress_month_buckets",
+            EGRESS_MONTH_BUCKETS,
+            &mut report,
+        )
+        .await?;
+        report.security_events =
+            clean_table(state, "security_events", SECURITY_EVENTS, &mut report).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;

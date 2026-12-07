@@ -207,47 +207,88 @@ async fn a_replacement_is_kept_while_its_predecessor_is_in_the_window() {
 
 #[tokio::test]
 async fn cleanup_during_a_refresh_rotation_breaks_nothing() {
+    // Smoke test of the race: the rotation of a live token whose predecessor is
+    // being cleaned. The deterministic contention test is below.
     let f = Fixture::new().await;
-    // Chain one: the predecessor is outside the window, its successor is live.
     let (live, live_token) = f.token("10 days").await;
     let (old, _) = f.token("-40 days").await;
     f.link(old, live).await;
-    // The successor's row is locked by an open rotation: cleanup must not wait.
-    let mut held = f.pool.begin().await.unwrap();
-    sqlx::query("UPDATE refresh_tokens SET last_used_at = now() WHERE id = $1")
-        .bind(live)
-        .execute(&mut *held)
+    let (cleaned, rotated) = tokio::join!(f.cleanup(), f.reuse(&live_token));
+    assert!(rotated.is_ok(), "the rotation goes through");
+    assert!(cleaned.stopped.is_empty());
+    f.cleanup().await;
+    assert!(!f.token_present(old).await);
+    let successor: Option<Uuid> =
+        sqlx::query_scalar("SELECT replaced_by_token_id FROM refresh_tokens WHERE id = $1")
+            .bind(live)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(
+        f.token_present(successor.expect("the chain continues"))
+            .await
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn cleanup_loses_to_an_old_token_presentation_instead_of_deadlocking() {
+    let f = Fixture::new().await;
+    let (live, _) = f.token("10 days").await;
+    // An in-window old token: its presentation is a reuse and revokes all sessions.
+    let (inside, inside_token) = f.token("-29 days").await;
+    f.link(inside, live).await;
+    // An out-of-window pair x1 -> x2, as cleanup sees it.
+    let (x2, _) = f.token("-41 days").await;
+    let (x1, _) = f.token("-40 days").await;
+    f.link(x1, x2).await;
+    // A writer (reuse detection, logout-all, reset) holds x1.
+    let mut writer = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM refresh_tokens WHERE id = $1 FOR UPDATE")
+        .bind(x1)
+        .fetch_one(&mut *writer)
         .await
         .unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(10), f.cleanup())
+    // Cleanup skips x1, deletes x2, and its cascade needs x1: it must give up
+    // quickly, without an error, and not leave the writer waiting for it.
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(Duration::from_secs(5), f.cleanup())
         .await
-        .expect("cleanup waited for a row lock");
-    assert_eq!(report.refresh_tokens, 1);
-    held.commit().await.unwrap();
-    assert!(!f.token_present(old).await);
-    // Chain two: cleanup and the rotation race each other.
-    let (live2, live2_token) = f.token("10 days").await;
-    let (old2, _) = f.token("-40 days").await;
-    f.link(old2, live2).await;
-    let (cleaned, rotated, rotated_again) =
-        tokio::join!(f.cleanup(), f.reuse(&live_token), f.reuse(&live2_token));
+        .expect("cleanup waited on a row lock");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(report.stopped, ["refresh_tokens"]);
+    assert_eq!(report.refresh_tokens, 0);
     assert!(
-        rotated.is_ok() && rotated_again.is_ok(),
-        "the rotation goes through"
+        f.token_present(x2).await,
+        "the rolled-back batch deleted nothing"
     );
-    assert!(cleaned.refresh_tokens <= 1);
-    f.cleanup().await;
-    assert!(!f.token_present(old2).await);
-    for id in [live, live2] {
-        let successor: Option<Uuid> =
-            sqlx::query_scalar("SELECT replaced_by_token_id FROM refresh_tokens WHERE id = $1")
-                .bind(id)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
-        let successor = successor.expect("the chain continues past the live token");
-        assert!(f.token_present(successor).await);
-    }
+    // The real refresh path presents the old token and waits for the writer;
+    // the writer commits, and the presentation's account-wide update then runs
+    // over x2, which cleanup has not deleted or left locked.
+    let presenter = f.reuse(&inside_token);
+    let writer_side = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        writer.commit().await.unwrap();
+    };
+    let (presented, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(presenter, writer_side)
+    })
+    .await
+    .expect("deadlock between the presentation, the writer and cleanup");
+    assert!(presented.is_err());
+    assert_eq!(f.unrevoked_tokens().await, 0, "all sessions revoked");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_kind = 'refresh_token_reuse'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+    // Once the writer is done, the next pass cleans the pair.
+    let next = f.cleanup().await;
+    assert!(next.stopped.is_empty());
+    assert!(!f.token_present(x1).await && !f.token_present(x2).await);
+    assert!(f.token_present(inside).await);
     f.finish().await;
 }
 
