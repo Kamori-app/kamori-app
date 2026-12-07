@@ -267,6 +267,7 @@ async fn cleanup_loses_to_an_old_token_presentation_instead_of_deadlocking() {
         "the attempt that ran gave up in {attempt:?}"
     );
     assert_eq!(report.stopped, ["refresh_tokens"]);
+    assert_eq!(f.state.cleanup_metrics.stopped_total(), 1);
     assert_eq!(report.refresh_tokens, 0);
     assert!(
         f.token_present(x2).await,
@@ -563,6 +564,7 @@ async fn cleanup_runs_on_one_node_at_a_time() {
     let skipped = cleanup_expired_rows(&f.state).await.unwrap();
     assert!(skipped.skipped);
     assert_eq!(skipped.batches, 0);
+    assert_eq!(f.state.cleanup_metrics.skipped_total(), 1);
     assert_eq!(f.count("security_events").await, 1, "nothing was deleted");
     sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
         .bind(CLEANUP_LOCK)
@@ -574,4 +576,61 @@ async fn cleanup_runs_on_one_node_at_a_time() {
     assert_eq!(report.security_events, 1);
     assert!(!report.skipped);
     f.finish().await;
+}
+
+/// A coordinator connection whose unlock failed may still hold its session
+/// lock, so it is closed, not returned to the pool (S3-SEC-11).
+#[tokio::test]
+async fn a_coordinator_whose_unlock_failed_is_closed_not_pooled() {
+    let url = required_test_database_url();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let observer = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let lock: i64 = rand::random::<i64>() | 1;
+    let mut coordinator = pool.acquire().await.unwrap();
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(lock)
+        .fetch_one(&mut *coordinator)
+        .await
+        .unwrap();
+    assert!(locked);
+    super::settle_coordinator(
+        &mut coordinator,
+        Err(sqlx::Error::Protocol("simulated unlock failure".into())),
+        "test",
+    );
+    drop(coordinator);
+
+    let freed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(lock)
+                .fetch_one(&observer)
+                .await
+                .unwrap();
+            if got {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        freed.is_ok(),
+        "the lock must be freed by closing its connection, not kept in the pool"
+    );
+    sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+        .bind(lock)
+        .fetch_one(&observer)
+        .await
+        .unwrap();
+    pool.close().await;
+    observer.close().await;
 }

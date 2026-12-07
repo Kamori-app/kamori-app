@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     features::common::{ApiError, ErrorResponse, MsgPack},
-    platform::state::AppState,
+    platform::{state::AppState, state_store::StateStoreError},
 };
 
 pub(crate) const VERIFIED_CLIENT_IP_HEADER: &str = "x-kamori-verified-client-ip";
@@ -135,6 +135,19 @@ fn is_credential_endpoint(path: &str) -> bool {
     .any(|prefix| path.starts_with(prefix))
 }
 
+/// The reply to a credential request's two counters, `[api, auth]`. Any other
+/// shape is a backend error, so the request takes the outage path (503, or
+/// unthrottled for `/auth/refresh`) instead of panicking (S3-SEC-10).
+fn credential_counts(counts: &[u64]) -> Result<(u64, u64), StateStoreError> {
+    match counts {
+        [api, auth] => Ok((*api, *auth)),
+        other => Err(StateStoreError::Backend(format!(
+            "expected 2 rate-limit counters, got {}",
+            other.len()
+        ))),
+    }
+}
+
 fn error_response(status: StatusCode, message: &str) -> Response {
     (status, MsgPack(ErrorResponse::new("rate_limited", message))).into_response()
 }
@@ -198,10 +211,11 @@ pub async fn enforce(State(state): State<AppState>, mut request: Request, next: 
             .state_store
             .increment_many(&[(global_key.as_str(), 1), (auth_key.as_str(), 1)], ttl)
             .await
+            .and_then(|counts| credential_counts(&counts))
         {
-            Ok(counts) => {
-                counts[0] > state.config.api_rate_limit_per_minute
-                    || counts[1] > state.config.auth_rate_limit_per_minute
+            Ok((api, auth)) => {
+                api > state.config.api_rate_limit_per_minute
+                    || auth > state.config.auth_rate_limit_per_minute
             }
             Err(error) => {
                 tracing::error!(%error, "authentication rate-limit backend unavailable");
@@ -273,6 +287,17 @@ mod tests {
             peer.parse::<SocketAddr>().expect("peer address"),
         ));
         request
+    }
+
+    #[test]
+    fn a_credential_counter_reply_of_another_shape_is_a_backend_error() {
+        assert_eq!(credential_counts(&[3, 4]).unwrap(), (3, 4));
+        for reply in [&[][..], &[1][..], &[1, 2, 3][..]] {
+            assert!(
+                matches!(credential_counts(reply), Err(StateStoreError::Backend(_))),
+                "{reply:?} must take the outage path (503), not panic"
+            );
+        }
     }
 
     #[test]

@@ -156,11 +156,32 @@ async fn metrics_report_the_wal_archiver() {
 }
 
 #[tokio::test]
+async fn metrics_report_the_cleanup_counters() {
+    let (app, state) = app(pool().await, valkey_store("valkey://127.0.0.1:1/0"));
+    let metrics = metrics_text(&app, &state).await;
+    for name in [
+        "kamori_cleanup_skipped_total",
+        "kamori_cleanup_stopped_total",
+    ] {
+        assert!(
+            metrics.contains(&format!("# TYPE {name} counter\n")),
+            "missing TYPE for {name}: {metrics}"
+        );
+        assert!(
+            metrics.lines().any(|line| line == format!("{name} 0")),
+            "missing sample for {name}: {metrics}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn metrics_endpoint_has_no_dynamic_labels() {
     let (app, state) = app(pool().await, valkey_store("valkey://127.0.0.1:1/0"));
     let metrics = metrics_text(&app, &state).await;
     for name in [
         "kamori_valkey_up",
+        "kamori_cleanup_skipped_total",
+        "kamori_cleanup_stopped_total",
         "kamori_postgres_wal_archive_last_success_timestamp_seconds",
         "kamori_postgres_wal_archive_last_failure_timestamp_seconds",
         "kamori_postgres_wal_archive_pending_segments",

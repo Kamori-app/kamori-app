@@ -34,6 +34,8 @@ pub struct AppState {
     pub object_store: Arc<dyn ObjectStore>,
     /// Low-cardinality process metrics with no user or content labels.
     pub http_metrics: Arc<HttpMetrics>,
+    /// Skipped and stopped cleanup passes, without labels.
+    pub cleanup_metrics: Arc<crate::platform::maintenance::CleanupMetrics>,
     /// Process-local memory/backpressure guard for streamed blob delivery.
     pub blob_download_semaphore: Arc<Semaphore>,
     /// Process-local concurrency cap for large authenticated request bodies.
@@ -131,6 +133,7 @@ impl AppState {
             state_store,
             object_store,
             http_metrics,
+            cleanup_metrics: Arc::default(),
             blob_download_semaphore,
             large_request_semaphore,
             request_byte_semaphore,

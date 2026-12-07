@@ -1,14 +1,109 @@
 //! Durable cleanup for expired trash and external ciphertext objects.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use object_store::{ObjectStoreExt, path::Path};
-use sqlx::Row;
+use sqlx::{Postgres, Row, pool::PoolConnection};
 use uuid::Uuid;
 
 use crate::platform::state::AppState;
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// After this many consecutive skipped passes of one job a warning is logged,
+/// and again after every further such run of passes.
+const SKIPPED_PASSES_WARNING: u64 = 10;
+
+/// The cleanup jobs that run under a session advisory lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CleanupJob {
+    /// Stale download reservations and recovery attempts (lock 44200620).
+    StaleDownloads,
+    /// Expired rows of the growing tables (lock 44200621).
+    ExpiredRows,
+}
+
+/// Process-local cleanup counters for Prometheus, without labels: a cleanup
+/// that is always skipped (its lock held elsewhere) or that keeps stopping on
+/// a lock conflict would otherwise go unnoticed while tables grow.
+#[derive(Default)]
+pub struct CleanupMetrics {
+    skipped_total: AtomicU64,
+    stopped_total: AtomicU64,
+    consecutive_skipped: [AtomicU64; 2],
+}
+
+impl CleanupMetrics {
+    /// Records one pass of `job`; returns how many passes of it in a row were
+    /// skipped, 0 after a pass that ran.
+    pub(crate) fn record_pass(&self, job: CleanupJob, skipped: bool) -> u64 {
+        let consecutive = &self.consecutive_skipped[job as usize];
+        if !skipped {
+            consecutive.store(0, Ordering::Relaxed);
+            return 0;
+        }
+        self.skipped_total.fetch_add(1, Ordering::Relaxed);
+        let count = consecutive.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_multiple_of(SKIPPED_PASSES_WARNING) {
+            tracing::warn!(
+                ?job,
+                consecutive_skipped = count,
+                "cleanup skipped: another connection holds its lock"
+            );
+        }
+        count
+    }
+
+    /// Records a pass that stopped on a lock conflict in at least one table.
+    pub(crate) fn record_stopped(&self) {
+        self.stopped_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn skipped_total(&self) -> u64 {
+        self.skipped_total.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stopped_total(&self) -> u64 {
+        self.stopped_total.load(Ordering::Relaxed)
+    }
+
+    /// The counters in Prometheus text format.
+    pub fn render(&self) -> String {
+        format!(
+            concat!(
+                "# TYPE kamori_cleanup_skipped_total counter\n",
+                "kamori_cleanup_skipped_total {}\n",
+                "# TYPE kamori_cleanup_stopped_total counter\n",
+                "kamori_cleanup_stopped_total {}\n",
+            ),
+            self.skipped_total(),
+            self.stopped_total.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Settles the coordinator connection after its advisory lock was released.
+/// If the unlock failed, the connection may still hold the session lock, so
+/// it is closed when dropped instead of going back to the pool, where it
+/// would make every later pass skip (S3-SEC-11).
+pub(crate) fn settle_coordinator(
+    coordinator: &mut PoolConnection<Postgres>,
+    unlock: Result<bool, sqlx::Error>,
+    job: &str,
+) {
+    match unlock {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(job, "cleanup lock was not held when released"),
+        Err(error) => {
+            tracing::warn!(%error, job, "cleanup lock release failed; closing its connection");
+            coordinator.close_on_drop();
+        }
+    }
+}
 
 /// Runs idempotent maintenance. Multiple app nodes coordinate through PostgreSQL.
 pub async fn run(state: AppState) {
@@ -74,6 +169,9 @@ async fn cleanup_stale_downloads(state: &AppState) -> anyhow::Result<()> {
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(44200620)")
         .fetch_one(&mut *coordinator)
         .await?;
+    state
+        .cleanup_metrics
+        .record_pass(CleanupJob::StaleDownloads, !locked);
     if !locked {
         return Ok(());
     }
@@ -102,9 +200,7 @@ async fn cleanup_stale_downloads(state: &AppState) -> anyhow::Result<()> {
     let unlock = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(44200620)")
         .fetch_one(&mut *coordinator)
         .await;
-    if let Err(error) = unlock {
-        tracing::warn!(%error, "stale reservation cleanup lock release failed");
-    }
+    settle_coordinator(&mut coordinator, unlock, "stale reservation cleanup");
     cleanup
 }
 
@@ -275,6 +371,9 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
         .bind(CLEANUP_LOCK)
         .fetch_one(&mut *coordinator)
         .await?;
+    state
+        .cleanup_metrics
+        .record_pass(CleanupJob::ExpiredRows, !locked);
     if !locked {
         return Ok(CleanupReport {
             skipped: true,
@@ -320,8 +419,9 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
         .bind(CLEANUP_LOCK)
         .fetch_one(&mut *coordinator)
         .await;
-    if let Err(error) = unlock {
-        tracing::warn!(%error, "expired row cleanup lock release failed");
+    settle_coordinator(&mut coordinator, unlock, "expired row cleanup");
+    if !report.stopped.is_empty() {
+        state.cleanup_metrics.record_stopped();
     }
     result?;
     Ok(report)
@@ -484,3 +584,36 @@ async fn delete_one_object(state: &AppState) -> anyhow::Result<bool> {
 
 #[cfg(test)]
 mod cleanup_tests;
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::{CleanupJob, CleanupMetrics};
+
+    #[test]
+    fn cleanup_counters_have_no_labels() {
+        let metrics = CleanupMetrics::default();
+        metrics.record_pass(CleanupJob::ExpiredRows, true);
+        metrics.record_pass(CleanupJob::StaleDownloads, true);
+        metrics.record_stopped();
+        let rendered = metrics.render();
+        assert!(rendered.contains(
+            "# TYPE kamori_cleanup_skipped_total counter\nkamori_cleanup_skipped_total 2\n"
+        ));
+        assert!(rendered.contains(
+            "# TYPE kamori_cleanup_stopped_total counter\nkamori_cleanup_stopped_total 1\n"
+        ));
+        assert!(!rendered.contains('{'));
+    }
+
+    #[test]
+    fn consecutive_skips_are_counted_per_job_until_a_pass_runs() {
+        let metrics = CleanupMetrics::default();
+        for expected in 1..=10 {
+            assert_eq!(metrics.record_pass(CleanupJob::ExpiredRows, true), expected);
+        }
+        assert_eq!(metrics.record_pass(CleanupJob::StaleDownloads, true), 1);
+        assert_eq!(metrics.record_pass(CleanupJob::ExpiredRows, false), 0);
+        assert_eq!(metrics.record_pass(CleanupJob::ExpiredRows, true), 1);
+        assert_eq!(metrics.skipped_total(), 12);
+    }
+}

@@ -171,6 +171,7 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         Ok(Ok(()))
     );
     let mut output = state.http_metrics.render();
+    output.push_str(&state.cleanup_metrics.render());
     output.push_str(&format!(
         concat!(
             "# TYPE kamori_valkey_up gauge\n",
