@@ -1,7 +1,8 @@
 # Kamori mobile system integration
 
-Status: MVP product and privacy contract. The iOS calendar channel is
-unverified on a real iPhone (see "Where the system copies live").
+Status: MVP product and privacy contract. The calendar channels are not
+verified on a device yet, neither on a real iPhone nor on a real Android phone
+(see "Where the system copies live").
 
 [Русская версия](mobile-system-integration.ru.md)
 
@@ -114,21 +115,32 @@ Kamori itself never writes data into iCloud or any other third-party cloud.
 - **No on-device source.** With iCloud Calendar on, an iPhone usually offers
   no on-device source. Kamori then creates no calendar and explains why; the
   events stay available in Kamori. Most iPhones that use iCloud Calendar
-  therefore get no Kamori calendar in the system app. This is accepted.
+  therefore get no Kamori calendar in the system app. This is accepted. If the
+  source disappears later, for example when iCloud Calendar is turned on
+  without merging, syncs show no error: settings show one calm note, Kamori
+  tries again on each sync, and the calendar comes back by itself once an
+  on-device source exists again. It never falls back to iCloud.
 - **Kamori calendar found in a cloud.** If the Kamori calendar turns up in
   iCloud or another synced account, Kamori stops writing to it at once and
   shows a notice. You choose to keep that calendar or to delete it. Deleting
-  removes the events Kamori wrote, and the calendar itself only if nothing
-  else is left in it. Nothing is deleted unless you choose it.
+  removes the events that still carry Kamori's mark, and the calendar itself
+  only if nothing else is left in it. Kamori stops looking at the first event
+  it did not write, so the calendar and some of its copies may then stay; the
+  report says so. Keeping turns calendar copies off for all spaces, but
+  Kamori remembers the calendar: settings keep a "Kamori calendar in iCloud"
+  line with a delete action, and its events stay in iCloud until you use it.
+  Nothing is deleted unless you choose it.
 - **Android calendar.** The calendar is created in the local account type
-  (`ACCOUNT_TYPE_LOCAL`), which no account syncs. A later stage moves it to
+  (`ACCOUNT_TYPE_LOCAL`), which no account syncs on stock Android. Vendor
+  clouds (Samsung, Xiaomi) are not checked yet. A later stage moves it to
   Kamori's own account on the phone.
 - **Event changes.** Kamori updates or deletes an event copy only while it is
   in the verified Kamori calendar. A copy found anywhere else is left alone.
 
-Status: the iOS checks are covered by automated tests against the plugin
-channel, not yet by a run on a real iPhone with iCloud Calendar on and off.
-Until that run, treat the iOS calendar channel as unverified.
+Status: the iOS and Android checks are covered by automated tests against the
+plugin channels, not yet by a run on a real iPhone with iCloud Calendar on and
+off or on a real Android phone. Until then, treat both calendar channels as not
+verified on a device.
 
 ## Contacts are paused
 
