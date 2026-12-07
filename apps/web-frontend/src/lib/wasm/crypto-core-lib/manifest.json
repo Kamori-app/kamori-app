@@ -40,7 +40,11 @@
     "bindgenArgs": [
       "--target",
       "web"
-    ]
+    ],
+    "builder": {
+      "containerfile": "4e0bb4eb9b9dff5d8bef6be7c081752b90876f1bfcc1fbcdfffc45b7c2d981da",
+      "platform": "native"
+    }
   },
   "inputs": {
     "Cargo.lock": "44a4d088453450a2018c9df2ea52c586fc4fdc31eb1f29d97a1acf06eef6ad8e",
@@ -86,7 +90,7 @@
     "packages/crypto-core-lib/src/wasm_bindings.rs": "8e06db834bd2ecd478c1ed3dc49695adae5e09ac683c6fa7bfefc829d9ec8491",
     "packages/crypto-core-lib/src/web_api.rs": "7b32a0f0d2b4e1c726ac24a9a47a01dcdb76e9901637317aa0d8c29e84555f33",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
-    "scripts/web-crypto-wasm.mjs": "3bb6c5ee561ecae240422dbd02f18be8dacafcbaab679a569a21059aae113d83"
+    "scripts/web-crypto-wasm.mjs": "a4d3938154e1975f351e546f8c4ab1b191c73cbb6cdb6cf05c96be1f8255c0f4"
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "f09ad90382bb0e1f01acf6fd20c88d22fe53a99eb45093837f80e63bd4daafc8",

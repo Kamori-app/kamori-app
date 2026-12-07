@@ -106,7 +106,8 @@
         "$TURBO_ROOT$/packages/**/Cargo.toml",
         "$TURBO_ROOT$/packages/crypto-core-lib/src/**/*.rs",
         "$TURBO_ROOT$/packages/crypto-core-lib/build.rs",
-        "$TURBO_ROOT$/scripts/web-crypto-wasm.mjs"
+        "$TURBO_ROOT$/scripts/web-crypto-wasm.mjs",
+        "$TURBO_ROOT$/scripts/wasm-builder/Containerfile"
       ],
       "outputs": [
         "dist/**",
@@ -130,7 +131,8 @@
         "$TURBO_ROOT$/packages/**/Cargo.toml",
         "$TURBO_ROOT$/packages/crypto-core-lib/src/**/*.rs",
         "$TURBO_ROOT$/packages/crypto-core-lib/build.rs",
-        "$TURBO_ROOT$/scripts/web-crypto-wasm.mjs"
+        "$TURBO_ROOT$/scripts/web-crypto-wasm.mjs",
+        "$TURBO_ROOT$/scripts/wasm-builder/Containerfile"
       ],
       "outputs": []
     },
@@ -153,7 +155,8 @@
         "$TURBO_ROOT$/packages/**/Cargo.toml",
         "$TURBO_ROOT$/packages/crypto-core-lib/src/**/*.rs",
         "$TURBO_ROOT$/packages/crypto-core-lib/build.rs",
-        "$TURBO_ROOT$/scripts/web-crypto-wasm.mjs"
+        "$TURBO_ROOT$/scripts/web-crypto-wasm.mjs",
+        "$TURBO_ROOT$/scripts/wasm-builder/Containerfile"
       ]
     }
   }

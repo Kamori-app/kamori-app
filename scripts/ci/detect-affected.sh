@@ -39,6 +39,8 @@ android=false
 ios=false
 server=false
 infrastructure=false
+wasm=false
+web_engine=false
 
 mark_all() {
   rust=true
@@ -48,6 +50,8 @@ mark_all() {
   ios=true
   server=true
   infrastructure=true
+  wasm=true
+  web_engine=true
 }
 
 if [[ "$run_all" == "true" ]]; then
@@ -112,6 +116,15 @@ else
     esac
 
     case "$file" in
+      Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config|.cargo/config.toml|apps/*/Cargo.toml|apps/*/*/Cargo.toml|packages/*|scripts/web-crypto-wasm.mjs|scripts/wasm-builder/*|apps/web-frontend/src/lib/wasm/*)
+        # Inputs of both WASM modules (every workspace manifest, the core and
+        # its build script, the generator and the builder image) and the
+        # committed modules themselves: the CI wasm job rebuilds and compares.
+        wasm=true
+        ;;
+    esac
+
+    case "$file" in
       infra/*|deploy/*)
         infrastructure=true
         ;;
@@ -126,7 +139,9 @@ result=$(printf '%s\n' \
   "android=$android" \
   "ios=$ios" \
   "server=$server" \
-  "infrastructure=$infrastructure")
+  "infrastructure=$infrastructure" \
+  "wasm=$wasm" \
+  "web_engine=$web_engine")
 
 printf '%s\n' "$result"
 if [[ -n "$output_file" ]]; then

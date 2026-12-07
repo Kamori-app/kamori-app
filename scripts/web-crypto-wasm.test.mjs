@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, chmodSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, chmodSync, realpathSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, inventory, recipe, artifactDirectory, outputs, artifacts, engineClang } from './web-crypto-wasm.mjs';
+import { check, inventory, recipe, artifactDirectory, outputs, artifacts, engineClang, buildPlatform } from './web-crypto-wasm.mjs';
 
 const engine = artifacts.engine;
 
@@ -21,6 +22,7 @@ function fixture(t) {
   put('packages/crypto-core-lib/src/lib.rs', 'pub fn encrypt() {}');
   put('packages/crypto-core-lib/src/nested/recovery.rs', 'pub fn recover() {}');
   put('scripts/web-crypto-wasm.mjs', 'fixture generator source');
+  put('scripts/wasm-builder/Containerfile', 'FROM fixture-base\n');
   for (const name of outputs) put(`${artifactDirectory}/${name}`, `generated ${name}`);
   const manifest = `${artifactDirectory}/manifest.json`;
   put(manifest, JSON.stringify({ schema: 1, recipe: recipe(root), inputs: inventory(root, 'inputs'), outputs: inventory(root, 'outputs') }));
@@ -92,8 +94,37 @@ test('a different clang version fails the check', t => {
   assert.throws(() => check(f.root), /Web engine WASM is stale or unverifiable: Build recipe changed.*bun run wasm:build/);
 });
 
-const manifestFor = (f, artifact) => JSON.stringify({ schema: 1, recipe: recipe(f.root, artifact),
+const manifestFor = (f, artifact, platform) => JSON.stringify({ schema: 1, recipe: recipe(f.root, artifact, platform),
   inputs: inventory(f.root, 'inputs'), outputs: inventory(f.root, 'outputs', artifact) });
+
+test('the recipe names the builder image and platform', t => {
+  const f = fixture(t);
+  const containerfile = createHash('sha256').update(readFileSync(join(f.root, 'scripts/wasm-builder/Containerfile'))).digest('hex');
+  for (const artifact of Object.values(artifacts)) {
+    assert.deepEqual(recipe(f.root, artifact).builder, { containerfile, platform: 'linux/amd64' });
+    assert.deepEqual(recipe(f.root, artifact, 'native').builder, { containerfile, platform: 'native' });
+  }
+  // The check accepts the image's bytes and native ones, and no other platform.
+  for (const platform of ['linux/amd64', 'native']) {
+    for (const artifact of Object.values(artifacts)) f.put(`${artifact.directory}/manifest.json`, manifestFor(f, artifact, platform));
+    check(f.root);
+  }
+  f.put(`${engine.directory}/manifest.json`, manifestFor(f, engine, 'linux/arm64'));
+  assert.throws(() => check(f.root), /Web engine WASM is stale or unverifiable: Unknown builder platform linux\/arm64.*bun run wasm:build/);
+});
+
+test('a changed Containerfile fails the check', t => {
+  const f = fixture(t);
+  f.put('scripts/wasm-builder/Containerfile', 'FROM another-base\n');
+  assert.throws(() => check(f.root), /Web crypto WASM is stale or unverifiable: Builder Containerfile changed.*bun run wasm:build/);
+});
+
+test('the native build records linux/amd64 only inside the image on x64 Linux', () => {
+  assert.equal(buildPlatform({ KAMORI_WASM_BUILDER: 'linux/amd64' }, 'linux', 'x64'), 'linux/amd64');
+  assert.equal(buildPlatform({ KAMORI_WASM_BUILDER: 'linux/amd64' }, 'linux', 'arm64'), 'native');
+  assert.equal(buildPlatform({ KAMORI_WASM_BUILDER: 'linux/amd64' }, 'darwin', 'x64'), 'native');
+  assert.equal(buildPlatform({}, 'linux', 'x64'), 'native');
+});
 
 for (const home of ['/Users/someone/.cargo/registry/src/x.rs', '/home/someone/.rustup/toolchains/x/lib.rs']) {
   test(`rejects an output that holds a machine path (${home.split('/')[1]}) even when the manifest matches`, t => {
@@ -182,6 +213,13 @@ if (name === 'rustc' && args[0] === '--print' && args[1] === 'sysroot') {
   fs.writeFileSync(output, profile + ':' + fs.readFileSync('packages/crypto-core-lib/src/lib.rs'));
   record({ args, output, cc: process.env.CC_wasm32_unknown_unknown ?? null, ar: process.env.AR_wasm32_unknown_unknown ?? null,
     rustflags: process.env.CARGO_ENCODED_RUSTFLAGS ?? null, cflags: process.env.CFLAGS_wasm32_unknown_unknown ?? null });
+} else if (name === 'podman' || name === 'docker') {
+  record({ args });
+  // Model the container: run the native build in the mounted repository.
+  if (args[0] === 'run') {
+    const result = require('node:child_process').spawnSync(process.execPath, ['scripts/web-crypto-wasm.mjs', 'build:native'], { stdio: 'inherit' });
+    process.exit(result.status ?? 1);
+  }
 } else if (name === 'wasm-bindgen') {
   const input = args.at(-1);
   const out = args[args.indexOf('--out-dir') + 1];
@@ -206,9 +244,10 @@ function generator(t, environment = {}) {
   };
   install('commands', ['rustc', 'cargo', 'wasm-bindgen', 'clang', 'llvm-ar']);
   const env = { ...process.env, PATH: `${join(f.root, 'commands')}:${process.env.PATH}` };
-  for (const name of ['CARGO_HOME', 'CARGO_TARGET_DIR', 'CC_wasm32_unknown_unknown', 'AR_wasm32_unknown_unknown', 'FAKE_CLANG_BANNER', 'FAKE_CLANG_NO_WASM']) delete env[name];
+  for (const name of ['CARGO_HOME', 'CARGO_TARGET_DIR', 'CC_wasm32_unknown_unknown', 'AR_wasm32_unknown_unknown', 'FAKE_CLANG_BANNER', 'FAKE_CLANG_NO_WASM',
+    'KAMORI_WASM_BUILDER', 'KAMORI_WASM_BUILDER_IMAGE', 'KAMORI_CONTAINER_ENGINE']) delete env[name];
   Object.assign(env, typeof environment === 'function' ? environment(f.root) : environment);
-  const run = () => spawnSync(process.execPath, ['scripts/web-crypto-wasm.mjs', 'build'], { cwd: f.root, env, encoding: 'utf8' });
+  const run = (mode = 'build:native') => spawnSync(process.execPath, ['scripts/web-crypto-wasm.mjs', mode], { cwd: f.root, env, encoding: 'utf8' });
   const invocations = () => {
     try { return f.read('invocations.jsonl').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; }
   };
@@ -292,4 +331,52 @@ for (const [name, environment, pattern] of [
   assert.deepEqual(f.invocations().filter(call => call.name === 'cargo'), []);
   assert.equal(f.read(`${artifactDirectory}/manifest.json`), before.crypto);
   assert.equal(f.read(`${engine.directory}/manifest.json`), before.engine);
+});
+
+test('a native build passes the local check', t => {
+  const f = generator(t);
+  const result = f.run('build:native');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  check(f.root);
+  for (const artifact of Object.values(artifacts)) {
+    assert.equal(JSON.parse(f.read(`${artifact.directory}/manifest.json`)).recipe.builder.platform, 'native');
+  }
+});
+
+// The image tests see only the fake commands and node, never a real podman or docker.
+function imageGenerator(t, environment = {}) {
+  return generator(t, root => {
+    mkdirSync(join(root, 'node-bin'));
+    symlinkSync(process.execPath, join(root, 'node-bin/node'));
+    return { PATH: `${join(root, 'commands')}:${join(root, 'node-bin')}`, ...environment };
+  });
+}
+
+test('the image build runs the native build in the pinned linux/amd64 image', t => {
+  // No podman on PATH: the image build takes docker.
+  const f = imageGenerator(t);
+  f.install('commands', ['docker']);
+  const result = f.run('build');
+  const engineCalls = f.invocations().filter(call => call.name === 'docker');
+  const containerfile = createHash('sha256').update(f.read('scripts/wasm-builder/Containerfile')).digest('hex');
+  const image = `kamori-wasm-builder:${containerfile.slice(0, 12)}`;
+  const root = realpathSync(f.root);
+  assert.deepEqual(engineCalls.map(call => call.args), [
+    ['build', '--platform', 'linux/amd64', '--tag', image, '--file', join(root, 'scripts/wasm-builder/Containerfile'), join(root, 'scripts/wasm-builder')],
+    ['run', '--rm', '--platform', 'linux/amd64', '--volume', `${root}:/kamori`, '--volume', 'kamori-wasm-target:/kamori/target',
+      '--volume', 'kamori-wasm-cargo:/cargo', '--workdir', '/kamori', '--env', 'CARGO_HOME=/cargo', '--env', 'CARGO_TARGET_DIR=/kamori/target',
+      image, 'bun', 'scripts/web-crypto-wasm.mjs', 'build:native'],
+  ]);
+  // The fake container is this host, so its build records native bytes, which the image build refuses.
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /The image build recorded native, not linux\/amd64/);
+});
+
+test('the image build takes the engine and a prebuilt image from the environment', t => {
+  const f = imageGenerator(t, { KAMORI_CONTAINER_ENGINE: 'docker', KAMORI_WASM_BUILDER_IMAGE: 'kamori-wasm-builder:ci' });
+  f.install('commands', ['docker', 'podman']);
+  f.run('build');
+  const calls = f.invocations().filter(call => call.name === 'docker' || call.name === 'podman');
+  assert.deepEqual(calls.map(call => [call.name, call.args[0]]), [['docker', 'run']]);
+  assert.ok(calls[0].args.includes('kamori-wasm-builder:ci'));
 });
