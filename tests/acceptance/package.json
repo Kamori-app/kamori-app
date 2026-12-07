@@ -7,10 +7,14 @@
   "scripts": {
     "smoke": "playwright test --grep @smoke",
     "full": "playwright test",
-    "engine": "playwright test -c web-engine.config.ts"
+    "engine": "playwright test -c web-engine.config.ts",
+    "web": "playwright test specs/web-sync.spec.ts specs/browser-durability.spec.ts",
+    "check": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1"
+    "@playwright/test": "1.65.1",
+    "@types/node": "24.19.2",
+    "typescript": "~6.0.3"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.1.3"

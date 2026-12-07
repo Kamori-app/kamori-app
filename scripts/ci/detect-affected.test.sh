@@ -98,7 +98,10 @@ all=$(printf '%s\n' \
 assert_case "documentation only" "$none" docs/README.md
 assert_case "frontend server launcher" "$web" scripts/frontend-server.mjs
 assert_case "frontend server contracts" "$web" scripts/frontend-server.test.mjs
-assert_case "web application" "$web" apps/web-frontend/src/routes/+page.svelte
+# The web app's files feed the web sync suites of the acceptance stack.
+web_app=${web/web_engine=false/web_engine=true}
+assert_case "web application" "$web_app" apps/web-frontend/src/routes/+page.svelte
+assert_case "web engine client" "$web_app" apps/web-frontend/src/lib/engine/client.ts
 
 # These external inputs drive the desktop/admin default browser gates. A PR
 # changing only one must select frontend CI, rather than only acceptance smoke.
@@ -138,7 +141,18 @@ acceptance_only=$(printf '%s\n' \
   'wasm=false' \
   'web_engine=false')
 assert_case "unrelated acceptance spec" "$acceptance_only" tests/acceptance/specs/smoke.spec.ts
-assert_case "unrelated acceptance fixture" "$acceptance_only" tests/acceptance/fixtures/browserDurability.js
+assert_case "unrelated acceptance fixture" "$acceptance_only" tests/acceptance/fixtures/taskEditor.js
+
+# The web sync suites (`bun run --cwd tests/acceptance web`) and their inputs.
+web_suites=${acceptance_only/web_engine=false/web_engine=true}
+for web_suite_input in \
+  tests/acceptance/specs/web-sync.spec.ts \
+  tests/acceptance/specs/browser-durability.spec.ts \
+  tests/acceptance/support/apiProxy.ts \
+  tests/acceptance/fixtures/browserDurability.js \
+  tests/acceptance/fixtures/browserDurability.bundle.mjs; do
+  assert_case "web sync suite input: $web_suite_input" "$web_suites" "$web_suite_input"
+done
 assert_case "shared mobile Dart" "$mobile_shared" apps/kamori-mobile/lib/main.dart
 assert_case "iOS platform" "$ios_only" apps/kamori-mobile/ios/Runner/Info.plist
 assert_case "cloud server" "$cloud" apps/cloud-server/src/main.rs
@@ -178,9 +192,18 @@ crypto_shared=$(printf '%s\n' \
   'infrastructure=false' \
   'wasm=true' \
   'web_engine=false')
-for crypto_input in Cargo.toml Cargo.lock rust-toolchain.toml packages/crypto-core-lib/src/recovery.rs packages/crypto-core-lib/build.rs; do
+for crypto_input in Cargo.toml rust-toolchain.toml; do
   assert_case "browser WASM input: $crypto_input" "$crypto_shared" "$crypto_input"
 done
+assert_case "browser WASM input: Cargo.lock" "${crypto_shared/web_engine=false/web_engine=true}" Cargo.lock
+
+# The core feeds the FRB bindings (mobile drift check) and the web sync suites.
+core=${crypto_shared/mobile=false/mobile=true}
+core=${core/web_engine=false/web_engine=true}
+for core_input in packages/crypto-core-lib/src/recovery.rs packages/crypto-core-lib/build.rs packages/crypto-core-lib/src/frb_api/invites.rs; do
+  assert_case "core input: $core_input" "$core" "$core_input"
+done
+assert_case "FRB configuration" "$mobile_shared" flutter_rust_bridge.yaml
 assert_case "browser WASM generator" "${web/wasm=false/wasm=true}" scripts/web-crypto-wasm.mjs
 assert_case "browser WASM generator tests" "$web" scripts/web-crypto-wasm.test.mjs
 member_manifest=${cloud/frontend=false/frontend=true}
@@ -191,6 +214,9 @@ assert_case "desktop workspace manifest" "$member_manifest" apps/kamori-desktop/
 
 # The CI wasm job rebuilds both modules in the pinned image when an input of
 # the build, a core package, the builder image or a committed module changes.
-assert_case "committed WASM module" "${web/wasm=false/wasm=true}" apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm
-assert_case "future core package" "${none/wasm=false/wasm=true}" packages/kamori-pim/src/lib.rs
+assert_case "committed WASM module" "${web_app/wasm=false/wasm=true}" apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm
+future_package=${none/wasm=false/wasm=true}
+future_package=${future_package/mobile=false/mobile=true}
+future_package=${future_package/web_engine=false/web_engine=true}
+assert_case "future core package" "$future_package" packages/kamori-pim/src/lib.rs
 assert_case "WASM builder image" "${none/wasm=false/wasm=true}" scripts/wasm-builder/Containerfile

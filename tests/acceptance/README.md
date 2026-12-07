@@ -51,6 +51,13 @@ bun run acceptance:smoke
 # Sharing, recovery, blob quota, and smoke scenarios.
 bun run acceptance:full
 
+# The web sync suites (web-sync and browser-durability), run on pull requests
+# that change the web app, the core or these suites.
+bash scripts/acceptance.sh web
+
+# Type-check the suites, their configs and support code (no stack needed).
+bun run --cwd tests/acceptance check
+
 # Inspect logs, stop containers, or also delete disposable data.
 bun run acceptance:logs
 bun run acceptance:down

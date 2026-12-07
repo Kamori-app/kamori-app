@@ -125,6 +125,24 @@ else
     esac
 
     case "$file" in
+      packages/*|flutter_rust_bridge.yaml)
+        # The FRB bindings are generated from the core: mobile-checks
+        # regenerates them and fails on drift from the committed files.
+        mobile=true
+        ;;
+    esac
+
+    case "$file" in
+      apps/web-frontend/*|packages/*|Cargo.lock|tests/acceptance/specs/web-sync.spec.ts|tests/acceptance/specs/browser-durability.spec.ts|tests/acceptance/support/*|tests/acceptance/fixtures/browserDurability*)
+        # The web sync suites of the acceptance stack (`scripts/acceptance.sh
+        # web`, pull requests only). They run in server-image, which runs only
+        # when server=true: a future package under packages/* that sets no
+        # server is not covered yet; stage 3B adds it with the new crates.
+        web_engine=true
+        ;;
+    esac
+
+    case "$file" in
       infra/*|deploy/*)
         infrastructure=true
         ;;

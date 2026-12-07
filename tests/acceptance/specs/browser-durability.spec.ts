@@ -395,7 +395,7 @@ const waitingSaveEnds = {
   "it cannot be written before the sign-out goes on": "reported",
 } as const;
 /** The notices in `after` that `before` did not have. */
-const added = (before: { id: string }[], after: { id: string }[]) => after.filter(notice => !before.some(other => other.id === notice.id));
+const added = <T extends { id: string }>(before: T[], after: T[]) => after.filter(notice => !before.some(other => other.id === notice.id));
 /** Waits until the engine has the space's key and the first sync pass has ended. */
 async function ready(page: Page) {
   await expect(page.getByRole("button", { name: "New task", exact: true })).toBeVisible();
