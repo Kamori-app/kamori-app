@@ -48,7 +48,7 @@ Build with the real Rust bridge: `--dart-define=KAMORI_USE_MOCK_RUST=false`.
 | Stage | Check | Expected result |
 |---|---|---|
 | 2В | Run `integration_test/cache_path_test.dart` on a real Android phone and a real iPhone. | Both tests pass: the relative cache path opens inside the app's own data folder, twice. |
-| Projection PR | iPhone with iCloud Calendar **off**: turn on "Show events in Calendar" for a space. | A "Kamori XXXXXXXX" calendar appears under "On My iPhone" and is visible in the Calendar app, with the events. |
+| Projection PR | iPhone with iCloud Calendar **off**: turn on "Show events in Calendar" for a space. | A calendar named "Kamori" appears under "On My iPhone" and is visible in the Calendar app, with the events. |
 | Projection PR | iPhone with iCloud Calendar **on** and no "On My iPhone" source: turn the switch on. | The switch is refused with the explanation; no calendar appears in iCloud. |
 | Projection PR | iPhone with a Kamori calendar on the device, then turn iCloud Calendar on and choose to merge. | On the next sync Kamori stops writing and shows the notice naming iCloud. Nothing is written to the calendar after that. |
 | Projection PR | Same, but choose not to merge, so the local source disappears. | Settings show one calm note that calendar copies are waiting; syncs show no error. Turning iCloud Calendar off again brings the calendar and its events back by themselves. |
