@@ -112,7 +112,6 @@ pub fn test_config() -> Config {
         registration_enabled: true,
         beta_account_limit: 1000,
         max_operation_bytes: 1024 * 1024,
-        max_snapshot_bytes: 4 * 1024 * 1024,
         max_operation_page_bytes: 8 * 1024 * 1024,
         space_operation_storage_bytes: 250_000_000,
         account_operation_storage_bytes: 1_000_000_000,

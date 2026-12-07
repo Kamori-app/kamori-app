@@ -10,10 +10,15 @@ use super::dto::{
     SpaceDeviceSummary, SpaceMemberSummary, SpaceRole, SpaceSummary,
 };
 use crate::features::{
-    common::SpaceRefusal,
+    common::{
+        SpaceRefusal,
+        storage::{StorageLimits, read_counters, soft_limit},
+    },
     operations::repositories::{begin_read_snapshot, read_access},
 };
 use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
+
+use crate::features::operations::repositories::OPERATION_STORAGE_OVERHEAD_BYTES;
 
 pub(crate) enum CreateSpaceResult {
     Created(SpaceSummary),
@@ -27,6 +32,7 @@ pub(crate) async fn create_space(
     user_id: Uuid,
     workspace_id: Uuid,
     request: &CreateSpaceRequest,
+    limits: &StorageLimits,
 ) -> anyhow::Result<CreateSpaceResult> {
     let mut tx = pool.begin().await?;
     let authorized_workspace: Option<Uuid> = sqlx::query_scalar(
@@ -149,6 +155,10 @@ pub(crate) async fn create_space(
     .execute(&mut *tx)
     .await?;
 
+    let counters = read_counters(&mut *tx, request.space_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("a created space has no usage counters"))?;
+    let storage = limits.usage(counters.space_bytes, counters.account_bytes, true)?;
     tx.commit().await?;
     Ok(CreateSpaceResult::Created(SpaceSummary {
         space_id: request.space_id,
@@ -160,6 +170,7 @@ pub(crate) async fn create_space(
         encrypted_metadata: request.encrypted_metadata.clone(),
         device_key_packages: request.device_key_packages.clone(),
         created_at_unix_ms,
+        storage,
     }))
 }
 
@@ -231,16 +242,23 @@ pub(crate) async fn list_recovery_key_packages(
         .collect()
 }
 
-pub(crate) async fn list_spaces(pool: &PgPool, user_id: Uuid) -> anyhow::Result<Vec<SpaceSummary>> {
+pub(crate) async fn list_spaces(
+    pool: &PgPool,
+    user_id: Uuid,
+    limits: &StorageLimits,
+) -> anyhow::Result<Vec<SpaceSummary>> {
     let rows = sqlx::query(
         r#"
         SELECT s.id AS space_id, s.workspace_id, sm.role, s.current_key_epoch,
                sm.history_start_seq,
                s.current_state_start_seq,
                s.encrypted_metadata,
-               (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms
+               (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms,
+               s.owner_user_id, s.operation_bytes AS space_bytes,
+               u.operation_bytes AS account_bytes
         FROM security_space_members sm
         JOIN security_spaces s ON s.id = sm.space_id
+        JOIN users u ON u.id = s.owner_user_id
         WHERE sm.user_id = $1
           AND sm.status = 'active'
           AND s.status = 'active'
@@ -274,6 +292,11 @@ pub(crate) async fn list_spaces(pool: &PgPool, user_id: Uuid) -> anyhow::Result<
             encrypted_metadata: row.try_get("encrypted_metadata")?,
             device_key_packages: packages_by_space.remove(&space_id).unwrap_or_default(),
             created_at_unix_ms: row.try_get("created_at_ms")?,
+            storage: limits.usage(
+                row.try_get("space_bytes")?,
+                row.try_get("account_bytes")?,
+                row.try_get::<Uuid, _>("owner_user_id")? == user_id,
+            )?,
         });
     }
     Ok(spaces)
@@ -282,6 +305,7 @@ pub(crate) async fn list_spaces(pool: &PgPool, user_id: Uuid) -> anyhow::Result<
 pub(crate) async fn list_trashed_spaces(
     pool: &PgPool,
     user_id: Uuid,
+    limits: &StorageLimits,
 ) -> anyhow::Result<Vec<SpaceSummary>> {
     let rows = sqlx::query(
         r#"
@@ -289,9 +313,12 @@ pub(crate) async fn list_trashed_spaces(
                sm.history_start_seq,
                s.current_state_start_seq,
                s.encrypted_metadata,
-               (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms
+               (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms,
+               s.owner_user_id, s.operation_bytes AS space_bytes,
+               u.operation_bytes AS account_bytes
         FROM security_space_members sm
         JOIN security_spaces s ON s.id = sm.space_id
+        JOIN users u ON u.id = s.owner_user_id
         WHERE sm.user_id = $1
           AND sm.status = 'active'
           AND s.owner_user_id = $1
@@ -326,6 +353,11 @@ pub(crate) async fn list_trashed_spaces(
             encrypted_metadata: row.try_get("encrypted_metadata")?,
             device_key_packages: packages_by_space.remove(&space_id).unwrap_or_default(),
             created_at_unix_ms: row.try_get("created_at_ms")?,
+            storage: limits.usage(
+                row.try_get("space_bytes")?,
+                row.try_get("account_bytes")?,
+                row.try_get::<Uuid, _>("owner_user_id")? == user_id,
+            )?,
         });
     }
     Ok(spaces)
@@ -578,6 +610,9 @@ pub(crate) enum RevokeMemberResult {
     TargetNotFound,
     CannotRevokeOwner,
     PackageCoverageMismatch,
+    /// An invite rotation whose snapshots would take the log over the soft
+    /// limit of the space or of its owner's account; nothing was written.
+    QuotaExceeded,
 }
 
 pub(crate) struct MemberRotation<'a> {
@@ -597,6 +632,9 @@ pub(crate) struct MemberRotation<'a> {
     /// The signing key each snapshot author was verified with, before the
     /// transaction; the authors must still hold exactly these keys under it.
     pub(crate) signers: &'a HashMap<Uuid, Vec<u8>>,
+    /// The limits in force; an invite rotation (no target) may not take the
+    /// log over their soft limits, a removal is not limited.
+    pub(crate) limits: &'a StorageLimits,
 }
 
 /// The signing keys of the caller's active devices among `device_ids`, if the
@@ -714,6 +752,7 @@ pub(crate) async fn revoke_member_and_rotate(
         quarantined_streams,
         request_hash,
         signers,
+        limits,
     } = rotation;
     let mut tx = pool.begin().await?;
     // A rotation behind another one, or behind a long write, gives up instead
@@ -904,6 +943,36 @@ pub(crate) async fn revoke_member_and_rotate(
     {
         tx.rollback().await?;
         return Ok(RevokeMemberResult::PackageCoverageMismatch);
+    }
+
+    // Under the space and owner locks, so no append moves the counters while
+    // they are compared. A removal rotation is not limited: it must stay
+    // possible on a full log.
+    if target_user_id.is_none() {
+        let snapshot_bytes = snapshots.iter().try_fold(0_u64, |total, snapshot| {
+            let charged = snapshot
+                .nonce
+                .len()
+                .saturating_add(snapshot.ciphertext.len())
+                .saturating_add(snapshot.signature.len())
+                .saturating_add(OPERATION_STORAGE_OVERHEAD_BYTES);
+            u64::try_from(charged)
+                .ok()
+                .and_then(|charged| total.checked_add(charged))
+        });
+        let counters = read_counters(&mut *tx, space_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("a locked space has no usage counters"))?;
+        let over = |used: i64, hard: u64| match (snapshot_bytes, u64::try_from(used)) {
+            (Some(snapshots), Ok(used)) => used.saturating_add(snapshots) > soft_limit(hard),
+            _ => true,
+        };
+        if over(counters.space_bytes, limits.space_hard)
+            || over(counters.account_bytes, limits.account_hard)
+        {
+            tx.rollback().await?;
+            return Ok(RevokeMemberResult::QuotaExceeded);
+        }
     }
 
     let epoch = i32::try_from(new_key_epoch)?;

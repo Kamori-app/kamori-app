@@ -288,11 +288,19 @@ Important settings:
 - `KAMORI_REGISTRATION_ENABLED` (default `false`)
 - `KAMORI_BETA_ACCOUNT_LIMIT` (default `1000`)
 - `KAMORI_MAX_OPERATION_BYTES` (default `1048576`)
-- `KAMORI_MAX_SNAPSHOT_BYTES` (default `4194304`)
 - `KAMORI_MAX_OPERATION_PAGE_BYTES` (default `8388608`; a page is bounded by
   both this encoded-byte budget and the item limit)
 - `KAMORI_SPACE_OPERATION_STORAGE_BYTES` (default `250000000`)
 - `KAMORI_ACCOUNT_OPERATION_STORAGE_BYTES` (default `1000000000`)
+  These are hard limits: an append that would pass one gets 429
+  `quota_exceeded`. The soft limit is 90 % of each, rounded down. Append and
+  list responses and space summaries carry `storage` (the space's usage and
+  limits, and the owner account's state `ok`/`soft`/`hard`; the account's
+  numbers go to the owner only). A key rotation for an invite (no member
+  removed) that would take the log past either soft limit gets 429
+  `quota_exceeded` and writes nothing; removing a member is never limited.
+  The operation size limit may not exceed the page limit
+  (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
 - `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `16` per process)
 - `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process)
 - `KAMORI_MAX_CONCURRENT_ROTATIONS` (default `2` per process, at most

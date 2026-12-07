@@ -118,6 +118,10 @@ async fn final_rotation_and_recovery_serialize_in_both_orders() {
                             .as_bytes()
                             .to_vec(),
                     )]),
+                    limits: &crate::features::common::storage::StorageLimits {
+                        space_hard: 1_000_000,
+                        account_hard: 1_000_000,
+                    },
                 },
             )
             .await
@@ -669,6 +673,10 @@ async fn late_workspace_admission(personal: bool) {
                     encrypted_key_package: vec![1],
                 }],
                 encrypted_recovery_key_package: vec![2; 49],
+            },
+            &crate::features::common::storage::StorageLimits {
+                space_hard: 1_000_000,
+                account_hard: 1_000_000,
             },
         )
         .await
@@ -1556,4 +1564,9 @@ mod rotation_bench {
 mod large_requests {
     use super::*;
     include!("large_requests.rs");
+}
+
+mod storage_usage_tests {
+    use super::*;
+    include!("storage_usage_tests.rs");
 }

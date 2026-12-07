@@ -261,7 +261,11 @@ async fn invite_creation_and_redemption_preserve_authorization_invariants() {
     assert_eq!(redeemed.role, SpaceRole::Reader);
     assert_eq!(redeemed.history_start_seq, 2);
     assert_eq!(redeemed.current_state_start_seq, 2);
-    let spaces = list_spaces(&pool, recipient_id)
+    let limits = crate::features::common::storage::StorageLimits {
+        space_hard: 1_000_000,
+        account_hard: 1_000_000,
+    };
+    let spaces = list_spaces(&pool, recipient_id, &limits)
         .await
         .expect("list recipient spaces");
     let summary = spaces

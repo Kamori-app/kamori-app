@@ -3,6 +3,7 @@
 mod authz;
 mod errors;
 mod msgpack;
+pub mod storage;
 
 pub use authz::{
     AdmittedSession, Principal, authorize_admitted, authorize_enrollment_principal,

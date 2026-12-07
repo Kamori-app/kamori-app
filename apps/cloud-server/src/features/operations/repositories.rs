@@ -4,13 +4,16 @@ use crypto_core_lib::operation_envelope::{EnvelopeCipherSuite, EnvelopeKind, Ope
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::features::common::SpaceRefusal;
+use crate::features::common::{
+    SpaceRefusal,
+    storage::{Counters, read_counters},
+};
 
 use super::dto::StoredOperation;
 
 // Conservative accounting for UUIDs, timestamps, row headers, and the two
 // idempotency/catch-up indexes in addition to the variable encrypted bytes.
-const OPERATION_STORAGE_OVERHEAD_BYTES: usize = 192;
+pub(crate) const OPERATION_STORAGE_OVERHEAD_BYTES: usize = 192;
 
 pub(crate) enum AppendResult {
     Accepted(u64),
@@ -23,6 +26,8 @@ pub(crate) enum AppendResult {
 pub(crate) struct OperationPage {
     pub(crate) operations: Vec<StoredOperation>,
     pub(crate) effective_since: u64,
+    /// The log's counters in the page's own snapshot.
+    pub(crate) counters: Counters,
 }
 
 /// Everything about one caller, space and author device that decides a write.
@@ -352,10 +357,14 @@ pub(crate) async fn list_operations(
         .iter()
         .map(|row| operation_from_row(space_id, row))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let counters = read_counters(&mut *transaction, space_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("a readable space has no usage counters"))?;
     transaction.commit().await?;
     Ok(Ok(OperationPage {
         operations,
         effective_since,
+        counters,
     }))
 }
 

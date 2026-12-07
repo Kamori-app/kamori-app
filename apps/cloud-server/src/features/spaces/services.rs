@@ -13,7 +13,8 @@ use crate::{
     features::{
         common::{
             AdmittedSession, ApiError, authorize_admitted, authorize_session, bad_request,
-            conflict, database_error, internal_error, unauthorized,
+            conflict, database_error, internal_error, quota_exceeded, storage::StorageLimits,
+            unauthorized,
         },
         workspaces::repositories::ensure_personal_workspace_for_user,
     },
@@ -79,7 +80,8 @@ pub(crate) async fn create(
         Some(workspace_id) => workspace_id,
         None => ensure_personal_workspace_for_user(&state.pool, user_id).await?,
     };
-    let result = repositories::create_space(&state.pool, user_id, workspace_id, &request)
+    let limits = StorageLimits::effective(state).await?;
+    let result = repositories::create_space(&state.pool, user_id, workspace_id, &request, &limits)
         .await
         .map_err(internal_error)?;
     match result {
@@ -374,6 +376,7 @@ async fn rotate_space_key(
     };
 
     use repositories::RevokeMemberResult;
+    let limits = StorageLimits::effective(state).await?;
     match repositories::revoke_member_and_rotate(
         &state.pool,
         repositories::MemberRotation {
@@ -391,6 +394,7 @@ async fn rotate_space_key(
             quarantined_streams: &request.quarantined_streams,
             request_hash: &request_hash,
             signers: &signers,
+            limits: &limits,
         },
     )
     .await
@@ -406,6 +410,9 @@ async fn rotate_space_key(
         }
         RevokeMemberResult::TargetNotFound => Err(bad_request("active member not found")),
         RevokeMemberResult::CannotRevokeOwner => Err(bad_request("space owner cannot be revoked")),
+        RevokeMemberResult::QuotaExceeded => Err(quota_exceeded(
+            "the encrypted log would pass its soft storage limit; free space before inviting",
+        )),
         RevokeMemberResult::PackageCoverageMismatch => Err(bad_request(
             "new epoch must cover every remaining device, recovery identity, and active stream",
         )),
@@ -533,7 +540,8 @@ pub(crate) async fn list(
     headers: &HeaderMap,
 ) -> Result<ListSpacesResponse, ApiError> {
     let user_id = authorize_session(state, headers).await?;
-    let spaces = repositories::list_spaces(&state.pool, user_id)
+    let limits = StorageLimits::effective(state).await?;
+    let spaces = repositories::list_spaces(&state.pool, user_id, &limits)
         .await
         .map_err(internal_error)?;
     Ok(ListSpacesResponse { spaces })
@@ -544,7 +552,8 @@ pub(crate) async fn list_trash(
     headers: &HeaderMap,
 ) -> Result<ListSpacesResponse, ApiError> {
     let user_id = authorize_session(state, headers).await?;
-    let spaces = repositories::list_trashed_spaces(&state.pool, user_id)
+    let limits = StorageLimits::effective(state).await?;
+    let spaces = repositories::list_trashed_spaces(&state.pool, user_id, &limits)
         .await
         .map_err(internal_error)?;
     Ok(ListSpacesResponse { spaces })

@@ -121,8 +121,6 @@ pub struct Config {
     pub beta_account_limit: u64,
     /// Maximum normal encrypted operation payload.
     pub max_operation_bytes: u64,
-    /// Maximum encrypted snapshot payload.
-    pub max_snapshot_bytes: u64,
     /// Maximum encoded bytes returned by one operation-log page.
     pub max_operation_page_bytes: u64,
     /// Maximum operation-log bytes charged to one security space.
@@ -312,6 +310,22 @@ impl Config {
             );
         }
         Ok(timeouts)
+    }
+
+    /// An operation must fit a page, and a space's log limit may not exceed
+    /// its account's.
+    pub(crate) fn validate_operation_limits(
+        max_operation_bytes: u64,
+        max_operation_page_bytes: u64,
+        space_operation_storage_bytes: u64,
+        account_operation_storage_bytes: u64,
+    ) -> Result<()> {
+        if max_operation_bytes > max_operation_page_bytes
+            || space_operation_storage_bytes > account_operation_storage_bytes
+        {
+            bail!("operation, page, space, and account limits must be monotonically increasing");
+        }
+        Ok(())
     }
 
     /// `KAMORI_SHUTDOWN_GRACE_SECONDS`: 1 to 120, 20 when unset.
@@ -550,22 +564,18 @@ impl Config {
         let beta_account_limit = Self::parse_positive_u64_env("KAMORI_BETA_ACCOUNT_LIMIT", 1_000)?;
         let max_operation_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_OPERATION_BYTES", 1024 * 1024)?;
-        let max_snapshot_bytes =
-            Self::parse_positive_u64_env("KAMORI_MAX_SNAPSHOT_BYTES", 4 * 1024 * 1024)?;
         let max_operation_page_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_OPERATION_PAGE_BYTES", 8 * 1024 * 1024)?;
         let space_operation_storage_bytes =
             Self::parse_positive_u64_env("KAMORI_SPACE_OPERATION_STORAGE_BYTES", 250_000_000)?;
         let account_operation_storage_bytes =
             Self::parse_positive_u64_env("KAMORI_ACCOUNT_OPERATION_STORAGE_BYTES", 1_000_000_000)?;
-        if max_operation_bytes > max_snapshot_bytes
-            || max_snapshot_bytes > max_operation_page_bytes
-            || space_operation_storage_bytes > account_operation_storage_bytes
-        {
-            bail!(
-                "operation, snapshot, page, space, and account limits must be monotonically increasing"
-            );
-        }
+        Self::validate_operation_limits(
+            max_operation_bytes,
+            max_operation_page_bytes,
+            space_operation_storage_bytes,
+            account_operation_storage_bytes,
+        )?;
         let max_concurrent_large_requests =
             Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_LARGE_REQUESTS", 16)?;
         let max_inflight_request_bytes =
@@ -752,7 +762,6 @@ impl Config {
             registration_enabled,
             beta_account_limit,
             max_operation_bytes,
-            max_snapshot_bytes,
             max_operation_page_bytes,
             space_operation_storage_bytes,
             account_operation_storage_bytes,
@@ -784,6 +793,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn operation_bytes_must_still_fit_a_page() {
+        let check = Config::validate_operation_limits;
+        assert!(check(1024, 8192, 100, 200).is_ok());
+        assert!(check(8192, 8192, 100, 200).is_ok());
+        assert!(check(8193, 8192, 100, 200).is_err());
+        assert!(check(1024, 8192, 201, 200).is_err());
+    }
 
     #[test]
     fn shutdown_grace_must_be_between_1_and_120() {

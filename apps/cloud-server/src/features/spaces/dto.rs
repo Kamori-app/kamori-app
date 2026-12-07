@@ -4,6 +4,8 @@ use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::features::common::storage::StorageUsage;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceRole {
@@ -49,6 +51,8 @@ pub struct SpaceSummary {
     pub encrypted_metadata: Vec<u8>,
     pub device_key_packages: Vec<DeviceKeyPackage>,
     pub created_at_unix_ms: i64,
+    /// The space's log usage and its owner account's state.
+    pub storage: StorageUsage,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

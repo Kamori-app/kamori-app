@@ -122,7 +122,7 @@ pub(super) fn rotation_request_body(
 }
 
 /// Sends a rotation through the router and returns status, headers and body.
-async fn send_rotation(
+pub(super) async fn send_rotation(
     api: &Http,
     owner: Uuid,
     space: Uuid,

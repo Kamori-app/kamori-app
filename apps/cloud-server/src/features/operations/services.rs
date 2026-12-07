@@ -7,9 +7,12 @@ use crate::{
     features::common::{
         AdmittedSession, ApiError, SpaceRefusal, authorize_admitted, authorize_session,
         bad_request, internal_error, operation_id_conflict, read_refusal_error, refusal_error,
+        storage::{StorageLimits, read_counters},
     },
     platform::state::AppState,
 };
+
+use crate::features::common::storage::StorageUsage;
 
 use super::{
     dto::{AppendOperationResponse, ListOperationsResponse},
@@ -74,12 +77,16 @@ pub(crate) async fn append(
         return Err(refusal_error(refusal));
     }
 
+    let storage_limits = StorageLimits {
+        space_hard: runtime_limit("space_operation_storage_bytes")?,
+        account_hard: runtime_limit("account_operation_storage_bytes")?,
+    };
     match repositories::append_operation(
         &state.pool,
         user_id,
         &envelope,
-        runtime_limit("space_operation_storage_bytes")?,
-        runtime_limit("account_operation_storage_bytes")?,
+        storage_limits.space_hard,
+        storage_limits.account_hard,
     )
     .await
     .map_err(internal_error)?
@@ -88,11 +95,13 @@ pub(crate) async fn append(
             accepted: true,
             duplicate: false,
             space_seq,
+            storage: current_usage(state, &storage_limits, envelope.space_id, user_id).await?,
         }),
         AppendResult::Duplicate(space_seq) => Ok(AppendOperationResponse {
             accepted: true,
             duplicate: true,
             space_seq,
+            storage: current_usage(state, &storage_limits, envelope.space_id, user_id).await?,
         }),
         AppendResult::ConflictingDuplicate => Err(operation_id_conflict(
             "client_op_id was already used for different bytes",
@@ -102,6 +111,27 @@ pub(crate) async fn append(
             "encrypted operation storage quota exceeded",
         )),
     }
+}
+
+/// The log's usage as the author of a write sees it. The counters are read
+/// after the write commits, so they may already include a later one.
+async fn current_usage(
+    state: &AppState,
+    limits: &StorageLimits,
+    space_id: uuid::Uuid,
+    viewer: uuid::Uuid,
+) -> Result<StorageUsage, ApiError> {
+    let counters = read_counters(&state.pool, space_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| internal_error("an appended space has no usage counters"))?;
+    limits
+        .usage(
+            counters.space_bytes,
+            counters.account_bytes,
+            counters.owner_user_id == viewer,
+        )
+        .map_err(internal_error)
 }
 
 pub(crate) async fn list(
@@ -121,6 +151,7 @@ pub(crate) async fn list(
     let limit = requested_limit
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .clamp(1, MAX_PAGE_LIMIT);
+    let limits = StorageLimits::effective(state).await?;
     let page_bytes = crate::features::admin::services::effective_u64(
         state,
         "max_operation_page_bytes",
@@ -136,9 +167,17 @@ pub(crate) async fn list(
         .operations
         .last()
         .map_or(page.effective_since, |item| item.space_seq);
+    let storage = limits
+        .usage(
+            page.counters.space_bytes,
+            page.counters.account_bytes,
+            page.counters.owner_user_id == user_id,
+        )
+        .map_err(internal_error)?;
     Ok(ListOperationsResponse {
         operations: page.operations,
         next_cursor,
+        storage,
     })
 }
 
