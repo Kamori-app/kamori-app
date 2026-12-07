@@ -114,9 +114,11 @@ Kamori itself never writes data into iCloud or any other third-party cloud.
   "Kamori", with nothing from the account in its name; Kamori knows its
   calendars only by the identifier it saved, never by name. Two accounts on
   one phone get two calendars named "Kamori". If iOS moves the calendar into
-  iCloud under a new identifier, Kamori cannot recognise it and makes a new
-  one on the device when it can; the old one stays in iCloud for you to
-  delete in the Calendar app.
+  iCloud under a new identifier, Kamori recognises it only when it is named
+  "Kamori" and holds an event with Kamori's mark, reading just the months of
+  Kamori's own events. It then pauses and shows the notice as for any Kamori
+  calendar found in a cloud, and never writes to it. A calendar of yours that
+  is merely named "Kamori" is ignored.
 - **No on-device source.** With iCloud Calendar on, an iPhone usually offers
   no on-device source. Kamori then creates no calendar and explains why; the
   events stay available in Kamori. Most iPhones that use iCloud Calendar
