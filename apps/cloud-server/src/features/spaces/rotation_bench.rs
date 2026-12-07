@@ -239,6 +239,58 @@ async fn rotation_at_the_limits_fits_the_client_timeout() {
     drop_admission_database(&admin, pool, &schema).await;
 }
 
+/// Four rotations at the snapshot limit (one stream of 25 MiB each, from four
+/// accounts) sent at once: two take the process's rotation slots and two
+/// wait for one. Prints each answer and the peak RSS, which includes this
+/// test's own copies of the four bodies until the server has read them. Run
+/// alone (`--exact --test-threads=1`).
+#[tokio::test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+async fn four_rotations_at_the_limit_in_flight() {
+    let (admin, pool, schema) = admission_database().await;
+    let server_pool = admission_pool(&schema, "rotation-bench-four", 8).await;
+    let api = http(&server_pool).await;
+    let mut bodies = Vec::new();
+    for _ in 0..4 {
+        let owner = Uuid::new_v4();
+        let (_, base) = operation_fixture(&pool, owner).await;
+        let streams = seed_streams(&pool, &base, 1).await;
+        let snapshot = snapshot_of(&base, streams[0], vec![42; 25 * 1024 * 1024]);
+        let body = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
+        bodies.push((owner, base.space_id, body));
+    }
+    println!(
+        "ROTATION4 start bodies_mib={:.1} peak_rss_mib={:.1}",
+        mib(bodies.iter().map(|(_, _, body)| body.len() as u64).sum()),
+        mib(peak_rss_bytes())
+    );
+    let started = Instant::now();
+    let requests = bodies
+        .into_iter()
+        .map(|(owner, space, body)| {
+            let api = Http {
+                app: api.app.clone(),
+                state: api.state.clone(),
+            };
+            tokio::spawn(async move {
+                let answer = send_rotation(&api, owner, space, body).await;
+                (answer.0, error_code(&answer.2), started.elapsed())
+            })
+        })
+        .collect::<Vec<_>>();
+    for request in requests {
+        let (status, code, elapsed) = request.await.unwrap();
+        println!(
+            "ROTATION4 status={} code={code:?} elapsed_s={:.2} peak_rss_mib={:.1}",
+            status.as_u16(),
+            elapsed.as_secs_f64(),
+            mib(peak_rss_bytes())
+        );
+    }
+    server_pool.close().await;
+    drop_admission_database(&admin, pool, &schema).await;
+}
+
 /// The row-level usage trigger that `202612070001` replaced, for the A/B of
 /// `append_throughput_with_the_statement_trigger`.
 const ROW_LEVEL_USAGE_TRIGGER: &str = r#"

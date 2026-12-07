@@ -1036,6 +1036,60 @@ async fn a_complete_rotation_waits_for_a_free_slot() {
     assert_eq!(waited.0, StatusCode::OK, "{}", error_code(&waited.2));
 }
 
+/// A complete rotation that finds both slots taken for its whole wait, 10 s,
+/// is answered 503 `server_busy` with `Retry-After: 5`, not earlier.
+#[tokio::test]
+async fn a_complete_rotation_without_a_slot_is_busy_after_its_wait() {
+    let (admin, pool, schema) = admission_database().await;
+    gate_rotations(&pool).await;
+    let label = format!("slot-busy-{}", Uuid::new_v4());
+    let server = admission_pool(&schema, &label, 6).await;
+    let api = http(&server).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (owner, space, body) = rotation_space(&pool).await;
+        held.push(send(
+            &api,
+            format!("/spaces/{space}/rotate-key"),
+            &fresh_token(&api, owner, Uuid::new_v4()),
+            body.len(),
+            Body::from(body),
+        ));
+    }
+    asleep_at_gate(&pool, &label, 2).await;
+    let (owner, space, body) = rotation_space(&pool).await;
+    let started = Instant::now();
+    let refused = answer(send(
+        &api,
+        format!("/spaces/{space}/rotate-key"),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        body.len(),
+        Body::from(body),
+    ))
+    .await;
+    let waited = started.elapsed();
+    let state = space_state(&pool, space).await;
+    open_rotation_gate(&pool).await;
+    for request in held {
+        let held = answer(request).await;
+        assert_eq!(held.0, StatusCode::OK, "{}", error_code(&held.2));
+    }
+    server.close().await;
+    drop_admission_database(&admin, pool, &schema).await;
+
+    assert_busy_with(&refused, "key rotation concurrency limit reached");
+    assert_eq!(
+        refused.1.get(header::RETRY_AFTER).map(|value| value.as_bytes()),
+        Some(b"5".as_slice())
+    );
+    assert!(
+        waited >= Duration::from_secs(10),
+        "refused after {waited:?}, before its 10 s wait"
+    );
+    assert!(waited < Duration::from_secs(15), "refused after {waited:?}");
+    assert_eq!(state.0, 1, "the refused rotation wrote nothing");
+}
+
 /// A rotation keeps its slot and its session's mark for its whole request,
 /// including its transaction, not only while its body is read.
 #[tokio::test]
