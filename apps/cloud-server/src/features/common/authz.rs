@@ -140,10 +140,15 @@ impl<S: Send + Sync> FromRequestParts<S> for AdmittedSession {
     }
 }
 
-/// Re-checks an admitted session after its body was read: the session row is
-/// not revoked and not expired, its device is still active, and the account
-/// is neither deleted nor suspended. The access token is not checked again,
-/// so a token that expires during a long upload does not refuse it (C53).
+/// Re-checks an admitted session after its body was read. The admitted
+/// session row, or, if it was rotated since, the tip of its
+/// `replaced_by_token_id` chain (at most `SESSION_CHAIN_HOPS` links), must be
+/// live: not revoked, not expired, of the same user and device. The device
+/// must still be active, and the account neither deleted nor suspended. A
+/// refresh during the upload therefore does not refuse it; reuse detection
+/// and logout revoke the tip, so they do (S3-SEC-5). The access token is not
+/// checked again, so a token that expires during a long upload does not
+/// refuse it (C53).
 pub async fn authorize_admitted(
     state: &AppState,
     admitted: &AdmittedSession,
@@ -156,22 +161,32 @@ pub async fn authorize_admitted(
         .ok_or_else(|| unauthenticated("account is unavailable"))?;
     let active: bool = sqlx::query_scalar(
         r#"
+        WITH RECURSIVE chain (id, hops) AS (
+            SELECT id, 0 FROM refresh_tokens WHERE id = $2 AND user_id = $1
+          UNION ALL
+            SELECT rt.replaced_by_token_id, chain.hops + 1
+            FROM chain
+            JOIN refresh_tokens rt ON rt.id = chain.id
+            WHERE rt.replaced_by_token_id IS NOT NULL AND chain.hops < $4
+        )
         SELECT EXISTS(
             SELECT 1
-            FROM users u
+            FROM chain
             JOIN refresh_tokens rt
-              ON rt.id = $2 AND rt.user_id = u.id AND rt.device_id = $3
+              ON rt.id = chain.id AND rt.user_id = $1 AND rt.device_id = $3
+             AND rt.replaced_by_token_id IS NULL
              AND rt.revoked_at IS NULL AND rt.expires_at > now()
+            JOIN users u ON u.id = rt.user_id
             JOIN devices d
               ON d.id = rt.device_id AND d.user_id = u.id AND d.status = 'active'
-            WHERE u.id = $1
-              AND u.deleted_at IS NULL AND u.suspended_at IS NULL
+            WHERE u.deleted_at IS NULL AND u.suspended_at IS NULL
         )
         "#,
     )
     .bind(admitted.user_id)
     .bind(admitted.session_id)
     .bind(device_id)
+    .bind(crate::features::auth::repositories::SESSION_CHAIN_HOPS)
     .fetch_one(&state.pool)
     .await
     .map_err(internal_error)?;

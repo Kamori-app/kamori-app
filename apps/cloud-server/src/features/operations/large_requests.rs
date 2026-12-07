@@ -393,6 +393,155 @@ async fn a_membership_change_mid_upload_is_refused() {
     .await;
 }
 
+// --- The admitted session's refresh chain ------------------------------------
+
+/// What happens to the admitted session's refresh chain during the upload.
+#[derive(Clone, Copy, Debug)]
+enum ChainChange {
+    /// The client refreshes: the admitted row is rotated.
+    Refresh,
+    /// The client refreshes, then the old token is presented again.
+    RefreshThenReuse,
+    /// The client refreshes, then logs out with the new token.
+    RefreshThenLogout,
+    /// The client refreshes, and the new row belongs to another device.
+    RefreshToAnotherDevice,
+}
+
+/// A live refresh session of `user` bound to `device`, and its token.
+async fn token_session(pool: &PgPool, user: Uuid, device: Uuid) -> (Uuid, String) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let raw: [u8; 32] = rand::random();
+    let session = Uuid::new_v4();
+    sqlx::query("INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, device_id) VALUES ($1, $2, $3, now() + interval '1 day', $4)")
+        .bind(session)
+        .bind(user)
+        .bind(Sha256::digest(raw).to_vec())
+        .bind(device)
+        .execute(pool)
+        .await
+        .unwrap();
+    (session, URL_SAFE_NO_PAD.encode(raw))
+}
+
+/// Presents `token` to the refresh rotation, as `/auth/refresh` does, and
+/// returns the new session and its token.
+async fn rotate_token(
+    pool: &PgPool,
+    token: &str,
+) -> Result<(Uuid, String), crate::features::common::ApiError> {
+    use crate::features::auth::repositories::{RefreshRotation, rotate_refresh_token};
+    let hash = crate::features::auth::transport::hash_refresh_token(token).unwrap();
+    rotate_refresh_token(
+        pool,
+        RefreshRotation {
+            current_token_hash: &hash,
+            current_token: token,
+            rotation_request_id: Uuid::new_v4(),
+            rotation_key: &[0x5a; 32],
+            user_agent: None,
+            ip_address: None,
+            expires_at: time::OffsetDateTime::now_utc() + time::Duration::days(1),
+        },
+    )
+    .await
+    .map(|rotated| (rotated.new_token_id, rotated.new_token))
+}
+
+/// Runs a rotation whose upload pauses while its session's refresh chain
+/// changes; returns the answer and the space's epoch afterwards.
+async fn rotation_after_mid_upload_refresh(change: ChainChange) -> ((u16, String), i32) {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let device = fixture.base.author_device_id;
+    let (session, refresh_token) = token_session(&pool, fixture.owner, device).await;
+    let body = fixture.rotation_body();
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = fresh_token(&api, fixture.owner, session);
+    let request = send(&api, fixture.rotation_uri(), &token, length, body);
+    gate.pulled().await;
+
+    let (new_session, new_token) = rotate_token(&pool, &refresh_token)
+        .await
+        .expect("the refresh must pass");
+    match change {
+        ChainChange::Refresh => {}
+        ChainChange::RefreshThenReuse => {
+            assert!(rotate_token(&pool, &refresh_token).await.is_err());
+        }
+        ChainChange::RefreshThenLogout => {
+            let hash = crate::features::auth::transport::hash_refresh_token(&new_token)
+                .unwrap();
+            let result = crate::features::auth::repositories::logout_refresh_session(
+                &pool,
+                crate::features::auth::repositories::LogoutTarget::RefreshToken(&hash),
+                true,
+                crate::features::auth::repositories::LogoutClient::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result,
+                crate::features::auth::repositories::LogoutResult::Revoked
+            );
+        }
+        ChainChange::RefreshToAnotherDevice => {
+            let other = Uuid::new_v4();
+            sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform) VALUES ($1, $2, $3, $4, $5, 'web')")
+                .bind(other)
+                .bind(fixture.owner)
+                .bind(Uuid::new_v4().as_bytes().repeat(2))
+                .bind(vec![5_u8; 32])
+                .bind(vec![6_u8])
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE refresh_tokens SET device_id = $2 WHERE id = $1")
+                .bind(new_session)
+                .bind(other)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let state = space_state(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+    ((status.as_u16(), error_code(&response)), state.0)
+}
+
+#[tokio::test]
+async fn a_refresh_during_a_large_upload_leaves_it_accepted() {
+    let (answer, epoch) = rotation_after_mid_upload_refresh(ChainChange::Refresh).await;
+    assert_eq!(answer, (200, String::new()));
+    assert_eq!(epoch, 2, "the rotation must be committed");
+}
+
+#[tokio::test]
+async fn reuse_detection_during_a_large_upload_refuses_it() {
+    let (answer, epoch) = rotation_after_mid_upload_refresh(ChainChange::RefreshThenReuse).await;
+    assert_eq!(answer, (401, "unauthenticated".to_owned()));
+    assert_eq!(epoch, 1, "nothing of the rotation may be written");
+}
+
+#[tokio::test]
+async fn a_logout_during_a_large_upload_refuses_it() {
+    let (answer, epoch) = rotation_after_mid_upload_refresh(ChainChange::RefreshThenLogout).await;
+    assert_eq!(answer, (401, "unauthenticated".to_owned()));
+    assert_eq!(epoch, 1, "nothing of the rotation may be written");
+}
+
+#[tokio::test]
+async fn another_devices_chain_refuses_a_large_upload() {
+    let (answer, epoch) =
+        rotation_after_mid_upload_refresh(ChainChange::RefreshToAnotherDevice).await;
+    assert_eq!(answer, (401, "unauthenticated".to_owned()));
+    assert_eq!(epoch, 1, "nothing of the rotation may be written");
+}
+
 // --- Appends and blob uploads -----------------------------------------------
 
 #[tokio::test]
