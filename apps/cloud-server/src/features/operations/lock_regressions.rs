@@ -678,6 +678,7 @@ async fn late_workspace_admission(personal: bool) {
                 space_hard: 1_000_000,
                 account_hard: 1_000_000,
             },
+            500,
         )
         .await
         .unwrap();

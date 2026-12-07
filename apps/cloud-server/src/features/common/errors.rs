@@ -80,6 +80,14 @@ pub fn quota_exceeded(message: &str) -> ApiError {
     )
 }
 
+/// Builds a 429 response for an account that owns its limit of spaces.
+pub(crate) fn space_limit_reached(message: &str) -> ApiError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        MsgPack(ErrorResponse::new("space_limit_reached", message)),
+    )
+}
+
 /// Builds a 408 response for a request body that did not arrive in time.
 pub(crate) fn request_timeout() -> ApiError {
     (

@@ -300,9 +300,17 @@ Important settings:
   limits, and the owner account's state `ok`/`soft`/`hard`; the account's
   numbers go to the owner only). A key rotation for an invite (no member
   removed) that would take the log past either soft limit gets 429
-  `quota_exceeded` and writes nothing; removing a member is never limited.
+  `quota_exceeded` and writes nothing. Removing a member is not limited
+  below the hard limits; a removal that would take the space or the account
+  past its hard limit gets 429 `quota_exceeded` and writes nothing if its
+  snapshots are charged more than twice the space's log plus 64 KiB.
   The operation size limit may not exceed the page limit
   (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
+- `KAMORI_MAX_SPACES_PER_ACCOUNT` (default `500`, from `1` to `100000`): the
+  most spaces one account may own, those in the trash included until they
+  are purged. A create past it gets 429 `space_limit_reached` and writes
+  nothing; restoring from the trash is not a create. Spaces an account
+  receives by an ownership transfer are not refused by it.
 - `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `64` per process)
 - `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process,
   counted by declared `Content-Length` in 64 KiB units)

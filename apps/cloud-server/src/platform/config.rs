@@ -195,6 +195,9 @@ pub struct Config {
     pub space_operation_storage_bytes: u64,
     /// Maximum operation-log bytes charged to one account.
     pub account_operation_storage_bytes: u64,
+    /// Most spaces one account may own, those in the trash included
+    /// (`KAMORI_MAX_SPACES_PER_ACCOUNT`).
+    pub max_spaces_per_account: u64,
     /// Maximum concurrent large authenticated request bodies per process.
     pub max_concurrent_large_requests: u64,
     /// Maximum aggregate bytes admitted for large request bodies per process.
@@ -351,6 +354,22 @@ impl Config {
         };
         if value == 0 {
             bail!("{name} must be > 0");
+        }
+        Ok(value)
+    }
+
+    /// `KAMORI_MAX_SPACES_PER_ACCOUNT`: 500 when unset, 1 to 100 000.
+    pub(crate) fn parse_max_spaces_per_account(raw: Option<&str>) -> Result<u64> {
+        const NAME: &str = "KAMORI_MAX_SPACES_PER_ACCOUNT";
+        let value = match raw {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("{NAME} must be an integer from 1 to 100000"))?,
+            None => 500,
+        };
+        if !(1..=100_000).contains(&value) {
+            bail!("{NAME} must be an integer from 1 to 100000");
         }
         Ok(value)
     }
@@ -752,6 +771,9 @@ impl Config {
             space_operation_storage_bytes,
             account_operation_storage_bytes,
         )?;
+        let max_spaces_per_account = Self::parse_max_spaces_per_account(
+            env::var("KAMORI_MAX_SPACES_PER_ACCOUNT").ok().as_deref(),
+        )?;
         let max_concurrent_large_requests =
             Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_LARGE_REQUESTS", 64)?;
         let max_inflight_request_bytes =
@@ -970,6 +992,7 @@ impl Config {
             max_operation_page_bytes,
             space_operation_storage_bytes,
             account_operation_storage_bytes,
+            max_spaces_per_account,
             max_concurrent_large_requests,
             max_inflight_request_bytes,
             large_request_shares,
@@ -1186,6 +1209,21 @@ mod tests {
     }
 
     /// `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS`: 30 s when unset, 5 to 300 s.
+    #[test]
+    fn the_spaces_per_account_limit_is_1_to_100000() {
+        let parse = Config::parse_max_spaces_per_account;
+        assert_eq!(parse(None).unwrap(), 500);
+        assert_eq!(parse(Some("1")).unwrap(), 1);
+        assert_eq!(parse(Some(" 100000 ")).unwrap(), 100_000);
+        for raw in ["0", "100001", "-1", "", "many", "1.5"] {
+            let error = parse(Some(raw)).unwrap_err().to_string();
+            assert!(
+                error.contains("KAMORI_MAX_SPACES_PER_ACCOUNT"),
+                "{raw}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn the_idle_write_timeout_is_5_to_300_seconds() {
         use std::time::Duration;

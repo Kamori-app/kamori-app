@@ -25,6 +25,9 @@ pub(crate) enum CreateSpaceResult {
     WorkspaceAccessDenied,
     InvalidDevicePackage,
     IdConflict,
+    /// The account already owns its limit of spaces, those in the trash
+    /// included; nothing was written.
+    SpaceLimitReached,
 }
 
 pub(crate) async fn create_space(
@@ -33,8 +36,15 @@ pub(crate) async fn create_space(
     workspace_id: Uuid,
     request: &CreateSpaceRequest,
     limits: &StorageLimits,
+    max_spaces: u64,
 ) -> anyhow::Result<CreateSpaceResult> {
     let mut tx = pool.begin().await?;
+    // The owner's row first: concurrent creates of one account take turns, so
+    // the count below cannot pass the limit.
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     let authorized_workspace: Option<Uuid> = sqlx::query_scalar(
         r#"
         SELECT workspace.id
@@ -99,6 +109,17 @@ pub(crate) async fn create_space(
         return Ok(CreateSpaceResult::IdConflict);
     };
     let created_at_unix_ms: i64 = row.try_get("created_at_ms")?;
+    // Counted after the insert, so an exact retry of a created space still
+    // answers its conflict. Spaces in the trash count until they are purged.
+    let owned: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM security_spaces WHERE owner_user_id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if u64::try_from(owned)? > max_spaces {
+        tx.rollback().await?;
+        return Ok(CreateSpaceResult::SpaceLimitReached);
+    }
 
     sqlx::query(
         r#"
@@ -812,6 +833,15 @@ pub(crate) enum RevokeMemberResult {
     /// An invite rotation whose snapshots would take the log over the soft
     /// limit of the space or of its owner's account; nothing was written.
     QuotaExceeded,
+    /// A removal whose snapshots would take the log over a hard limit and
+    /// are larger than `removal_growth_bound`; nothing was written.
+    RemovalTooLarge,
+}
+
+/// The most snapshot bytes a removal may add above a hard limit: twice the
+/// space's log and 64 KiB.
+pub(crate) fn removal_growth_bound(space_used: u64) -> u64 {
+    space_used.saturating_mul(2).saturating_add(64 * 1024)
 }
 
 pub(crate) struct MemberRotation<'a> {
@@ -832,7 +862,8 @@ pub(crate) struct MemberRotation<'a> {
     /// transaction; the authors must still hold exactly these keys under it.
     pub(crate) signers: &'a HashMap<Uuid, Vec<u8>>,
     /// The limits in force; an invite rotation (no target) may not take the
-    /// log over their soft limits, a removal is not limited.
+    /// log over their soft limits, a removal over a hard limit is bounded by
+    /// `removal_growth_bound`.
     pub(crate) limits: &'a StorageLimits,
 }
 
@@ -1145,32 +1176,46 @@ pub(crate) async fn revoke_member_and_rotate(
     }
 
     // Under the space and owner locks, so no append moves the counters while
-    // they are compared. A removal rotation is not limited: it must stay
-    // possible on a full log.
+    // they are compared. An invite rotation may not pass a soft limit. A
+    // removal must stay possible on a full log, so it may pass even the hard
+    // limits, but then only with snapshots of at most twice the space's log
+    // and 64 KiB: an honest removal re-encrypts the current state, which is
+    // not larger than the log it came from (S3-SEC-4, C41).
+    let snapshot_bytes = snapshots.iter().try_fold(0_u64, |total, snapshot| {
+        let charged = snapshot
+            .nonce
+            .len()
+            .saturating_add(snapshot.ciphertext.len())
+            .saturating_add(snapshot.signature.len())
+            .saturating_add(OPERATION_STORAGE_OVERHEAD_BYTES);
+        u64::try_from(charged)
+            .ok()
+            .and_then(|charged| total.checked_add(charged))
+    });
+    let counters = read_counters(&mut *tx, space_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("a locked space has no usage counters"))?;
+    let (Some(snapshot_bytes), Ok(space_used), Ok(account_used)) = (
+        snapshot_bytes,
+        u64::try_from(counters.space_bytes),
+        u64::try_from(counters.account_bytes),
+    ) else {
+        tx.rollback().await?;
+        return Ok(RevokeMemberResult::QuotaExceeded);
+    };
     if target_user_id.is_none() {
-        let snapshot_bytes = snapshots.iter().try_fold(0_u64, |total, snapshot| {
-            let charged = snapshot
-                .nonce
-                .len()
-                .saturating_add(snapshot.ciphertext.len())
-                .saturating_add(snapshot.signature.len())
-                .saturating_add(OPERATION_STORAGE_OVERHEAD_BYTES);
-            u64::try_from(charged)
-                .ok()
-                .and_then(|charged| total.checked_add(charged))
-        });
-        let counters = read_counters(&mut *tx, space_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("a locked space has no usage counters"))?;
-        let over = |used: i64, hard: u64| match (snapshot_bytes, u64::try_from(used)) {
-            (Some(snapshots), Ok(used)) => used.saturating_add(snapshots) > soft_limit(hard),
-            _ => true,
-        };
-        if over(counters.space_bytes, limits.space_hard)
-            || over(counters.account_bytes, limits.account_hard)
-        {
+        let over = |used: u64, hard: u64| used.saturating_add(snapshot_bytes) > soft_limit(hard);
+        if over(space_used, limits.space_hard) || over(account_used, limits.account_hard) {
             tx.rollback().await?;
             return Ok(RevokeMemberResult::QuotaExceeded);
+        }
+    } else {
+        let over = |used: u64, hard: u64| used.saturating_add(snapshot_bytes) > hard;
+        if (over(space_used, limits.space_hard) || over(account_used, limits.account_hard))
+            && snapshot_bytes > removal_growth_bound(space_used)
+        {
+            tx.rollback().await?;
+            return Ok(RevokeMemberResult::RemovalTooLarge);
         }
     }
 

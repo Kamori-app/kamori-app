@@ -14,7 +14,7 @@ use crate::{
         common::{
             AdmittedSession, ApiError, authorize_admitted, authorize_principal, authorize_session,
             bad_request, conflict, database_error, internal_error, quota_exceeded,
-            storage::StorageLimits, unauthorized, with_retry_after,
+            space_limit_reached, storage::StorageLimits, unauthorized, with_retry_after,
         },
         operations::repositories::{begin_read_snapshot, read_access},
         workspaces::repositories::ensure_personal_workspace_for_user,
@@ -86,9 +86,16 @@ pub(crate) async fn create(
         None => ensure_personal_workspace_for_user(&state.pool, user_id).await?,
     };
     let limits = StorageLimits::effective(state).await?;
-    let result = repositories::create_space(&state.pool, user_id, workspace_id, &request, &limits)
-        .await
-        .map_err(internal_error)?;
+    let result = repositories::create_space(
+        &state.pool,
+        user_id,
+        workspace_id,
+        &request,
+        &limits,
+        state.config.max_spaces_per_account,
+    )
+    .await
+    .map_err(internal_error)?;
     match result {
         repositories::CreateSpaceResult::Created(space) => Ok(CreateSpaceResponse { space }),
         repositories::CreateSpaceResult::WorkspaceAccessDenied => {
@@ -98,6 +105,9 @@ pub(crate) async fn create(
             "device key package references an inactive or foreign device",
         )),
         repositories::CreateSpaceResult::IdConflict => Err(conflict("space_id is already in use")),
+        repositories::CreateSpaceResult::SpaceLimitReached => Err(space_limit_reached(
+            "this account owns its limit of spaces, those in the trash included",
+        )),
     }
 }
 
@@ -491,6 +501,9 @@ async fn rotate_space_key(
         RevokeMemberResult::CannotRevokeOwner => Err(bad_request("space owner cannot be revoked")),
         RevokeMemberResult::QuotaExceeded => Err(quota_exceeded(
             "the encrypted log would pass its soft storage limit; free space before inviting",
+        )),
+        RevokeMemberResult::RemovalTooLarge => Err(quota_exceeded(
+            "over the hard storage limit, a removal's snapshots may be at most twice the space's log",
         )),
         RevokeMemberResult::PackageCoverageMismatch => Err(bad_request(
             "new epoch must cover every remaining device, recovery identity, and active stream",

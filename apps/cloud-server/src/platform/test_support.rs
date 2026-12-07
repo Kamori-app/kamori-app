@@ -128,6 +128,7 @@ pub fn test_config() -> Config {
             account_bytes: 40 * 1024 * 1024,
         },
         max_concurrent_rotations: 2,
+        max_spaces_per_account: 500,
         body_timeouts: crate::platform::config::BodyTimeouts {
             idle: Duration::from_secs(30),
             small_total: Duration::from_secs(30),

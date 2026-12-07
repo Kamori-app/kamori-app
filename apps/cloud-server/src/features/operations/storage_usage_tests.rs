@@ -380,3 +380,272 @@ async fn the_hard_limit_refuses_any_append() {
     let (status, body) = append_over_http(&api, owner, &base).await;
     assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
 }
+
+// --- Removal growth over the hard limit (S3-SEC-4) --------------------------
+
+/// What a removal snapshot of `ciphertext` bytes is charged.
+fn snapshot_charge(ciphertext: usize) -> u64 {
+    24 + ciphertext as u64 + 64 + 192
+}
+
+/// Removes a member with one snapshot of `ciphertext` bytes from a space and
+/// account at the given usage; returns the answer and the space's state
+/// before and after.
+async fn removal_at(
+    space_hard: u64,
+    account_hard: u64,
+    space_bytes: u64,
+    account_bytes: u64,
+    ciphertext: usize,
+) -> (StatusCode, String, (i32, i64, i64, i64, i64), (i32, i64, i64, i64, i64)) {
+    let pool = test_pool().await;
+    let api = limited_http(&pool, space_hard, account_hard).await;
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    append_operation(&pool, owner, &base, 1_000_000, 1_000_000)
+        .await
+        .unwrap();
+    let (member, _, _) = other_user(&pool, [22; 32]).await;
+    join(&pool, base.space_id, member, "editor", "active").await;
+    set_usage(&pool, base.space_id, owner, space_bytes, account_bytes).await;
+    let snapshot = snapshot_of(&base, base.stream_id, vec![3; ciphertext]);
+    let body = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
+    let before = space_state(&pool, base.space_id).await;
+    let (status, response) = raw(
+        &api,
+        owner,
+        "POST",
+        format!("/spaces/{}/members/{member}/revoke", base.space_id),
+        body,
+    )
+    .await;
+    let after = space_state(&pool, base.space_id).await;
+    (status, error_code(&response), before, after)
+}
+
+/// The largest snapshot a removal over the hard limit may carry from a space
+/// that holds `space_bytes`: twice the log and 64 KiB.
+fn removal_bound(space_bytes: u64) -> u64 {
+    space_bytes * 2 + 64 * 1024
+}
+
+/// Protective: an honest removal re-encrypts the current state, which is not
+/// larger than the log it came from.
+#[tokio::test]
+async fn a_removal_over_the_hard_limit_passes_with_a_snapshot_of_twice_the_log() {
+    let ciphertext = usize::try_from(removal_bound(10_100) - snapshot_charge(0)).unwrap();
+    assert_eq!(snapshot_charge(ciphertext), removal_bound(10_100));
+    let (status, code, before, after) =
+        removal_at(10_000, 10_000, 10_100, 10_100, ciphertext).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
+    assert_eq!((before.0, after.0), (1, 2));
+}
+
+#[tokio::test]
+async fn a_removal_over_the_hard_limit_with_a_larger_snapshot_is_refused() {
+    let ciphertext = usize::try_from(removal_bound(10_100) - snapshot_charge(0) + 1).unwrap();
+    let (status, code, before, after) =
+        removal_at(10_000, 10_000, 10_100, 10_100, ciphertext).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+    );
+    assert_eq!(after, before, "nothing is written");
+}
+
+#[tokio::test]
+async fn a_25_mib_removal_from_a_one_byte_space_over_the_hard_limit_is_refused() {
+    let (status, code, before, after) =
+        removal_at(10_000, 10_000, 1, 1, 25 * 1024 * 1024).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+    );
+    assert_eq!(after, before, "nothing is written");
+}
+
+#[tokio::test]
+async fn a_removal_over_the_accounts_hard_limit_is_bounded_by_the_space_log() {
+    // The space is far from its limit; the owner's account is over its own.
+    let (status, code, before, after) =
+        removal_at(100_000_000, 10_000, 1, 10_100, 70_000).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+    );
+    assert_eq!(after, before, "nothing is written");
+}
+
+/// Protective: under the hard limit a removal is not bounded at all.
+#[tokio::test]
+async fn a_removal_under_the_hard_limit_is_not_bounded() {
+    let (status, code, before, after) =
+        removal_at(100_000_000, 100_000_000, 1, 1, 1024 * 1024).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
+    assert_eq!((before.0, after.0), (1, 2));
+}
+
+// --- Spaces per account -----------------------------------------------------
+
+/// A router whose accounts may own at most `limit` spaces, on its own pool.
+async fn spaces_http(limit: u64) -> Http {
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&required_test_database_url())
+        .await
+        .unwrap();
+    let mut config = test_config();
+    config.database_url = required_test_database_url();
+    config.max_spaces_per_account = limit;
+    let store = Arc::new(InMemoryStore::new(Duration::from_secs(
+        config.valkey_ttl_seconds,
+    )));
+    let mut state = AppState::new(pool, config, store).expect("app state");
+    state.account_state_checks_enabled = false;
+    let app = build_router(state.clone()).expect("router");
+    Http { app, state }
+}
+
+async fn create_space_over_http(api: &Http, owner: Uuid, device: Uuid) -> (StatusCode, String) {
+    let (status, body) = raw(
+        api,
+        owner,
+        "POST",
+        "/spaces".into(),
+        encode(&CreateSpaceRequest {
+            workspace_id: None,
+            space_id: Uuid::new_v4(),
+            encrypted_metadata: vec![1],
+            device_key_packages: vec![DeviceKeyPackage {
+                device_id: device,
+                key_epoch: 1,
+                encrypted_key_package: vec![1],
+            }],
+            encrypted_recovery_key_package: vec![2; 49],
+        }),
+    )
+    .await;
+    (status, error_code(&body))
+}
+
+async fn owned_spaces(pool: &PgPool, owner: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM security_spaces WHERE owner_user_id = $1")
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Spaces of `owner` in `workspace`, inserted directly.
+async fn add_spaces(pool: &PgPool, workspace: Uuid, owner: Uuid, count: i32) {
+    sqlx::query(
+        "INSERT INTO security_spaces (id, workspace_id, owner_user_id, created_by, encrypted_metadata) SELECT gen_random_uuid(), $1, $2, $2, '\\x01' FROM generate_series(1, $3)",
+    )
+    .bind(workspace)
+    .bind(owner)
+    .bind(count)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+const SPACE_LIMIT: (StatusCode, &str) = (StatusCode::TOO_MANY_REQUESTS, "space_limit_reached");
+
+#[tokio::test]
+async fn the_501st_space_of_an_account_is_refused() {
+    let api = spaces_http(500).await;
+    let pool = &api.state.pool;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(pool, owner).await;
+    add_spaces(pool, workspace, owner, 498).await;
+    let device = base.author_device_id;
+
+    let (status, code) = create_space_over_http(&api, owner, device).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""), "the 500th");
+    let (status, code) = create_space_over_http(&api, owner, device).await;
+    assert_eq!((status, code.as_str()), SPACE_LIMIT, "the 501st");
+    assert_eq!(owned_spaces(pool, owner).await, 500);
+}
+
+#[tokio::test]
+async fn concurrent_creates_at_the_limit_stay_within_it() {
+    let api = spaces_http(3).await;
+    let pool = api.state.pool.clone();
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    let device = base.author_device_id;
+
+    let creates = (0..6).map(|_| create_space_over_http(&api, owner, device));
+    let answers = futures_util::future::join_all(creates).await;
+    let created = answers
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK)
+        .count();
+    assert_eq!(created, 2, "{answers:?}");
+    assert!(
+        answers
+            .iter()
+            .all(|(status, code)| *status == StatusCode::OK || (*status, code.as_str()) == SPACE_LIMIT),
+        "{answers:?}"
+    );
+    assert_eq!(owned_spaces(&pool, owner).await, 3);
+}
+
+#[tokio::test]
+async fn a_space_in_the_trash_counts_until_it_is_purged() {
+    let api = spaces_http(2).await;
+    let pool = api.state.pool.clone();
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    let device = base.author_device_id;
+    assert_eq!(create_space_over_http(&api, owner, device).await.0, StatusCode::OK);
+
+    let (status, body) = raw(&api, owner, "DELETE", format!("/spaces/{}", base.space_id), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    let (status, code) = create_space_over_http(&api, owner, device).await;
+    assert_eq!((status, code.as_str()), SPACE_LIMIT, "the trash still counts");
+
+    // The purge, 30 days after the move to the trash, frees the place.
+    sqlx::query("UPDATE security_spaces SET deleted_at = now() - interval '31 days' WHERE id = $1")
+        .bind(base.space_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while owned_spaces(&pool, owner).await > 1 {
+            crate::platform::maintenance::prepare_deletions(&api.state)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the purge must run");
+    let (status, code) = create_space_over_http(&api, owner, device).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
+    assert_eq!(owned_spaces(&pool, owner).await, 2);
+}
+
+/// Protective: restoring is not creating, so it is not refused at the limit.
+#[tokio::test]
+async fn restoring_from_the_trash_is_not_counted_again() {
+    let api = spaces_http(2).await;
+    let pool = api.state.pool.clone();
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    let device = base.author_device_id;
+    assert_eq!(create_space_over_http(&api, owner, device).await.0, StatusCode::OK);
+    let (status, _) = raw(&api, owner, "DELETE", format!("/spaces/{}", base.space_id), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = raw(
+        &api,
+        owner,
+        "POST",
+        format!("/spaces/{}/restore", base.space_id),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    assert_eq!(owned_spaces(&pool, owner).await, 2);
+}
