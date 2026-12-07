@@ -123,9 +123,11 @@ Kamori itself never writes data into iCloud or any other third-party cloud.
 - **Kamori calendar found in a cloud.** If the Kamori calendar turns up in
   iCloud or another synced account, Kamori stops writing to it at once and
   shows a notice. You choose to keep that calendar or to delete it. Deleting
-  removes the events that still carry Kamori's mark, and the calendar itself
-  only if nothing else is left in it. Kamori stops looking at the first event
-  it did not write, so the calendar and some of its copies may then stay; the
+  removes the events that still carry Kamori's mark, even if they were moved
+  or renamed, and the calendar itself only if nothing else is left in it.
+  Copies of events Kamori still has are found wherever they are dated. The
+  check for anything else stops at the first event without the mark, so copies
+  of events deleted from Kamori meanwhile may stay with the calendar; the
   report says so. Keeping turns calendar copies off for all spaces, but
   Kamori remembers the calendar: settings keep a "Kamori calendar in iCloud"
   line with a delete action, and its events stay in iCloud until you use it.
