@@ -21,15 +21,60 @@ const LARGE_BODY_BASE: Duration = Duration::from_secs(90);
 /// The slowest link a large upload is planned for: 1 Mbit/s, 125 000 B/s,
 /// that is 8 microseconds per byte.
 const LARGE_BODY_MICROS_PER_BYTE: u64 = 8;
+/// A body of at most this many bytes gets `small_total` on a large route too:
+/// at 70 kbit/s it arrives within 30 s.
+pub const SMALL_BODY_THRESHOLD: u64 = 256 * 1024;
 
 impl BodyTimeouts {
-    /// The whole-body deadline of a large route: 90 s plus the body's time
+    /// The whole-body deadline of a large transfer: 90 s plus the body's time
     /// at 125 000 B/s, at most `max_total`.
     pub fn large_body_deadline(&self, content_length: u64) -> Duration {
         let transfer =
             Duration::from_micros(content_length.saturating_mul(LARGE_BODY_MICROS_PER_BYTE));
         LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
     }
+
+    /// The whole-body deadline of a request on a large route, by its declared
+    /// length: `small_total` up to `SMALL_BODY_THRESHOLD`, else
+    /// `large_body_deadline`.
+    pub fn request_deadline(&self, content_length: u64) -> Duration {
+        if content_length <= SMALL_BODY_THRESHOLD {
+            self.small_total
+        } else {
+            self.large_body_deadline(content_length)
+        }
+    }
+}
+
+/// The largest `KAMORI_MAX_OPERATION_BYTES`: the append route's body limit is
+/// this plus the envelope's encoding, fixed at build time.
+pub const MAX_OPERATION_BYTES_CEILING: u64 = 1024 * 1024;
+
+/// A positive integer setting, `default` when unset.
+fn positive(raw: Option<&str>, default: u64, name: &str) -> Result<u64> {
+    let value = match raw {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("{name} must be a positive integer"))?,
+        None => default,
+    };
+    if value == 0 {
+        bail!("{name} must be a positive integer");
+    }
+    Ok(value)
+}
+
+/// What one session or one account may hold of the process's large-request
+/// budget at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LargeRequestShares {
+    /// Large requests in flight per session.
+    pub per_session: u32,
+    /// Large requests in flight per account, all its sessions together.
+    pub per_account: u32,
+    /// Declared body bytes in flight per account.
+    pub account_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -131,6 +176,8 @@ pub struct Config {
     pub max_concurrent_large_requests: u64,
     /// Maximum aggregate bytes admitted for large request bodies per process.
     pub max_inflight_request_bytes: u64,
+    /// One session's and one account's caps within the large-request budget.
+    pub large_request_shares: LargeRequestShares,
     /// Maximum key rotations per process whose bodies are read or processed.
     pub max_concurrent_rotations: u64,
     /// Request body read deadlines.
@@ -325,7 +372,51 @@ impl Config {
         {
             bail!("operation, page, space, and account limits must be monotonically increasing");
         }
+        if max_operation_bytes > MAX_OPERATION_BYTES_CEILING {
+            bail!(
+                "KAMORI_MAX_OPERATION_BYTES must not exceed {MAX_OPERATION_BYTES_CEILING}: the \
+                 append route's body limit is built for it"
+            );
+        }
         Ok(())
+    }
+
+    /// `KAMORI_MAX_LARGE_REQUESTS_PER_SESSION`, `KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT`
+    /// and `KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES`: 2, 8 and 40 MiB when
+    /// unset. Ordered per session <= per account <= the process's count, and
+    /// an account's bytes hold the largest body and fit the process's budget.
+    pub(crate) fn parse_large_request_shares(
+        per_session: Option<&str>,
+        per_account: Option<&str>,
+        account_bytes: Option<&str>,
+        max_concurrent_large_requests: u64,
+        max_inflight_request_bytes: u64,
+        largest_body: u64,
+    ) -> Result<LargeRequestShares> {
+        let per_session = positive(per_session, 2, "KAMORI_MAX_LARGE_REQUESTS_PER_SESSION")?;
+        let per_account = positive(per_account, 8, "KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT")?;
+        let account_bytes = positive(
+            account_bytes,
+            40 * 1024 * 1024,
+            "KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES",
+        )?;
+        if per_session > per_account || per_account > max_concurrent_large_requests {
+            bail!(
+                "large request caps must be ordered: KAMORI_MAX_LARGE_REQUESTS_PER_SESSION <= \
+                 KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT <= KAMORI_MAX_CONCURRENT_LARGE_REQUESTS"
+            );
+        }
+        if account_bytes < largest_body || account_bytes > max_inflight_request_bytes {
+            bail!(
+                "KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES must hold the largest request body \
+                 ({largest_body}) and not exceed KAMORI_MAX_INFLIGHT_REQUEST_BYTES"
+            );
+        }
+        Ok(LargeRequestShares {
+            per_session: u32::try_from(per_session)?,
+            per_account: u32::try_from(per_account)?,
+            account_bytes,
+        })
     }
 
     /// `KAMORI_SHUTDOWN_GRACE_SECONDS`: 1 to 120, 20 when unset.
@@ -577,7 +668,7 @@ impl Config {
             account_operation_storage_bytes,
         )?;
         let max_concurrent_large_requests =
-            Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_LARGE_REQUESTS", 16)?;
+            Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_LARGE_REQUESTS", 64)?;
         let max_inflight_request_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_INFLIGHT_REQUEST_BYTES", 128 * 1024 * 1024)?;
         if max_concurrent_large_requests > 1024
@@ -585,6 +676,20 @@ impl Config {
         {
             bail!("large request process limits exceed their safety ceilings");
         }
+        let large_request_shares = Self::parse_large_request_shares(
+            env::var("KAMORI_MAX_LARGE_REQUESTS_PER_SESSION")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES")
+                .ok()
+                .as_deref(),
+            max_concurrent_large_requests,
+            max_inflight_request_bytes,
+            crate::platform::request_guard::largest_request_body(),
+        )?;
         let max_concurrent_rotations =
             Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_ROTATIONS", 2)?;
         if max_concurrent_rotations > max_concurrent_large_requests {
@@ -767,6 +872,7 @@ impl Config {
             account_operation_storage_bytes,
             max_concurrent_large_requests,
             max_inflight_request_bytes,
+            large_request_shares,
             max_concurrent_rotations,
             body_timeouts,
             max_blob_bytes,
@@ -801,6 +907,86 @@ mod tests {
         assert!(check(8192, 8192, 100, 200).is_ok());
         assert!(check(8193, 8192, 100, 200).is_err());
         assert!(check(1024, 8192, 201, 200).is_err());
+    }
+
+    #[test]
+    fn operation_bytes_may_not_exceed_the_append_route_ceiling() {
+        let check = Config::validate_operation_limits;
+        let ceiling = super::MAX_OPERATION_BYTES_CEILING;
+        assert_eq!(ceiling, 1024 * 1024, "the deployed value must stay allowed");
+        assert!(check(ceiling, 8 * ceiling, 100, 200).is_ok());
+        assert!(check(ceiling + 1, 8 * ceiling, 100, 200).is_err());
+    }
+
+    #[test]
+    fn large_request_shares_are_ordered_and_hold_the_largest_body() {
+        use super::LargeRequestShares;
+        const MIB: u64 = 1024 * 1024;
+        let parse = |session, account, bytes| {
+            Config::parse_large_request_shares(session, account, bytes, 64, 128 * MIB, 32 * MIB)
+        };
+        assert_eq!(
+            parse(None, None, None).unwrap(),
+            LargeRequestShares {
+                per_session: 2,
+                per_account: 8,
+                account_bytes: 40 * MIB,
+            }
+        );
+        assert_eq!(
+            parse(Some("1"), Some("1"), Some("33554432")).unwrap(),
+            LargeRequestShares {
+                per_session: 1,
+                per_account: 1,
+                account_bytes: 32 * MIB,
+            }
+        );
+        for (session, account, bytes) in [
+            // A session may not hold more than its account.
+            (Some("3"), Some("2"), None),
+            // An account may not hold more than the process.
+            (None, Some("65"), None),
+            // An account must be able to send the largest body.
+            (None, None, Some("33554431")),
+            // And may not hold more than the process's budget.
+            (None, None, Some("134217729")),
+            (Some("0"), None, None),
+            (None, Some("0"), None),
+            (None, None, Some("0")),
+            (Some("two"), None, None),
+            (None, None, Some("-1")),
+        ] {
+            assert!(
+                parse(session, account, bytes).is_err(),
+                "{session:?} {account:?} {bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_route_deadline_follows_the_declared_size_from_zero() {
+        use super::{BodyTimeouts, SMALL_BODY_THRESHOLD};
+        use std::time::Duration;
+        let timeouts = BodyTimeouts {
+            idle: Duration::from_secs(30),
+            small_total: Duration::from_secs(30),
+            max_total: Duration::from_secs(660),
+        };
+        assert_eq!(SMALL_BODY_THRESHOLD, 256 * 1024);
+        assert_eq!(timeouts.request_deadline(0), Duration::from_secs(30));
+        assert_eq!(timeouts.request_deadline(100), Duration::from_secs(30));
+        assert_eq!(
+            timeouts.request_deadline(SMALL_BODY_THRESHOLD),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            timeouts.request_deadline(SMALL_BODY_THRESHOLD + 1),
+            timeouts.large_body_deadline(SMALL_BODY_THRESHOLD + 1)
+        );
+        assert_eq!(
+            timeouts.request_deadline(26_214_400),
+            Duration::from_micros(299_715_200)
+        );
     }
 
     #[test]

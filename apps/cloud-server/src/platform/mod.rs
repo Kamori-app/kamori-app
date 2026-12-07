@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod db;
+pub mod inflight;
 pub mod jwt;
 pub mod lifecycle;
 pub mod maintenance;

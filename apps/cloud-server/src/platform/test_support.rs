@@ -115,8 +115,13 @@ pub fn test_config() -> Config {
         max_operation_page_bytes: 8 * 1024 * 1024,
         space_operation_storage_bytes: 250_000_000,
         account_operation_storage_bytes: 1_000_000_000,
-        max_concurrent_large_requests: 16,
+        max_concurrent_large_requests: 64,
         max_inflight_request_bytes: 128 * 1024 * 1024,
+        large_request_shares: crate::platform::config::LargeRequestShares {
+            per_session: 2,
+            per_account: 8,
+            account_bytes: 40 * 1024 * 1024,
+        },
         max_concurrent_rotations: 2,
         body_timeouts: crate::platform::config::BodyTimeouts {
             idle: Duration::from_secs(30),

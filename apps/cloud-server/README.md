@@ -287,7 +287,9 @@ Important settings:
   headers are ignored for every other peer)
 - `KAMORI_REGISTRATION_ENABLED` (default `false`)
 - `KAMORI_BETA_ACCOUNT_LIMIT` (default `1000`)
-- `KAMORI_MAX_OPERATION_BYTES` (default `1048576`)
+- `KAMORI_MAX_OPERATION_BYTES` (default `1048576`, at most `1048576`: the
+  append route's body limit is built for it, 1 MiB plus 64 KiB of envelope;
+  a larger value stops the server at start)
 - `KAMORI_MAX_OPERATION_PAGE_BYTES` (default `8388608`; a page is bounded by
   both this encoded-byte budget and the item limit)
 - `KAMORI_SPACE_OPERATION_STORAGE_BYTES` (default `250000000`)
@@ -301,8 +303,20 @@ Important settings:
   `quota_exceeded` and writes nothing; removing a member is never limited.
   The operation size limit may not exceed the page limit
   (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
-- `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `16` per process)
-- `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process)
+- `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `64` per process)
+- `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process,
+  counted by declared `Content-Length` in 64 KiB units)
+- `KAMORI_MAX_LARGE_REQUESTS_PER_SESSION` (default `2`),
+  `KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT` (default `8`, all the account's
+  sessions together) and `KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES` (default
+  `41943040`, 40 MiB: one rotation body and room for appends). Appends, blob
+  uploads, key rotations and member removals count against them from
+  admission until the request ends; past one of them the request is refused
+  before its body with 503 `server_busy` and `Retry-After: 5`, and so is a
+  request past one of the process limits above. They must be ordered
+  per session <= per account <= `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS`, and
+  the account's bytes must hold the largest request body (32 MiB) and not
+  exceed `KAMORI_MAX_INFLIGHT_REQUEST_BYTES`.
 - `KAMORI_MAX_CONCURRENT_ROTATIONS` (default `2` per process, at most
   `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS`; key rotations and member removals
   whose body is being read or processed. One rotation per session at a time.
@@ -312,10 +326,11 @@ Important settings:
 - `KAMORI_BODY_IDLE_TIMEOUT_SECONDS` (default `30`; the longest pause between
   two parts of any request body)
 - `KAMORI_SMALL_BODY_TIMEOUT_SECONDS` (default `30`; the whole body of a route
-  other than the large ones)
+  other than the large ones, and of a request on a large route that declares
+  at most 256 KiB)
 - `KAMORI_MAX_BODY_TIMEOUT_SECONDS` (default `660`; the ceiling of a large
   route's whole-body deadline, which is 90 s plus `Content-Length` / 125 000
-  bytes per second). The three must be ordered idle <= small <= max. A body
+  bytes per second for a body above 256 KiB). The three must be ordered idle <= small <= max. A body
   past its deadline is answered 408 `request_timeout`; a body over a route's
   size limit 413 `payload_too_large`. Caddy's `read_body` (12 minutes) must
   stay above the maximum.

@@ -23,7 +23,7 @@ use crate::{
         AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_principal, payload_too_large,
         server_busy, unauthenticated, with_retry_after,
     },
-    platform::state::AppState,
+    platform::{inflight::ShareRefusal, state::AppState},
 };
 
 const BYTE_PERMIT_SIZE: u64 = 64 * 1024;
@@ -53,6 +53,35 @@ fn route_body_limit(path: &str) -> u64 {
         crate::features::cas::router::UPLOAD_BODY_LIMIT
     };
     limit as u64
+}
+
+/// The largest body any large route accepts.
+pub(crate) fn largest_request_body() -> u64 {
+    [
+        crate::features::spaces::router::ROTATION_BODY_LIMIT,
+        crate::features::operations::router::APPEND_BODY_LIMIT,
+        crate::features::cas::router::UPLOAD_BODY_LIMIT,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or_default() as u64
+}
+
+/// A refusal for a budget in use: 503 `server_busy` with `Retry-After`.
+fn busy(message: &'static str) -> Response {
+    with_retry_after(server_busy(message))
+}
+
+impl ShareRefusal {
+    fn large_request_message(self) -> &'static str {
+        match self {
+            ShareRefusal::Session => "this session has too many large requests in flight",
+            ShareRefusal::Account => "this account has too many large requests in flight",
+            ShareRefusal::AccountBytes => {
+                "this account's share of the request body budget is in use"
+            }
+        }
+    }
 }
 
 fn rejection(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -180,6 +209,16 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
             "request exceeds the process body budget",
         );
     }
+    // One session's and one account's shares before the process's budgets,
+    // so that no principal can take all of them.
+    let _share = match state.large_request_shares.take(
+        principal.session_id,
+        principal.user_id,
+        content_length,
+    ) {
+        Ok(share) => share,
+        Err(refusal) => return busy(refusal.large_request_message()),
+    };
     let rotation = if is_rotation(request.uri().path()) {
         match take_rotation_slot(&state, principal.session_id) {
             Ok(permit) => Some(permit),
@@ -189,11 +228,7 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
         None
     };
     let Ok(_request_permit) = state.large_request_semaphore.clone().try_acquire_owned() else {
-        return rejection(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_busy",
-            "large request concurrency limit reached",
-        );
+        return busy("large request concurrency limit reached");
     };
     let permits = content_length.div_ceil(BYTE_PERMIT_SIZE).max(1);
     let Ok(permits) = u32::try_from(permits) else {
@@ -208,11 +243,7 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
         .clone()
         .try_acquire_many_owned(permits)
     else {
-        return rejection(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_busy",
-            "request body memory budget is exhausted",
-        );
+        return busy("request body memory budget is exhausted");
     };
     let mut request = request;
     request
@@ -224,11 +255,12 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
     if let Some(rotation) = rotation {
         request.extensions_mut().insert(rotation);
     }
-    // The body's deadline counts from admission.
+    // The body's deadline counts from admission and follows the declared
+    // length: a small body gets the small routes' deadline.
     let request = with_body_deadline(
         request,
         timeouts.idle,
-        timeouts.large_body_deadline(content_length),
+        timeouts.request_deadline(content_length),
     );
     next.run(request).await
 }

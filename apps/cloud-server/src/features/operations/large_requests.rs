@@ -541,7 +541,7 @@ async fn an_oversized_body_is_413() {
     let pool = test_pool().await;
     let api = checked_api(|_| {}).await;
     let fixture = Fixture::new(&pool).await;
-    // Above the route's 26 MiB limit and below the process budget.
+    // Above every large route's limit and below the process budget.
     let body = vec![0_u8; 27 * 1024 * 1024];
     let length = body.len();
     let token = fresh_token(&api, fixture.owner, fixture.session);
@@ -979,7 +979,206 @@ async fn a_rotation_keeps_its_slot_through_its_transaction() {
     assert_eq!(free_after, 2, "a finished rotation frees its slot");
 }
 
+// --- Per-principal shares ----------------------------------------------------
+
+/// A request whose body hangs; the test waits until the server reads it,
+/// that is, until it was admitted.
+async fn admitted(
+    api: &Http,
+    uri: String,
+    token: &str,
+    length: usize,
+) -> tokio::task::JoinHandle<Answer> {
+    let (body, mut gate) = stalled(vec![0; 2]);
+    let request = send(api, uri, token, length, body);
+    gate.pulled().await;
+    request
+}
+
+/// A request that must be refused before its body: it is answered within
+/// 5 s although its body never arrives and the deadlines are long.
+async fn refused_at_once(api: &Http, uri: String, token: &str, length: usize, what: &str) -> Answer {
+    let (body, _gate) = stalled(vec![0; 2]);
+    tokio::time::timeout(Duration::from_secs(5), send(api, uri, token, length, body))
+        .await
+        .unwrap_or_else(|_| panic!("{what} must be refused before its body"))
+        .unwrap()
+}
+
+/// One session holds at most two large requests and one account at most
+/// eight; the rest of the process's slots stay free for others.
+#[tokio::test]
+async fn one_session_cannot_hold_every_large_slot() {
+    let pool = test_pool().await;
+    let api = unchecked_api(patient).await;
+    let fixture = Fixture::new(&pool).await;
+    let owner = fixture.owner;
+    let append = append_body(&fixture.operation()).len();
+    let session = Uuid::new_v4();
+    let token = fresh_token(&api, owner, session);
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(admitted(&api, "/operations".to_string(), &token, append).await);
+    }
+    let third_of_session =
+        refused_at_once(&api, "/operations".to_string(), &token, append, "a third request of one session").await;
+
+    // Three more sessions of the same account: eight requests in all.
+    for _ in 0..3 {
+        let token = fresh_token(&api, owner, Uuid::new_v4());
+        for _ in 0..2 {
+            held.push(admitted(&api, "/operations".to_string(), &token, append).await);
+        }
+    }
+    let ninth_of_account = refused_at_once(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        append,
+        "a ninth request of one account",
+    )
+    .await;
+    // Another account is admitted beside them.
+    let (other, _, _) = other_user(&pool, [43; 32]).await;
+    held.push(
+        admitted(
+            &api,
+            "/operations".to_string(),
+            &fresh_token(&api, other, Uuid::new_v4()),
+            append,
+        )
+        .await,
+    );
+    let free_slots = api.state.large_request_semaphore.available_permits();
+    for request in &held {
+        request.abort();
+    }
+    for request in held {
+        let _ = request.await;
+    }
+    let free_after = api.state.large_request_semaphore.available_permits();
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    fixture.remove(&pool).await;
+
+    assert_busy(&third_of_session, "a third large request of one session");
+    assert_busy(&ninth_of_account, "a ninth large request of one account");
+    assert_eq!(
+        free_slots,
+        usize::try_from(api.state.config.max_concurrent_large_requests).unwrap() - 9
+    );
+    assert_eq!(
+        free_after,
+        usize::try_from(api.state.config.max_concurrent_large_requests).unwrap(),
+        "dropped requests free their slots"
+    );
+}
+
+/// One account's declared bodies may hold at most 40 MiB of the process's
+/// byte budget: a rotation body and room for appends, not a second rotation.
+#[tokio::test]
+async fn one_account_cannot_hold_the_byte_budget() {
+    let pool = test_pool().await;
+    let api = unchecked_api(patient).await;
+    let fixture = Fixture::new(&pool).await;
+    let owner = fixture.owner;
+    let all_permits = api.state.request_byte_semaphore.available_permits();
+    let rotation = crate::features::spaces::router::ROTATION_BODY_LIMIT;
+
+    let held_rotation = admitted(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        rotation,
+    )
+    .await;
+    // 32 MiB + 9 MiB is over the account's 40 MiB.
+    let blob = refused_at_once(
+        &api,
+        format!("/spaces/{}/blobs", fixture.space()),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        9 * 1024 * 1024,
+        "a blob beside the account's rotation",
+    )
+    .await;
+    // An append still fits beside the rotation.
+    let body = append_body(&fixture.operation());
+    let append = answer(send(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        body.len(),
+        Body::from(body),
+    ))
+    .await;
+    // Another account's rotation is admitted beside the first.
+    let (other, _, _) = other_user(&pool, [44; 32]).await;
+    let other_rotation = admitted(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, other, Uuid::new_v4()),
+        rotation,
+    )
+    .await;
+    let free_while_held = api.state.request_byte_semaphore.available_permits();
+    held_rotation.abort();
+    other_rotation.abort();
+    let _ = held_rotation.await;
+    let _ = other_rotation.await;
+    let free_after = api.state.request_byte_semaphore.available_permits();
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    fixture.remove(&pool).await;
+
+    assert_busy(&blob, "a blob over the account's byte share");
+    assert_eq!(
+        rmp_serde::from_slice::<ErrorResponse>(&blob.2).unwrap().message,
+        "this account's share of the request body budget is in use"
+    );
+    assert_eq!(append.0, StatusCode::OK, "{}", error_code(&append.2));
+    assert_eq!(free_while_held, all_permits - 2 * (rotation / (64 * 1024)));
+    assert_eq!(free_after, all_permits);
+}
+
 // --- Body read deadlines ----------------------------------------------------
+
+/// A body of at most 256 KiB has the small routes' whole-body deadline, on a
+/// large route too: a trickle cannot hold a large slot for 90 s.
+#[tokio::test]
+async fn a_small_declared_body_gets_the_small_deadline() {
+    let pool = test_pool().await;
+    let api = unchecked_api(timeouts(1, 1, 30)).await;
+    let fixture = Fixture::new(&pool).await;
+    let body = append_body(&fixture.operation());
+    let length = body.len();
+    assert!(length <= 256 * 1024);
+    let started = Instant::now();
+    // About 2 s in all, a part every 200 ms: never idle for 1 s.
+    let (status, _, response) = answer(send(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, fixture.owner, Uuid::new_v4()),
+        length,
+        trickled(body, 10, Duration::from_millis(200)),
+    ))
+    .await;
+    let elapsed = started.elapsed();
+    let operations = operation_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        (408, "request_timeout"),
+        "after {elapsed:?}"
+    );
+    assert_eq!(operations, 1);
+}
 
 fn timeouts(idle: u64, small_total: u64, max_total: u64) -> impl FnOnce(&mut crate::platform::config::Config) {
     move |config| {
@@ -1073,7 +1272,7 @@ async fn a_large_body_gets_a_deadline_by_its_size() {
     );
 
     // A body that takes about 2 s is cut on a small route with a 1 s total,
-    // and accepted on a large one.
+    // and accepted on a large one when it is larger than 256 KiB.
     let pool = test_pool().await;
     let api = unchecked_api(timeouts(1, 1, 30)).await;
     let fixture = Fixture::new(&pool).await;
@@ -1087,16 +1286,17 @@ async fn a_large_body_gets_a_deadline_by_its_size() {
         trickled(small, 10, Duration::from_millis(200)),
     ))
     .await;
-    let body = append_body(&fixture.operation());
+    let (_, body) = blob_body();
+    assert!(body.len() as u64 > crate::platform::config::SMALL_BODY_THRESHOLD);
     let large = answer(send(
         &api,
-        "/operations".to_string(),
+        format!("/spaces/{}/blobs", fixture.space()),
         &token,
         body.len(),
         trickled(body, 10, Duration::from_millis(200)),
     ))
     .await;
-    let operations = operation_count(&pool, fixture.space()).await;
+    let blobs = blob_count(&pool, fixture.space()).await;
     fixture.remove(&pool).await;
 
     assert_eq!(
@@ -1104,5 +1304,5 @@ async fn a_large_body_gets_a_deadline_by_its_size() {
         (408, "request_timeout")
     );
     assert_eq!(large.0, StatusCode::OK, "{}", error_code(&large.2));
-    assert_eq!(operations, 2);
+    assert_eq!(blobs, 1);
 }

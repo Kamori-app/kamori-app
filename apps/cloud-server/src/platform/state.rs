@@ -1,6 +1,7 @@
 //! Shared server state and Valkey-backed ephemeral stores.
 
 use crate::platform::config::Config;
+use crate::platform::inflight::PrincipalLedger;
 use crate::platform::jwt::{JwtManager, TokenKind};
 use crate::platform::metrics::HttpMetrics;
 use crate::platform::object_storage::build_object_store;
@@ -39,6 +40,9 @@ pub struct AppState {
     pub large_request_semaphore: Arc<Semaphore>,
     /// Aggregate request-body budget measured in 64 KiB permits.
     pub request_byte_semaphore: Arc<Semaphore>,
+    /// Large requests and their declared bytes in flight per session and
+    /// per account.
+    pub large_request_shares: Arc<PrincipalLedger>,
     /// Process-local cap on key rotations being read or processed.
     pub rotation_semaphore: Arc<Semaphore>,
     /// Sessions with a key rotation in flight: one at a time per session.
@@ -96,6 +100,9 @@ impl AppState {
         let rotation_semaphore = Arc::new(Semaphore::new(usize::try_from(
             config.max_concurrent_rotations,
         )?));
+        let shares = config.large_request_shares;
+        let large_request_shares =
+            PrincipalLedger::new(shares.per_session, shares.per_account, shares.account_bytes);
 
         Ok(Self {
             pool,
@@ -107,6 +114,7 @@ impl AppState {
             blob_download_semaphore,
             large_request_semaphore,
             request_byte_semaphore,
+            large_request_shares,
             rotation_semaphore,
             active_rotation_sessions: Arc::default(),
             opaque,
