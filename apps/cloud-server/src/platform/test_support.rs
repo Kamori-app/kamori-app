@@ -133,6 +133,7 @@ pub fn test_config() -> Config {
             small_total: Duration::from_secs(30),
             max_total: Duration::from_secs(660),
         },
+        idle_write_timeout: Duration::from_secs(30),
         max_blob_bytes: 25 * 1024 * 1024,
         account_storage_bytes: 5_000_000_000,
         owner_monthly_egress_bytes: 10_000_000_000,

@@ -209,6 +209,9 @@ pub struct Config {
     pub max_concurrent_rotations: u64,
     /// Request body read deadlines.
     pub body_timeouts: BodyTimeouts,
+    /// A connection whose socket takes no byte of a pending write for this
+    /// long is closed (`platform::idle_write`).
+    pub idle_write_timeout: Duration,
     /// Maximum padded ciphertext blob size.
     pub max_blob_bytes: u64,
     /// Maximum stored ciphertext charged to an owning account.
@@ -350,6 +353,22 @@ impl Config {
             bail!("{name} must be > 0");
         }
         Ok(value)
+    }
+
+    /// `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS`: 30 when unset, 5 to 300.
+    pub(crate) fn parse_idle_write_timeout(raw: Option<&str>) -> Result<Duration> {
+        const NAME: &str = "KAMORI_IDLE_WRITE_TIMEOUT_SECONDS";
+        let seconds = match raw {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("{NAME} must be an integer from 5 to 300"))?,
+            None => 30,
+        };
+        if !(5..=300).contains(&seconds) {
+            bail!("{NAME} must be an integer from 5 to 300");
+        }
+        Ok(Duration::from_secs(seconds))
     }
 
     /// `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, `KAMORI_SMALL_BODY_TIMEOUT_SECONDS`
@@ -780,6 +799,11 @@ impl Config {
                 .as_deref(),
             env::var("KAMORI_MAX_BODY_TIMEOUT_SECONDS").ok().as_deref(),
         )?;
+        let idle_write_timeout = Self::parse_idle_write_timeout(
+            env::var("KAMORI_IDLE_WRITE_TIMEOUT_SECONDS")
+                .ok()
+                .as_deref(),
+        )?;
         let max_blob_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_BLOB_BYTES", 25 * 1024 * 1024)?;
         let account_storage_bytes =
@@ -953,6 +977,7 @@ impl Config {
             read_shares,
             max_concurrent_rotations,
             body_timeouts,
+            idle_write_timeout,
             max_blob_bytes,
             account_storage_bytes,
             owner_monthly_egress_bytes,
@@ -1157,6 +1182,23 @@ mod tests {
         assert_eq!(Config::parse_shutdown_grace(Some("120")).unwrap(), 120);
         for bad in ["0", "121", "-1", "", "abc", "1.5"] {
             assert!(Config::parse_shutdown_grace(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS`: 30 s when unset, 5 to 300 s.
+    #[test]
+    fn the_idle_write_timeout_is_5_to_300_seconds() {
+        use std::time::Duration;
+        let parse = Config::parse_idle_write_timeout;
+        assert_eq!(parse(None).unwrap(), Duration::from_secs(30));
+        assert_eq!(parse(Some("5")).unwrap(), Duration::from_secs(5));
+        assert_eq!(parse(Some(" 300 ")).unwrap(), Duration::from_secs(300));
+        for raw in ["0", "4", "301", "-1", "", "thirty"] {
+            let error = parse(Some(raw)).unwrap_err().to_string();
+            assert!(
+                error.contains("KAMORI_IDLE_WRITE_TIMEOUT_SECONDS"),
+                "{raw}: {error}"
+            );
         }
     }
 

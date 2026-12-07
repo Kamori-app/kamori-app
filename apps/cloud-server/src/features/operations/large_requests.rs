@@ -1986,3 +1986,211 @@ async fn small_lists_are_bounded_by_the_response_budget() {
         );
     }
 }
+
+// --- Idle write timeout ------------------------------------------------------
+
+/// A server on a real socket, through `bootstrap::serve`, that trusts any
+/// well-signed access token.
+struct Served {
+    addr: std::net::SocketAddr,
+    state: AppState,
+    stop: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Served {
+    async fn start(adjust: impl FnOnce(&mut crate::platform::config::Config)) -> Self {
+        let mut config = test_config();
+        config.database_url = required_test_database_url();
+        adjust(&mut config);
+        let store = Arc::new(InMemoryStore::new(Duration::from_secs(
+            config.valkey_ttl_seconds,
+        )));
+        let mut state = AppState::new(server_pool().await, config, store).expect("app state");
+        state.account_state_checks_enabled = false;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handle = tokio::spawn(crate::app::bootstrap::serve(
+            listener,
+            state.clone(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        Self {
+            addr,
+            state,
+            stop: Some(stop),
+            handle,
+        }
+    }
+
+    /// Sends `GET uri` from a socket with a 4 KiB receive buffer and returns
+    /// it with the response head read, and the body's `Content-Length`.
+    async fn get(&self, user: Uuid, uri: &str) -> (tokio::net::TcpStream, usize, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(self.addr).await.unwrap();
+        let token = self
+            .state
+            .issue_access_token(user, &format!("oplog-{user}"), Uuid::new_v4())
+            .unwrap();
+        let head = format!(
+            "GET {uri} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nAccept: application/msgpack\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let end = loop {
+            if let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let read = tokio::time::timeout(ANSWER, stream.read(&mut chunk))
+                .await
+                .expect("a response head must arrive")
+                .unwrap();
+            assert!(read > 0, "the connection closed before the response head");
+            received.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .expect("a framed body has a length")
+            .trim()
+            .parse()
+            .unwrap();
+        (stream, length, received[end..].to_vec())
+    }
+
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        let _ = tokio::time::timeout(ANSWER, self.handle).await;
+    }
+}
+
+/// Reads what is left of a response until the connection ends.
+async fn drain(stream: &mut tokio::net::TcpStream) -> usize {
+    use tokio::io::AsyncReadExt;
+    let mut total = 0;
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        match tokio::time::timeout(ANSWER, stream.read(&mut chunk)).await {
+            Ok(Ok(0) | Err(_)) => return total,
+            Ok(Ok(read)) => total += read,
+            Err(_) => panic!("the connection must end"),
+        }
+    }
+}
+
+/// A client that stops reading mid-response has its connection closed once
+/// the socket has taken no byte for the idle write timeout, and the
+/// response's bytes go back to the budget. The body deadlines are far
+/// longer, so only the write timeout can close it.
+#[tokio::test]
+async fn a_stalled_connection_is_closed_after_the_idle_write_timeout() {
+    let pool = test_pool().await;
+    let server = Served::start(|config| {
+        patient(config);
+        config.max_operation_bytes = 64 * 1024;
+        config.max_operation_page_bytes = 64 * 1024;
+        config.idle_write_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let all = server.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    // More than hyper's buffer and both sockets' buffers hold.
+    large_operation(&pool, &fixture, 16 * 1024 * 1024).await;
+    let (mut stream, length, first) = server.get(fixture.owner, &page_uri(&fixture, 1)).await;
+    let stalled = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held_while_stalled = server.state.response_byte_semaphore.available_permits();
+    let freed = tokio::time::timeout(ANSWER, async {
+        while server.state.response_byte_semaphore.available_permits() != all {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let closed_after = stalled.elapsed();
+    // A connection left open would keep sending once read again.
+    let rest = if freed.is_ok() {
+        drain(&mut stream).await
+    } else {
+        0
+    };
+    server.stop().await;
+    fixture.remove(&pool).await;
+
+    assert!(held_while_stalled < all, "the response is held while stalled");
+    assert!(freed.is_ok(), "the stalled connection must be closed");
+    assert!(
+        closed_after >= Duration::from_secs(1),
+        "closed after {closed_after:?}, before the idle write timeout"
+    );
+    assert!(
+        closed_after < Duration::from_secs(10),
+        "closed after {closed_after:?}"
+    );
+    assert!(
+        first.len() + rest < length,
+        "the client took {} of {length} bytes: the body was cut",
+        first.len() + rest
+    );
+}
+
+/// A client that reads slowly but steadily, never pausing for the idle
+/// write timeout, gets the whole response however long it takes.
+#[tokio::test]
+async fn a_slow_steady_reader_is_not_cut_by_the_idle_write_timeout() {
+    use tokio::io::AsyncReadExt;
+    let pool = test_pool().await;
+    let server = Served::start(|config| {
+        patient(config);
+        config.max_operation_bytes = 64 * 1024;
+        config.max_operation_page_bytes = 64 * 1024;
+        config.idle_write_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let all = server.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    // More than hyper's buffer and both sockets' buffers hold, so that the
+    // server's writes wait for the reader again and again.
+    large_operation(&pool, &fixture, 16 * 1024 * 1024).await;
+    let started = Instant::now();
+    let (mut stream, length, first) = server.get(fixture.owner, &page_uri(&fixture, 1)).await;
+    let mut received = first.len();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    // 256 KiB every 100 ms: about 6 s for the body, six idle timeouts.
+    while received < length {
+        let mut tick = 0;
+        while tick < 256 * 1024 && received < length {
+            let read = tokio::time::timeout(ANSWER, stream.read(&mut chunk))
+                .await
+                .expect("the body must keep coming")
+                .unwrap();
+            assert!(read > 0, "cut after {received} of {length} bytes");
+            tick += read;
+            received += read;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let took = started.elapsed();
+    let freed = tokio::time::timeout(ANSWER, async {
+        while server.state.response_byte_semaphore.available_permits() != all {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    server.stop().await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(received, length);
+    assert!(freed.is_ok(), "the read gives its bytes back");
+    assert!(
+        took > Duration::from_secs(3),
+        "the read took {took:?}: it must outlast the idle write timeout"
+    );
+}

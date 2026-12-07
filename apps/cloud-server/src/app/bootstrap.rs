@@ -8,6 +8,7 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -16,6 +17,7 @@ use crate::{
     platform::{
         config::Config,
         db::{assert_postgres_url, create_pool},
+        idle_write::IdleWriteListener,
         state::{AppState, verify_opaque_setup_fingerprint},
         state_store::{ValkeyConfig, ValkeyStore},
     },
@@ -77,6 +79,9 @@ pub async fn serve(
         signal_lifecycle.begin_shutdown();
     });
 
+    // `tap_io` keeps `ConnectInfo<SocketAddr>`, which axum provides for a
+    // tapped listener whose address is a `SocketAddr`.
+    let listener = IdleWriteListener::new(listener, state.config.idle_write_timeout).tap_io(|_| {});
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

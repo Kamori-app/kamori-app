@@ -366,6 +366,13 @@ Important settings:
   past its deadline is answered 408 `request_timeout`; a body over a route's
   size limit 413 `payload_too_large`. Caddy's `read_body` (12 minutes) must
   stay above the maximum.
+- `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS` (default `30`, from `5` to `300`): a
+  connection whose socket takes no byte of a pending write for this long is
+  closed. It bounds what a client that stops reading leaves outside the
+  response budget: hyper's write buffer (about 408 KiB), one 64 KiB frame
+  and the kernel's send buffer of that connection. A client that keeps
+  reading, however slowly, is never cut by it; only the response deadlines
+  above apply to it.
 - `KAMORI_MAX_BLOB_BYTES` (default `26214400`)
 - `KAMORI_ACCOUNT_STORAGE_BYTES` (default `5000000000`)
 - `KAMORI_OWNER_MONTHLY_EGRESS_BYTES` (default `10000000000`)
