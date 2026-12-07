@@ -12,12 +12,6 @@ use super::dto::StoredOperation;
 // idempotency/catch-up indexes in addition to the variable encrypted bytes.
 const OPERATION_STORAGE_OVERHEAD_BYTES: usize = 192;
 
-pub(crate) struct AppendAuthorization {
-    pub(crate) signing_public_key: Vec<u8>,
-    pub(crate) current_key_epoch: u32,
-    pub(crate) can_write: bool,
-}
-
 pub(crate) enum AppendResult {
     Accepted(u64),
     Duplicate(u64),
@@ -29,43 +23,6 @@ pub(crate) enum AppendResult {
 pub(crate) struct OperationPage {
     pub(crate) operations: Vec<StoredOperation>,
     pub(crate) effective_since: u64,
-}
-
-pub(crate) async fn load_append_authorization(
-    pool: &PgPool,
-    user_id: Uuid,
-    envelope: &OperationEnvelopeV1,
-) -> anyhow::Result<Option<AppendAuthorization>> {
-    let row = sqlx::query(
-        r#"
-        SELECT d.signing_public_key, s.current_key_epoch, sm.role
-        FROM devices d
-        JOIN security_spaces s ON s.id = $1 AND s.status = 'active'
-        JOIN security_space_members sm
-          ON sm.space_id = s.id
-         AND sm.user_id = d.user_id
-         AND sm.status = 'active'
-        WHERE d.id = $2
-          AND d.user_id = $3
-          AND d.status = 'active'
-        "#,
-    )
-    .bind(envelope.space_id)
-    .bind(envelope.author_device_id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-
-    row.map(|row| {
-        let epoch: i32 = row.try_get("current_key_epoch")?;
-        let role: String = row.try_get("role")?;
-        Ok(AppendAuthorization {
-            signing_public_key: row.try_get("signing_public_key")?,
-            current_key_epoch: u32::try_from(epoch)?,
-            can_write: matches!(role.as_str(), "owner" | "editor"),
-        })
-    })
-    .transpose()
 }
 
 /// Everything about one caller, space and author device that decides a write.

@@ -1,6 +1,9 @@
 //! Security-space service rules.
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
@@ -9,7 +12,8 @@ use uuid::Uuid;
 use crate::{
     features::{
         common::{
-            ApiError, authorize_session, bad_request, conflict, internal_error, unauthorized,
+            ApiError, authorize_session, bad_request, conflict, database_error, internal_error,
+            unauthorized,
         },
         workspaces::repositories::ensure_personal_workspace_for_user,
     },
@@ -302,7 +306,17 @@ async fn rotate_space_key(
         return Err(bad_request("quarantined snapshot streams are invalid"));
     }
 
-    let request_hash = rotation_request_hash(space_id, target_user_id, &request);
+    // Hashing and checking up to 25 MiB of snapshots is CPU work: it runs on
+    // the blocking pool, not on the threads that serve other requests.
+    let request = Arc::new(request);
+    let request_hash = {
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            rotation_request_hash(space_id, target_user_id, &request)
+        })
+        .await
+        .map_err(internal_error)?
+    };
     match repositories::check_rotation_retry(
         &state.pool,
         actor_id,
@@ -313,7 +327,7 @@ async fn rotate_space_key(
         &request_hash,
     )
     .await
-    .map_err(internal_error)?
+    .map_err(database_error)?
     {
         repositories::RotationRetryResult::Committed => {
             return Ok(request.new_key_epoch);
@@ -327,23 +341,27 @@ async fn rotate_space_key(
         repositories::RotationRetryResult::NotFound => {}
     }
 
-    for snapshot in &request.snapshots {
-        let authorization = crate::features::operations::repositories::load_append_authorization(
-            &state.pool,
-            actor_id,
-            snapshot,
-        )
+    // Signatures are checked before the transaction, so no lock is held
+    // while they are; the transaction then locks the authors and requires
+    // the very keys checked here.
+    let mut authors = request
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.author_device_id)
+        .collect::<Vec<_>>();
+    authors.sort_unstable();
+    authors.dedup();
+    let signers = repositories::load_rotation_signers(&state.pool, actor_id, space_id, &authors)
         .await
-        .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("snapshot author device is not active"))?;
-        if !authorization.can_write || authorization.current_key_epoch != request.expected_key_epoch
-        {
-            return Err(conflict("snapshot author authorization or epoch changed"));
-        }
-        snapshot
-            .verify(&authorization.signing_public_key)
-            .map_err(|_| bad_request("rotation snapshot signature is invalid"))?;
-    }
+        .map_err(database_error)?;
+    let signers = {
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_rotation_snapshots(&request.snapshots, &signers).map(|()| signers)
+        })
+        .await
+        .map_err(internal_error)??
+    };
 
     use repositories::RevokeMemberResult;
     match repositories::revoke_member_and_rotate(
@@ -362,10 +380,11 @@ async fn rotate_space_key(
             snapshots: &request.snapshots,
             quarantined_streams: &request.quarantined_streams,
             request_hash: &request_hash,
+            signers: &signers,
         },
     )
     .await
-    .map_err(internal_error)?
+    .map_err(database_error)?
     {
         RevokeMemberResult::Revoked | RevokeMemberResult::AlreadyRevoked => {
             Ok(request.new_key_epoch)
@@ -381,6 +400,23 @@ async fn rotate_space_key(
             "new epoch must cover every remaining device, recovery identity, and active stream",
         )),
     }
+}
+
+/// Checks every snapshot against the signing key of its author. An author
+/// missing from `signers` is not an active device of the caller in the space.
+fn verify_rotation_snapshots(
+    snapshots: &[crypto_core_lib::operation_envelope::OperationEnvelopeV1],
+    signers: &HashMap<Uuid, Vec<u8>>,
+) -> Result<(), ApiError> {
+    for snapshot in snapshots {
+        let signing_public_key = signers
+            .get(&snapshot.author_device_id)
+            .ok_or_else(|| unauthorized("snapshot author device is not active"))?;
+        snapshot
+            .verify(signing_public_key)
+            .map_err(|_| bad_request("rotation snapshot signature is invalid"))?;
+    }
+    Ok(())
 }
 
 fn validate_rotation_snapshots(

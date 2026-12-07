@@ -110,6 +110,14 @@ async fn final_rotation_and_recovery_serialize_in_both_orders() {
                     snapshots: &[snapshot],
                     quarantined_streams: &[],
                     request_hash: &[8; 32],
+                    // Verified before the recovery could revoke the device.
+                    signers: &std::collections::HashMap::from([(
+                        envelope.author_device_id,
+                        SigningKey::from_bytes(&[17; 32])
+                            .verifying_key()
+                            .as_bytes()
+                            .to_vec(),
+                    )]),
                 },
             )
             .await
@@ -1540,4 +1548,9 @@ mod readiness_contention {
 mod shutdown_regressions {
     use super::*;
     include!("shutdown_regressions.rs");
+}
+
+mod rotation_bench {
+    use super::*;
+    include!("../spaces/rotation_bench.rs");
 }

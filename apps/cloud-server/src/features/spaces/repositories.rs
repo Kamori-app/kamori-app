@@ -594,6 +594,39 @@ pub(crate) struct MemberRotation<'a> {
     pub(crate) snapshots: &'a [OperationEnvelopeV1],
     pub(crate) quarantined_streams: &'a [Uuid],
     pub(crate) request_hash: &'a [u8; 32],
+    /// The signing key each snapshot author was verified with, before the
+    /// transaction; the authors must still hold exactly these keys under it.
+    pub(crate) signers: &'a HashMap<Uuid, Vec<u8>>,
+}
+
+/// The signing keys of the caller's active devices among `device_ids`, if the
+/// caller is an active member of the active space; one query, no locks.
+pub(crate) async fn load_rotation_signers(
+    pool: &PgPool,
+    actor_id: Uuid,
+    space_id: Uuid,
+    device_ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, Vec<u8>>> {
+    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        r#"
+        SELECT d.id, d.signing_public_key
+        FROM devices d
+        JOIN security_spaces s ON s.id = $2 AND s.status = 'active'
+        JOIN security_space_members member
+          ON member.space_id = s.id
+         AND member.user_id = d.user_id
+         AND member.status = 'active'
+        WHERE d.user_id = $1
+          AND d.id = ANY($3)
+          AND d.status = 'active'
+        "#,
+    )
+    .bind(actor_id)
+    .bind(space_id)
+    .bind(device_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 pub(crate) enum RotationRetryResult {
@@ -680,8 +713,14 @@ pub(crate) async fn revoke_member_and_rotate(
         snapshots,
         quarantined_streams,
         request_hash,
+        signers,
     } = rotation;
     let mut tx = pool.begin().await?;
+    // A rotation behind another one, or behind a long write, gives up instead
+    // of queueing: the caller answers `server_busy` and the client repeats it.
+    sqlx::raw_sql("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'")
+        .execute(&mut *tx)
+        .await?;
     let row = sqlx::query(
         r#"
         SELECT s.current_key_epoch, s.next_sequence, s.owner_user_id,
@@ -817,31 +856,36 @@ pub(crate) async fn revoke_member_and_rotate(
         return Ok(RevokeMemberResult::PackageCoverageMismatch);
     }
 
-    // The service verifies signatures before entering this transaction for a
-    // fast, precise client error. Lock and verify the author devices again
-    // after the space lock so a concurrent device revocation cannot commit a
-    // new-epoch snapshot from a device that is no longer authorized.
-    for snapshot in snapshots {
-        let signing_public_key: Option<Vec<u8>> = sqlx::query_scalar(
-            r#"
-            SELECT signing_public_key
-            FROM devices
-            WHERE id = $1 AND user_id = $2 AND status = 'active'
-            FOR SHARE
-            "#,
-        )
-        .bind(snapshot.author_device_id)
-        .bind(actor_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(signing_public_key) = signing_public_key else {
-            tx.rollback().await?;
-            return Ok(RevokeMemberResult::PackageCoverageMismatch);
-        };
-        if snapshot.verify(&signing_public_key).is_err() {
-            tx.rollback().await?;
-            return Ok(RevokeMemberResult::PackageCoverageMismatch);
-        }
+    // The service verified the signatures before this transaction. Lock the
+    // authors after the space, as an append does, and require the keys that
+    // were verified: a device revoked or rekeyed since then refuses the
+    // rotation.
+    let mut authors = snapshots
+        .iter()
+        .map(|snapshot| snapshot.author_device_id)
+        .collect::<Vec<_>>();
+    authors.sort_unstable();
+    authors.dedup();
+    let locked_signers: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        r#"
+        SELECT id, signing_public_key
+        FROM devices
+        WHERE id = ANY($1) AND user_id = $2 AND status = 'active'
+        ORDER BY id
+        FOR SHARE
+        "#,
+    )
+    .bind(&authors)
+    .bind(actor_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let signers_unchanged = locked_signers.len() == authors.len()
+        && locked_signers
+            .iter()
+            .all(|(device_id, key)| signers.get(device_id) == Some(key));
+    if !signers_unchanged {
+        tx.rollback().await?;
+        return Ok(RevokeMemberResult::PackageCoverageMismatch);
     }
 
     let expected_streams: HashSet<Uuid> =
@@ -890,73 +934,47 @@ pub(crate) async fn revoke_member_and_rotate(
         .await?;
     }
 
-    for (device_id, encrypted_package) in supplied {
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO security_space_device_keys (
-                space_id, user_id, device_id, key_epoch, encrypted_key_package
-            )
-            SELECT $1, d.user_id, d.id, $3, $4
-            FROM devices d
-            JOIN security_space_members sm
-              ON sm.space_id = $1 AND sm.user_id = d.user_id AND sm.status = 'active'
-            WHERE d.id = $2 AND d.status = 'active'
-            "#,
+    let (device_ids, device_packages): (Vec<Uuid>, Vec<&[u8]>) = supplied.into_iter().unzip();
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO security_space_device_keys (
+            space_id, user_id, device_id, key_epoch, encrypted_key_package
         )
-        .bind(space_id)
-        .bind(device_id)
-        .bind(epoch)
-        .bind(encrypted_package)
-        .execute(&mut *tx)
-        .await?;
-        if inserted.rows_affected() != 1 {
-            anyhow::bail!("remaining device became inactive during key rotation");
-        }
+        SELECT $1, d.user_id, d.id, $2, package.encrypted_key_package
+        FROM unnest($3::uuid[], $4::bytea[]) AS package(device_id, encrypted_key_package)
+        JOIN devices d ON d.id = package.device_id AND d.status = 'active'
+        JOIN security_space_members sm
+          ON sm.space_id = $1 AND sm.user_id = d.user_id AND sm.status = 'active'
+        "#,
+    )
+    .bind(space_id)
+    .bind(epoch)
+    .bind(&device_ids)
+    .bind(&device_packages)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() != u64::try_from(device_ids.len())? {
+        anyhow::bail!("remaining device became inactive during key rotation");
     }
-    for (user_id, encrypted_package) in supplied_recovery {
-        sqlx::query(
-            r#"
-            INSERT INTO security_space_recovery_keys (
-                space_id, user_id, key_epoch, encrypted_key_package
-            ) VALUES ($1, $2, $3, $4)
-            "#,
+    let (recovery_users, recovery_key_packages): (Vec<Uuid>, Vec<&[u8]>) =
+        supplied_recovery.into_iter().unzip();
+    sqlx::query(
+        r#"
+        INSERT INTO security_space_recovery_keys (
+            space_id, user_id, key_epoch, encrypted_key_package
         )
-        .bind(space_id)
-        .bind(user_id)
-        .bind(epoch)
-        .bind(encrypted_package)
-        .execute(&mut *tx)
-        .await?;
-    }
+        SELECT $1, package.user_id, $2, package.encrypted_key_package
+        FROM unnest($3::uuid[], $4::bytea[]) AS package(user_id, encrypted_key_package)
+        "#,
+    )
+    .bind(space_id)
+    .bind(epoch)
+    .bind(&recovery_users)
+    .bind(&recovery_key_packages)
+    .execute(&mut *tx)
+    .await?;
 
-    for snapshot in snapshots {
-        let sequence: i64 = sqlx::query_scalar(
-            "UPDATE security_spaces SET next_sequence = next_sequence + 1 WHERE id = $1 RETURNING next_sequence",
-        )
-        .bind(space_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        sqlx::query(
-            r#"
-            INSERT INTO operation_log (
-                space_id, space_seq, stream_id, client_op_id, author_device_id,
-                key_epoch, envelope_kind, cipher_suite, nonce, ciphertext, signature
-            ) VALUES ($1, $2, $3, $4, $5, $6, 'snapshot', $7, $8, $9, $10)
-            "#,
-        )
-        .bind(space_id)
-        .bind(sequence)
-        .bind(snapshot.stream_id)
-        .bind(snapshot.client_op_id)
-        .bind(snapshot.author_device_id)
-        .bind(epoch)
-        .bind(snapshot.cipher_suite.as_db_value())
-        .bind(&snapshot.nonce)
-        .bind(&snapshot.ciphertext)
-        .bind(&snapshot.signature)
-        .execute(&mut *tx)
-        .await?;
-    }
+    insert_rotation_snapshots(&mut tx, space_id, epoch, snapshots).await?;
 
     sqlx::query(
         r#"
@@ -1015,4 +1033,210 @@ pub(crate) async fn revoke_member_and_rotate(
     .await?;
     tx.commit().await?;
     Ok(RevokeMemberResult::Revoked)
+}
+
+/// Stores the snapshots with one sequence move and one insert. Ordered by
+/// stream, they take the sequences after the space's current one, so the
+/// same request always stores them the same way.
+async fn insert_rotation_snapshots(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space_id: Uuid,
+    epoch: i32,
+    snapshots: &[OperationEnvelopeV1],
+) -> anyhow::Result<()> {
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    let mut ordered = snapshots.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|snapshot| snapshot.stream_id);
+    let count = i64::try_from(ordered.len())?;
+    let end: i64 = sqlx::query_scalar(
+        "UPDATE security_spaces SET next_sequence = next_sequence + $2 WHERE id = $1 RETURNING next_sequence",
+    )
+    .bind(space_id)
+    .bind(count)
+    .fetch_one(&mut **tx)
+    .await?;
+    let stream_ids = ordered
+        .iter()
+        .map(|item| item.stream_id)
+        .collect::<Vec<_>>();
+    let client_op_ids = ordered
+        .iter()
+        .map(|item| item.client_op_id)
+        .collect::<Vec<_>>();
+    let authors = ordered
+        .iter()
+        .map(|item| item.author_device_id)
+        .collect::<Vec<_>>();
+    let cipher_suites = ordered
+        .iter()
+        .map(|item| item.cipher_suite.as_db_value())
+        .collect::<Vec<_>>();
+    let nonces = ordered
+        .iter()
+        .map(|item| item.nonce.as_slice())
+        .collect::<Vec<_>>();
+    let ciphertexts = ordered
+        .iter()
+        .map(|item| item.ciphertext.as_slice())
+        .collect::<Vec<_>>();
+    let signatures = ordered
+        .iter()
+        .map(|item| item.signature.as_slice())
+        .collect::<Vec<_>>();
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO operation_log (
+            space_id, space_seq, stream_id, client_op_id, author_device_id,
+            key_epoch, envelope_kind, cipher_suite, nonce, ciphertext, signature
+        )
+        SELECT $1, $2 + snapshot.ordinality, snapshot.stream_id, snapshot.client_op_id,
+               snapshot.author_device_id, $3, 'snapshot', snapshot.cipher_suite,
+               snapshot.nonce, snapshot.ciphertext, snapshot.signature
+        FROM unnest(
+            $4::uuid[], $5::uuid[], $6::uuid[], $7::text[], $8::bytea[], $9::bytea[], $10::bytea[]
+        ) WITH ORDINALITY AS snapshot(
+            stream_id, client_op_id, author_device_id, cipher_suite, nonce, ciphertext,
+            signature, ordinality
+        )
+        "#,
+    )
+    .bind(space_id)
+    .bind(end - count)
+    .bind(epoch)
+    .bind(&stream_ids)
+    .bind(&client_op_ids)
+    .bind(&authors)
+    .bind(&cipher_suites)
+    .bind(&nonces)
+    .bind(&ciphertexts)
+    .bind(&signatures)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() != u64::try_from(count)? {
+        anyhow::bail!("rotation stored a different number of snapshots than it received");
+    }
+    Ok(())
+}
+
+/// What a storage recount looked at and changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecountSummary {
+    /// Spaces recounted.
+    pub(crate) spaces: u64,
+    /// Space counters that differed from their log and were set to it.
+    pub(crate) corrected_spaces: u64,
+    /// Account counter updates that changed a value.
+    pub(crate) corrected_accounts: u64,
+}
+
+/// Sets operation-storage counters to what the log really holds: a space's
+/// counter to the sum of its log, its owner's to the sum of the owner's
+/// spaces. Each space is recounted in its own transaction, locked in the
+/// order writes lock (the space `FOR UPDATE`, then its owner), so appends and
+/// rotations around it keep their charges exact. Without `space_id`, every
+/// space is recounted, then every account left with a charge but no space.
+pub(crate) async fn recount_storage_usage(
+    pool: &PgPool,
+    space_id: Option<Uuid>,
+) -> anyhow::Result<RecountSummary> {
+    let space_ids: Vec<Uuid> = match space_id {
+        Some(space_id) => vec![space_id],
+        None => {
+            sqlx::query_scalar("SELECT id FROM security_spaces ORDER BY id")
+                .fetch_all(pool)
+                .await?
+        }
+    };
+    let mut summary = RecountSummary::default();
+    for space_id in space_ids {
+        let mut tx = pool.begin().await?;
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT owner_user_id FROM security_spaces WHERE id = $1 FOR UPDATE",
+        )
+        .bind(space_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(owner) = owner else {
+            // Purged since it was listed.
+            tx.rollback().await?;
+            continue;
+        };
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+        let corrected = sqlx::query(
+            r#"
+            UPDATE security_spaces space
+            SET operation_bytes = recount.bytes
+            FROM (
+                SELECT COALESCE(sum(
+                    octet_length(nonce) + octet_length(ciphertext) + octet_length(signature) + 192
+                ), 0)::bigint AS bytes
+                FROM operation_log
+                WHERE space_id = $1
+            ) recount
+            WHERE space.id = $1 AND space.operation_bytes <> recount.bytes
+            "#,
+        )
+        .bind(space_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let corrected_account = recount_account(&mut tx, owner).await?;
+        tx.commit().await?;
+        summary.spaces += 1;
+        summary.corrected_spaces += corrected;
+        summary.corrected_accounts += corrected_account;
+    }
+    if space_id.is_none() {
+        let accounts: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM users account
+            WHERE operation_bytes <> 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM security_spaces WHERE owner_user_id = account.id
+              )
+            ORDER BY id
+            "#,
+        )
+        .fetch_all(pool)
+        .await?;
+        for account in accounts {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(account)
+                .execute(&mut *tx)
+                .await?;
+            summary.corrected_accounts += recount_account(&mut tx, account).await?;
+            tx.commit().await?;
+        }
+    }
+    Ok(summary)
+}
+
+/// Sets an account's counter to the sum of its spaces' counters; the caller
+/// holds the account row.
+async fn recount_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+) -> anyhow::Result<u64> {
+    Ok(sqlx::query(
+        r#"
+        UPDATE users account
+        SET operation_bytes = recount.bytes
+        FROM (
+            SELECT COALESCE(sum(operation_bytes), 0)::bigint AS bytes
+            FROM security_spaces
+            WHERE owner_user_id = $1
+        ) recount
+        WHERE account.id = $1 AND account.operation_bytes <> recount.bytes
+        "#,
+    )
+    .bind(account)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
 }

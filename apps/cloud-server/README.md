@@ -409,6 +409,9 @@ Current migration chain:
   recovery material from soft-deleted account rows while preserving
   pseudonymous references required by shared encrypted history and quota
   ledgers.
+- `202612070001_statement_level_usage_triggers.sql` charges operation storage
+  once per statement (`REFERENCING NEW TABLE` / `OLD TABLE`), so a key rotation
+  updates its space and account rows a fixed number of times.
 
 Run in dev:
 
@@ -472,6 +475,21 @@ podman run -d --name kamori-stage3-test-valkey -p 127.0.0.1:56379:6379 \
   valkey-server --save "" --appendonly no
 export KAMORI_TEST_VALKEY_URL='valkey://127.0.0.1:56379/0'
 ```
+
+Two measurements decide the key-rotation limits; they are ignored by default
+and each runs alone, in release mode:
+
+```bash
+cargo test -p cloud-server --release -- --ignored --nocapture --exact --test-threads=1 \
+  features::operations::integration_tests::final_lock_regressions::rotation_bench::rotation_at_the_limits_fits_the_client_timeout
+cargo test -p cloud-server --release -- --ignored --nocapture --exact --test-threads=1 \
+  features::operations::integration_tests::final_lock_regressions::rotation_bench::append_throughput_with_the_statement_trigger
+```
+
+The first sends a rotation at both limits (10 000 snapshots of 2 621 bytes, one
+snapshot of 25 MiB) through the router and prints the time, the body size, the
+margin to 30 s and 90 s and the process's peak RSS; the second prints appends
+per second for one writer and for 16.
 
 No object store is needed for these tests. Pure unit tests can still
 run without PostgreSQL by selecting them, for example:
@@ -571,3 +589,20 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
 - `/metrics` exposes aggregate process counters only, has no user/content labels, and requires a separate bearer secret.
 - Invite codes are owner-created, rotation-bound, exact-retry idempotent,
   transactionally redeemed, and usable only while valid.
+- A key rotation (`rotate-key`, `/revoke`) checks snapshot signatures before
+  its transaction, then writes the device and recovery packages and the
+  snapshots with one statement each. Its transaction waits at most 5 s for a
+  lock (`lock_timeout`) and 30 s per statement (`statement_timeout`), and the
+  work after the body is read is bounded to 60 s. Past any of these, the answer
+  is 503 `server_busy` with `Retry-After: 5`, the transaction rolls back, and
+  the client repeats the same bytes with the same `rotation_id`.
+- `operation_bytes` on spaces and accounts is kept by statement-level triggers
+  on `operation_log`. If a counter ever differs from the log, the operator
+  sets it back with `cloud-server storage recount [--space <id>]`: each space
+  is recounted in its own transaction, locking the space and then its owner as
+  writes do, so it runs beside live traffic. A space's counter becomes the sum
+  of its log, its owner's the sum of the owner's spaces; without `--space`,
+  every space is recounted and accounts left with a charge but no space are
+  set to zero. The command connects only to the database (like `migrate`),
+  reads `KAMORI_DATABASE_URL` or `DATABASE_URL`, and starts neither the server
+  nor maintenance.

@@ -1,6 +1,9 @@
 //! HTTP/API error type and error response helpers.
 
-use axum::http::StatusCode;
+use axum::{
+    http::{HeaderValue, StatusCode, header::RETRY_AFTER},
+    response::{IntoResponse, Response},
+};
 use serde::{Deserialize, Serialize};
 
 use super::msgpack::MsgPack;
@@ -142,6 +145,49 @@ pub(crate) fn read_refusal_error(refusal: SpaceRefusal) -> ApiError {
         SpaceRefusal::NoAccess => unauthorized("security-space read access denied"),
         other => refusal_error(other),
     }
+}
+
+/// Seconds a client waits before it repeats a request answered `server_busy`.
+const SERVER_BUSY_RETRY_AFTER_SECONDS: &str = "5";
+
+/// Builds a 503 response for work the server cannot finish right now; the
+/// client repeats the same request later.
+pub(crate) fn server_busy(message: &str) -> ApiError {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        MsgPack(ErrorResponse::new("server_busy", message)),
+    )
+}
+
+/// Maps a failed database call: a lock wait (SQLSTATE `55P03`) or a statement
+/// (`57014`) that ran out of time is `server_busy`, anything else internal.
+pub(crate) fn database_error(error: anyhow::Error) -> ApiError {
+    let timed_out = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Database(database))
+                if matches!(database.code().as_deref(), Some("55P03" | "57014"))
+        )
+    });
+    if timed_out {
+        tracing::warn!(error = %error, "database work timed out");
+        server_busy("the server is busy, retry later")
+    } else {
+        internal_error(error)
+    }
+}
+
+/// Turns an error into its response; `server_busy` carries `Retry-After`.
+pub(crate) fn with_retry_after(error: ApiError) -> Response {
+    let busy = error.0 == StatusCode::SERVICE_UNAVAILABLE && error.1.0.code == "server_busy";
+    let mut response = error.into_response();
+    if busy {
+        response.headers_mut().insert(
+            RETRY_AFTER,
+            HeaderValue::from_static(SERVER_BUSY_RETRY_AFTER_SECONDS),
+        );
+    }
+    response
 }
 
 /// Builds a 500 response from an error.

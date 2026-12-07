@@ -860,6 +860,7 @@ dependencies = [
  "hmac 0.13.0",
  "ipnet",
  "jsonwebtoken",
+ "libc",
  "object_store",
  "opaque-ke",
  "openssl",

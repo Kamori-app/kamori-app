@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::repositories::{
-    AppendResult, append_operation, list_operations, load_append_authorization,
+    AppendResult, append_operation, list_operations, load_append_signing_key,
 };
 
 use crate::platform::test_support::required_test_database_url;
@@ -56,7 +56,7 @@ async fn append_is_signed_authorized_and_idempotent() {
     let space_id = envelope.space_id;
     let signing_key = SigningKey::from_bytes(&[17; 32]);
 
-    let authorization = load_append_authorization(&pool, user_id, &envelope)
+    let authorization = load_append_signing_key(&pool, user_id, &envelope)
         .await
         .expect("load authorization")
         .expect("authorized");

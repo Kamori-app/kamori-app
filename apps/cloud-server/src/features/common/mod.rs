@@ -11,5 +11,8 @@ pub use errors::{
     ApiError, ErrorResponse, bad_request, conflict, internal_error, not_found, quota_exceeded,
     unauthenticated, unauthorized,
 };
-pub(crate) use errors::{SpaceRefusal, operation_id_conflict, read_refusal_error, refusal_error};
+pub(crate) use errors::{
+    SpaceRefusal, database_error, operation_id_conflict, read_refusal_error, refusal_error,
+    server_busy, with_retry_after,
+};
 pub use msgpack::MsgPack;

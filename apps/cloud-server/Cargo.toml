@@ -55,4 +55,5 @@ default = ["webauthn"]
 webauthn = ["webauthn-rs"]
 
 [dev-dependencies]
+libc = "0.2"
 openssl = "0.10"
