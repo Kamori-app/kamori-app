@@ -31,6 +31,15 @@ pub async fn run(state: AppState) {
             let _ = record_heartbeat(&state, "failed", false, Some(&error.to_string())).await;
             continue;
         }
+        match cleanup_expired_rows(&state).await {
+            Ok(report) if report.skipped => {}
+            Ok(report) => tracing::info!(?report, "expired row cleanup finished"),
+            Err(error) => {
+                tracing::error!(%error, "expired row cleanup failed");
+                let _ = record_heartbeat(&state, "failed", false, Some(&error.to_string())).await;
+                continue;
+            }
+        }
         let mut failed = None;
         for _ in 0..100 {
             if state.lifecycle.is_shutting_down() {
@@ -97,6 +106,173 @@ async fn cleanup_stale_downloads(state: &AppState) -> anyhow::Result<()> {
         tracing::warn!(%error, "stale reservation cleanup lock release failed");
     }
     cleanup
+}
+
+const CLEANUP_LOCK: i64 = 44_200_621;
+const CLEANUP_BATCH: i64 = 1000;
+const CLEANUP_MAX_BATCHES: u32 = 10;
+
+/// What one cleanup pass deleted, by table.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Another node holds the cleanup lock; nothing was done.
+    pub skipped: bool,
+    pub refresh_tokens: u64,
+    pub admin_sessions: u64,
+    pub invites: u64,
+    pub signup_completions: u64,
+    pub egress_reservations: u64,
+    pub egress_quarter_hour_buckets: u64,
+    pub egress_month_buckets: u64,
+    pub security_events: u64,
+    /// Delete statements run in this pass.
+    pub batches: u32,
+    /// Most rows one delete statement removed (never above 1000).
+    pub largest_batch: u64,
+}
+
+/// The cleanup windows. A refresh token goes 30 days after its expiry, and only
+/// when no row that is itself still in that window points at it through
+/// `replaced_by_token_id`: a reused predecessor must still find its replacement
+/// to revoke all sessions (C43).
+const REFRESH_TOKENS: &str = r#"
+    DELETE FROM refresh_tokens
+    WHERE id IN (
+        SELECT t.id FROM refresh_tokens t
+        WHERE t.expires_at < now() - interval '30 days'
+          AND NOT EXISTS (
+              SELECT 1 FROM refresh_tokens r
+              WHERE r.replaced_by_token_id = t.id
+                AND r.expires_at >= now() - interval '30 days')
+        ORDER BY t.expires_at
+        LIMIT $1
+        FOR UPDATE OF t SKIP LOCKED)"#;
+const ADMIN_SESSIONS: &str = r#"
+    DELETE FROM admin_sessions
+    WHERE id IN (
+        SELECT id FROM admin_sessions
+        WHERE expires_at < now() - interval '30 days'
+           OR revoked_at < now() - interval '30 days'
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+const INVITES: &str = r#"
+    DELETE FROM security_space_invites
+    WHERE id IN (
+        SELECT id FROM security_space_invites
+        WHERE expires_at < now() - interval '30 days'
+        ORDER BY expires_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+const SIGNUP_COMPLETIONS: &str = r#"
+    DELETE FROM signup_completions
+    WHERE request_id IN (
+        SELECT request_id FROM signup_completions
+        WHERE created_at < now() - interval '7 days'
+        ORDER BY created_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+const EGRESS_RESERVATIONS: &str = r#"
+    DELETE FROM blob_egress_reservations
+    WHERE id IN (
+        SELECT id FROM blob_egress_reservations
+        WHERE completed_at IS NOT NULL
+          AND completed_at < now() - interval '35 days'
+        ORDER BY completed_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+const EGRESS_QUARTER_HOUR_BUCKETS: &str = r#"
+    DELETE FROM blob_egress_usage_buckets
+    WHERE (scope_kind, scope_id, window_kind, window_start) IN (
+        SELECT scope_kind, scope_id, window_kind, window_start
+        FROM blob_egress_usage_buckets
+        WHERE window_kind = 'quarter_hour'
+          AND window_start < now() - interval '2 days'
+        ORDER BY window_start
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+const EGRESS_MONTH_BUCKETS: &str = r#"
+    DELETE FROM blob_egress_usage_buckets
+    WHERE (scope_kind, scope_id, window_kind, window_start) IN (
+        SELECT scope_kind, scope_id, window_kind, window_start
+        FROM blob_egress_usage_buckets
+        WHERE window_kind = 'month'
+          AND window_start < now() - interval '13 months'
+        ORDER BY window_start
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+// By owner decision of 7 December 2026 (C44).
+const SECURITY_EVENTS: &str = r#"
+    DELETE FROM security_events
+    WHERE id IN (
+        SELECT id FROM security_events
+        WHERE created_at < now() - interval '90 days'
+        ORDER BY created_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+
+/// Deletes one table's expired rows in batches of 1000, at most 10 batches.
+async fn clean_table(
+    state: &AppState,
+    statement: &'static str,
+    report: &mut CleanupReport,
+) -> anyhow::Result<u64> {
+    let mut total = 0;
+    for _ in 0..CLEANUP_MAX_BATCHES {
+        if state.lifecycle.is_shutting_down() {
+            break;
+        }
+        let deleted = sqlx::query(statement)
+            .bind(CLEANUP_BATCH)
+            .execute(&state.pool)
+            .await?
+            .rows_affected();
+        report.batches += 1;
+        report.largest_batch = report.largest_batch.max(deleted);
+        total += deleted;
+        if deleted < CLEANUP_BATCH as u64 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Deletes rows past their cleanup windows from the growing tables. Runs on one
+/// node at a time; a node that does not get the lock returns `skipped`.
+pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupReport> {
+    let mut coordinator = state.pool.acquire().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(CLEANUP_LOCK)
+        .fetch_one(&mut *coordinator)
+        .await?;
+    if !locked {
+        return Ok(CleanupReport {
+            skipped: true,
+            ..CleanupReport::default()
+        });
+    }
+    let mut report = CleanupReport::default();
+    let result = async {
+        report.refresh_tokens = clean_table(state, REFRESH_TOKENS, &mut report).await?;
+        report.admin_sessions = clean_table(state, ADMIN_SESSIONS, &mut report).await?;
+        report.invites = clean_table(state, INVITES, &mut report).await?;
+        report.signup_completions = clean_table(state, SIGNUP_COMPLETIONS, &mut report).await?;
+        report.egress_reservations = clean_table(state, EGRESS_RESERVATIONS, &mut report).await?;
+        report.egress_quarter_hour_buckets =
+            clean_table(state, EGRESS_QUARTER_HOUR_BUCKETS, &mut report).await?;
+        report.egress_month_buckets = clean_table(state, EGRESS_MONTH_BUCKETS, &mut report).await?;
+        report.security_events = clean_table(state, SECURITY_EVENTS, &mut report).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let unlock = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+        .bind(CLEANUP_LOCK)
+        .fetch_one(&mut *coordinator)
+        .await;
+    if let Err(error) = unlock {
+        tracing::warn!(%error, "expired row cleanup lock release failed");
+    }
+    result?;
+    Ok(report)
 }
 
 async fn record_heartbeat(
@@ -253,3 +429,6 @@ async fn delete_one_object(state: &AppState) -> anyhow::Result<bool> {
         }
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;
