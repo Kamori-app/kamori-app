@@ -7,7 +7,9 @@
 //! `GET /spaces/{id}/devices`, `GET /devices` (a name of up to 4 KiB per
 //! device), `GET /auth/passkeys` and `GET /ownership-transfers/incoming` and
 //! `/outgoing`. `GET /auth/sessions` lists at most 100 sessions with a user
-//! agent of at most 512 bytes, so it stays outside.
+//! agent of at most 512 bytes, so it stays outside. These lists take a place
+//! of the account, not of the session: `KAMORI_MAX_READS_PER_SESSION` counts
+//! only `GET /operations`, `/spaces` and `/spaces/trash`.
 //!
 //! A read takes a place of its session (`KAMORI_MAX_READS_PER_SESSION`)
 //! before its query. Once the size of its rows is known, and before their
@@ -75,7 +77,7 @@ fn share_refusal(refusal: ShareRefusal) -> ApiError {
     })
 }
 
-/// A read's place in its session, taken before its query.
+/// A read's place in its session or its account, taken before its query.
 pub struct ReadSlot {
     share: ShareHold,
 }
@@ -88,6 +90,21 @@ pub(crate) fn take_read_slot(
     state
         .read_shares
         .take(principal.session_id, principal.user_id, 0)
+        .map(|share| ReadSlot { share })
+        .map_err(share_refusal)
+}
+
+/// Takes a place for one of the small lists of `principal`'s account. The
+/// session's count of reads does not limit it, since a client asks for
+/// several such lists at once (the web settings page asks for six); the
+/// account's bytes and the process's budget do.
+pub(crate) fn take_list_slot(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<ReadSlot, ApiError> {
+    state
+        .read_shares
+        .take_for_account(principal.user_id, 0)
         .map(|share| ReadSlot { share })
         .map_err(share_refusal)
 }

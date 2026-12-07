@@ -326,7 +326,9 @@ Important settings:
   `GET /spaces/{id}/devices`, `GET /devices`, `GET /auth/passkeys` and
   `GET /ownership-transfers/incoming` and `/outgoing` (`GET /auth/sessions`
   lists at most 100 sessions, each with a user agent of at most 512 bytes).
-  A read takes a place of its session before its
+  `KAMORI_MAX_READS_PER_SESSION` counts only `GET /operations`,
+  `GET /spaces` and `GET /spaces/trash`; the other lists are limited by
+  bytes only. A read takes a place of its session before its
   query; once the sizes of its rows are known, and before their payloads are
   read, it takes exactly that many bytes of its account's share and of the
   process's budget, in 64 KiB units. Past one of them it is answered 503

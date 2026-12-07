@@ -13,7 +13,7 @@ use crate::{
         operations::repositories::begin_read_snapshot,
     },
     platform::{
-        response_budget::{ResponseHold, respond, take_read_slot},
+        response_budget::{ResponseHold, respond, take_list_slot},
         state::AppState,
     },
 };
@@ -106,7 +106,7 @@ async fn devices(
     headers: &HeaderMap,
 ) -> Result<(ResponseHold, ListDevicesResponse), ApiError> {
     let principal = authorize_principal(state, headers).await?;
-    let slot = take_read_slot(state, &principal)?;
+    let slot = take_list_slot(state, &principal)?;
     let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;

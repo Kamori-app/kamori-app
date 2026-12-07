@@ -2248,3 +2248,70 @@ async fn a_slow_steady_reader_is_not_cut_by_the_idle_write_timeout() {
         "the read took {took:?}: it must outlast the idle write timeout"
     );
 }
+
+/// The small lists are budgeted by bytes, not by the session's count of
+/// reads: a session holding its four pages still lists its devices, its
+/// passkeys, a space's members and its offers (the web settings page asks
+/// for six such lists at once). They still count against the account's
+/// bytes and the process's budget.
+#[tokio::test]
+async fn small_lists_do_not_take_the_session_read_places() {
+    let pool = test_pool().await;
+    let api = reading_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 200 * 1024).await;
+    let other = Fixture::new(&pool).await;
+    fill_small_lists(&pool, &fixture, other.owner).await;
+    let owner = fixture.owner;
+    let space = fixture.space();
+    let session = Uuid::new_v4();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(read(&api, owner, session, &page_uri(&fixture, 1)).await);
+    }
+    let fifth = read_answer(read(&api, owner, session, &page_uri(&fixture, 1)).await).await;
+    let mut lists = Vec::new();
+    for uri in [
+        "/spaces/recovery-key-packages".to_owned(),
+        format!("/spaces/{space}/members"),
+        format!("/spaces/{space}/devices"),
+        "/devices".to_owned(),
+        "/auth/passkeys".to_owned(),
+        "/ownership-transfers/incoming".to_owned(),
+        "/ownership-transfers/outgoing".to_owned(),
+    ] {
+        lists.push((
+            uri.clone(),
+            read_answer(read(&api, owner, session, &uri).await).await,
+        ));
+    }
+    drop(held);
+    for fixture in [&fixture, &other] {
+        fixture.remove(&pool).await;
+    }
+
+    assert_busy_with(&fifth, "this session has too many reads in flight");
+    for (uri, answer) in &lists {
+        assert_eq!(answer.0, StatusCode::OK, "{uri}: {}", error_code(&answer.2));
+    }
+}
+
+/// A response above the process's whole budget is refused even for an
+/// account that holds nothing else.
+#[tokio::test]
+async fn a_response_above_the_process_budget_is_refused() {
+    let pool = test_pool().await;
+    let api = reading_api(|config| {
+        config.max_inflight_response_bytes = 256 * 1024;
+        config.read_shares.account_bytes = 160 * 1024;
+    })
+    .await;
+    let fixture = Fixture::new(&pool).await;
+    widen_space_list(&pool, &fixture, 300 * 1024).await;
+    let refused = read_answer(read(&api, fixture.owner, Uuid::new_v4(), "/spaces").await).await;
+    let free = api.state.response_byte_semaphore.available_permits();
+    fixture.remove(&pool).await;
+
+    assert_busy_with(&refused, "response memory budget is exhausted");
+    assert_eq!(free, 4, "a refused read holds nothing");
+}

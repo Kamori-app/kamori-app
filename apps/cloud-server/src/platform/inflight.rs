@@ -63,10 +63,31 @@ impl PrincipalLedger {
         account: Uuid,
         bytes: u64,
     ) -> Result<ShareHold, ShareRefusal> {
+        self.take_place(Some(session), account, bytes)
+    }
+
+    /// Takes one place of `account` with `bytes` that no session counts:
+    /// only the account's count and bytes limit it.
+    pub fn take_for_account(
+        self: &Arc<Self>,
+        account: Uuid,
+        bytes: u64,
+    ) -> Result<ShareHold, ShareRefusal> {
+        self.take_place(None, account, bytes)
+    }
+
+    fn take_place(
+        self: &Arc<Self>,
+        session: Option<Uuid>,
+        account: Uuid,
+        bytes: u64,
+    ) -> Result<ShareHold, ShareRefusal> {
         let mut table = self.table();
-        let session_count = table.sessions.get(&session).copied().unwrap_or(0);
-        if session_count >= self.per_session {
-            return Err(ShareRefusal::Session);
+        if let Some(session) = session {
+            let session_count = table.sessions.get(&session).copied().unwrap_or(0);
+            if session_count >= self.per_session {
+                return Err(ShareRefusal::Session);
+            }
         }
         let account_use = table.accounts.get(&account).copied().unwrap_or_default();
         if account_use.count >= self.per_account {
@@ -75,7 +96,9 @@ impl PrincipalLedger {
         if account_use.bytes.saturating_add(bytes) > self.account_bytes {
             return Err(ShareRefusal::AccountBytes);
         }
-        table.sessions.insert(session, session_count + 1);
+        if let Some(session) = session {
+            *table.sessions.entry(session).or_insert(0) += 1;
+        }
         table.accounts.insert(
             account,
             AccountUse {
@@ -102,7 +125,8 @@ impl PrincipalLedger {
 /// One place in a `PrincipalLedger`, given back when dropped.
 pub struct ShareHold {
     ledger: Arc<PrincipalLedger>,
-    session: Uuid,
+    /// The session whose count holds this place, if any.
+    session: Option<Uuid>,
     account: Uuid,
     bytes: u64,
 }
@@ -146,10 +170,12 @@ impl ShareHold {
 impl Drop for ShareHold {
     fn drop(&mut self) {
         let mut table = self.ledger.table();
-        if let Some(count) = table.sessions.get_mut(&self.session) {
+        if let Some(session) = self.session
+            && let Some(count) = table.sessions.get_mut(&session)
+        {
             *count -= 1;
             if *count == 0 {
-                table.sessions.remove(&self.session);
+                table.sessions.remove(&session);
             }
         }
         if let Some(account) = table.accounts.get_mut(&self.account) {
@@ -228,6 +254,32 @@ mod tests {
             Err(ShareRefusal::AccountBytes)
         );
         third.add_bytes_alone_may_exceed(70).unwrap();
+    }
+
+    #[test]
+    fn an_account_place_is_not_counted_by_any_session() {
+        let ledger = PrincipalLedger::new(1, 3, 100);
+        let account = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let _counted = ledger.take(session, account, 0).unwrap();
+        // The session is full, but an account place does not count there.
+        let mut uncounted = ledger.take_for_account(account, 0).unwrap();
+        assert_eq!(ledger.tracked(), (1, 1));
+        // It counts against the account's places and bytes.
+        uncounted.add_bytes(100).unwrap();
+        assert_eq!(
+            ledger.take_for_account(account, 1).err(),
+            Some(ShareRefusal::AccountBytes)
+        );
+        let _third = ledger.take_for_account(account, 0).unwrap();
+        assert_eq!(
+            ledger.take_for_account(account, 0).err(),
+            Some(ShareRefusal::Account)
+        );
+        drop(uncounted);
+        drop(_third);
+        drop(_counted);
+        assert_eq!(ledger.tracked(), (0, 0));
     }
 
     #[test]

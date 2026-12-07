@@ -239,14 +239,11 @@ async fn rotation_at_the_limits_fits_the_client_timeout() {
     drop_admission_database(&admin, pool, &schema).await;
 }
 
-/// Four rotations at the snapshot limit (one stream of 25 MiB each, from four
-/// accounts) sent at once: two take the process's rotation slots and two
-/// wait for one. Prints each answer and the peak RSS, which includes this
-/// test's own copies of the four bodies until the server has read them. Run
-/// alone (`--exact --test-threads=1`).
-#[tokio::test]
-#[ignore = "measurement; run with --release --ignored --nocapture"]
-async fn four_rotations_at_the_limit_in_flight() {
+/// Sends four rotations of `streams` snapshots of `ciphertext_bytes` each,
+/// from four accounts, at once: two take the process's rotation slots and
+/// two wait for one. Prints each answer and the peak RSS, which includes this
+/// test's own copies of the four bodies until the server has read them.
+async fn four_rotations_at_once(case: &str, streams: usize, ciphertext_bytes: usize) {
     let (admin, pool, schema) = admission_database().await;
     let server_pool = admission_pool(&schema, "rotation-bench-four", 8).await;
     let api = http(&server_pool).await;
@@ -254,13 +251,17 @@ async fn four_rotations_at_the_limit_in_flight() {
     for _ in 0..4 {
         let owner = Uuid::new_v4();
         let (_, base) = operation_fixture(&pool, owner).await;
-        let streams = seed_streams(&pool, &base, 1).await;
-        let snapshot = snapshot_of(&base, streams[0], vec![42; 25 * 1024 * 1024]);
-        let body = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
+        let stream_ids = seed_streams(&pool, &base, streams).await;
+        let snapshots = stream_ids
+            .iter()
+            .map(|stream| snapshot_of(&base, *stream, vec![42; ciphertext_bytes]))
+            .collect();
+        let body = rotation_request_body(&base, owner, Uuid::new_v4(), streams as u64, snapshots);
         bodies.push((owner, base.space_id, body));
     }
     println!(
-        "ROTATION4 start bodies_mib={:.1} peak_rss_mib={:.1}",
+        "ROTATION4 case={case} start body_mib={:.2} bodies_mib={:.1} peak_rss_mib={:.1}",
+        mib(bodies[0].2.len() as u64),
         mib(bodies.iter().map(|(_, _, body)| body.len() as u64).sum()),
         mib(peak_rss_bytes())
     );
@@ -281,7 +282,7 @@ async fn four_rotations_at_the_limit_in_flight() {
     for request in requests {
         let (status, code, elapsed) = request.await.unwrap();
         println!(
-            "ROTATION4 status={} code={code:?} elapsed_s={:.2} peak_rss_mib={:.1}",
+            "ROTATION4 case={case} status={} code={code:?} elapsed_s={:.2} peak_rss_mib={:.1}",
             status.as_u16(),
             elapsed.as_secs_f64(),
             mib(peak_rss_bytes())
@@ -289,6 +290,23 @@ async fn four_rotations_at_the_limit_in_flight() {
     }
     server_pool.close().await;
     drop_admission_database(&admin, pool, &schema).await;
+}
+
+/// Four valid rotations of the largest body, 10 000 snapshots of 2 621
+/// bytes (28.7 MiB each), at once. Run alone (`--exact --test-threads=1`).
+#[tokio::test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+async fn four_rotations_at_the_limit_in_flight() {
+    four_rotations_at_once("streams_10000x2621", 10_000, 2_621).await;
+}
+
+/// Four rotations of almost 32 MiB, the route limit, at once: one snapshot
+/// over the 25 MiB limit, which the server refuses only after it has taken
+/// a slot and decoded the body. Run alone (`--exact --test-threads=1`).
+#[tokio::test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+async fn four_oversized_rotations_in_flight() {
+    four_rotations_at_once("stream_1x31MiB", 1, 31 * 1024 * 1024).await;
 }
 
 /// The row-level usage trigger that `202612070001` replaced, for the A/B of

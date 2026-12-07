@@ -20,7 +20,7 @@ use crate::{
         },
     },
     platform::{
-        response_budget::{ResponseHold, framed_msgpack, take_read_slot},
+        response_budget::{ResponseHold, framed_msgpack, take_list_slot},
         state::AppState,
     },
 };
@@ -73,7 +73,7 @@ async fn offers(
     list: OfferList,
 ) -> Result<(ResponseHold, Vec<OwnershipTransferOffer>), ApiError> {
     let principal = authorize_principal(state, headers).await?;
-    let slot = take_read_slot(state, &principal)?;
+    let slot = take_list_slot(state, &principal)?;
     let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;

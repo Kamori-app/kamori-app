@@ -143,7 +143,7 @@ async fn passkeys(
     ApiError,
 > {
     let principal = authorize_principal(state, headers).await?;
-    let slot = crate::platform::response_budget::take_read_slot(state, &principal)?;
+    let slot = crate::platform::response_budget::take_list_slot(state, &principal)?;
     let mut tx = crate::features::operations::repositories::begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;

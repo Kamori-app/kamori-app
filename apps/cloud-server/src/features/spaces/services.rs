@@ -21,7 +21,7 @@ use crate::{
     },
     platform::{
         request_guard::RotationPermit,
-        response_budget::{ResponseHold, framed_msgpack, respond, take_read_slot},
+        response_budget::{ResponseHold, framed_msgpack, respond, take_list_slot, take_read_slot},
         state::AppState,
     },
 };
@@ -151,7 +151,7 @@ async fn recovery_key_packages(
     headers: &HeaderMap,
 ) -> Result<(ResponseHold, ListRecoveryKeyPackagesResponse), ApiError> {
     let principal = authorize_principal(state, headers).await?;
-    let slot = take_read_slot(state, &principal)?;
+    let slot = take_list_slot(state, &principal)?;
     let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
@@ -211,7 +211,7 @@ async fn members(
     space_id: Uuid,
 ) -> Result<(ResponseHold, ListSpaceMembersResponse), ApiError> {
     let principal = authorize_principal(state, headers).await?;
-    let slot = take_read_slot(state, &principal)?;
+    let slot = take_list_slot(state, &principal)?;
     let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
@@ -250,7 +250,7 @@ async fn devices(
     space_id: Uuid,
 ) -> Result<(ResponseHold, ListSpaceDevicesResponse), ApiError> {
     let principal = authorize_principal(state, headers).await?;
-    let slot = take_read_slot(state, &principal)?;
+    let slot = take_list_slot(state, &principal)?;
     let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
