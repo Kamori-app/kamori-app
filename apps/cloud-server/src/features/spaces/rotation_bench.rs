@@ -239,9 +239,53 @@ async fn rotation_at_the_limits_fits_the_client_timeout() {
     drop_admission_database(&admin, pool, &schema).await;
 }
 
+/// The row-level usage trigger that `202612070001` replaced, for the A/B of
+/// `append_throughput_with_the_statement_trigger`.
+const ROW_LEVEL_USAGE_TRIGGER: &str = r#"
+DROP TRIGGER operation_storage_usage_insert ON operation_log;
+DROP TRIGGER operation_storage_usage_delete ON operation_log;
+CREATE FUNCTION adjust_operation_storage_usage() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    charged_bytes BIGINT;
+    owner_id UUID;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        charged_bytes := octet_length(NEW.nonce) + octet_length(NEW.ciphertext) + octet_length(NEW.signature) + 192;
+        SELECT owner_user_id INTO owner_id FROM security_spaces WHERE id = NEW.space_id;
+        UPDATE security_spaces SET operation_bytes = operation_bytes + charged_bytes WHERE id = NEW.space_id;
+        UPDATE users SET operation_bytes = operation_bytes + charged_bytes WHERE id = owner_id;
+        RETURN NEW;
+    END IF;
+    charged_bytes := octet_length(OLD.nonce) + octet_length(OLD.ciphertext) + octet_length(OLD.signature) + 192;
+    SELECT owner_user_id INTO owner_id FROM security_spaces WHERE id = OLD.space_id;
+    UPDATE security_spaces SET operation_bytes = GREATEST(0, operation_bytes - charged_bytes) WHERE id = OLD.space_id;
+    UPDATE users SET operation_bytes = GREATEST(0, operation_bytes - charged_bytes) WHERE id = owner_id;
+    RETURN OLD;
+END;
+$$;
+CREATE TRIGGER operation_storage_usage_insert AFTER INSERT ON operation_log
+FOR EACH ROW EXECUTE FUNCTION adjust_operation_storage_usage();
+CREATE TRIGGER operation_storage_usage_delete AFTER DELETE ON operation_log
+FOR EACH ROW EXECUTE FUNCTION adjust_operation_storage_usage();
+"#;
+
 /// Appends per second with the usage trigger: 10 000 appends by one writer
 /// into one space, then 10 000 by 16 writers, each into a space of its own
 /// account (625 each).
+///
+/// With `KAMORI_BENCH_ROW_TRIGGER=1` the bench's own schema gets the old
+/// row-level trigger instead, so the two can be compared on one machine in
+/// one session. Separate sessions drift by more than the difference; run the
+/// two alternately, each alone, and compare the medians:
+///
+/// ```sh
+/// T=features::operations::integration_tests::final_lock_regressions::rotation_bench::append_throughput_with_the_statement_trigger
+/// for i in 1 2 3; do
+///   KAMORI_BENCH_ROW_TRIGGER=1 cargo test -p cloud-server --release -- --ignored --nocapture --exact --test-threads=1 $T
+///   cargo test -p cloud-server --release -- --ignored --nocapture --exact --test-threads=1 $T
+/// done
+/// ```
 #[tokio::test]
 #[ignore = "measurement; run with --release --ignored --nocapture"]
 async fn append_throughput_with_the_statement_trigger() {
@@ -249,6 +293,14 @@ async fn append_throughput_with_the_statement_trigger() {
     const WRITERS: usize = 16;
     let (admin, pool, schema) = admission_database().await;
     let writers = admission_pool(&schema, "append-bench", WRITERS as u32).await;
+    let row_trigger = std::env::var("KAMORI_BENCH_ROW_TRIGGER").is_ok_and(|value| value == "1");
+    if row_trigger {
+        sqlx::raw_sql(ROW_LEVEL_USAGE_TRIGGER)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let trigger = if row_trigger { "row" } else { "statement" };
     let key = SigningKey::from_bytes(&[17; 32]);
     let prepare = |base: &OperationEnvelopeV1, count: usize| -> Vec<OperationEnvelopeV1> {
         (0..count)
@@ -313,7 +365,7 @@ async fn append_throughput_with_the_statement_trigger() {
     .unwrap();
     assert_eq!(charged, real);
     println!(
-        "APPEND single_writer appends={TOTAL} elapsed_s={:.2} per_second={:.0}; writers={WRITERS} appends={TOTAL} elapsed_s={:.2} per_second={:.0}",
+        "APPEND trigger={trigger} single_writer appends={TOTAL} elapsed_s={:.2} per_second={:.0}; writers={WRITERS} appends={TOTAL} elapsed_s={:.2} per_second={:.0}",
         single.as_secs_f64(),
         TOTAL as f64 / single.as_secs_f64(),
         sixteen.as_secs_f64(),
@@ -509,8 +561,24 @@ async fn space_state(pool: &PgPool, space: Uuid) -> (i32, i64, i64, i64, i64) {
     .unwrap()
 }
 
-#[tokio::test]
-async fn a_snapshot_from_a_device_revoked_after_verification_is_refused() {
+/// How the snapshot's author changes between the signature check and the
+/// rotation's transaction.
+#[derive(Clone, Copy)]
+enum AuthorChange {
+    /// The only device, also the only package recipient, is revoked: the
+    /// package coverage check refuses first.
+    RevokeOnlyDevice,
+    /// The author is revoked while a second device of the owner receives the
+    /// only package: coverage passes, and only the signer re-check refuses.
+    RevokeAuthorBesideSecondDevice,
+    /// The author's signing key is replaced: coverage passes, and only the
+    /// key comparison of the re-check refuses.
+    ReplaceAuthorKey,
+}
+
+/// Runs a rotation that verifies its snapshot, waits for the space while the
+/// author changes, and must then be refused with nothing written.
+async fn rotation_after_author_change(change: AuthorChange) {
     let pool = test_pool().await;
     let owner = Uuid::new_v4();
     let (workspace, base) = operation_fixture(&pool, owner).await;
@@ -519,13 +587,27 @@ async fn a_snapshot_from_a_device_revoked_after_verification_is_refused() {
         .unwrap();
     let space = base.space_id;
     let snapshot = snapshot_of(&base, base.stream_id, vec![3; 32]);
-    let body = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
-    let label = format!("revoked-signer-{owner}");
+    // The device that receives the new epoch's only package.
+    let mut recipient = base.clone();
+    if let AuthorChange::RevokeAuthorBesideSecondDevice = change {
+        recipient.author_device_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform) VALUES ($1, $2, $3, $4, $5, 'web')")
+            .bind(recipient.author_device_id)
+            .bind(owner)
+            .bind(SigningKey::from_bytes(&[18; 32]).verifying_key().as_bytes().as_slice())
+            .bind(vec![5_u8; 32])
+            .bind(vec![6_u8])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let body = rotation_request_body(&recipient, owner, Uuid::new_v4(), 1, vec![snapshot.clone()]);
+    let label = format!("changed-signer-{owner}");
     let api = Arc::new(http(&named_pool(&label).await).await);
     let before = space_state(&pool, space).await;
 
     // The rotation checks the signature, then waits for the space; the
-    // device is revoked meanwhile.
+    // author changes meanwhile.
     let mut gate = pool.begin().await.unwrap();
     sqlx::query("SELECT id FROM security_spaces WHERE id=$1 FOR UPDATE")
         .bind(space)
@@ -537,11 +619,23 @@ async fn a_snapshot_from_a_device_revoked_after_verification_is_refused() {
         tokio::spawn(async move { send_rotation(&api, owner, space, body).await })
     };
     waiting(&pool, &label).await;
-    sqlx::query("UPDATE devices SET status='revoked', revoked_at=now() WHERE id=$1")
-        .bind(base.author_device_id)
-        .execute(&mut *gate)
-        .await
-        .unwrap();
+    let change = match change {
+        AuthorChange::RevokeOnlyDevice | AuthorChange::RevokeAuthorBesideSecondDevice => {
+            sqlx::query("UPDATE devices SET status='revoked', revoked_at=now() WHERE id=$1")
+                .bind(snapshot.author_device_id)
+        }
+        AuthorChange::ReplaceAuthorKey => {
+            sqlx::query("UPDATE devices SET signing_public_key=$2 WHERE id=$1")
+                .bind(snapshot.author_device_id)
+                .bind(
+                    SigningKey::from_bytes(&[19; 32])
+                        .verifying_key()
+                        .to_bytes()
+                        .to_vec(),
+                )
+        }
+    };
+    assert_eq!(change.execute(&mut *gate).await.unwrap().rows_affected(), 1);
     gate.commit().await.unwrap();
     let (status, _, response) = tokio::time::timeout(Duration::from_secs(10), rotation)
         .await
@@ -558,6 +652,21 @@ async fn a_snapshot_from_a_device_revoked_after_verification_is_refused() {
     );
     assert_eq!(after, before, "nothing of the rotation may be written");
     assert_eq!(charged, real);
+}
+
+#[tokio::test]
+async fn a_snapshot_from_a_device_revoked_after_verification_is_refused() {
+    rotation_after_author_change(AuthorChange::RevokeOnlyDevice).await;
+}
+
+#[tokio::test]
+async fn a_snapshot_from_an_author_revoked_after_verification_is_refused_despite_coverage() {
+    rotation_after_author_change(AuthorChange::RevokeAuthorBesideSecondDevice).await;
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_author_key_changed_after_verification_is_refused() {
+    rotation_after_author_change(AuthorChange::ReplaceAuthorKey).await;
 }
 
 /// What the log charges for one envelope.
