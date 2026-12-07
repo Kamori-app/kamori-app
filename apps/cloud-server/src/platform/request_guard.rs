@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     features::common::{
-        AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_principal, server_busy,
-        unauthenticated, with_retry_after,
+        AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_principal, payload_too_large,
+        server_busy, unauthenticated, with_retry_after,
     },
     platform::state::AppState,
 };
@@ -40,6 +40,19 @@ fn is_large_protected_request(method: &Method, path: &str) -> bool {
 /// Key rotations: `rotate-key` and the member revocation that rotates.
 fn is_rotation(path: &str) -> bool {
     path.starts_with("/spaces/") && (path.ends_with("/rotate-key") || path.ends_with("/revoke"))
+}
+
+/// The body limit of a large route (`is_large_protected_request`), the same
+/// constant its router passes to `DefaultBodyLimit`.
+fn route_body_limit(path: &str) -> u64 {
+    let limit = if is_rotation(path) {
+        crate::features::spaces::router::ROTATION_BODY_LIMIT
+    } else if path == "/operations" {
+        crate::features::operations::router::APPEND_BODY_LIMIT
+    } else {
+        crate::features::cas::router::UPLOAD_BODY_LIMIT
+    };
+    limit as u64
 }
 
 fn rejection(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -154,6 +167,12 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
             "Content-Length is required for this endpoint",
         );
     };
+    // A declared length above the route's own limit would be refused by the
+    // body reader anyway; refusing it here keeps it from taking a rotation
+    // slot, the byte budget and a long body deadline first.
+    if content_length > route_body_limit(request.uri().path()) {
+        return payload_too_large("request body exceeds this endpoint's limit").into_response();
+    }
     if content_length > state.config.max_inflight_request_bytes {
         return rejection(
             StatusCode::PAYLOAD_TOO_LARGE,

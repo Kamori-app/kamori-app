@@ -561,6 +561,86 @@ async fn an_oversized_body_is_413() {
     );
 }
 
+/// A declared length above the route's own limit is refused before any
+/// slot, permit or body byte, so it cannot hold the process's byte budget;
+/// a large request beside it is admitted as usual.
+#[tokio::test]
+async fn a_declared_length_over_the_route_limit_is_refused_at_once() {
+    let pool = test_pool().await;
+    // Long timeouts: a refusal that waited for the body would hang here.
+    let api = unchecked_api(patient).await;
+    let fixture = Fixture::new(&pool).await;
+    let all_permits = api.state.request_byte_semaphore.available_permits();
+
+    // A legitimate append, paused mid-body, holds one byte permit.
+    let body = append_body(&fixture.operation());
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let append = send(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, fixture.owner, Uuid::new_v4()),
+        length,
+        body,
+    );
+    gate.pulled().await;
+
+    let mut refusals = Vec::new();
+    for (uri, declared) in [
+        // The whole process budget, as one request.
+        ("/operations".to_string(), api.state.config.max_inflight_request_bytes),
+        // Just above each route's own limit.
+        (
+            "/operations".to_string(),
+            crate::features::operations::router::APPEND_BODY_LIMIT as u64 + 1,
+        ),
+        (
+            format!("/spaces/{}/blobs", fixture.space()),
+            crate::features::cas::router::UPLOAD_BODY_LIMIT as u64 + 1,
+        ),
+        (
+            fixture.rotation_uri(),
+            crate::features::spaces::router::ROTATION_BODY_LIMIT as u64 + 1,
+        ),
+    ] {
+        let (never, _gate) = stalled(vec![0; 2]);
+        let started = Instant::now();
+        let refusal = tokio::time::timeout(
+            Duration::from_secs(5),
+            send(
+                &api,
+                uri.clone(),
+                &fresh_token(&api, fixture.owner, Uuid::new_v4()),
+                usize::try_from(declared).unwrap(),
+                never,
+            ),
+        )
+        .await;
+        refusals.push((uri, declared, refusal, started.elapsed()));
+    }
+    let free_beside_append = api.state.request_byte_semaphore.available_permits();
+    let rotation_slots = api.state.rotation_semaphore.available_permits();
+    gate.release();
+    let append = answer(append).await;
+    let operations = operation_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    for (uri, declared, refusal, elapsed) in refusals {
+        let (status, _, response) = refusal
+            .unwrap_or_else(|_| panic!("{uri} declaring {declared} must be refused at once"))
+            .unwrap();
+        assert_eq!(
+            (status.as_u16(), error_code(&response).as_str()),
+            (413, "payload_too_large"),
+            "{uri} declaring {declared} after {elapsed:?}"
+        );
+    }
+    assert_eq!(free_beside_append, all_permits - 1, "no refusal took byte permits");
+    assert_eq!(rotation_slots, 2, "no refusal took a rotation slot");
+    assert_eq!(append.0, StatusCode::OK, "{}", error_code(&append.2));
+    assert_eq!(operations, 2);
+}
+
 /// A write whose upload pauses while `change` runs on `target`.
 async fn write_after_mid_upload_change(
     blob: bool,

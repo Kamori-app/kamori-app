@@ -9,7 +9,7 @@ use std::time::Instant;
 const CLIENT_SERVER_BUDGET: Duration = Duration::from_secs(90);
 const SERVER_ROTATION_BUDGET: Duration = Duration::from_secs(30);
 /// The route's body limit for `rotate-key`.
-const ROTATE_ROUTE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+const ROTATE_ROUTE_BODY_LIMIT: usize = crate::features::spaces::router::ROTATION_BODY_LIMIT;
 
 /// Peak resident set size of this process, in bytes.
 fn peak_rss_bytes() -> u64 {
