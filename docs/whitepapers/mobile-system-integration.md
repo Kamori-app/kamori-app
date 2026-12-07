@@ -119,7 +119,11 @@ Kamori itself never writes data into iCloud or any other third-party cloud.
   source disappears later, for example when iCloud Calendar is turned on
   without merging, syncs show no error: settings show one calm note, Kamori
   tries again on each sync, and the calendar comes back by itself once an
-  on-device source exists again. It never falls back to iCloud.
+  on-device source exists again. It never falls back to iCloud. The same quiet
+  wait follows when iOS refuses to save the calendar into the on-device
+  source. If iOS saves the new calendar somewhere else, Kamori deletes it at
+  once and creates none again until the phone's calendar sources change; a
+  stray calendar it cannot delete appears in settings with a delete action.
 - **Kamori calendar found in a cloud.** If the Kamori calendar turns up in
   iCloud or another synced account, Kamori stops writing to it at once and
   shows a notice. You choose to keep that calendar or to delete it. Deleting
