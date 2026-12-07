@@ -113,6 +113,22 @@ groups:
         annotations:
           summary: Cross-provider ciphertext replication has no success in the last 36 hours
 
+      - alert: KamoriWalArchiveFailing
+        expr: max(kamori_postgres_wal_archive_last_failure_timestamp_seconds) > max(kamori_postgres_wal_archive_last_success_timestamp_seconds)
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: PostgreSQL WAL archiving failed after its last success, so point-in-time recovery is at risk
+
+      - alert: KamoriWalArchiveLagging
+        expr: max(kamori_postgres_wal_archive_pending_segments) > 3
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than three PostgreSQL WAL segments are waiting to be archived
+
   - name: kamori-hosts
     rules:
       - alert: KamoriHostDiskSpaceWarning

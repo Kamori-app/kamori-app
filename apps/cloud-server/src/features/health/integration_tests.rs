@@ -97,6 +97,66 @@ async fn readiness_ignores_valkey() {
     );
 }
 
+async fn metrics_text(app: &Router, state: &AppState) -> String {
+    let (status, metrics) = get(
+        app,
+        "/metrics",
+        Some(&state.config.metrics_bearer_token.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    metrics
+}
+
+#[tokio::test]
+async fn metrics_report_the_wal_archiver() {
+    let (app, state) = app(pool().await, valkey_store("valkey://127.0.0.1:1/0"));
+    let metrics = metrics_text(&app, &state).await;
+    for name in [
+        "kamori_postgres_wal_archive_last_success_timestamp_seconds",
+        "kamori_postgres_wal_archive_last_failure_timestamp_seconds",
+        "kamori_postgres_wal_archive_pending_segments",
+    ] {
+        assert!(
+            metrics.contains(&format!("# TYPE {name} gauge\n")),
+            "missing TYPE for {name}: {metrics}"
+        );
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line.starts_with(&format!("{name} "))),
+            "missing sample for {name}: {metrics}"
+        );
+    }
+    // The test database does not archive WAL.
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line == "kamori_postgres_wal_archive_pending_segments 0"),
+        "pending segments must be 0 without archiving: {metrics}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_endpoint_has_no_dynamic_labels() {
+    let (app, state) = app(pool().await, valkey_store("valkey://127.0.0.1:1/0"));
+    let metrics = metrics_text(&app, &state).await;
+    for name in [
+        "kamori_valkey_up",
+        "kamori_postgres_wal_archive_last_success_timestamp_seconds",
+        "kamori_postgres_wal_archive_last_failure_timestamp_seconds",
+        "kamori_postgres_wal_archive_pending_segments",
+    ] {
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line.starts_with(&format!("{name} "))),
+            "missing {name}: {metrics}"
+        );
+    }
+    assert!(!metrics.contains('{'), "metrics carry labels: {metrics}");
+}
+
 #[tokio::test]
 async fn readiness_is_unavailable_without_postgres() {
     let dead_pool = PgPoolOptions::new()

@@ -1173,3 +1173,39 @@ func TestEdgePreservesApplicationGeneratedCSP(t *testing.T) {
 		t.Fatal("edge must preserve SvelteKit's nonce-bearing CSP instead of replacing it")
 	}
 }
+
+func TestWalArchiveAlertsExist(t *testing.T) {
+	t.Parallel()
+	alerts, err := deploymentAsset("ops/alerts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ name, expr, forDuration, severity string }{
+		{
+			"KamoriWalArchiveFailing",
+			"expr: max(kamori_postgres_wal_archive_last_failure_timestamp_seconds) > max(kamori_postgres_wal_archive_last_success_timestamp_seconds)",
+			"for: 10m",
+			"severity: critical",
+		},
+		{
+			"KamoriWalArchiveLagging",
+			"expr: max(kamori_postgres_wal_archive_pending_segments) > 3",
+			"for: 15m",
+			"severity: warning",
+		},
+	} {
+		start := strings.Index(alerts, "alert: "+want.name)
+		if start < 0 {
+			t.Fatalf("alert %s is missing", want.name)
+		}
+		rule := alerts[start:]
+		if end := strings.Index(rule, "\n\n"); end >= 0 {
+			rule = rule[:end]
+		}
+		for _, required := range []string{want.expr, want.forDuration, want.severity} {
+			if !strings.Contains(rule, required) {
+				t.Fatalf("%s is missing %q:\n%s", want.name, required, rule)
+			}
+		}
+	}
+}

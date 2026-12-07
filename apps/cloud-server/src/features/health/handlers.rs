@@ -124,6 +124,37 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         tracing::error!("effective metrics limits are incomplete");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // `pg_current_wal_lsn()` fails on a standby, so it is only evaluated on a primary.
+    let archiver_row = sqlx::query(
+        r#"
+        SELECT
+            COALESCE(extract(epoch FROM last_archived_time), 0)::bigint AS last_success_epoch,
+            COALESCE(extract(epoch FROM last_failed_time), 0)::bigint AS last_failure_epoch,
+            last_archived_wal,
+            CASE WHEN pg_is_in_recovery() THEN NULL
+                 ELSE pg_walfile_name(pg_current_wal_lsn()) END AS current_wal
+        FROM pg_stat_archiver
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await;
+    let archiver_row = match archiver_row {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::error!(%error, "WAL archiver metrics query failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let wal_pending = match archiver_row.try_get::<Option<String>, _>("current_wal") {
+        Ok(Some(current)) => pending_wal_segments(
+            &current,
+            archiver_row
+                .try_get::<Option<String>, _>("last_archived_wal")
+                .unwrap_or_default()
+                .as_deref(),
+        ),
+        _ => 0,
+    };
     let valkey_up = matches!(
         tokio::time::timeout(Duration::from_secs(1), state.state_store.ping()).await,
         Ok(Ok(()))
@@ -153,6 +184,12 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
             "kamori_postgres_backup_last_success_timestamp_seconds {}\n",
             "# TYPE kamori_blob_replication_last_success_timestamp_seconds gauge\n",
             "kamori_blob_replication_last_success_timestamp_seconds {}\n",
+            "# TYPE kamori_postgres_wal_archive_last_success_timestamp_seconds gauge\n",
+            "kamori_postgres_wal_archive_last_success_timestamp_seconds {}\n",
+            "# TYPE kamori_postgres_wal_archive_last_failure_timestamp_seconds gauge\n",
+            "kamori_postgres_wal_archive_last_failure_timestamp_seconds {}\n",
+            "# TYPE kamori_postgres_wal_archive_pending_segments gauge\n",
+            "kamori_postgres_wal_archive_pending_segments {}\n",
         ),
         u8::from(valkey_up),
         row.try_get::<i64, _>("active_accounts").unwrap_or_default(),
@@ -170,6 +207,13 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
             .unwrap_or_default(),
         row.try_get::<i64, _>("blob_replication_success_epoch")
             .unwrap_or_default(),
+        archiver_row
+            .try_get::<i64, _>("last_success_epoch")
+            .unwrap_or_default(),
+        archiver_row
+            .try_get::<i64, _>("last_failure_epoch")
+            .unwrap_or_default(),
+        wal_pending,
     ));
     (
         [(
@@ -179,4 +223,61 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         output,
     )
         .into_response()
+}
+
+/// Number of a WAL segment file name (`log * 256 + seg`); the timeline is ignored.
+/// Anything that is not a 24-digit hexadecimal segment name, such as
+/// `.history`, `.backup` and `.partial` files, has no number.
+fn wal_segment_number(name: &str) -> Option<u64> {
+    if name.len() != 24 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let log = u64::from_str_radix(&name[8..16], 16).ok()?;
+    let segment = u64::from_str_radix(&name[16..24], 16).ok()?;
+    log.checked_mul(256)?.checked_add(segment)
+}
+
+/// Segments between the last archived one and the current one, exclusive.
+/// Zero without archiving or when the last archived file is not a segment.
+fn pending_wal_segments(current: &str, last_archived: Option<&str>) -> u64 {
+    let (Some(current), Some(last)) = (
+        wal_segment_number(current),
+        last_archived.and_then(wal_segment_number),
+    ) else {
+        return 0;
+    };
+    current.saturating_sub(last).saturating_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_wal_segments_counts_across_a_log_boundary() {
+        assert_eq!(
+            pending_wal_segments("000000010000000100000002", Some("0000000100000000000000FF")),
+            2
+        );
+        assert_eq!(
+            pending_wal_segments("000000010000000000000005", Some("000000010000000000000004")),
+            0
+        );
+        assert_eq!(
+            pending_wal_segments("000000010000000000000005", Some("000000010000000000000009")),
+            0
+        );
+    }
+
+    #[test]
+    fn pending_wal_segments_ignores_history_and_backup_names() {
+        let current = "000000010000000000000010";
+        assert_eq!(pending_wal_segments(current, None), 0);
+        assert_eq!(pending_wal_segments(current, Some("00000002.history")), 0);
+        assert_eq!(
+            pending_wal_segments(current, Some("000000010000000000000008.00000028.backup")),
+            0
+        );
+        assert_eq!(wal_segment_number("000000010000000000000008.partial"), None);
+    }
 }
