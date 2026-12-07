@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.100.0, axum 0.8, tower-http 0.7, sqlx 0.9, redis 1.6 (`tokio-comp`, `connection-manager`), PostgreSQL 18, Valkey 9, wasm-bindgen 0.2.130, LLVM 23.1.6, flutter_rust_bridge 2.13.0, Bun 1.4.5, Playwright 1.65.1, Flutter 3.47.0, Go (infra).
 
-**Spec:** `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`: «Решения владельца», «Этап 3. Сервер» с «Готово, когда», «Этап 3Б» (зависит от W18), строки реестра S1–S12, D6, D9, W15, W18, W20, W27 и «Переносы из плана 2Б» → «Этап 3». Ревью плана: `.superpowers/research/plans/stage-3-plan-review.md` (В1–В11, М1–М15 и «Оценка решений владельца и выводов контроллера» внесены).
+**Spec:** `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`: «Решения владельца», «Этап 3. Сервер» с «Готово, когда», «Этап 3Б» (зависит от W18), строки реестра S1–S12, D6, D9, W15, W18, W20, W27 и «Переносы из плана 2Б» → «Этап 3». План проверен моделью Fable в три прохода (11 важных и 15 мелких замечаний, оценка решений владельца, финальная проверка); все учтены, решения — в «Итогах».
 
 ## Границы
 
