@@ -440,7 +440,7 @@ async fn a_rotation_updates_the_space_and_account_rows_a_fixed_number_of_times()
 }
 
 /// Waits until a backend of `label` sleeps in `pg_sleep`.
-async fn sleeping(pool: &PgPool, label: &str) {
+pub(super) async fn sleeping(pool: &PgPool, label: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let asleep: bool = sqlx::query_scalar(
@@ -524,6 +524,14 @@ async fn a_retry_behind_a_running_rotation_is_busy_not_internal() {
         (status, error_code(&response).as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, "server_busy"),
         "after {waited:?}"
+    );
+    // The database's refusal, not the rotation budget's: the retry has a
+    // session of its own and the second slot.
+    assert_eq!(
+        rmp_serde::from_slice::<ErrorResponse>(&response)
+            .unwrap()
+            .message,
+        "the server is busy, retry later"
     );
     assert_eq!(
         headers

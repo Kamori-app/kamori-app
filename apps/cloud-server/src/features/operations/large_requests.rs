@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use std::{convert::Infallible, time::Instant};
 use tokio::sync::oneshot;
 
-use super::rotation_bench::{error_code, rotation_request_body, snapshot_of, space_state};
+use super::rotation_bench::{
+    error_code, rotation_request_body, sleeping, snapshot_of, space_state,
+};
 
 /// The longest any request of these tests may take to be answered.
 const ANSWER: Duration = Duration::from_secs(20);
@@ -804,6 +806,97 @@ async fn a_dropped_rotation_frees_its_session_slot() {
     assert_eq!(free_after_drop, 2, "a dropped rotation frees its slot");
     assert_eq!(retried.0, StatusCode::OK, "{}", error_code(&retried.2));
     assert_eq!(epoch, 2);
+}
+
+/// A rotation keeps its slot and its session's mark for its whole request,
+/// including its transaction, not only while its body is read.
+#[tokio::test]
+async fn a_rotation_keeps_its_slot_through_its_transaction() {
+    let (admin, pool, schema) = admission_database().await;
+    // The rotation stops right after its epoch row, inside its transaction,
+    // until the gate opens.
+    sqlx::raw_sql(
+        r#"
+        CREATE TABLE rotation_gate (opened BOOLEAN NOT NULL);
+        CREATE FUNCTION hold_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            WHILE NOT EXISTS (SELECT 1 FROM rotation_gate) LOOP
+                PERFORM pg_sleep(0.01);
+            END LOOP;
+            RETURN NULL;
+        END;
+        $$;
+        CREATE TRIGGER hold_rotation AFTER INSERT ON security_space_epochs
+        FOR EACH ROW EXECUTE FUNCTION hold_rotation();
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    append_operation(&pool, owner, &base, 1_000_000, 1_000_000)
+        .await
+        .unwrap();
+    let space = base.space_id;
+    let snapshot = snapshot_of(&base, base.stream_id, vec![3; 32]);
+    let body = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
+    let label = format!("slot-through-transaction-{owner}");
+    let server = admission_pool(&schema, &label, 4).await;
+    let api = http(&server).await;
+    let session = Uuid::new_v4();
+    let uri = format!("/spaces/{space}/rotate-key");
+
+    let first = send(
+        &api,
+        uri.clone(),
+        &fresh_token(&api, owner, session),
+        body.len(),
+        Body::from(body.clone()),
+    );
+    sleeping(&pool, &label).await;
+    let held = api
+        .state
+        .active_rotation_sessions
+        .lock()
+        .unwrap()
+        .contains(&session);
+    let free = api.state.rotation_semaphore.available_permits();
+    let same_session = answer(send(
+        &api,
+        uri,
+        &fresh_token(&api, owner, session),
+        body.len(),
+        Body::from(body),
+    ))
+    .await;
+    sqlx::query("INSERT INTO rotation_gate VALUES (true)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = answer(first).await;
+    let held_after = api
+        .state
+        .active_rotation_sessions
+        .lock()
+        .unwrap()
+        .contains(&session);
+    let free_after = api.state.rotation_semaphore.available_permits();
+    server.close().await;
+    drop_admission_database(&admin, pool, &schema).await;
+
+    assert!(held, "the session stays marked during the transaction");
+    assert_eq!(free, 1, "the slot stays taken during the transaction");
+    assert_busy(&same_session, "the same session during the transaction");
+    assert_eq!(
+        rmp_serde::from_slice::<ErrorResponse>(&same_session.2)
+            .unwrap()
+            .message,
+        "a key rotation of this session is already in progress"
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", error_code(&first.2));
+    assert!(!held_after, "a finished rotation frees its session");
+    assert_eq!(free_after, 2, "a finished rotation frees its slot");
 }
 
 // --- Body read deadlines ----------------------------------------------------

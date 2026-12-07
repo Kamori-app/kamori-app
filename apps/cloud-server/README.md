@@ -311,14 +311,6 @@ Important settings:
   past its deadline is answered 408 `request_timeout`; a body over a route's
   size limit 413 `payload_too_large`. Caddy's `read_body` (12 minutes) must
   stay above the maximum.
-
-The large routes (`POST /operations`, `POST /spaces/{id}/blobs`,
-`POST /spaces/{id}/rotate-key` and `POST /spaces/{id}/members/{user}/revoke`)
-check the access token and the session once, before the body is read. After
-the body, the server re-checks only the session row, its device and the
-account block in the database (and membership in the transaction): an access
-token that expires during a long upload does not refuse it (`docs/CAVEATS.md`,
-C53).
 - `KAMORI_MAX_BLOB_BYTES` (default `26214400`)
 - `KAMORI_ACCOUNT_STORAGE_BYTES` (default `5000000000`)
 - `KAMORI_OWNER_MONTHLY_EGRESS_BYTES` (default `10000000000`)
@@ -364,6 +356,14 @@ C53).
       - `KAMORI_WEB_REFRESH_COOKIE_NAME=kamori_rt`
       - `KAMORI_WEB_CSRF_COOKIE_NAME=kamori_csrf`
     - or use `apps/cloud-server/.env.web-dev.example` as a baseline.
+
+The large routes (`POST /operations`, `POST /spaces/{id}/blobs`,
+`POST /spaces/{id}/rotate-key` and `POST /spaces/{id}/members/{user}/revoke`)
+check the access token and the session once, before the body is read. After
+the body, the server re-checks only the session row, its device and the
+account block in the database (and membership in the transaction): an access
+token that expires during a long upload does not refuse it (`docs/CAVEATS.md`,
+C53).
 
 CORS:
 - `KAMORI_CORS_ALLOW_ORIGINS` (consumer API only)

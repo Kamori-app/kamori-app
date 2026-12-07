@@ -199,6 +199,9 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
     request
         .extensions_mut()
         .insert(AdmittedSession::from(&principal));
+    // The guard holds the rotation's slot for the whole request, its
+    // transaction included; the blocking jobs hold their own clones past it.
+    let _rotation_hold = rotation.clone();
     if let Some(rotation) = rotation {
         request.extensions_mut().insert(rotation);
     }
