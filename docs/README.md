@@ -10,6 +10,8 @@ decisions and implementation-facing documentation.
   desktop DAV papers.
 - `runbooks/` — hosted deployment, recovery, client-release, and evidence
   procedures.
+- `runbooks/owner-manual-checks.md` — the owner's manual checks on real
+  devices and browsers, run once after all completion stages.
 
 Historical v1/v2/v3 documents were removed intentionally. Git history is the
 only project history; archived documents are not normative.

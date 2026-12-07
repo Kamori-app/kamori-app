@@ -140,7 +140,8 @@ Kamori itself never writes data into iCloud or any other third-party cloud.
 Status: the iOS and Android checks are covered by automated tests against the
 plugin channels, not yet by a run on a real iPhone with iCloud Calendar on and
 off or on a real Android phone. Until then, treat both calendar channels as not
-verified on a device.
+verified on a device. The checks are listed in
+[`docs/runbooks/owner-manual-checks.md`](../runbooks/owner-manual-checks.md).
 
 ## Contacts are paused
 

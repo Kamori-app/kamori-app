@@ -512,7 +512,8 @@ has a contacts store of its own: existing copies stay in place under a
 persistent notice, and removal deletes only an Android card made of a single
 raw contact whose content equals the Kamori copy in every property. The enable
 dialog warns that copies reach device backups and other apps with permission.
-The calendar channels are not verified on a real iPhone or Android phone yet.
+The calendar channels are not verified on a real iPhone or Android phone yet
+(`docs/runbooks/owner-manual-checks.md`).
 An integration choice is persisted before plaintext projection begins; after
 an interrupted projection the collection remains visibly enabled and is
 reconciled on the next sync instead of being reported as disabled.

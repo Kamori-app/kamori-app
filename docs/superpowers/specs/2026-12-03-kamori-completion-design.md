@@ -306,6 +306,10 @@ Kamori — личный проект владельца. Цель владель
 
 Что не входит в этапы 1–7 (решения 16 и 23), записано в [`docs/ROADMAP.md`](../../ROADMAP.md), раздел «After the completion stages».
 
+## Ручные проверки владельца
+
+Все ручные проверки владелец проводит после всех этапов и ревью кода; ни один PR их не ждёт. Список с этапом каждой проверки — [`docs/runbooks/owner-manual-checks.md`](../../runbooks/owner-manual-checks.md). Пока проверка не проведена, путь помечен как «на устройстве не проверен».
+
 ## Реестр дефектов
 
 Пути сокращены: `core` — `packages/crypto-core-lib/src`, `lbr` — `core/local_bridge_runner`, `desk` — `apps/kamori-desktop/src-tauri/src`, `srv` — `apps/cloud-server/src`, `web` — `apps/web-frontend/src`, `mob` — `apps/kamori-mobile/lib/src`.
