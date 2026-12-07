@@ -9,19 +9,19 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{FromRequestParts, Request, State},
-    http::{Method, StatusCode, header, request::Parts},
+    extract::{Request, State},
+    http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::timeout::{DeadlineBody, TimeoutBody};
 use uuid::Uuid;
 
 use crate::{
     features::common::{
-        AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_principal, payload_too_large,
-        server_busy, unauthenticated, with_retry_after,
+        AdmittedSession, ErrorResponse, MsgPack, authorize_principal, payload_too_large,
+        server_busy, with_retry_after,
     },
     platform::{inflight::ShareRefusal, state::AppState},
 };
@@ -122,9 +122,13 @@ impl Drop for SessionMark {
     }
 }
 
-/// One of the process's rotation slots, held by a rotation from admission
-/// until its last part ends: the request, or a blocking job of it that
-/// outlives the request after a timeout or a dropped connection. The
+/// How long a rotation whose body has arrived waits for a slot before it is
+/// answered `server_busy`.
+const ROTATION_SLOT_WAIT: Duration = Duration::from_secs(10);
+
+/// One of the process's rotation slots, held by a rotation from the end of
+/// its body until its last part ends: the request, or a blocking job of it
+/// that outlives the request after a timeout or a dropped connection. The
 /// session's mark goes with it.
 struct RotationSlot {
     _permit: OwnedSemaphorePermit,
@@ -138,30 +142,22 @@ pub struct RotationPermit {
     _slot: Arc<RotationSlot>,
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for RotationPermit {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<RotationPermit>()
-            .cloned()
-            .ok_or_else(|| unauthenticated("request was not admitted"))
-    }
-}
-
-/// Takes a rotation slot for `session_id`: one rotation per session, and at
-/// most `KAMORI_MAX_CONCURRENT_ROTATIONS` per process.
-fn take_rotation_slot(state: &AppState, session_id: Uuid) -> Result<RotationPermit, Response> {
-    let Some(session) = SessionMark::take(&state.active_rotation_sessions, session_id) else {
-        return Err(with_retry_after(server_busy(
+/// Takes a rotation slot for `session_id`: one rotation per session, refused
+/// at once, and at most `slots` per process, waited for up to `wait`. Past
+/// either the answer is 503 `server_busy` with `Retry-After`.
+async fn acquire_rotation_slot(
+    slots: &Arc<Semaphore>,
+    sessions: &Arc<Mutex<HashSet<Uuid>>>,
+    session_id: Uuid,
+    wait: Duration,
+) -> Result<RotationPermit, Response> {
+    let Some(session) = SessionMark::take(sessions, session_id) else {
+        return Err(busy(
             "a key rotation of this session is already in progress",
-        )));
+        ));
     };
-    let Ok(permit) = state.rotation_semaphore.clone().try_acquire_owned() else {
-        return Err(with_retry_after(server_busy(
-            "key rotation concurrency limit reached",
-        )));
+    let Ok(Ok(permit)) = tokio::time::timeout(wait, slots.clone().acquire_owned()).await else {
+        return Err(busy("key rotation concurrency limit reached"));
     };
     Ok(RotationPermit {
         _slot: Arc::new(RotationSlot {
@@ -169,6 +165,22 @@ fn take_rotation_slot(state: &AppState, session_id: Uuid) -> Result<RotationPerm
             _session: session,
         }),
     })
+}
+
+/// Takes the rotation slot of an admitted rotation whose body has been read,
+/// before its database work: a slow body holds only its share of the request
+/// budget, never one of the `KAMORI_MAX_CONCURRENT_ROTATIONS` slots.
+pub(crate) async fn take_rotation_slot(
+    state: &AppState,
+    admitted: &AdmittedSession,
+) -> Result<RotationPermit, Response> {
+    acquire_rotation_slot(
+        &state.rotation_semaphore,
+        &state.active_rotation_sessions,
+        admitted.session_id,
+        ROTATION_SLOT_WAIT,
+    )
+    .await
 }
 
 pub async fn enforce(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -219,14 +231,6 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
         Ok(share) => share,
         Err(refusal) => return busy(refusal.large_request_message()),
     };
-    let rotation = if is_rotation(request.uri().path()) {
-        match take_rotation_slot(&state, principal.session_id) {
-            Ok(permit) => Some(permit),
-            Err(refusal) => return refusal,
-        }
-    } else {
-        None
-    };
     let Ok(_request_permit) = state.large_request_semaphore.clone().try_acquire_owned() else {
         return busy("large request concurrency limit reached");
     };
@@ -249,12 +253,6 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
     request
         .extensions_mut()
         .insert(AdmittedSession::from(&principal));
-    // The guard holds the rotation's slot for the whole request, its
-    // transaction included; the blocking jobs hold their own clones past it.
-    let _rotation_hold = rotation.clone();
-    if let Some(rotation) = rotation {
-        request.extensions_mut().insert(rotation);
-    }
     // The body's deadline counts from admission and follows the declared
     // length: a small body gets the small routes' deadline.
     let request = with_body_deadline(
@@ -268,6 +266,67 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busy_message(refusal: Response) -> (StatusCode, Option<String>) {
+        (
+            refusal.status(),
+            refusal
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rotation_waits_for_a_slot_at_most_its_bound() {
+        let slots = Arc::new(Semaphore::new(1));
+        let sessions = Arc::new(Mutex::new(HashSet::new()));
+        let first = Uuid::new_v4();
+        let held = acquire_rotation_slot(&slots, &sessions, first, Duration::from_millis(50))
+            .await
+            .unwrap();
+
+        // The same session is refused at once, without waiting.
+        let started = tokio::time::Instant::now();
+        let same = acquire_rotation_slot(&slots, &sessions, first, Duration::from_secs(5))
+            .await
+            .err()
+            .expect("one rotation per session");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            busy_message(same),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("5".to_string()))
+        );
+
+        // Another session waits for the bound, then is busy and unmarked.
+        let second = Uuid::new_v4();
+        let started = tokio::time::Instant::now();
+        let refused = acquire_rotation_slot(&slots, &sessions, second, Duration::from_millis(200))
+            .await
+            .err()
+            .expect("no slot within the bound");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(
+            busy_message(refused),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("5".to_string()))
+        );
+        assert!(!sessions.lock().unwrap().contains(&second));
+
+        // A slot freed during the wait is taken.
+        let waiter = tokio::spawn({
+            let (slots, sessions) = (slots.clone(), sessions.clone());
+            async move {
+                acquire_rotation_slot(&slots, &sessions, second, Duration::from_secs(5))
+                    .await
+                    .is_ok()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+        assert!(waiter.await.unwrap(), "a freed slot is taken by the waiter");
+        assert!(!sessions.lock().unwrap().contains(&first));
+    }
 
     #[test]
     fn only_large_authenticated_writes_are_guarded() {

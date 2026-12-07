@@ -756,55 +756,44 @@ fn assert_busy(answer: &Answer, what: &str) {
     );
 }
 
+/// A rotation whose body is still arriving holds no rotation slot and no
+/// session mark: two slow bodies do not keep a complete rotation out, and an
+/// append of another space is not busy beside them.
 #[tokio::test]
-async fn slow_rotations_do_not_make_appends_busy() {
+async fn slow_rotation_bodies_do_not_block_a_complete_rotation() {
     let pool = test_pool().await;
     let api = unchecked_api(patient).await;
     assert_eq!(api.state.config.max_concurrent_rotations, 2);
     let fixture = Fixture::new(&pool).await;
+    let neighbour = Fixture::new(&pool).await;
     let owner = fixture.owner;
     let length = fixture.rotation_body().len();
-    let first_session = Uuid::new_v4();
 
-    // One rotation hangs on its body; a slot is still free, so the second
-    // rotation of the same session is refused for the session alone.
-    let (body, mut first_gate) = stalled(fixture.rotation_body());
-    let first = send(
-        &api,
-        fixture.rotation_uri(),
-        &fresh_token(&api, owner, first_session),
-        length,
-        body,
-    );
-    first_gate.pulled().await;
-    let same_session = answer(send(
-        &api,
-        fixture.rotation_uri(),
-        &fresh_token(&api, owner, first_session),
-        length,
-        Body::from(fixture.rotation_body()),
-    ))
-    .await;
-
-    // A second session's rotation hangs too: both slots are taken.
-    let (body, mut second_gate) = stalled(fixture.rotation_body());
-    let second = send(
-        &api,
-        fixture.rotation_uri(),
-        &fresh_token(&api, owner, Uuid::new_v4()),
-        length,
-        body,
-    );
-    second_gate.pulled().await;
-    let append_body = append_body(&fixture.operation());
+    // Two rotations of two sessions hang on their bodies.
+    let mut slow = Vec::new();
+    for _ in 0..2 {
+        let (body, mut gate) = stalled(fixture.rotation_body());
+        slow.push(send(
+            &api,
+            fixture.rotation_uri(),
+            &fresh_token(&api, owner, Uuid::new_v4()),
+            length,
+            body,
+        ));
+        gate.pulled().await;
+    }
+    let free_slots = api.state.rotation_semaphore.available_permits();
+    let marked = api.state.active_rotation_sessions.lock().unwrap().len();
+    let append_body = append_body(&neighbour.operation());
     let append = answer(send(
         &api,
         "/operations".to_string(),
-        &fresh_token(&api, owner, Uuid::new_v4()),
+        &fresh_token(&api, neighbour.owner, Uuid::new_v4()),
         append_body.len(),
         Body::from(append_body),
     ))
     .await;
+    // A third rotation whose body is complete is committed beside them.
     let third = answer(send(
         &api,
         fixture.rotation_uri(),
@@ -813,35 +802,147 @@ async fn slow_rotations_do_not_make_appends_busy() {
         Body::from(fixture.rotation_body()),
     ))
     .await;
-    first.abort();
-    second.abort();
-    let _ = first.await;
-    let _ = second.await;
+    for request in &slow {
+        request.abort();
+    }
+    for request in slow {
+        let _ = request.await;
+    }
     let epoch = space_state(&pool, fixture.space()).await.0;
     fixture.remove(&pool).await;
+    neighbour.remove(&pool).await;
 
-    assert_busy(&same_session, "a second rotation of the same session");
+    assert_eq!(free_slots, 2, "a body being read holds no rotation slot");
+    assert_eq!(marked, 0, "a body being read marks no session");
     assert_eq!(append.0, StatusCode::OK, "{}", error_code(&append.2));
-    assert_busy(&third, "a third rotation beside two slow ones");
-    assert_eq!(epoch, 1, "no refused rotation may be committed");
+    assert_eq!(third.0, StatusCode::OK, "{}", error_code(&third.2));
+    assert_eq!(epoch, 2, "the complete rotation is committed");
 }
 
+/// A rotation dropped while its body arrives gives back its session's and
+/// account's places and the process's budgets; it never held a slot.
 #[tokio::test]
-async fn a_dropped_rotation_frees_its_session_slot() {
+async fn a_rotation_dropped_mid_body_frees_its_shares() {
     let pool = test_pool().await;
     let api = unchecked_api(patient).await;
     let fixture = Fixture::new(&pool).await;
-    let session = Uuid::new_v4();
+    let all_bytes = api.state.request_byte_semaphore.available_permits();
+    let all_large = api.state.large_request_semaphore.available_permits();
     let length = fixture.rotation_body().len();
     let (body, mut gate) = stalled(fixture.rotation_body());
     let dropped = send(
         &api,
         fixture.rotation_uri(),
-        &fresh_token(&api, fixture.owner, session),
+        &fresh_token(&api, fixture.owner, Uuid::new_v4()),
         length,
         body,
     );
     gate.pulled().await;
+    let shares_while_held = api.state.large_request_shares.tracked();
+    let slots_while_held = api.state.rotation_semaphore.available_permits();
+
+    // The client goes away: the request's future is dropped mid-body.
+    dropped.abort();
+    let _ = dropped.await;
+    let shares_after = api.state.large_request_shares.tracked();
+    let budgets_after = (
+        api.state.request_byte_semaphore.available_permits(),
+        api.state.large_request_semaphore.available_permits(),
+    );
+    fixture.remove(&pool).await;
+
+    assert_eq!(shares_while_held, (1, 1), "the session and account hold a place");
+    assert_eq!(slots_while_held, 2, "a body being read holds no rotation slot");
+    assert_eq!(shares_after, (0, 0), "a dropped rotation frees its places");
+    assert_eq!(budgets_after, (all_bytes, all_large));
+}
+
+/// Stops every rotation of `pool`'s schema right after its epoch row, inside
+/// its transaction, until `rotation_gate` gets a row.
+async fn gate_rotations(pool: &PgPool) {
+    sqlx::raw_sql(
+        r#"
+        CREATE TABLE rotation_gate (opened BOOLEAN NOT NULL);
+        CREATE FUNCTION hold_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            WHILE NOT EXISTS (SELECT 1 FROM rotation_gate) LOOP
+                PERFORM pg_sleep(0.01);
+            END LOOP;
+            RETURN NULL;
+        END;
+        $$;
+        CREATE TRIGGER hold_rotation AFTER INSERT ON security_space_epochs
+        FOR EACH ROW EXECUTE FUNCTION hold_rotation();
+        "#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn open_rotation_gate(pool: &PgPool) {
+    sqlx::query("INSERT INTO rotation_gate VALUES (true)")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Waits until `count` backends of `label` sleep at the rotation gate.
+async fn asleep_at_gate(pool: &PgPool, label: &str, count: i64) {
+    tokio::time::timeout(ANSWER, async {
+        loop {
+            let asleep: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event = 'PgSleep'",
+            )
+            .bind(label)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if asleep >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} rotations of {label} must reach the gate"));
+}
+
+/// A space of its own owner with one operation, and that owner's rotation
+/// body for it.
+async fn rotation_space(pool: &PgPool) -> (Uuid, Uuid, Vec<u8>) {
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(pool, owner).await;
+    append_operation(pool, owner, &base, 1_000_000, 1_000_000)
+        .await
+        .unwrap();
+    let snapshot = snapshot_of(&base, base.stream_id, vec![3; 32]);
+    let body = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
+    (owner, base.space_id, body)
+}
+
+/// A rotation dropped inside its transaction gives back its slot and its
+/// session's mark at once; the same session's retry then goes through.
+/// (Protective: the slot was held through the transaction before too.)
+#[tokio::test]
+async fn a_rotation_dropped_in_its_transaction_frees_its_slot() {
+    let (admin, pool, schema) = admission_database().await;
+    gate_rotations(&pool).await;
+    let (owner, space, body) = rotation_space(&pool).await;
+    let label = format!("dropped-in-transaction-{owner}");
+    let server = admission_pool(&schema, &label, 4).await;
+    let api = http(&server).await;
+    let session = Uuid::new_v4();
+    let uri = format!("/spaces/{space}/rotate-key");
+
+    let dropped = send(
+        &api,
+        uri.clone(),
+        &fresh_token(&api, owner, session),
+        body.len(),
+        Body::from(body.clone()),
+    );
+    asleep_at_gate(&pool, &label, 1).await;
     let held = api
         .state
         .active_rotation_sessions
@@ -849,16 +950,6 @@ async fn a_dropped_rotation_frees_its_session_slot() {
         .unwrap()
         .contains(&session);
     let free_while_held = api.state.rotation_semaphore.available_permits();
-    let refused = answer(send(
-        &api,
-        fixture.rotation_uri(),
-        &fresh_token(&api, fixture.owner, session),
-        length,
-        Body::from(fixture.rotation_body()),
-    ))
-    .await;
-
-    // The client goes away: the request's future is dropped mid-body.
     dropped.abort();
     let _ = dropped.await;
     let held_after_drop = api
@@ -868,24 +959,81 @@ async fn a_dropped_rotation_frees_its_session_slot() {
         .unwrap()
         .contains(&session);
     let free_after_drop = api.state.rotation_semaphore.available_permits();
+    open_rotation_gate(&pool).await;
     let retried = answer(send(
         &api,
-        fixture.rotation_uri(),
-        &fresh_token(&api, fixture.owner, session),
-        length,
-        Body::from(fixture.rotation_body()),
+        uri,
+        &fresh_token(&api, owner, session),
+        body.len(),
+        Body::from(body),
     ))
     .await;
-    let epoch = space_state(&pool, fixture.space()).await.0;
-    fixture.remove(&pool).await;
+    let epoch: i32 = sqlx::query_scalar("SELECT current_key_epoch FROM security_spaces WHERE id=$1")
+        .bind(space)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    server.close().await;
+    drop_admission_database(&admin, pool, &schema).await;
 
-    assert!(held, "the session is marked while its rotation is in flight");
+    assert!(held, "the session is marked during the transaction");
     assert_eq!(free_while_held, 1);
-    assert_busy(&refused, "the same session while its rotation is in flight");
     assert!(!held_after_drop, "a dropped rotation frees its session");
     assert_eq!(free_after_drop, 2, "a dropped rotation frees its slot");
     assert_eq!(retried.0, StatusCode::OK, "{}", error_code(&retried.2));
     assert_eq!(epoch, 2);
+}
+
+/// A rotation whose body has arrived waits for a slot while both are taken,
+/// instead of being refused at once after its upload.
+#[tokio::test]
+async fn a_complete_rotation_waits_for_a_free_slot() {
+    let (admin, pool, schema) = admission_database().await;
+    gate_rotations(&pool).await;
+    let label = format!("slot-wait-{}", Uuid::new_v4());
+    let server = admission_pool(&schema, &label, 6).await;
+    let api = http(&server).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (owner, space, body) = rotation_space(&pool).await;
+        held.push(send(
+            &api,
+            format!("/spaces/{space}/rotate-key"),
+            &fresh_token(&api, owner, Uuid::new_v4()),
+            body.len(),
+            Body::from(body),
+        ));
+    }
+    asleep_at_gate(&pool, &label, 2).await;
+    let free_while_held = api.state.rotation_semaphore.available_permits();
+    let (owner, space, body) = rotation_space(&pool).await;
+    let mut waiting = send(
+        &api,
+        format!("/spaces/{space}/rotate-key"),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        body.len(),
+        Body::from(body),
+    );
+    // Still unanswered after a second: it waits for a slot.
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut waiting).await;
+    open_rotation_gate(&pool).await;
+    let (early, waited) = match early {
+        Ok(answered) => {
+            let answered = answered.unwrap();
+            (Some((answered.0, error_code(&answered.2))), answered)
+        }
+        Err(_) => (None, answer(waiting).await),
+    };
+    for request in held {
+        let held = answer(request).await;
+        assert_eq!(held.0, StatusCode::OK, "{}", error_code(&held.2));
+    }
+    server.close().await;
+    drop_admission_database(&admin, pool, &schema).await;
+
+    assert_eq!(free_while_held, 0);
+    assert_eq!(early, None, "a complete rotation waits for a slot");
+    assert_eq!(waited.0, StatusCode::OK, "{}", error_code(&waited.2));
 }
 
 /// A rotation keeps its slot and its session's mark for its whole request,

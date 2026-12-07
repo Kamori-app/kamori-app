@@ -222,9 +222,10 @@ pub(crate) async fn rotate_key(
     })
 }
 
-/// `slot` is the rotation's hold on the process's rotation budget; each
-/// blocking job takes a clone, so a rotation whose request ends (a timeout or
-/// a dropped connection) keeps its slot until its CPU work ends too.
+/// `slot` is the rotation's hold on the process's rotation budget, kept here
+/// until the transaction ends; each blocking job takes a clone, so a rotation
+/// whose request ends (a timeout or a dropped connection) keeps its slot
+/// until its CPU work ends too.
 async fn rotate_space_key(
     state: &AppState,
     admitted: &AdmittedSession,
@@ -367,6 +368,7 @@ async fn rotate_space_key(
         .map_err(database_error)?;
     let signers = {
         let request = request.clone();
+        let slot = slot.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             verify_rotation_snapshots(&request.snapshots, &signers).map(|()| signers)

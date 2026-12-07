@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     features::common::{AdmittedSession, ApiError, MsgPack, server_busy, with_retry_after},
-    platform::{request_guard::RotationPermit, state::AppState},
+    platform::{request_guard::take_rotation_slot, state::AppState},
 };
 
 use super::{
@@ -105,13 +105,16 @@ async fn bounded_rotation<T>(
     }
 }
 
+/// The rotation handlers take their slot once the body has been read (the
+/// `MsgPack` extractor), before `bounded_rotation`: the wait for a slot does
+/// not count against the processing limit.
 pub async fn revoke_member(
     State(state): State<AppState>,
     admitted: AdmittedSession,
-    slot: RotationPermit,
     Path((space_id, user_id)): Path<(Uuid, Uuid)>,
     MsgPack(request): MsgPack<RevokeSpaceMemberRequest>,
 ) -> Result<MsgPack<RevokeSpaceMemberResponse>, Response> {
+    let slot = take_rotation_slot(&state, &admitted).await?;
     bounded_rotation(services::revoke_member(
         &state, &admitted, slot, space_id, user_id, request,
     ))
@@ -121,10 +124,10 @@ pub async fn revoke_member(
 pub async fn rotate_key(
     State(state): State<AppState>,
     admitted: AdmittedSession,
-    slot: RotationPermit,
     Path(space_id): Path<Uuid>,
     MsgPack(request): MsgPack<RotateSpaceKeyRequest>,
 ) -> Result<MsgPack<RotateSpaceKeyResponse>, Response> {
+    let slot = take_rotation_slot(&state, &admitted).await?;
     bounded_rotation(services::rotate_key(
         &state, &admitted, slot, space_id, request,
     ))

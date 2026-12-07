@@ -319,10 +319,14 @@ Important settings:
   exceed `KAMORI_MAX_INFLIGHT_REQUEST_BYTES`.
 - `KAMORI_MAX_CONCURRENT_ROTATIONS` (default `2` per process, at most
   `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS`; key rotations and member removals
-  whose body is being read or processed. One rotation per session at a time.
-  Past either limit the request is refused before its body with 503
-  `server_busy` and `Retry-After: 5`. A rotation keeps its slot until its CPU
-  work ends, even after its request timed out or its client went away.)
+  being processed. A rotation takes its slot once its body has been read, so
+  a slow upload holds only its share of the request budget. One rotation per
+  session at a time: a second one of the same session is refused at once. A
+  rotation that finds both slots taken waits up to 10 s for one, then gets
+  503 `server_busy` and `Retry-After: 5`, after its upload; the client
+  repeats the same request. A rotation keeps its slot until its transaction
+  and its CPU work end, even after its request timed out or its client went
+  away.)
 - `KAMORI_BODY_IDLE_TIMEOUT_SECONDS` (default `30`; the longest pause between
   two parts of any request body)
 - `KAMORI_SMALL_BODY_TIMEOUT_SECONDS` (default `30`; the whole body of a route
