@@ -12,12 +12,12 @@ use uuid::Uuid;
 use crate::{
     features::{
         common::{
-            ApiError, authorize_session, bad_request, conflict, database_error, internal_error,
-            unauthorized,
+            AdmittedSession, ApiError, authorize_admitted, authorize_session, bad_request,
+            conflict, database_error, internal_error, unauthorized,
         },
         workspaces::repositories::ensure_personal_workspace_for_user,
     },
-    platform::state::AppState,
+    platform::{request_guard::RotationPermit, state::AppState},
 };
 
 use super::{
@@ -192,12 +192,14 @@ pub(crate) async fn list_devices(
 
 pub(crate) async fn revoke_member(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
+    slot: RotationPermit,
     space_id: Uuid,
     user_id: Uuid,
     request: RevokeSpaceMemberRequest,
 ) -> Result<RevokeSpaceMemberResponse, ApiError> {
-    let key_epoch = rotate_space_key(state, headers, space_id, Some(user_id), request).await?;
+    let key_epoch =
+        rotate_space_key(state, admitted, slot, space_id, Some(user_id), request).await?;
     Ok(RevokeSpaceMemberResponse {
         revoked: true,
         key_epoch,
@@ -206,25 +208,30 @@ pub(crate) async fn revoke_member(
 
 pub(crate) async fn rotate_key(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
+    slot: RotationPermit,
     space_id: Uuid,
     request: RotateSpaceKeyRequest,
 ) -> Result<RotateSpaceKeyResponse, ApiError> {
-    let key_epoch = rotate_space_key(state, headers, space_id, None, request).await?;
+    let key_epoch = rotate_space_key(state, admitted, slot, space_id, None, request).await?;
     Ok(RotateSpaceKeyResponse {
         rotated: true,
         key_epoch,
     })
 }
 
+/// `slot` is the rotation's hold on the process's rotation budget; each
+/// blocking job takes a clone, so a rotation whose request ends (a timeout or
+/// a dropped connection) keeps its slot until its CPU work ends too.
 async fn rotate_space_key(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
+    slot: RotationPermit,
     space_id: Uuid,
     target_user_id: Option<Uuid>,
     request: RotateSpaceKeyRequest,
 ) -> Result<u32, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
+    let actor_id = authorize_admitted(state, admitted).await?;
     if space_id.is_nil()
         || request.rotation_id.is_nil()
         || target_user_id.is_some_and(|user_id| user_id.is_nil())
@@ -311,7 +318,9 @@ async fn rotate_space_key(
     let request = Arc::new(request);
     let request_hash = {
         let request = request.clone();
+        let slot = slot.clone();
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             rotation_request_hash(space_id, target_user_id, &request)
         })
         .await
@@ -357,6 +366,7 @@ async fn rotate_space_key(
     let signers = {
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             verify_rotation_snapshots(&request.snapshots, &signers).map(|()| signers)
         })
         .await

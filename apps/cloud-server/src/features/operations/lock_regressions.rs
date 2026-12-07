@@ -1149,16 +1149,14 @@ async fn reader_pool() -> PgPool {
     pool
 }
 
-fn session(state: &AppState, user: Uuid) -> axum::http::HeaderMap {
-    let token = state
-        .issue_access_token(user, &format!("oplog-{user}"), Uuid::new_v4())
-        .unwrap();
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {token}").parse().unwrap(),
-    );
-    headers
+/// A write's admission as the request guard grants it; `http` trusts any
+/// session, so no session row is needed.
+fn admitted(user: Uuid) -> crate::features::common::AdmittedSession {
+    crate::features::common::AdmittedSession {
+        user_id: user,
+        session_id: Uuid::new_v4(),
+        device_id: None,
+    }
 }
 
 #[tokio::test]
@@ -1296,12 +1294,12 @@ async fn a_reader_write_is_refused_without_locking_the_space() {
     let (reader, device, key) = other_user(&pool, [32; 32]).await;
     join(&pool, space, reader, "reader", "active").await;
     let operation = authored(&base, device, &key);
-    let headers = session(&api.state, reader);
+    let admitted = admitted(reader);
 
     let (locker, lock) = lock_space(space, reader).await;
     let answer = tokio::time::timeout(
         UNLOCKED_ANSWER,
-        crate::features::operations::services::append(&api.state, &headers, operation),
+        crate::features::operations::services::append(&api.state, &admitted, operation),
     )
     .await;
     lock.rollback().await.unwrap();
@@ -1334,12 +1332,12 @@ async fn a_stale_epoch_write_is_refused_without_locking_the_space() {
         .execute(&pool)
         .await
         .unwrap();
-    let headers = session(&api.state, owner);
+    let admitted = admitted(owner);
 
     let (locker, lock) = lock_space(space, owner).await;
     let answer = tokio::time::timeout(
         UNLOCKED_ANSWER,
-        crate::features::operations::services::append(&api.state, &headers, envelope),
+        crate::features::operations::services::append(&api.state, &admitted, envelope),
     )
     .await;
     lock.rollback().await.unwrap();
@@ -1364,10 +1362,10 @@ async fn an_exact_retry_after_demotion_still_answers_the_first_seq() {
     for changed in ["reader", "epoch"] {
         let owner = Uuid::new_v4();
         let (workspace, envelope) = operation_fixture(&pool, owner).await;
-        let headers = session(&api.state, owner);
+        let admitted = admitted(owner);
         let first = crate::features::operations::services::append(
             &api.state,
-            &headers,
+            &admitted,
             envelope.clone(),
         )
         .await
@@ -1383,13 +1381,13 @@ async fn an_exact_retry_after_demotion_still_answers_the_first_seq() {
             .await
             .unwrap();
         let retry =
-            crate::features::operations::services::append(&api.state, &headers, envelope.clone())
+            crate::features::operations::services::append(&api.state, &admitted, envelope.clone())
                 .await;
         let mut fresh = envelope.clone();
         fresh.client_op_id = Uuid::new_v4();
         fresh.sign(&SigningKey::from_bytes(&[17; 32]));
         let new_write =
-            crate::features::operations::services::append(&api.state, &headers, fresh).await;
+            crate::features::operations::services::append(&api.state, &admitted, fresh).await;
         remove_fixture(&pool, workspace, owner).await;
 
         let retry = retry.unwrap_or_else(|_| panic!("an exact retry after a {changed} change is answered"));
@@ -1553,4 +1551,9 @@ mod shutdown_regressions {
 mod rotation_bench {
     use super::*;
     include!("../spaces/rotation_bench.rs");
+}
+
+mod large_requests {
+    use super::*;
+    include!("large_requests.rs");
 }

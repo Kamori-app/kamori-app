@@ -5,14 +5,15 @@ mod errors;
 mod msgpack;
 
 pub use authz::{
-    Principal, authorize_enrollment_principal, authorize_principal, authorize_session,
+    AdmittedSession, Principal, authorize_admitted, authorize_enrollment_principal,
+    authorize_principal, authorize_session,
 };
 pub use errors::{
     ApiError, ErrorResponse, bad_request, conflict, internal_error, not_found, quota_exceeded,
     unauthenticated, unauthorized,
 };
 pub(crate) use errors::{
-    SpaceRefusal, database_error, operation_id_conflict, read_refusal_error, refusal_error,
-    server_busy, with_retry_after,
+    SpaceRefusal, database_error, operation_id_conflict, payload_too_large, read_refusal_error,
+    refusal_error, request_timeout, server_busy, with_retry_after,
 };
 pub use msgpack::MsgPack;

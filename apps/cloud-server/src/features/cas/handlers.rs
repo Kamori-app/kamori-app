@@ -12,19 +12,19 @@ use crate::{
             dto::{CasUploadRequest, CasUploadResponse},
             services,
         },
-        common::{ApiError, MsgPack},
+        common::{AdmittedSession, ApiError, MsgPack},
     },
     platform::state::AppState,
 };
 
 pub async fn cas_upload(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admitted: AdmittedSession,
     Path(space_id): Path<Uuid>,
     MsgPack(payload): MsgPack<CasUploadRequest>,
 ) -> Result<MsgPack<CasUploadResponse>, ApiError> {
     Ok(MsgPack(
-        services::cas_upload(&state, &headers, space_id, payload).await?,
+        services::cas_upload(&state, &admitted, space_id, payload).await?,
     ))
 }
 

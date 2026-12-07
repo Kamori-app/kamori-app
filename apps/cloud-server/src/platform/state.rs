@@ -10,7 +10,8 @@ use crate::platform::state_store::StateStore;
 use anyhow::{Result, anyhow};
 use object_store::ObjectStore;
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use time::Duration;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -38,6 +39,10 @@ pub struct AppState {
     pub large_request_semaphore: Arc<Semaphore>,
     /// Aggregate request-body budget measured in 64 KiB permits.
     pub request_byte_semaphore: Arc<Semaphore>,
+    /// Process-local cap on key rotations being read or processed.
+    pub rotation_semaphore: Arc<Semaphore>,
+    /// Sessions with a key rotation in flight: one at a time per session.
+    pub active_rotation_sessions: Arc<Mutex<HashSet<Uuid>>>,
     /// OPAQUE server instance.
     pub opaque: Arc<OpaqueServer>,
     /// Passkey service instance.
@@ -88,6 +93,9 @@ impl AppState {
         let request_byte_semaphore = Arc::new(Semaphore::new(usize::try_from(
             config.max_inflight_request_bytes.div_ceil(64 * 1024),
         )?));
+        let rotation_semaphore = Arc::new(Semaphore::new(usize::try_from(
+            config.max_concurrent_rotations,
+        )?));
 
         Ok(Self {
             pool,
@@ -99,6 +107,8 @@ impl AppState {
             blob_download_semaphore,
             large_request_semaphore,
             request_byte_semaphore,
+            rotation_semaphore,
+            active_rotation_sessions: Arc::default(),
             opaque,
             passkeys,
             admin_passkeys,

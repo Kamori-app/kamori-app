@@ -295,6 +295,30 @@ Important settings:
 - `KAMORI_ACCOUNT_OPERATION_STORAGE_BYTES` (default `1000000000`)
 - `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `16` per process)
 - `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process)
+- `KAMORI_MAX_CONCURRENT_ROTATIONS` (default `2` per process, at most
+  `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS`; key rotations and member removals
+  whose body is being read or processed. One rotation per session at a time.
+  Past either limit the request is refused before its body with 503
+  `server_busy` and `Retry-After: 5`. A rotation keeps its slot until its CPU
+  work ends, even after its request timed out or its client went away.)
+- `KAMORI_BODY_IDLE_TIMEOUT_SECONDS` (default `30`; the longest pause between
+  two parts of any request body)
+- `KAMORI_SMALL_BODY_TIMEOUT_SECONDS` (default `30`; the whole body of a route
+  other than the large ones)
+- `KAMORI_MAX_BODY_TIMEOUT_SECONDS` (default `660`; the ceiling of a large
+  route's whole-body deadline, which is 90 s plus `Content-Length` / 125 000
+  bytes per second). The three must be ordered idle <= small <= max. A body
+  past its deadline is answered 408 `request_timeout`; a body over a route's
+  size limit 413 `payload_too_large`. Caddy's `read_body` (12 minutes) must
+  stay above the maximum.
+
+The large routes (`POST /operations`, `POST /spaces/{id}/blobs`,
+`POST /spaces/{id}/rotate-key` and `POST /spaces/{id}/members/{user}/revoke`)
+check the access token and the session once, before the body is read. After
+the body, the server re-checks only the session row, its device and the
+account block in the database (and membership in the transaction): an access
+token that expires during a long upload does not refuse it (`docs/CAVEATS.md`,
+C53).
 - `KAMORI_MAX_BLOB_BYTES` (default `26214400`)
 - `KAMORI_ACCOUNT_STORAGE_BYTES` (default `5000000000`)
 - `KAMORI_OWNER_MONTHLY_EGRESS_BYTES` (default `10000000000`)

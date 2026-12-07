@@ -54,6 +54,9 @@ services:
     restart: unless-stopped
     # SIGTERM starts a drain of up to KAMORI_SHUTDOWN_GRACE_SECONDS (20 s by default).
     stop_grace_period: 30s
+    # Provisional (C54): twice the worst peak RSS of a rotation at its limits
+    # (task 8a: 194.1 MiB) is 388 MiB; 1 GiB until a real server is measured.
+    mem_limit: 1g
     networks:
       kamori_internal:
         ipv4_address: 172.30.0.3

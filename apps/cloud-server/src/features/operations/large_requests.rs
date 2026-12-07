@@ -1,0 +1,935 @@
+// Large requests: admission before the body, the database re-check after it,
+// body read deadlines and the rotation budget. Included by
+// `operations/lock_regressions.rs` for its PostgreSQL fixtures.
+use crate::features::{
+    cas::dto::CasUploadRequest,
+    common::{AdmittedSession, authorize_admitted},
+};
+use crate::platform::{config::BodyTimeouts, jwt::JwtClaims};
+use axum::body::Bytes;
+use futures_util::{StreamExt, stream};
+use sha2::{Digest, Sha256};
+use std::{convert::Infallible, time::Instant};
+use tokio::sync::oneshot;
+
+use super::rotation_bench::{error_code, rotation_request_body, snapshot_of, space_state};
+
+/// The longest any request of these tests may take to be answered.
+const ANSWER: Duration = Duration::from_secs(20);
+
+/// A pool for the server under test, separate from the fixture pool.
+async fn server_pool() -> PgPool {
+    let url = required_test_database_url();
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    pool
+}
+
+/// A server whose access tokens are checked against the database, like
+/// production, with its own configuration.
+async fn checked_api(adjust: impl FnOnce(&mut crate::platform::config::Config)) -> Http {
+    let mut config = test_config();
+    config.database_url = required_test_database_url();
+    adjust(&mut config);
+    let store = Arc::new(InMemoryStore::new(Duration::from_secs(
+        config.valkey_ttl_seconds,
+    )));
+    let state = AppState::new(server_pool().await, config, store).expect("app state");
+    assert!(state.account_state_checks_enabled);
+    let app = build_router(state.clone()).expect("router");
+    Http { app, state }
+}
+
+/// A server that trusts any well-signed access token, for tests that need
+/// many sessions and no session rows.
+async fn unchecked_api(adjust: impl FnOnce(&mut crate::platform::config::Config)) -> Http {
+    let mut api = checked_api(adjust).await;
+    api.state.account_state_checks_enabled = false;
+    api.app = build_router(api.state.clone()).expect("router");
+    api
+}
+
+/// A live refresh session of `user` bound to `device`.
+async fn session_row(pool: &PgPool, user: Uuid, device: Uuid) -> Uuid {
+    let session = Uuid::new_v4();
+    sqlx::query("INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, device_id) VALUES ($1, $2, $3, now() + interval '1 day', $4)")
+        .bind(session)
+        .bind(user)
+        .bind(Uuid::new_v4().as_bytes().repeat(2))
+        .bind(device)
+        .execute(pool)
+        .await
+        .unwrap();
+    session
+}
+
+fn fresh_token(api: &Http, user: Uuid, session: Uuid) -> String {
+    api.state
+        .issue_access_token(user, &format!("oplog-{user}"), session)
+        .unwrap()
+}
+
+/// An access token that passes the JWT check for about two more seconds:
+/// it expired 58 s ago, and the check allows 60 s of clock skew.
+fn expiring_token(user: Uuid, session: Uuid) -> String {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let claims = JwtClaims {
+        sub: user.to_string(),
+        kind: crate::platform::jwt::TokenKind::Session,
+        iss: "kamori".to_string(),
+        aud: "kamori-clients".to_string(),
+        exp: usize::try_from(now - 58).unwrap(),
+        iat: usize::try_from(now - 358).unwrap(),
+        jti: Uuid::new_v4(),
+        username: Some(format!("oplog-{user}")),
+        session_id: Some(session),
+    };
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(b"test-secret").unwrap(),
+    )
+    .unwrap()
+}
+
+/// A body that sends its first half, tells the test that the server pulled
+/// it, and sends the rest only when the test releases it.
+struct Gate {
+    pulled: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl Gate {
+    /// Waits until the server reads the body, that is, after admission.
+    async fn pulled(&mut self) {
+        tokio::time::timeout(ANSWER, &mut self.pulled)
+            .await
+            .expect("the server must start reading the body")
+            .expect("the body must be pulled");
+    }
+
+    fn release(self) {
+        let _ = self.release.send(());
+    }
+}
+
+fn gated(body: Vec<u8>) -> (Body, Gate) {
+    let (pulled_tx, pulled) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel::<()>();
+    let split = body.len() / 2;
+    let rest = Bytes::copy_from_slice(&body[split..]);
+    let first = Bytes::copy_from_slice(&body[..split]);
+    let stream = stream::once(async move {
+        let _ = pulled_tx.send(());
+        Ok::<_, Infallible>(first)
+    })
+    .chain(stream::once(async move {
+        let _ = release_rx.await;
+        Ok::<_, Infallible>(rest)
+    }));
+    (Body::from_stream(stream), Gate { pulled, release })
+}
+
+/// A body that sends its first half and then nothing, ever.
+fn stalled(body: Vec<u8>) -> (Body, Gate) {
+    let (pulled_tx, pulled) = oneshot::channel();
+    let (release, _release_rx) = oneshot::channel::<()>();
+    let first = Bytes::copy_from_slice(&body[..body.len() / 2]);
+    let stream = stream::once(async move {
+        let _ = pulled_tx.send(());
+        Ok::<_, Infallible>(first)
+    })
+    .chain(stream::pending());
+    (Body::from_stream(stream), Gate { pulled, release })
+}
+
+/// A body that sends `body` in `parts` equal pieces, `every` apart.
+fn trickled(body: Vec<u8>, parts: usize, every: Duration) -> Body {
+    let size = body.len().div_ceil(parts);
+    let chunks: Vec<Bytes> = body.chunks(size).map(Bytes::copy_from_slice).collect();
+    Body::from_stream(stream::iter(chunks).then(move |chunk| async move {
+        tokio::time::sleep(every).await;
+        Ok::<_, Infallible>(chunk)
+    }))
+}
+
+/// A body of one byte every `every`, for ever.
+fn endless_trickle(every: Duration) -> Body {
+    Body::from_stream(stream::repeat(()).then(move |()| async move {
+        tokio::time::sleep(every).await;
+        Ok::<_, Infallible>(Bytes::from_static(&[0]))
+    }))
+}
+
+type Answer = (StatusCode, axum::http::HeaderMap, Vec<u8>);
+
+/// Sends a request in its own task, so the test can act while the body flows.
+fn send(
+    api: &Http,
+    uri: String,
+    token: &str,
+    length: usize,
+    body: Body,
+) -> tokio::task::JoinHandle<Answer> {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/msgpack")
+        .header(header::ACCEPT, "application/msgpack")
+        .header(header::CONTENT_LENGTH, length)
+        .body(body)
+        .unwrap();
+    let app = api.app.clone();
+    tokio::spawn(async move {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, headers, bytes.to_vec())
+    })
+}
+
+async fn answer(request: tokio::task::JoinHandle<Answer>) -> Answer {
+    tokio::time::timeout(ANSWER, request)
+        .await
+        .expect("the request must be answered")
+        .unwrap()
+}
+
+fn append_body(envelope: &OperationEnvelopeV1) -> Vec<u8> {
+    let mut body = Vec::new();
+    AppendOperationRequest {
+        envelope: envelope.clone(),
+    }
+    .serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )
+    .unwrap();
+    body
+}
+
+fn blob_body() -> (Uuid, Vec<u8>) {
+    let data = vec![5_u8; 1024 * 1024];
+    let blob_id = Uuid::new_v4();
+    let mut body = Vec::new();
+    CasUploadRequest {
+        blob_id,
+        ciphertext_sha256: Sha256::digest(&data).to_vec(),
+        size_padded: data.len() as u64,
+        data,
+    }
+    .serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )
+    .unwrap();
+    (blob_id, body)
+}
+
+/// A space with one accepted operation, a rotation body for it and a live
+/// session of its owner's device.
+struct Fixture {
+    workspace: Uuid,
+    owner: Uuid,
+    base: OperationEnvelopeV1,
+    session: Uuid,
+}
+
+impl Fixture {
+    async fn new(pool: &PgPool) -> Self {
+        let owner = Uuid::new_v4();
+        let (workspace, base) = operation_fixture(pool, owner).await;
+        append_operation(pool, owner, &base, 1_000_000, 1_000_000)
+            .await
+            .unwrap();
+        let session = session_row(pool, owner, base.author_device_id).await;
+        Self {
+            workspace,
+            owner,
+            base,
+            session,
+        }
+    }
+
+    fn space(&self) -> Uuid {
+        self.base.space_id
+    }
+
+    fn rotation_body(&self) -> Vec<u8> {
+        let snapshot = snapshot_of(&self.base, self.base.stream_id, vec![3; 32]);
+        rotation_request_body(&self.base, self.owner, Uuid::new_v4(), 1, vec![snapshot])
+    }
+
+    fn rotation_uri(&self) -> String {
+        format!("/spaces/{}/rotate-key", self.space())
+    }
+
+    /// A new operation of the owner's device.
+    fn operation(&self) -> OperationEnvelopeV1 {
+        authored(
+            &self.base,
+            self.base.author_device_id,
+            &SigningKey::from_bytes(&[17; 32]),
+        )
+    }
+
+    async fn remove(&self, pool: &PgPool) {
+        remove_fixture(pool, self.workspace, self.owner).await;
+    }
+}
+
+async fn operation_count(pool: &PgPool, space: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM operation_log WHERE space_id=$1")
+        .bind(space)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn blob_count(pool: &PgPool, space: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM space_blobs WHERE space_id=$1")
+        .bind(space)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// --- Key rotation -----------------------------------------------------------
+
+#[tokio::test]
+async fn a_rotation_whose_token_expires_mid_upload_succeeds() {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let body = fixture.rotation_body();
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = expiring_token(fixture.owner, fixture.session);
+    let request = send(&api, fixture.rotation_uri(), &token, length, body);
+    gate.pulled().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let state = space_state(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&response));
+    assert_eq!(state.0, 2, "the rotation must be committed");
+}
+
+/// Runs a rotation whose upload pauses while `change` runs, and checks that
+/// it is refused with `expected` and that nothing of it is written.
+async fn rotation_after_mid_upload_change(change: &str, bind_session: bool, expected: (u16, &str)) {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let before = space_state(&pool, fixture.space()).await;
+    let body = fixture.rotation_body();
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = fresh_token(&api, fixture.owner, fixture.session);
+    let request = send(&api, fixture.rotation_uri(), &token, length, body);
+    gate.pulled().await;
+    let target = if bind_session {
+        fixture.session
+    } else {
+        fixture.base.author_device_id
+    };
+    let changed = sqlx::query(sqlx::AssertSqlSafe(change.to_string()))
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let after = space_state(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        expected
+    );
+    assert_eq!(after, before, "nothing of the rotation may be written");
+}
+
+#[tokio::test]
+async fn a_rotation_whose_session_is_revoked_mid_upload_is_refused() {
+    rotation_after_mid_upload_change(
+        "UPDATE refresh_tokens SET revoked_at=now() WHERE id=$1",
+        true,
+        (401, "unauthenticated"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_rotation_whose_device_is_revoked_mid_upload_is_refused() {
+    rotation_after_mid_upload_change(
+        "UPDATE devices SET status='revoked', revoked_at=now() WHERE id=$1",
+        false,
+        (401, "unauthenticated"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_membership_change_mid_upload_is_refused() {
+    rotation_after_mid_upload_change(
+        "UPDATE security_space_members SET status='revoked' WHERE user_id=(SELECT user_id FROM devices WHERE id=$1)",
+        false,
+        (403, "forbidden"),
+    )
+    .await;
+}
+
+// --- Appends and blob uploads -----------------------------------------------
+
+#[tokio::test]
+async fn an_append_whose_token_expires_mid_upload_succeeds() {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let body = append_body(&fixture.operation());
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = expiring_token(fixture.owner, fixture.session);
+    let request = send(&api, "/operations".to_string(), &token, length, body);
+    gate.pulled().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let operations = operation_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&response));
+    assert_eq!(operations, 2);
+}
+
+#[tokio::test]
+async fn a_blob_upload_whose_token_expires_mid_upload_succeeds() {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let (_, body) = blob_body();
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = expiring_token(fixture.owner, fixture.session);
+    let request = send(
+        &api,
+        format!("/spaces/{}/blobs", fixture.space()),
+        &token,
+        length,
+        body,
+    );
+    gate.pulled().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let blobs = blob_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&response));
+    assert_eq!(blobs, 1);
+}
+
+/// The large routes refuse a request that did not pass the request guard,
+/// even with a valid access token.
+#[tokio::test]
+async fn a_large_route_without_admission_is_refused() {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let unguarded = axum::Router::new()
+        .merge(crate::features::operations::router::router())
+        .merge(crate::features::cas::router::router())
+        .merge(crate::features::spaces::router::router())
+        .with_state(api.state.clone());
+    let unguarded = Http {
+        app: unguarded,
+        state: api.state.clone(),
+    };
+    let (_, blob) = blob_body();
+    let (member, _, _) = other_user(&pool, [41; 32]).await;
+    join(&pool, fixture.space(), member, "editor", "active").await;
+    let mut answers = Vec::new();
+    for (uri, body) in [
+        ("/operations".to_string(), append_body(&fixture.operation())),
+        (format!("/spaces/{}/blobs", fixture.space()), blob),
+        (fixture.rotation_uri(), fixture.rotation_body()),
+        (
+            format!("/spaces/{}/members/{member}/revoke", fixture.space()),
+            fixture.rotation_body(),
+        ),
+    ] {
+        let token = fresh_token(&api, fixture.owner, fixture.session);
+        let length = body.len();
+        let (status, _, response) =
+            answer(send(&unguarded, uri.clone(), &token, length, Body::from(body))).await;
+        answers.push((uri, status.as_u16(), error_code(&response)));
+    }
+    let operations = operation_count(&pool, fixture.space()).await;
+    let blobs = blob_count(&pool, fixture.space()).await;
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(member)
+        .execute(&pool)
+        .await
+        .unwrap();
+    fixture.remove(&pool).await;
+
+    for (uri, status, code) in answers {
+        assert_eq!(
+            (status, code.as_str()),
+            (401, "unauthenticated"),
+            "{uri} must refuse a request without admission"
+        );
+    }
+    assert_eq!((operations, blobs), (1, 0));
+}
+
+#[tokio::test]
+async fn an_expired_session_row_is_refused_after_upload() {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let body = append_body(&fixture.operation());
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = fresh_token(&api, fixture.owner, fixture.session);
+    let request = send(&api, "/operations".to_string(), &token, length, body);
+    gate.pulled().await;
+    sqlx::query("UPDATE refresh_tokens SET expires_at=now() - interval '1 second' WHERE id=$1")
+        .bind(fixture.session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let recheck = authorize_admitted(
+        &api.state,
+        &AdmittedSession {
+            user_id: fixture.owner,
+            session_id: fixture.session,
+            device_id: Some(fixture.base.author_device_id),
+        },
+    )
+    .await;
+    let operations = operation_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        (401, "unauthenticated")
+    );
+    assert_eq!(operations, 1);
+    let refusal = recheck.expect_err("an expired session row must be refused");
+    assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_413() {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    // Above the route's 26 MiB limit and below the process budget.
+    let body = vec![0_u8; 27 * 1024 * 1024];
+    let length = body.len();
+    let token = fresh_token(&api, fixture.owner, fixture.session);
+    let (status, _, response) = answer(send(
+        &api,
+        "/operations".to_string(),
+        &token,
+        length,
+        Body::from(body),
+    ))
+    .await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        (413, "payload_too_large")
+    );
+}
+
+/// A write whose upload pauses while `change` runs on `target`.
+async fn write_after_mid_upload_change(
+    blob: bool,
+    change: &str,
+    target: fn(&Fixture) -> Uuid,
+    expected: (u16, &str),
+) {
+    let pool = test_pool().await;
+    let api = checked_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    let (uri, body) = if blob {
+        (format!("/spaces/{}/blobs", fixture.space()), blob_body().1)
+    } else {
+        ("/operations".to_string(), append_body(&fixture.operation()))
+    };
+    let length = body.len();
+    let (body, mut gate) = gated(body);
+    let token = fresh_token(&api, fixture.owner, fixture.session);
+    let request = send(&api, uri, &token, length, body);
+    gate.pulled().await;
+    let changed = sqlx::query(sqlx::AssertSqlSafe(change.to_string()))
+        .bind(target(&fixture))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    gate.release();
+    let (status, _, response) = answer(request).await;
+    let written = (
+        operation_count(&pool, fixture.space()).await,
+        blob_count(&pool, fixture.space()).await,
+    );
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        expected
+    );
+    assert_eq!(written, (1, 0), "nothing may be written");
+}
+
+const REVOKE_SESSION: &str = "UPDATE refresh_tokens SET revoked_at=now() WHERE id=$1";
+const REVOKE_DEVICE: &str = "UPDATE devices SET status='revoked', revoked_at=now() WHERE id=$1";
+const DEMOTE: &str = "UPDATE security_space_members SET role='reader' WHERE space_id=$1";
+
+fn session_of(fixture: &Fixture) -> Uuid {
+    fixture.session
+}
+
+fn device_of(fixture: &Fixture) -> Uuid {
+    fixture.base.author_device_id
+}
+
+fn space_of(fixture: &Fixture) -> Uuid {
+    fixture.space()
+}
+
+#[tokio::test]
+async fn an_append_whose_device_is_revoked_mid_upload_is_refused() {
+    write_after_mid_upload_change(false, REVOKE_DEVICE, device_of, (401, "unauthenticated")).await;
+}
+
+#[tokio::test]
+async fn an_append_after_a_demotion_mid_upload_is_read_only() {
+    write_after_mid_upload_change(false, DEMOTE, space_of, (403, "space_read_only")).await;
+}
+
+#[tokio::test]
+async fn an_append_whose_session_is_revoked_mid_upload_is_refused() {
+    write_after_mid_upload_change(false, REVOKE_SESSION, session_of, (401, "unauthenticated"))
+        .await;
+}
+
+#[tokio::test]
+async fn a_blob_upload_whose_session_is_revoked_mid_upload_is_refused() {
+    write_after_mid_upload_change(true, REVOKE_SESSION, session_of, (401, "unauthenticated")).await;
+}
+
+#[tokio::test]
+async fn a_blob_upload_whose_device_is_revoked_mid_upload_is_refused() {
+    write_after_mid_upload_change(true, REVOKE_DEVICE, device_of, (401, "unauthenticated")).await;
+}
+
+#[tokio::test]
+async fn a_blob_upload_after_a_demotion_mid_upload_is_refused() {
+    write_after_mid_upload_change(true, DEMOTE, space_of, (403, "forbidden")).await;
+}
+
+// --- Rotation budget ---------------------------------------------------------
+
+/// Bodies that hang here must not be cut by the idle timeout first.
+fn patient(config: &mut crate::platform::config::Config) {
+    config.body_timeouts = BodyTimeouts {
+        idle: Duration::from_secs(600),
+        small_total: Duration::from_secs(600),
+        max_total: Duration::from_secs(600),
+    };
+}
+
+fn assert_busy(answer: &Answer, what: &str) {
+    assert_eq!(
+        (answer.0, error_code(&answer.2).as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "server_busy"),
+        "{what}"
+    );
+    assert_eq!(
+        answer
+            .1
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("5"),
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn slow_rotations_do_not_make_appends_busy() {
+    let pool = test_pool().await;
+    let api = unchecked_api(patient).await;
+    assert_eq!(api.state.config.max_concurrent_rotations, 2);
+    let fixture = Fixture::new(&pool).await;
+    let owner = fixture.owner;
+    let length = fixture.rotation_body().len();
+    let first_session = Uuid::new_v4();
+
+    // One rotation hangs on its body; a slot is still free, so the second
+    // rotation of the same session is refused for the session alone.
+    let (body, mut first_gate) = stalled(fixture.rotation_body());
+    let first = send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, owner, first_session),
+        length,
+        body,
+    );
+    first_gate.pulled().await;
+    let same_session = answer(send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, owner, first_session),
+        length,
+        Body::from(fixture.rotation_body()),
+    ))
+    .await;
+
+    // A second session's rotation hangs too: both slots are taken.
+    let (body, mut second_gate) = stalled(fixture.rotation_body());
+    let second = send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        length,
+        body,
+    );
+    second_gate.pulled().await;
+    let append_body = append_body(&fixture.operation());
+    let append = answer(send(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        append_body.len(),
+        Body::from(append_body),
+    ))
+    .await;
+    let third = answer(send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, owner, Uuid::new_v4()),
+        length,
+        Body::from(fixture.rotation_body()),
+    ))
+    .await;
+    first.abort();
+    second.abort();
+    let _ = first.await;
+    let _ = second.await;
+    let epoch = space_state(&pool, fixture.space()).await.0;
+    fixture.remove(&pool).await;
+
+    assert_busy(&same_session, "a second rotation of the same session");
+    assert_eq!(append.0, StatusCode::OK, "{}", error_code(&append.2));
+    assert_busy(&third, "a third rotation beside two slow ones");
+    assert_eq!(epoch, 1, "no refused rotation may be committed");
+}
+
+#[tokio::test]
+async fn a_dropped_rotation_frees_its_session_slot() {
+    let pool = test_pool().await;
+    let api = unchecked_api(patient).await;
+    let fixture = Fixture::new(&pool).await;
+    let session = Uuid::new_v4();
+    let length = fixture.rotation_body().len();
+    let (body, mut gate) = stalled(fixture.rotation_body());
+    let dropped = send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, fixture.owner, session),
+        length,
+        body,
+    );
+    gate.pulled().await;
+    let held = api
+        .state
+        .active_rotation_sessions
+        .lock()
+        .unwrap()
+        .contains(&session);
+    let free_while_held = api.state.rotation_semaphore.available_permits();
+    let refused = answer(send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, fixture.owner, session),
+        length,
+        Body::from(fixture.rotation_body()),
+    ))
+    .await;
+
+    // The client goes away: the request's future is dropped mid-body.
+    dropped.abort();
+    let _ = dropped.await;
+    let held_after_drop = api
+        .state
+        .active_rotation_sessions
+        .lock()
+        .unwrap()
+        .contains(&session);
+    let free_after_drop = api.state.rotation_semaphore.available_permits();
+    let retried = answer(send(
+        &api,
+        fixture.rotation_uri(),
+        &fresh_token(&api, fixture.owner, session),
+        length,
+        Body::from(fixture.rotation_body()),
+    ))
+    .await;
+    let epoch = space_state(&pool, fixture.space()).await.0;
+    fixture.remove(&pool).await;
+
+    assert!(held, "the session is marked while its rotation is in flight");
+    assert_eq!(free_while_held, 1);
+    assert_busy(&refused, "the same session while its rotation is in flight");
+    assert!(!held_after_drop, "a dropped rotation frees its session");
+    assert_eq!(free_after_drop, 2, "a dropped rotation frees its slot");
+    assert_eq!(retried.0, StatusCode::OK, "{}", error_code(&retried.2));
+    assert_eq!(epoch, 2);
+}
+
+// --- Body read deadlines ----------------------------------------------------
+
+fn timeouts(idle: u64, small_total: u64, max_total: u64) -> impl FnOnce(&mut crate::platform::config::Config) {
+    move |config| {
+        config.body_timeouts = BodyTimeouts {
+            idle: Duration::from_secs(idle),
+            small_total: Duration::from_secs(small_total),
+            max_total: Duration::from_secs(max_total),
+        };
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_body_is_cut_after_the_idle_timeout() {
+    let pool = test_pool().await;
+    let api = unchecked_api(timeouts(1, 60, 60)).await;
+    let fixture = Fixture::new(&pool).await;
+    let body = append_body(&fixture.operation());
+    let length = body.len();
+    let (body, _gate) = stalled(body);
+    let started = Instant::now();
+    let (status, _, response) = answer(send(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, fixture.owner, Uuid::new_v4()),
+        length,
+        body,
+    ))
+    .await;
+    let elapsed = started.elapsed();
+    let operations = operation_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        (408, "request_timeout")
+    );
+    // Well before the 60 s total deadline: the pause cut it.
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    assert_eq!(operations, 1);
+}
+
+#[tokio::test]
+async fn a_trickling_body_is_cut_at_the_total_deadline() {
+    let pool = test_pool().await;
+    let api = unchecked_api(timeouts(1, 3, 3)).await;
+    let fixture = Fixture::new(&pool).await;
+    let started = Instant::now();
+    // A byte every 200 ms never trips the 1 s idle timeout.
+    let (status, _, response) = answer(send(
+        &api,
+        "/operations".to_string(),
+        &fresh_token(&api, fixture.owner, Uuid::new_v4()),
+        1024 * 1024,
+        endless_trickle(Duration::from_millis(200)),
+    ))
+    .await;
+    let elapsed = started.elapsed();
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (status.as_u16(), error_code(&response).as_str()),
+        (408, "request_timeout")
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "the body must be read until the 3 s deadline, not cut early: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_large_body_gets_a_deadline_by_its_size() {
+    let defaults = test_config().body_timeouts;
+    assert_eq!(defaults.large_body_deadline(0), Duration::from_secs(90));
+    assert_eq!(defaults.large_body_deadline(125_000), Duration::from_secs(91));
+    // 25 MiB at 1 Mbit/s.
+    assert_eq!(
+        defaults.large_body_deadline(26_214_400),
+        Duration::from_micros(299_715_200)
+    );
+    assert_eq!(
+        defaults.large_body_deadline(71_250_000),
+        Duration::from_secs(660)
+    );
+    assert_eq!(
+        defaults.large_body_deadline(71_375_000),
+        Duration::from_secs(660)
+    );
+    assert_eq!(
+        defaults.large_body_deadline(u64::MAX),
+        Duration::from_secs(660)
+    );
+
+    // A body that takes about 2 s is cut on a small route with a 1 s total,
+    // and accepted on a large one.
+    let pool = test_pool().await;
+    let api = unchecked_api(timeouts(1, 1, 30)).await;
+    let fixture = Fixture::new(&pool).await;
+    let token = fresh_token(&api, fixture.owner, Uuid::new_v4());
+    let small = vec![0x80_u8; 64];
+    let small = answer(send(
+        &api,
+        "/spaces".to_string(),
+        &token,
+        small.len(),
+        trickled(small, 10, Duration::from_millis(200)),
+    ))
+    .await;
+    let body = append_body(&fixture.operation());
+    let large = answer(send(
+        &api,
+        "/operations".to_string(),
+        &token,
+        body.len(),
+        trickled(body, 10, Duration::from_millis(200)),
+    ))
+    .await;
+    let operations = operation_count(&pool, fixture.space()).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(
+        (small.0.as_u16(), error_code(&small.2).as_str()),
+        (408, "request_timeout")
+    );
+    assert_eq!(large.0, StatusCode::OK, "{}", error_code(&large.2));
+    assert_eq!(operations, 2);
+}

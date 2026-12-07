@@ -29,8 +29,8 @@ use crate::{
             },
         },
         common::{
-            ApiError, authorize_session, bad_request, conflict, internal_error, not_found,
-            quota_exceeded, unauthorized,
+            AdmittedSession, ApiError, authorize_admitted, authorize_session, bad_request,
+            conflict, internal_error, not_found, quota_exceeded, unauthorized,
         },
     },
     platform::state::AppState,
@@ -40,11 +40,11 @@ const CHUNK_SIZE: u64 = 1024 * 1024;
 
 pub(crate) async fn cas_upload(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
     space_id: Uuid,
     payload: CasUploadRequest,
 ) -> Result<CasUploadResponse, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
+    let actor_id = authorize_admitted(state, admitted).await?;
     let runtime_limits = crate::features::admin::services::effective_u64_values(
         state,
         &[

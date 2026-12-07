@@ -5,8 +5,8 @@ use crypto_core_lib::operation_envelope::{EnvelopeKind, OperationEnvelopeV1};
 
 use crate::{
     features::common::{
-        ApiError, SpaceRefusal, authorize_session, bad_request, internal_error,
-        operation_id_conflict, read_refusal_error, refusal_error,
+        AdmittedSession, ApiError, SpaceRefusal, authorize_admitted, authorize_session,
+        bad_request, internal_error, operation_id_conflict, read_refusal_error, refusal_error,
     },
     platform::state::AppState,
 };
@@ -21,10 +21,10 @@ const MAX_PAGE_LIMIT: u16 = 200;
 
 pub(crate) async fn append(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
     envelope: OperationEnvelopeV1,
 ) -> Result<AppendOperationResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
+    let user_id = authorize_admitted(state, admitted).await?;
     let limits = crate::features::admin::services::effective_u64_values(
         state,
         &[

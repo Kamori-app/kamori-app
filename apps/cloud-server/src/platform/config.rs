@@ -2,8 +2,35 @@
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
-use std::env;
+use std::{env, time::Duration};
 use url::Host;
+
+/// How long a request body may take to arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyTimeouts {
+    /// Longest pause between two parts of a body, on every route.
+    pub idle: Duration,
+    /// Whole body of a route outside the large ones.
+    pub small_total: Duration,
+    /// Ceiling of the whole-body deadline of a large route.
+    pub max_total: Duration,
+}
+
+/// Base of a large route's whole-body deadline, before its size share.
+const LARGE_BODY_BASE: Duration = Duration::from_secs(90);
+/// The slowest link a large upload is planned for: 1 Mbit/s, 125 000 B/s,
+/// that is 8 microseconds per byte.
+const LARGE_BODY_MICROS_PER_BYTE: u64 = 8;
+
+impl BodyTimeouts {
+    /// The whole-body deadline of a large route: 90 s plus the body's time
+    /// at 125 000 B/s, at most `max_total`.
+    pub fn large_body_deadline(&self, content_length: u64) -> Duration {
+        let transfer =
+            Duration::from_micros(content_length.saturating_mul(LARGE_BODY_MICROS_PER_BYTE));
+        LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
+    }
+}
 
 #[derive(Clone)]
 /// Runtime configuration values.
@@ -106,6 +133,10 @@ pub struct Config {
     pub max_concurrent_large_requests: u64,
     /// Maximum aggregate bytes admitted for large request bodies per process.
     pub max_inflight_request_bytes: u64,
+    /// Maximum key rotations per process whose bodies are read or processed.
+    pub max_concurrent_rotations: u64,
+    /// Request body read deadlines.
+    pub body_timeouts: BodyTimeouts,
     /// Maximum padded ciphertext blob size.
     pub max_blob_bytes: u64,
     /// Maximum stored ciphertext charged to an owning account.
@@ -247,6 +278,40 @@ impl Config {
             bail!("{name} must be > 0");
         }
         Ok(value)
+    }
+
+    /// `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, `KAMORI_SMALL_BODY_TIMEOUT_SECONDS`
+    /// and `KAMORI_MAX_BODY_TIMEOUT_SECONDS`: 30, 30 and 660 when unset.
+    pub(crate) fn parse_body_timeouts(
+        idle: Option<&str>,
+        small_total: Option<&str>,
+        max_total: Option<&str>,
+    ) -> Result<BodyTimeouts> {
+        let seconds = |raw: Option<&str>, default: u64, name: &str| -> Result<Duration> {
+            let value = match raw {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("{name} must be a positive integer"))?,
+                None => default,
+            };
+            if value == 0 {
+                bail!("{name} must be a positive integer");
+            }
+            Ok(Duration::from_secs(value))
+        };
+        let timeouts = BodyTimeouts {
+            idle: seconds(idle, 30, "KAMORI_BODY_IDLE_TIMEOUT_SECONDS")?,
+            small_total: seconds(small_total, 30, "KAMORI_SMALL_BODY_TIMEOUT_SECONDS")?,
+            max_total: seconds(max_total, 660, "KAMORI_MAX_BODY_TIMEOUT_SECONDS")?,
+        };
+        if timeouts.idle > timeouts.small_total || timeouts.small_total > timeouts.max_total {
+            bail!(
+                "body timeouts must be ordered: KAMORI_BODY_IDLE_TIMEOUT_SECONDS <= \
+                 KAMORI_SMALL_BODY_TIMEOUT_SECONDS <= KAMORI_MAX_BODY_TIMEOUT_SECONDS"
+            );
+        }
+        Ok(timeouts)
     }
 
     /// `KAMORI_SHUTDOWN_GRACE_SECONDS`: 1 to 120, 20 when unset.
@@ -510,6 +575,20 @@ impl Config {
         {
             bail!("large request process limits exceed their safety ceilings");
         }
+        let max_concurrent_rotations =
+            Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_ROTATIONS", 2)?;
+        if max_concurrent_rotations > max_concurrent_large_requests {
+            bail!(
+                "KAMORI_MAX_CONCURRENT_ROTATIONS cannot exceed KAMORI_MAX_CONCURRENT_LARGE_REQUESTS"
+            );
+        }
+        let body_timeouts = Self::parse_body_timeouts(
+            env::var("KAMORI_BODY_IDLE_TIMEOUT_SECONDS").ok().as_deref(),
+            env::var("KAMORI_SMALL_BODY_TIMEOUT_SECONDS")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_BODY_TIMEOUT_SECONDS").ok().as_deref(),
+        )?;
         let max_blob_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_BLOB_BYTES", 25 * 1024 * 1024)?;
         let account_storage_bytes =
@@ -679,6 +758,8 @@ impl Config {
             account_operation_storage_bytes,
             max_concurrent_large_requests,
             max_inflight_request_bytes,
+            max_concurrent_rotations,
+            body_timeouts,
             max_blob_bytes,
             account_storage_bytes,
             owner_monthly_egress_bytes,
@@ -711,6 +792,46 @@ mod tests {
         assert_eq!(Config::parse_shutdown_grace(Some("120")).unwrap(), 120);
         for bad in ["0", "121", "-1", "", "abc", "1.5"] {
             assert!(Config::parse_shutdown_grace(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn body_timeouts_must_be_ordered() {
+        use super::BodyTimeouts;
+        use std::time::Duration;
+        let parse = Config::parse_body_timeouts;
+        assert_eq!(
+            parse(None, None, None).unwrap(),
+            BodyTimeouts {
+                idle: Duration::from_secs(30),
+                small_total: Duration::from_secs(30),
+                max_total: Duration::from_secs(660),
+            }
+        );
+        assert_eq!(
+            parse(Some("1"), Some("3"), Some("3")).unwrap(),
+            BodyTimeouts {
+                idle: Duration::from_secs(1),
+                small_total: Duration::from_secs(3),
+                max_total: Duration::from_secs(3),
+            }
+        );
+        for (idle, small_total, max_total) in [
+            // The idle timeout may not exceed a whole-body deadline.
+            (Some("31"), None, None),
+            // A small route may not wait longer than a large one.
+            (None, Some("661"), None),
+            (Some("10"), Some("20"), Some("15")),
+            (Some("0"), None, None),
+            (None, Some("0"), None),
+            (None, None, Some("0")),
+            (Some("abc"), None, None),
+            (None, None, Some("-1")),
+        ] {
+            assert!(
+                parse(idle, small_total, max_total).is_err(),
+                "{idle:?} {small_total:?} {max_total:?}"
+            );
         }
     }
 

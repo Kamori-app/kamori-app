@@ -118,6 +118,12 @@ pub fn test_config() -> Config {
         account_operation_storage_bytes: 1_000_000_000,
         max_concurrent_large_requests: 16,
         max_inflight_request_bytes: 128 * 1024 * 1024,
+        max_concurrent_rotations: 2,
+        body_timeouts: crate::platform::config::BodyTimeouts {
+            idle: Duration::from_secs(30),
+            small_total: Duration::from_secs(30),
+            max_total: Duration::from_secs(660),
+        },
         max_blob_bytes: 25 * 1024 * 1024,
         account_storage_bytes: 5_000_000_000,
         owner_monthly_egress_bytes: 10_000_000_000,

@@ -10,8 +10,8 @@ use axum::{
 use uuid::Uuid;
 
 use crate::{
-    features::common::{ApiError, MsgPack, server_busy, with_retry_after},
-    platform::state::AppState,
+    features::common::{AdmittedSession, ApiError, MsgPack, server_busy, with_retry_after},
+    platform::{request_guard::RotationPermit, state::AppState},
 };
 
 use super::{
@@ -107,23 +107,28 @@ async fn bounded_rotation<T>(
 
 pub async fn revoke_member(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admitted: AdmittedSession,
+    slot: RotationPermit,
     Path((space_id, user_id)): Path<(Uuid, Uuid)>,
     MsgPack(request): MsgPack<RevokeSpaceMemberRequest>,
 ) -> Result<MsgPack<RevokeSpaceMemberResponse>, Response> {
     bounded_rotation(services::revoke_member(
-        &state, &headers, space_id, user_id, request,
+        &state, &admitted, slot, space_id, user_id, request,
     ))
     .await
 }
 
 pub async fn rotate_key(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admitted: AdmittedSession,
+    slot: RotationPermit,
     Path(space_id): Path<Uuid>,
     MsgPack(request): MsgPack<RotateSpaceKeyRequest>,
 ) -> Result<MsgPack<RotateSpaceKeyResponse>, Response> {
-    bounded_rotation(services::rotate_key(&state, &headers, space_id, request)).await
+    bounded_rotation(services::rotate_key(
+        &state, &admitted, slot, space_id, request,
+    ))
+    .await
 }
 
 pub async fn list(

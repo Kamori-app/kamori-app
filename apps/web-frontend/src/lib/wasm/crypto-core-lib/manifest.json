@@ -47,9 +47,9 @@
     }
   },
   "inputs": {
-    "Cargo.lock": "42576549a889f44c265f2ead8e990dfbc5d65f022259619c6f9f631039354096",
+    "Cargo.lock": "e71b2341ba26c53cff06701bec82ddd9db8475df0a2a0cb6a5da8383c93323dd",
     "Cargo.toml": "ff8c95fd34548e3916f51fea32e1472235f9bab274c4bac081bac601c88c83fc",
-    "apps/cloud-server/Cargo.toml": "6b98e101fc87b30572e505fa31c371ca37e8b42a13f81bcafa55e8943d63c6e0",
+    "apps/cloud-server/Cargo.toml": "05b1d384818e1b1eab889e2b9a0fab2219944c71213b622a19aa5d3e56f02939",
     "apps/kamori-desktop/src-tauri/Cargo.toml": "ff21d790091ca7b7e5f2b2490cfb7566e9e3cf92f9d59415e4f7bd2e92423eb0",
     "packages/crypto-core-lib/Cargo.toml": "cf9adf26572a9712083817f683e5a56eb98cd79f09dd295005109fb51d0b6b5e",
     "packages/crypto-core-lib/src/account_keys.rs": "12f0c987b878852b2ba118673b70ded7beeb73edb1ae4079f128572318a3b6bb",

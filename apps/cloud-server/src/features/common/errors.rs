@@ -80,6 +80,25 @@ pub fn quota_exceeded(message: &str) -> ApiError {
     )
 }
 
+/// Builds a 408 response for a request body that did not arrive in time.
+pub(crate) fn request_timeout() -> ApiError {
+    (
+        StatusCode::REQUEST_TIMEOUT,
+        MsgPack(ErrorResponse::new(
+            "request_timeout",
+            "the request body did not arrive in time",
+        )),
+    )
+}
+
+/// Builds a 413 response for a request body over the route's limit.
+pub(crate) fn payload_too_large(message: &str) -> ApiError {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        MsgPack(ErrorResponse::new("payload_too_large", message)),
+    )
+}
+
 /// Builds a 404 response without revealing resources outside authorization.
 pub fn not_found(message: &str) -> ApiError {
     (

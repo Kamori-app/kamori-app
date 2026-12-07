@@ -8,6 +8,16 @@
 		trusted_proxies static 10.42.0.5/32
 		trusted_proxies_strict
 		client_ip_headers X-Forwarded-For
+		# The cloud server reads a large body for at most 11 minutes
+		# (KAMORI_MAX_BODY_TIMEOUT_SECONDS=660), so Caddy allows 12. The
+		# server's own idle and total deadlines cut slow bodies earlier;
+		# only Caddy bounds the request headers. A write timeout is not set:
+		# blob downloads are paced by the server.
+		timeouts {
+			read_header 10s
+			read_body 12m
+			idle 2m
+		}
 	}
 }
 

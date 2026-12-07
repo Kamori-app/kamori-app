@@ -1,14 +1,28 @@
-//! Admission control for authenticated endpoints with large request bodies.
+//! Admission control for authenticated endpoints with large request bodies,
+//! and read deadlines for every request body.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use axum::{
-    extract::{Request, State},
-    http::{Method, StatusCode, header},
+    body::Body,
+    extract::{FromRequestParts, Request, State},
+    http::{Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use tokio::sync::OwnedSemaphorePermit;
+use tower_http::timeout::{DeadlineBody, TimeoutBody};
+use uuid::Uuid;
 
 use crate::{
-    features::common::{ErrorResponse, MsgPack, authorize_session},
+    features::common::{
+        AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_principal, server_busy,
+        unauthenticated, with_retry_after,
+    },
     platform::state::AppState,
 };
 
@@ -20,21 +34,114 @@ fn is_large_protected_request(method: &Method, path: &str) -> bool {
     }
     path == "/operations"
         || (path.starts_with("/spaces/") && path.ends_with("/blobs"))
-        || (path.starts_with("/spaces/")
-            && (path.ends_with("/rotate-key") || path.ends_with("/revoke")))
+        || is_rotation(path)
+}
+
+/// Key rotations: `rotate-key` and the member revocation that rotates.
+fn is_rotation(path: &str) -> bool {
+    path.starts_with("/spaces/") && (path.ends_with("/rotate-key") || path.ends_with("/revoke"))
 }
 
 fn rejection(status: StatusCode, code: &'static str, message: &'static str) -> Response {
     (status, MsgPack(ErrorResponse::new(code, message))).into_response()
 }
 
+/// Bounds a request body: `idle` between two parts and `total` for all of it,
+/// counted from now. Either answers 408 through `MsgPack`.
+fn with_body_deadline(request: Request, idle: Duration, total: Duration) -> Request {
+    request.map(|body| Body::new(DeadlineBody::new(total, TimeoutBody::new(idle, body))))
+}
+
+/// Marks a session as having a key rotation in flight until dropped.
+struct SessionMark {
+    sessions: Arc<Mutex<HashSet<Uuid>>>,
+    session_id: Uuid,
+}
+
+impl SessionMark {
+    fn take(sessions: &Arc<Mutex<HashSet<Uuid>>>, session_id: Uuid) -> Option<Self> {
+        let inserted = sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id);
+        inserted.then(|| Self {
+            sessions: sessions.clone(),
+            session_id,
+        })
+    }
+}
+
+impl Drop for SessionMark {
+    fn drop(&mut self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.session_id);
+    }
+}
+
+/// One of the process's rotation slots, held by a rotation from admission
+/// until its last part ends: the request, or a blocking job of it that
+/// outlives the request after a timeout or a dropped connection. The
+/// session's mark goes with it.
+struct RotationSlot {
+    _permit: OwnedSemaphorePermit,
+    _session: SessionMark,
+}
+
+/// A shared hold on a rotation slot; the slot is freed when the last clone
+/// is dropped.
+#[derive(Clone)]
+pub struct RotationPermit {
+    _slot: Arc<RotationSlot>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RotationPermit {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<RotationPermit>()
+            .cloned()
+            .ok_or_else(|| unauthenticated("request was not admitted"))
+    }
+}
+
+/// Takes a rotation slot for `session_id`: one rotation per session, and at
+/// most `KAMORI_MAX_CONCURRENT_ROTATIONS` per process.
+fn take_rotation_slot(state: &AppState, session_id: Uuid) -> Result<RotationPermit, Response> {
+    let Some(session) = SessionMark::take(&state.active_rotation_sessions, session_id) else {
+        return Err(with_retry_after(server_busy(
+            "a key rotation of this session is already in progress",
+        )));
+    };
+    let Ok(permit) = state.rotation_semaphore.clone().try_acquire_owned() else {
+        return Err(with_retry_after(server_busy(
+            "key rotation concurrency limit reached",
+        )));
+    };
+    Ok(RotationPermit {
+        _slot: Arc::new(RotationSlot {
+            _permit: permit,
+            _session: session,
+        }),
+    })
+}
+
 pub async fn enforce(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let timeouts = state.config.body_timeouts;
     if !is_large_protected_request(request.method(), request.uri().path()) {
+        let request = with_body_deadline(request, timeouts.idle, timeouts.small_total);
         return next.run(request).await;
     }
-    if let Err(error) = authorize_session(&state, request.headers()).await {
-        return error.into_response();
-    }
+    // Admission: the access token and the session are checked once, before
+    // the body. After the body, the handler re-checks the session in the
+    // database but not the token's expiry (C53).
+    let principal = match authorize_principal(&state, request.headers()).await {
+        Ok(principal) => principal,
+        Err(error) => return error.into_response(),
+    };
     let Some(content_length) = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -54,6 +161,14 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
             "request exceeds the process body budget",
         );
     }
+    let rotation = if is_rotation(request.uri().path()) {
+        match take_rotation_slot(&state, principal.session_id) {
+            Ok(permit) => Some(permit),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        None
+    };
     let Ok(_request_permit) = state.large_request_semaphore.clone().try_acquire_owned() else {
         return rejection(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -80,6 +195,19 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
             "request body memory budget is exhausted",
         );
     };
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(AdmittedSession::from(&principal));
+    if let Some(rotation) = rotation {
+        request.extensions_mut().insert(rotation);
+    }
+    // The body's deadline counts from admission.
+    let request = with_body_deadline(
+        request,
+        timeouts.idle,
+        timeouts.large_body_deadline(content_length),
+    );
     next.run(request).await
 }
 

@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -327,6 +329,119 @@ func TestCloudAndEdgeHaveAStopGracePeriod(t *testing.T) {
 		if got := compose.Services[service].StopGracePeriod; got != "30s" {
 			t.Errorf("service %s stop_grace_period = %q, want 30s", service, got)
 		}
+	}
+}
+
+// caddyBlock returns the lines of the first block opened by a line equal to
+// `opener {` after the start of contents, without the nested blocks' braces.
+func caddyBlock(t *testing.T, contents, opener string) []string {
+	t.Helper()
+	lines := strings.Split(contents, "\n")
+	for index, line := range lines {
+		if strings.TrimSpace(line) != opener+" {" {
+			continue
+		}
+		depth := 1
+		var block []string
+		for _, inner := range lines[index+1:] {
+			trimmed := strings.TrimSpace(inner)
+			if strings.HasSuffix(trimmed, "{") {
+				depth++
+			}
+			if trimmed == "}" {
+				depth--
+				if depth == 0 {
+					return block
+				}
+			}
+			block = append(block, trimmed)
+		}
+		t.Fatalf("block %q is not closed", opener)
+	}
+	t.Fatalf("Caddyfile has no %q block", opener)
+	return nil
+}
+
+func TestCaddyTimeoutsCoverTheLongestBodyDeadline(t *testing.T) {
+	t.Parallel()
+	caddyfile, err := deploymentAsset("edge/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := caddyBlock(t, caddyfile, "servers")
+	timeouts := caddyBlock(t, strings.Join(servers, "\n"), "timeouts")
+	values := make(map[string]time.Duration)
+	for _, line := range timeouts {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("unexpected timeouts line %q", line)
+		}
+		value, err := time.ParseDuration(fields[1])
+		if err != nil {
+			t.Fatalf("timeout %s: %v", fields[0], err)
+		}
+		values[fields[0]] = value
+	}
+	// The cloud server reads a large body for at most 660 s
+	// (KAMORI_MAX_BODY_TIMEOUT_SECONDS); Caddy must not cut it earlier.
+	if got := values["read_body"]; got < 660*time.Second {
+		t.Errorf("read_body = %v, want at least 660s", got)
+	}
+	if got := values["read_header"]; got != 10*time.Second {
+		t.Errorf("read_header = %v, want 10s", got)
+	}
+	if got := values["idle"]; got != 2*time.Minute {
+		t.Errorf("idle = %v, want 2m", got)
+	}
+	if _, ok := values["write"]; ok {
+		t.Error("write must stay unset: a slow download is bounded by the server")
+	}
+}
+
+// composeBytes parses a Compose byte value such as 512m or 1g (binary units).
+func composeBytes(t *testing.T, value string) int64 {
+	t.Helper()
+	units := map[byte]int64{'b': 1, 'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return 0
+	}
+	multiplier, ok := units[value[len(value)-1]]
+	number := value
+	if ok {
+		number = value[:len(value)-1]
+	} else {
+		multiplier = 1
+	}
+	parsed, err := strconv.ParseInt(number, 10, 64)
+	if err != nil {
+		t.Fatalf("invalid byte value %q: %v", value, err)
+	}
+	return parsed * multiplier
+}
+
+func TestCloudHasAMemoryLimit(t *testing.T) {
+	t.Parallel()
+	contents, err := deploymentAsset("cloud-server/compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compose struct {
+		Services map[string]struct {
+			MemLimit string `yaml:"mem_limit"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(contents), &compose); err != nil {
+		t.Fatal(err)
+	}
+	limit := composeBytes(t, compose.Services["cloud"].MemLimit)
+	// Twice the worst peak RSS of the rotation at the limits (task 8a,
+	// 194.1 MiB), rounded up to 256 MiB, or the provisional 1 GiB.
+	if limit != 1<<30 {
+		t.Errorf("cloud mem_limit = %d bytes, want 1g", limit)
+	}
+	if got := compose.Services["migration"].MemLimit; got != "" {
+		t.Errorf("migration must not inherit the server's memory limit: %q", got)
 	}
 }
 

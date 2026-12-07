@@ -69,7 +69,7 @@ async fn seed_streams(pool: &PgPool, envelope: &OperationEnvelopeV1, count: usiz
 }
 
 /// A signed epoch-2 snapshot of `stream` from the fixture's device.
-fn snapshot_of(
+pub(super) fn snapshot_of(
     base: &OperationEnvelopeV1,
     stream: Uuid,
     ciphertext: Vec<u8>,
@@ -85,7 +85,7 @@ fn snapshot_of(
 }
 
 /// The MessagePack body of an owner-only rotation from epoch 1 to 2.
-fn rotation_request_body(
+pub(super) fn rotation_request_body(
     base: &OperationEnvelopeV1,
     owner: Uuid,
     rotation_id: Uuid,
@@ -148,7 +148,7 @@ async fn send_rotation(
     (status, headers, bytes.to_vec())
 }
 
-fn error_code(body: &[u8]) -> String {
+pub(super) fn error_code(body: &[u8]) -> String {
     rmp_serde::from_slice::<ErrorResponse>(body)
         .map(|error| error.code)
         .unwrap_or_default()
@@ -551,7 +551,7 @@ async fn a_retry_behind_a_running_rotation_is_busy_not_internal() {
 }
 
 /// Epoch, snapshots, epoch rows, next sequence and the space's charge.
-async fn space_state(pool: &PgPool, space: Uuid) -> (i32, i64, i64, i64, i64) {
+pub(super) async fn space_state(pool: &PgPool, space: Uuid) -> (i32, i64, i64, i64, i64) {
     sqlx::query_as(
         "SELECT current_key_epoch, (SELECT count(*) FROM operation_log WHERE space_id=$1 AND envelope_kind='snapshot'), (SELECT count(*) FROM security_space_epochs WHERE space_id=$1), next_sequence, operation_bytes FROM security_spaces WHERE id=$1",
     )

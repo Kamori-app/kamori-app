@@ -6,7 +6,7 @@ use axum::{
 };
 
 use crate::{
-    features::common::{ApiError, MsgPack},
+    features::common::{AdmittedSession, ApiError, MsgPack},
     platform::state::AppState,
 };
 
@@ -20,11 +20,11 @@ use super::{
 
 pub async fn append(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admitted: AdmittedSession,
     MsgPack(request): MsgPack<AppendOperationRequest>,
 ) -> Result<MsgPack<AppendOperationResponse>, ApiError> {
     Ok(MsgPack(
-        services::append(&state, &headers, request.envelope).await?,
+        services::append(&state, &admitted, request.envelope).await?,
     ))
 }
 
