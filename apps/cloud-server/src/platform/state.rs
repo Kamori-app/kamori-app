@@ -47,6 +47,8 @@ pub struct AppState {
     pub admin_passkeys: Arc<PasskeyService>,
     /// Whether every access token is checked against authoritative account state.
     pub account_state_checks_enabled: bool,
+    /// Short-lived single-flight cache of the readiness probe.
+    pub readiness: Arc<crate::platform::readiness::ReadinessCache>,
 }
 
 /// Decoded and validated JWT claims used by feature-level auth helpers.
@@ -100,6 +102,7 @@ impl AppState {
             passkeys,
             admin_passkeys,
             account_state_checks_enabled: true,
+            readiness: Arc::default(),
         })
     }
 

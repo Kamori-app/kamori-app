@@ -26,14 +26,19 @@ pub async fn ready(State(state): State<AppState>) -> Response {
     // Readiness depends on PostgreSQL only. Valkey is reported by the
     // `kamori_valkey_up` metric: without it, sign-in is refused but encrypted
     // sync and token refresh keep working, so the node must stay in rotation.
-    let ready = matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),
-        )
-        .await,
-        Ok(Ok(_))
-    );
+    let ready = state
+        .readiness
+        .check(async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        })
+        .await;
     (
         if ready {
             StatusCode::OK

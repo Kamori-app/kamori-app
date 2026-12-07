@@ -550,6 +550,11 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
   Valkey a node stays in rotation, because sync and token refresh still work.
   `/metrics` reports `kamori_valkey_up` (0 or 1; one `PING`, 1 s limit), and the
   `KamoriValkeyUnavailable` alert fires after 2 minutes of `max(...) == 0`.
+- `/health/ready` is public, so the readiness result is cached in the process
+  for about 1 s and only one `SELECT 1` runs at a time; probes cost at most one
+  database round trip per second whatever the request rate.
+- One dropped Valkey connection gives 2 s of 503 on sign-in paths and 2 s with
+  no rate limiting on the rest (accepted).
 - Credential endpoints fail closed when the shared Valkey request guard is
   unavailable, except `/auth/refresh`: it is bound to an existing session and a
   single-use rotation token, so it keeps working and an outage does not sign
