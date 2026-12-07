@@ -151,6 +151,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               calendarCollectionIds: state.calendarProjectionCollectionIds,
               isIos: ref.watch(mobilePlatformProvider) == 'ios',
               waitingForLocalSource: state.calendarWaitingForLocalSource,
+              createFailed: state.calendarCreateFailed,
               keptCalendars: state.keptCalendars,
               onDeleteKept: state.isBusy
                   ? null
@@ -744,6 +745,7 @@ class _SystemIntegrationCard extends StatelessWidget {
     required this.isIos,
     required this.onCalendarChanged,
     this.waitingForLocalSource = false,
+    this.createFailed = false,
     this.keptCalendars = const [],
     this.onDeleteKept,
   });
@@ -753,6 +755,7 @@ class _SystemIntegrationCard extends StatelessWidget {
   final bool isIos;
   final Future<void> Function(CollectionEntry, bool)? onCalendarChanged;
   final bool waitingForLocalSource;
+  final bool createFailed;
   final List<KeptCalendar> keptCalendars;
   final void Function(KeptCalendar)? onDeleteKept;
 
@@ -778,6 +781,10 @@ class _SystemIntegrationCard extends StatelessWidget {
             if (waitingForLocalSource) ...[
               const SizedBox(height: 8),
               Text(context.strings.text('calendarWaiting')),
+            ],
+            if (createFailed) ...[
+              const SizedBox(height: 8),
+              Text(context.strings.text('calendarCreateFailed')),
             ],
             for (final kept in keptCalendars)
               ListTile(

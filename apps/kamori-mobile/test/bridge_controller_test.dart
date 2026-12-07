@@ -683,6 +683,7 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   String? pausedCalendarSource;
   final List<KeptCalendar> keptCalendars = [];
   bool calendarWaiting = false;
+  bool calendarCreateFailed = false;
   final List<String> removedKeptCalendars = [];
   int projectCalls = 0;
   int keepContactCalls = 0;
@@ -711,6 +712,7 @@ class _FakeSystemProjectionService implements SystemProjectionService {
       pausedCalendarSource: pausedCalendarSource,
       keptCalendars: List.unmodifiable(keptCalendars),
       calendarWaitingForLocalSource: calendarWaiting,
+      calendarCreateFailed: calendarCreateFailed,
     );
   }
 
@@ -2831,6 +2833,33 @@ void main() {
           await tester.pumpAndSettle();
           // It still holds the owner's event, so the line stays.
           expect(find.text(line), findsOneWidget);
+        });
+      }
+
+      for (final (locale, phrase, refusal) in [
+        (
+          const Locale('en'),
+          'could not create its calendar',
+          'could not create its calendar'
+        ),
+        (
+          const Locale('ru'),
+          'не удалось создать календарь',
+          'не удалось создать календарь'
+        ),
+      ]) {
+        testWidgets(
+            '${locale.languageCode}: a failed calendar creation has its own note',
+            (tester) async {
+          final (container, _) = await openDashboard(tester,
+              locale: locale,
+              setUp: (projection) => projection.calendarCreateFailed = true);
+          await tester.pumpAndSettle();
+          expect(find.textContaining(phrase), findsOneWidget);
+          expect(
+              AppLocalizations(locale).text('projection.calendarCreateFailed'),
+              contains(refusal));
+          expect(container.read(bridgeControllerProvider).error, isNull);
         });
       }
 

@@ -439,6 +439,7 @@ class BridgeController extends Notifier<BridgeState> {
         clearPausedCalendarSource: true,
         keptCalendars: const <KeptCalendar>[],
         calendarWaitingForLocalSource: false,
+        calendarCreateFailed: false,
         error: serverWarning,
       );
     } catch (error) {
@@ -1308,6 +1309,7 @@ class BridgeController extends Notifier<BridgeState> {
         clearPausedCalendarSource: settings.pausedCalendarSource == null,
         keptCalendars: settings.keptCalendars,
         calendarWaitingForLocalSource: settings.calendarWaitingForLocalSource,
+        calendarCreateFailed: settings.calendarCreateFailed,
       );
 
   // The settings of the configured account; a failed read keeps what is shown.

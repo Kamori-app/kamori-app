@@ -157,6 +157,8 @@ class AppLocalizations {
           'The calendar is no longer on this phone; there was nothing to delete.',
       'calendarWaiting':
           'Calendar copies are waiting: right now this phone has no calendar that stays on the device only, for example because iCloud Calendar is on. Kamori does not write to iCloud. The copies appear by themselves once such a calendar is available again; everything stays available in Kamori.',
+      'calendarCreateFailed':
+          'Kamori could not create its calendar on this phone. It tries again on the next sync; everything stays available in Kamori.',
       'keptCalendar.title': 'Kamori calendar in {source}',
       'keptCalendar.body':
           'You kept it. Kamori no longer writes to it, and its events stay in {source} until you delete it.',
@@ -170,6 +172,8 @@ class AppLocalizations {
           'This phone has no calendar that stays on the device only; with iCloud Calendar on, an iPhone usually has none. Kamori does not write to iCloud, so events are not shown in Calendar. Everything stays available in Kamori.',
       'projection.calendarNotLocal':
           'The Kamori calendar is no longer on this device only. Kamori stopped writing to it; see the notice above.',
+      'projection.calendarCreateFailed':
+          'Kamori could not create its calendar on this phone. Try again later; everything stays available in Kamori.',
       'projection.calendarPaused':
           'First choose what to do with the Kamori calendar in the notice above.',
       'notNow': 'Not now',
@@ -434,6 +438,8 @@ class AppLocalizations {
           'Календаря уже нет на этом телефоне, удалять нечего.',
       'calendarWaiting':
           'Копии в Календаре ждут: сейчас на этом телефоне нет календаря, который хранится только на устройстве, например потому что включены календари iCloud. Kamori не записывает данные в iCloud. Копии появятся сами, когда такой календарь снова будет доступен; в Kamori всё остаётся доступным.',
+      'calendarCreateFailed':
+          'Kamori не удалось создать календарь на этом телефоне. Он попробует снова при следующей синхронизации; в Kamori всё остаётся доступным.',
       'keptCalendar.title': 'Календарь Kamori в {source}',
       'keptCalendar.body':
           'Вы его оставили. Kamori больше в него не записывает, а его события остаются в {source}, пока вы его не удалите.',
@@ -447,6 +453,8 @@ class AppLocalizations {
           'На этом телефоне нет календаря, который хранится только на устройстве; при включённых календарях iCloud на iPhone его обычно нет. Kamori не записывает данные в iCloud, поэтому события не появятся в Календаре. В Kamori всё остаётся доступным.',
       'projection.calendarNotLocal':
           'Календарь Kamori больше не хранится только на этом устройстве. Kamori перестал в него записывать; подробнее — в уведомлении выше.',
+      'projection.calendarCreateFailed':
+          'Kamori не удалось создать календарь на этом телефоне. Попробуйте позже; в Kamori всё остаётся доступным.',
       'projection.calendarPaused':
           'Сначала выберите в уведомлении выше, что сделать с календарём Kamori.',
       'notNow': 'Не сейчас',

@@ -35,6 +35,10 @@ enum SystemProjectionRefusalCode {
 
   /// Projection is paused until the owner keeps or deletes that calendar.
   calendarPaused,
+
+  /// The phone failed to create the calendar for another reason (not the
+  /// iCloud case); Kamori tries again on the next sync.
+  calendarCreateFailed,
 }
 
 class SystemProjectionRefusal implements Exception {
@@ -53,6 +57,7 @@ class SystemProjectionSettings {
     this.pausedCalendarSource,
     this.keptCalendars = const [],
     this.calendarWaitingForLocalSource = false,
+    this.calendarCreateFailed = false,
   });
 
   final Set<String> calendarCollectionIds;
@@ -71,6 +76,10 @@ class SystemProjectionSettings {
   /// The phone has no on-device calendar source right now. Projection waits
   /// quietly and resumes by itself once one exists again.
   final bool calendarWaitingForLocalSource;
+
+  /// The last try to create the calendar failed for a reason other than a
+  /// missing on-device source; the next sync tries again.
+  final bool calendarCreateFailed;
 }
 
 /// A Kamori calendar outside the device that the owner chose to keep.
@@ -191,6 +200,9 @@ class NativeSystemProjectionService implements SystemProjectionService {
   static const _calendarPauseKey = 'kamori.projection.calendar.paused';
   static const _calendarKeptKey = 'kamori.projection.calendar.kept';
   static const _calendarWaitingKey = 'kamori.projection.calendar.waiting';
+  static const _createFailed = 'create-failed';
+  // Stored in place of a fingerprint when the sources could not be read.
+  static const _unknownSources = 'unknown';
   // The calendar sources of the phone when iOS last saved a new calendar
   // outside the device; no new calendar is created until they change.
   static const _calendarMisplacedSourcesKey =
@@ -222,6 +234,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
 
   @override
   Future<SystemProjectionSettings> readSettings() async {
+    final waiting = await _read(_calendarWaitingKey);
     return SystemProjectionSettings(
       calendarCollectionIds: await _readSet(_calendarCollectionsKey),
       pausedContactsCollectionIds: await _readSet(_contactsCollectionsKey),
@@ -230,7 +243,9 @@ class NativeSystemProjectionService implements SystemProjectionService {
         for (final kept in await _readKeptCalendars())
           KeptCalendar(calendarId: kept.calendarId, source: kept.source),
       ],
-      calendarWaitingForLocalSource: await _read(_calendarWaitingKey) != null,
+      calendarWaitingForLocalSource:
+          waiting != null && waiting != _createFailed,
+      calendarCreateFailed: waiting == _createFailed,
     );
   }
 
@@ -771,6 +786,8 @@ class NativeSystemProjectionService implements SystemProjectionService {
               // one calm note, and tries again on the next run.
               case SystemProjectionRefusalCode.noLocalCalendarSource:
                 await _write(_calendarWaitingKey, '1');
+              case SystemProjectionRefusalCode.calendarCreateFailed:
+                await _write(_calendarWaitingKey, _createFailed);
               default:
                 rethrow;
             }
@@ -1042,20 +1059,13 @@ class NativeSystemProjectionService implements SystemProjectionService {
     }
     // An earlier version may have created the calendar in a cloud account, and
     // iOS may move local calendars into iCloud when iCloud Calendar is turned
-    // on, possibly under a new identifier. Found that way, it is never written:
-    // projection pauses until the owner keeps or deletes it.
-    // A calendar the owner kept is known and never pauses projection again.
-    final kept = {
-      for (final entry in await _readKeptCalendars()) entry.calendarId,
-    };
-    final inCloud = current ??
-        (stored == null
-            ? null
-            : calendars.firstWhereOrNull((entry) =>
-                entry.name == _calendarName &&
-                !_isLocal(entry) &&
-                !kept.contains(entry.id)));
+    // on. Found that way, it is never written: projection pauses until the
+    // owner keeps or deletes it. Calendars are known only by their saved id:
+    // every Kamori calendar is named "Kamori", so a name proves nothing.
+    final inCloud = current;
     if (inCloud != null) {
+      // The notice now explains the state; the waiting note would contradict it.
+      await _delete(_calendarWaitingKey);
       await _write(
         _calendarPauseKey,
         jsonEncode({
@@ -1082,14 +1092,25 @@ class NativeSystemProjectionService implements SystemProjectionService {
     final misplacedSources = await _read(_calendarMisplacedSourcesKey);
     List<CalendarSource>? sources;
     if (_platform == ProjectionPlatform.ios || misplacedSources != null) {
-      sources = await _calendar.listSources();
+      try {
+        sources = await _calendar.listSources();
+      } on Exception catch (error) {
+        debugPrint('Kamori could not list calendar sources: $error');
+        throw waiting;
+      }
     }
-    // After iOS saved a new calendar outside the device once, the same set of
-    // sources would do it again: each try would write an empty Kamori
+    // After the OS saved a new calendar outside the device once, the same set
+    // of sources would do it again: each try would write an empty Kamori
     // calendar to a cloud. Kamori waits until the sources change.
-    if (misplacedSources != null &&
-        misplacedSources == _sourcesFingerprint(sources!)) {
-      throw waiting;
+    if (misplacedSources != null) {
+      final current = _sourcesFingerprint(sources!);
+      if (misplacedSources == _unknownSources) {
+        // The sources were unreadable at the failure: take today's as the
+        // baseline and create nothing this time.
+        await _write(_calendarMisplacedSourcesKey, current);
+        throw waiting;
+      }
+      if (misplacedSources == current) throw waiting;
     }
     final CreateCalendarPlatformOptions options;
     if (_platform == ProjectionPlatform.ios) {
@@ -1113,20 +1134,21 @@ class NativeSystemProjectionService implements SystemProjectionService {
         platformOptions: options,
       );
     } on Exception catch (error) {
-      // The OS refused to save into the local source, as iOS may with iCloud
-      // Calendar on. Nothing was written: wait quietly and try again later.
-      debugPrint('Kamori could not create its calendar on the device: $error');
-      throw waiting;
+      debugPrint('Kamori could not create its calendar on the device '
+          '(${error.runtimeType}): $error');
+      // On iOS this is the refusal to save into the local source that comes
+      // with iCloud Calendar; nothing was written, so wait quietly.
+      if (_platform == ProjectionPlatform.ios) throw waiting;
+      throw const SystemProjectionRefusal(
+          SystemProjectionRefusalCode.calendarCreateFailed);
     }
     // Read it back: with iCloud on, iOS may list a local source yet save the
     // calendar elsewhere or not show it at all.
     final saved = (await _calendar.listCalendars())
         .firstWhereOrNull((entry) => entry.id == created);
     if (saved == null || !_isLocal(saved) || saved.readOnly) {
-      if (saved == null || !_isLocal(saved)) {
-        await _write(_calendarMisplacedSourcesKey,
-            _sourcesFingerprint(sources ?? await _calendar.listSources()));
-      }
+      // The stray calendar is dealt with first, so an unreadable source list
+      // can never leave it both undeleted and forgotten.
       try {
         // Empty: Kamori has only just created it.
         await _calendar.deleteCalendar(created);
@@ -1137,6 +1159,17 @@ class NativeSystemProjectionService implements SystemProjectionService {
           await _rememberKeptCalendar(
               created, saved.accountName ?? saved.accountType ?? '');
         }
+      }
+      if (saved == null || !_isLocal(saved)) {
+        String fingerprint;
+        try {
+          fingerprint =
+              _sourcesFingerprint(sources ?? await _calendar.listSources());
+        } on Exception catch (error) {
+          debugPrint('Kamori could not list calendar sources: $error');
+          fingerprint = _unknownSources;
+        }
+        await _write(_calendarMisplacedSourcesKey, fingerprint);
       }
       throw waiting;
     }
@@ -1163,13 +1196,9 @@ class NativeSystemProjectionService implements SystemProjectionService {
     );
   }
 
-  String get _calendarName {
-    final scope = _accountScope;
-    if (scope == null) {
-      throw StateError('System projection account is not configured.');
-    }
-    return 'Kamori ${scope.substring(0, 8).toUpperCase()}';
-  }
+  // Every Kamori calendar has this plain name; two accounts on one phone get
+  // two calendars told apart by their saved ids. No account hash is shown.
+  static const _calendarName = 'Kamori';
 
   String _itemKey(PimItem item) => '${item.spaceId}/${item.projectionId}';
 

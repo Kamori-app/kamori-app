@@ -14,7 +14,7 @@ import 'package:kamori_mobile/src/services/system_projection_service.dart';
 
 const _base = 'https://synthetic.example.invalid';
 final _scope = sha256.convert(utf8.encode('$_base\nalice')).toString();
-final _calendarName = 'Kamori ${_scope.substring(0, 8).toUpperCase()}';
+const _calendarName = 'Kamori';
 final _calendarIdKey = 'kamori.projection.calendar.id.$_scope';
 final _eventMapKey = 'kamori.projection.calendar.events.$_scope';
 final _calendarSetKey = 'kamori.projection.calendar.collections.v2.$_scope';
@@ -68,6 +68,9 @@ class _CalendarProvider {
   /// The OS refuses to delete a calendar.
   bool refuseDeleteCalendar = false;
 
+  /// The OS fails to list calendar sources.
+  bool refuseListSources = false;
+
   List<String> get methods => calls.map((call) => call.method).toList();
 
   static Map<String, dynamic> calendar(String id, String name,
@@ -113,6 +116,9 @@ class _CalendarProvider {
         case 'listCalendars':
           return calendars;
         case 'listSources':
+          if (refuseListSources) {
+            throw PlatformException(code: 'LIST_FAILED', message: 'refused');
+          }
           return sources;
         case 'createCalendar':
           if (refuseCreate) {
@@ -660,7 +666,7 @@ void main() {
       expect(await _storage.read(key: _calendarIdKey), isNull);
     });
 
-    test('calendar merged into iCloud under a new identifier pauses projection',
+    test('a calendar is known only by its saved id, never by its name',
         () async {
       provider
         ..sources.addAll([icloud, local])
@@ -671,12 +677,48 @@ void main() {
 
       await service(ProjectionPlatform.ios).projectEnabled([_event()]);
 
-      expect(provider.methods, ['listCalendars']);
-      expect(provider.calendars, hasLength(1));
-      expect(
-          (await service(ProjectionPlatform.ios).readSettings())
-              .pausedCalendarSource,
-          'iCloud');
+      // The iCloud calendar named "Kamori" is not touched or adopted; a new
+      // calendar is made on the device.
+      final settings = await service(ProjectionPlatform.ios).readSettings();
+      expect(settings.pausedCalendarSource, isNull);
+      expect(provider.calendars, hasLength(2));
+      final created = await _storage.read(key: _calendarIdKey);
+      expect(created, isNot('merged'));
+      expect(provider.events.values.single['calendarId'], created);
+    });
+
+    test('two accounts on one phone get two calendars named Kamori', () async {
+      provider.sources.add(local);
+      final alice = service(ProjectionPlatform.ios);
+      final bob =
+          NativeSystemProjectionService(platform: ProjectionPlatform.ios)
+            ..configureAccount(cloudBaseUrl: _base, username: 'bob');
+
+      await alice.enableCalendar('work', [_event()]);
+      await bob.enableCalendar('home', [_event(space: 'home')]);
+
+      expect(provider.calendars.map((entry) => entry['name']),
+          ['Kamori', 'Kamori']);
+      final ids = provider.calendars.map((entry) => entry['id']).toSet();
+      expect(ids, hasLength(2));
+      expect(provider.events.values.map((event) => event['calendarId']).toSet(),
+          ids);
+    });
+
+    test('a pause found in the cloud clears the waiting note', () async {
+      provider.calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+          accountType: 'caldav', accountName: 'iCloud'));
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      await _storage.write(
+          key: 'kamori.projection.calendar.waiting.$_scope', value: '1');
+      final projection = service(ProjectionPlatform.ios);
+
+      await projection.projectEnabled([_event()]);
+
+      final settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, 'iCloud');
+      expect(settings.calendarWaitingForLocalSource, isFalse);
     });
 
     test('Kamori calendar found in iCloud pauses projection without writes',
@@ -1117,6 +1159,51 @@ void main() {
             ..install();
     });
     tearDown(() => provider.uninstall());
+
+    for (final deletable in [true, false]) {
+      test(
+          'a misplaced calendar is ${deletable ? 'deleted' : 'kept'} even '
+          'when the sources cannot be read', () async {
+        provider
+          ..refuseListSources = true
+          ..refuseDeleteCalendar = !deletable
+          ..createdAccountType = ((_) => 'com.google');
+        await _storage.write(key: _calendarSetKey, value: '["work"]');
+        final projection = service(ProjectionPlatform.android);
+
+        await projection.projectEnabled([_event()]);
+        provider.refuseListSources = false;
+        await projection.projectEnabled([_event()]);
+
+        expect(provider.methods.where((method) => method == 'createCalendar'),
+            hasLength(1));
+        final settings = await projection.readSettings();
+        expect(provider.events, isEmpty);
+        if (deletable) {
+          expect(provider.calendars, isEmpty);
+          expect(settings.keptCalendars, isEmpty);
+        } else {
+          expect(settings.keptCalendars.map((kept) => kept.calendarId),
+              [provider.calendars.single['id']]);
+        }
+      });
+    }
+
+    test('a failure to create the calendar has its own neutral note', () async {
+      provider.refuseCreate = true;
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      final projection = service(ProjectionPlatform.android);
+
+      await projection.projectEnabled([_event()]);
+
+      final settings = await projection.readSettings();
+      expect(settings.calendarCreateFailed, isTrue);
+      expect(settings.calendarWaitingForLocalSource, isFalse);
+      await expectLater(
+          projection.enableCalendar('home', const []),
+          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
+              'code', SystemProjectionRefusalCode.calendarCreateFailed)));
+    });
 
     test('creates the calendar in ACCOUNT_TYPE_LOCAL explicitly', () async {
       await service(ProjectionPlatform.android)

@@ -30,6 +30,7 @@ class BridgeState {
     this.pausedCalendarSource,
     this.keptCalendars = const <KeptCalendar>[],
     this.calendarWaitingForLocalSource = false,
+    this.calendarCreateFailed = false,
   });
 
   factory BridgeState.initial() {
@@ -80,6 +81,9 @@ class BridgeState {
   /// Calendar projection waits for an on-device calendar source.
   final bool calendarWaitingForLocalSource;
 
+  /// The last try to create the calendar failed for another reason.
+  final bool calendarCreateFailed;
+
   BridgeState copyWith({
     bool? isBusy,
     bool? isAuthenticated,
@@ -106,6 +110,7 @@ class BridgeState {
     bool clearPausedCalendarSource = false,
     List<KeptCalendar>? keptCalendars,
     bool? calendarWaitingForLocalSource,
+    bool? calendarCreateFailed,
   }) {
     return BridgeState(
       isBusy: isBusy ?? this.isBusy,
@@ -136,6 +141,7 @@ class BridgeState {
       keptCalendars: List.unmodifiable(keptCalendars ?? this.keptCalendars),
       calendarWaitingForLocalSource:
           calendarWaitingForLocalSource ?? this.calendarWaitingForLocalSource,
+      calendarCreateFailed: calendarCreateFailed ?? this.calendarCreateFailed,
     );
   }
 }
