@@ -58,7 +58,8 @@ impl BodyTimeouts {
 }
 
 /// What one session or one account may hold of the response budget of the
-/// large reads (`GET /operations`, `/spaces`, `/spaces/trash`).
+/// large reads (`GET /operations`, `/spaces`, `/spaces/trash` and the lists
+/// that `platform::response_budget` names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadShares {
     /// Large reads in flight per session, from before the query until the

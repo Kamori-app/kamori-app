@@ -79,8 +79,28 @@ pub(crate) async fn upsert_owned_user_passkey(
 }
 
 /// Lists stored passkeys for the user.
+/// The size of the caller's passkey list: credential ids and encrypted names.
+pub(crate) async fn passkey_list_size(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> anyhow::Result<crate::platform::response_budget::ListSize> {
+    let row = sqlx::query(
+        r#"
+        SELECT count(*)::bigint AS rows,
+               coalesce(sum(octet_length(credential_id) + octet_length(encrypted_name)), 0)::bigint
+                   AS payload_bytes
+        FROM user_passkeys
+        WHERE user_id = $1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(connection)
+    .await?;
+    crate::platform::response_budget::ListSize::from_row(&row)
+}
+
 pub(crate) async fn list_user_passkey_metadata(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     user_id: Uuid,
 ) -> anyhow::Result<Vec<PasskeyMetadata>> {
     let rows = sqlx::query(
@@ -92,7 +112,7 @@ pub(crate) async fn list_user_passkey_metadata(
         "#,
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());

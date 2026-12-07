@@ -16,11 +16,12 @@ use crate::{
             bad_request, conflict, database_error, internal_error, quota_exceeded,
             storage::StorageLimits, unauthorized, with_retry_after,
         },
+        operations::repositories::{begin_read_snapshot, read_access},
         workspaces::repositories::ensure_personal_workspace_for_user,
     },
     platform::{
         request_guard::RotationPermit,
-        response_budget::{ResponseHold, framed_msgpack, take_read_slot},
+        response_budget::{ResponseHold, framed_msgpack, respond, take_read_slot},
         state::AppState,
     },
 };
@@ -131,15 +132,38 @@ pub(crate) async fn put_recovery_key_package(
     Ok(PutRecoveryKeyPackageResponse { stored })
 }
 
-pub(crate) async fn list_recovery_key_packages(
+/// What a recovery package's encoding adds to its package bytes
+/// (`small_list_estimates_bound_their_encoding`).
+pub(crate) const RECOVERY_PACKAGE_ENCODING_BOUND: u64 = 128;
+/// What a member's encoding adds to its username and key bundle.
+pub(crate) const MEMBER_ENCODING_BOUND: u64 = 192;
+/// What a space device's encoding adds to its two public keys.
+pub(crate) const SPACE_DEVICE_ENCODING_BOUND: u64 = 160;
+
+/// The caller's recovery packages, one per space and up to 64 KiB each,
+/// under the response budget (`platform::response_budget`).
+pub(crate) async fn list_recovery_key_packages(state: &AppState, headers: &HeaderMap) -> Response {
+    respond(state, recovery_key_packages(state, headers).await)
+}
+
+async fn recovery_key_packages(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListRecoveryKeyPackagesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let packages = repositories::list_recovery_key_packages(&state.pool, user_id)
+) -> Result<(ResponseHold, ListRecoveryKeyPackagesResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_read_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
-    Ok(ListRecoveryKeyPackagesResponse { packages })
+    let size = repositories::recovery_package_size(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(RECOVERY_PACKAGE_ENCODING_BOUND))?;
+    let packages = repositories::recovery_packages(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListRecoveryKeyPackagesResponse { packages }))
 }
 
 pub(crate) async fn put_device_key_package(
@@ -170,30 +194,79 @@ pub(crate) async fn put_device_key_package(
     Ok(PutDeviceKeyPackageResponse { stored })
 }
 
+/// A space's members, with a key bundle of up to 64 KiB each, under the
+/// response budget. Read access is checked before the size is read, so a
+/// non-member gets the single 401 and never learns the list's size.
 pub(crate) async fn list_members(
     state: &AppState,
     headers: &HeaderMap,
     space_id: Uuid,
-) -> Result<ListSpaceMembersResponse, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
-    let members = repositories::list_members(&state.pool, actor_id, space_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("security-space read access denied"))?;
-    Ok(ListSpaceMembersResponse { members })
+) -> Response {
+    respond(state, members(state, headers, space_id).await)
 }
 
+async fn members(
+    state: &AppState,
+    headers: &HeaderMap,
+    space_id: Uuid,
+) -> Result<(ResponseHold, ListSpaceMembersResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_read_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    // Every refusal keeps this endpoint's single answer.
+    if read_access(&mut tx, principal.user_id, space_id)
+        .await
+        .map_err(internal_error)?
+        .is_err()
+    {
+        return Err(unauthorized("security-space read access denied"));
+    }
+    let size = repositories::member_list_size(&mut tx, space_id)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(MEMBER_ENCODING_BOUND))?;
+    let members = repositories::members(&mut tx, principal.user_id, space_id)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListSpaceMembersResponse { members }))
+}
+
+/// The devices a member must know in a space, under the response budget;
+/// read access is checked first, as for the members.
 pub(crate) async fn list_devices(
     state: &AppState,
     headers: &HeaderMap,
     space_id: Uuid,
-) -> Result<ListSpaceDevicesResponse, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
-    let devices = repositories::list_space_devices(&state.pool, actor_id, space_id)
+) -> Response {
+    respond(state, devices(state, headers, space_id).await)
+}
+
+async fn devices(
+    state: &AppState,
+    headers: &HeaderMap,
+    space_id: Uuid,
+) -> Result<(ResponseHold, ListSpaceDevicesResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_read_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let history_start_seq = read_access(&mut tx, principal.user_id, space_id)
         .await
         .map_err(internal_error)?
         .map_err(crate::features::common::read_refusal_error)?;
-    Ok(ListSpaceDevicesResponse { devices })
+    let size = repositories::space_device_list_size(&mut tx, space_id, history_start_seq)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(SPACE_DEVICE_ENCODING_BOUND))?;
+    let devices = repositories::space_devices(&mut tx, space_id, history_start_seq)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListSpaceDevicesResponse { devices }))
 }
 
 pub(crate) async fn revoke_member(

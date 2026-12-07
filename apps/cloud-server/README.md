@@ -320,8 +320,13 @@ Important settings:
 - `KAMORI_MAX_INFLIGHT_RESPONSE_BYTES` (default `100663296`, 96 MiB per
   process), `KAMORI_MAX_READS_PER_SESSION` (default `4`) and
   `KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES` (default `41943040`, 40 MiB):
-  the response budget of `GET /operations`, `GET /spaces` and
-  `GET /spaces/trash`. A read takes a place of its session before its
+  the response budget of `GET /operations`, `GET /spaces`,
+  `GET /spaces/trash`, and of the lists without a count limit:
+  `GET /spaces/recovery-key-packages`, `GET /spaces/{id}/members`,
+  `GET /spaces/{id}/devices`, `GET /devices`, `GET /auth/passkeys` and
+  `GET /ownership-transfers/incoming` and `/outgoing` (`GET /auth/sessions`
+  lists at most 100 sessions, each with a user agent of at most 512 bytes).
+  A read takes a place of its session before its
   query; once the sizes of its rows are known, and before their payloads are
   read, it takes exactly that many bytes of its account's share and of the
   process's budget, in 64 KiB units. Past one of them it is answered 503

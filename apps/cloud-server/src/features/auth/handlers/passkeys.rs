@@ -5,7 +5,7 @@ use axum::{extract::State, http::HeaderMap, response::Response};
 use crate::{
     features::auth::dto::{
         PasskeyAddFinishRequest, PasskeyAddFinishResponse, PasskeyAddStartRequest,
-        PasskeyAddStartResponse, PasskeyDeleteRequest, PasskeyDeleteResponse, PasskeyListResponse,
+        PasskeyAddStartResponse, PasskeyDeleteRequest, PasskeyDeleteResponse,
         PasskeyLoginFinishRequest, PasskeyLoginStartRequest, PasskeyLoginStartResponse,
         PasskeyUpdateRequest, PasskeyUpdateResponse,
     },
@@ -34,13 +34,8 @@ pub async fn passkey_add_finish(
     ))
 }
 
-pub async fn passkey_list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<MsgPack<PasskeyListResponse>, ApiError> {
-    Ok(MsgPack(
-        auth_services::passkey_list(&state, &headers).await?,
-    ))
+pub async fn passkey_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    auth_services::passkey_list(&state, &headers).await
 }
 
 pub async fn passkey_update(

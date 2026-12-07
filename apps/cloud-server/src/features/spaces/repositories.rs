@@ -9,13 +9,13 @@ use super::dto::{
     CreateSpaceRequest, DeviceKeyPackage, MemberRecoveryKeyPackage, RecoverySpaceKeyPackage,
     SpaceDeviceSummary, SpaceMemberSummary, SpaceRole, SpaceSummary,
 };
+use crate::features::common::storage::{StorageLimits, read_counters, soft_limit};
+#[cfg(test)]
 use crate::features::{
-    common::{
-        SpaceRefusal,
-        storage::{StorageLimits, read_counters, soft_limit},
-    },
+    common::SpaceRefusal,
     operations::repositories::{begin_read_snapshot, read_access},
 };
+use crate::platform::response_budget::ListSize;
 use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
 
 use crate::features::operations::repositories::OPERATION_STORAGE_OVERHEAD_BYTES;
@@ -207,13 +207,12 @@ pub(crate) async fn put_recovery_key_package(
     Ok(result.rows_affected() == 1)
 }
 
-pub(crate) async fn list_recovery_key_packages(
-    pool: &PgPool,
-    user_id: Uuid,
-) -> anyhow::Result<Vec<RecoverySpaceKeyPackage>> {
-    let rows = sqlx::query(
+/// The caller's recovery packages: one per space of which they are an active
+/// member, at its current epoch, for active spaces and spaces trashed within
+/// 30 days. `$1` is the caller.
+macro_rules! recovery_packages_from {
+    () => {
         r#"
-        SELECT package.space_id, package.key_epoch, package.encrypted_key_package
         FROM security_space_recovery_keys package
         JOIN security_spaces space
           ON space.id = package.space_id
@@ -224,12 +223,53 @@ pub(crate) async fn list_recovery_key_packages(
          AND member.status = 'active'
         WHERE package.user_id = $1
           AND (space.status = 'active' OR space.deleted_at > now() - interval '30 days')
-        ORDER BY package.space_id
-        "#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
+        "#
+    };
+}
+
+const RECOVERY_PACKAGE_ROWS: &str = concat!(
+    "SELECT package.space_id, package.key_epoch, package.encrypted_key_package",
+    recovery_packages_from!(),
+    "ORDER BY package.space_id"
+);
+
+const RECOVERY_PACKAGE_SIZE: &str = concat!(
+    "SELECT count(*)::bigint AS rows, ",
+    "coalesce(sum(octet_length(package.encrypted_key_package)), 0)::bigint AS payload_bytes",
+    recovery_packages_from!()
+);
+
+/// The caller's recovery packages, outside the response budget: for the
+/// account-recovery answer.
+pub(crate) async fn list_recovery_key_packages(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> anyhow::Result<Vec<RecoverySpaceKeyPackage>> {
+    let mut connection = pool.acquire().await?;
+    recovery_packages(&mut connection, user_id).await
+}
+
+/// The size of the caller's recovery packages.
+pub(crate) async fn recovery_package_size(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> anyhow::Result<ListSize> {
+    let row = sqlx::query(RECOVERY_PACKAGE_SIZE)
+        .bind(user_id)
+        .fetch_one(connection)
+        .await?;
+    ListSize::from_row(&row)
+}
+
+/// The caller's recovery packages.
+pub(crate) async fn recovery_packages(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> anyhow::Result<Vec<RecoverySpaceKeyPackage>> {
+    let rows = sqlx::query(RECOVERY_PACKAGE_ROWS)
+        .bind(user_id)
+        .fetch_all(connection)
+        .await?;
     rows.iter()
         .map(|row| {
             let epoch: i32 = row.try_get("key_epoch")?;
@@ -546,38 +586,80 @@ pub(crate) async fn put_device_key_package(
     Ok(result.rows_affected() == 1)
 }
 
+/// The active members of a space, `$1`. A suspended member stays listed,
+/// because the owner's rotation must cover them (C42); only the owner, `$2`
+/// in the rows query, is told which members are suspended, and the owner is
+/// read from the space row, never from the request.
+macro_rules! members_from {
+    () => {
+        r#"
+        FROM security_space_members member
+        JOIN security_spaces space ON space.id = member.space_id
+        JOIN users ON users.id = member.user_id AND users.deleted_at IS NULL
+        WHERE member.space_id = $1 AND member.status = 'active'
+        "#
+    };
+}
+
+const MEMBER_ROWS: &str = concat!(
+    "SELECT member.user_id, users.username, users.public_key_bundle, ",
+    "member.role, member.key_epoch, ",
+    "(users.suspended_at IS NOT NULL AND space.owner_user_id = $2) AS suspended",
+    members_from!(),
+    "ORDER BY member.created_at ASC"
+);
+
+const MEMBER_SIZE: &str = concat!(
+    "SELECT count(*)::bigint AS rows, coalesce(sum(",
+    "octet_length(users.username) + octet_length(users.public_key_bundle)",
+    "), 0)::bigint AS payload_bytes",
+    members_from!()
+);
+
+/// The members of a space in one snapshot, outside the response budget.
+#[cfg(test)]
 pub(crate) async fn list_members(
     pool: &PgPool,
     actor_id: Uuid,
     space_id: Uuid,
 ) -> anyhow::Result<Option<Vec<SpaceMemberSummary>>> {
     let mut tx = begin_read_snapshot(pool).await?;
-    // A suspended member stays listed, because the owner's rotation must cover
-    // them (C42); only the owner is told which members are suspended, and
-    // the owner is read from the space row, never from the request.
     // Every refusal keeps this endpoint's single answer.
     if read_access(&mut tx, actor_id, space_id).await?.is_err() {
         tx.rollback().await?;
         return Ok(None);
     }
-    let rows = sqlx::query(
-        r#"
-        SELECT member.user_id, users.username, users.public_key_bundle,
-               member.role, member.key_epoch,
-               (users.suspended_at IS NOT NULL AND space.owner_user_id = $2) AS suspended
-        FROM security_space_members member
-        JOIN security_spaces space ON space.id = member.space_id
-        JOIN users ON users.id = member.user_id AND users.deleted_at IS NULL
-        WHERE member.space_id = $1 AND member.status = 'active'
-        ORDER BY member.created_at ASC
-        "#,
-    )
-    .bind(space_id)
-    .bind(actor_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let members = rows
-        .iter()
+    let members = members(&mut tx, actor_id, space_id).await?;
+    tx.commit().await?;
+    Ok(Some(members))
+}
+
+/// The size of a space's member list; the caller checked read access in the
+/// same snapshot.
+pub(crate) async fn member_list_size(
+    connection: &mut sqlx::PgConnection,
+    space_id: Uuid,
+) -> anyhow::Result<ListSize> {
+    let row = sqlx::query(MEMBER_SIZE)
+        .bind(space_id)
+        .fetch_one(connection)
+        .await?;
+    ListSize::from_row(&row)
+}
+
+/// A space's members, as `actor_id` may see them; the caller checked read
+/// access in the same snapshot.
+pub(crate) async fn members(
+    connection: &mut sqlx::PgConnection,
+    actor_id: Uuid,
+    space_id: Uuid,
+) -> anyhow::Result<Vec<SpaceMemberSummary>> {
+    let rows = sqlx::query(MEMBER_ROWS)
+        .bind(space_id)
+        .bind(actor_id)
+        .fetch_all(connection)
+        .await?;
+    rows.iter()
         .map(|row| {
             let role: String = row.try_get("role")?;
             let epoch: i32 = row.try_get("key_epoch")?;
@@ -590,9 +672,7 @@ pub(crate) async fn list_members(
                 suspended: row.try_get("suspended")?,
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    tx.commit().await?;
-    Ok(Some(members))
+        .collect()
 }
 
 /// The devices a member must know in a space: `$1` is the space, `$2` the
@@ -603,7 +683,9 @@ pub(crate) async fn list_members(
 ///   (a loose index scan), and each author is kept when the same index holds
 ///   an operation of theirs after `$2`;
 /// - the active devices of active members, through `idx_devices_user_active`.
-pub(crate) const SPACE_DEVICES_QUERY: &str = r#"
+macro_rules! space_devices_query {
+    () => {
+        r#"
         WITH RECURSIVE authors(device_id) AS (
             (
                 SELECT operation.author_device_id
@@ -644,8 +726,22 @@ pub(crate) const SPACE_DEVICES_QUERY: &str = r#"
         WHERE member.space_id = $1
           AND member.status = 'active'
         ORDER BY id
-        "#;
+        "#
+    };
+}
 
+pub(crate) const SPACE_DEVICES_QUERY: &str = space_devices_query!();
+
+const SPACE_DEVICE_SIZE: &str = concat!(
+    "SELECT count(*)::bigint AS rows, coalesce(sum(",
+    "octet_length(listed.signing_public_key) + octet_length(listed.hpke_public_key)",
+    "), 0)::bigint AS payload_bytes FROM (",
+    space_devices_query!(),
+    ") listed"
+);
+
+/// The devices of a space in one snapshot, outside the response budget.
+#[cfg(test)]
 pub(crate) async fn list_space_devices(
     pool: &PgPool,
     actor_id: Uuid,
@@ -659,13 +755,39 @@ pub(crate) async fn list_space_devices(
             return Ok(Err(refusal));
         }
     };
+    let devices = space_devices(&mut tx, space_id, history_start_seq).await?;
+    tx.commit().await?;
+    Ok(Ok(devices))
+}
+
+/// The size of a space's device list for a member whose history starts at
+/// `history_start_seq`; the caller checked read access in the same snapshot.
+pub(crate) async fn space_device_list_size(
+    connection: &mut sqlx::PgConnection,
+    space_id: Uuid,
+    history_start_seq: i64,
+) -> anyhow::Result<ListSize> {
+    let row = sqlx::query(SPACE_DEVICE_SIZE)
+        .bind(space_id)
+        .bind(history_start_seq)
+        .fetch_one(connection)
+        .await?;
+    ListSize::from_row(&row)
+}
+
+/// The devices a member whose history starts at `history_start_seq` must
+/// know in a space; the caller checked read access in the same snapshot.
+pub(crate) async fn space_devices(
+    connection: &mut sqlx::PgConnection,
+    space_id: Uuid,
+    history_start_seq: i64,
+) -> anyhow::Result<Vec<SpaceDeviceSummary>> {
     let rows = sqlx::query(SPACE_DEVICES_QUERY)
         .bind(space_id)
         .bind(history_start_seq)
-        .fetch_all(&mut *tx)
+        .fetch_all(connection)
         .await?;
-    let devices = rows
-        .iter()
+    rows.iter()
         .map(|row| {
             Ok(SpaceDeviceSummary {
                 device_id: row.try_get("id")?,
@@ -675,9 +797,7 @@ pub(crate) async fn list_space_devices(
                 hpke_public_key: row.try_get("hpke_public_key")?,
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    tx.commit().await?;
-    Ok(Ok(devices))
+        .collect()
 }
 
 pub(crate) enum RevokeMemberResult {

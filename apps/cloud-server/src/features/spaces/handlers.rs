@@ -16,8 +16,7 @@ use crate::{
 
 use super::{
     dto::{
-        CreateSpaceRequest, CreateSpaceResponse, ListRecoveryKeyPackagesResponse,
-        ListSpaceDevicesResponse, ListSpaceMembersResponse, PutDeviceKeyPackageRequest,
+        CreateSpaceRequest, CreateSpaceResponse, PutDeviceKeyPackageRequest,
         PutDeviceKeyPackageResponse, PutRecoveryKeyPackageRequest, PutRecoveryKeyPackageResponse,
         RevokeSpaceMemberRequest, RevokeSpaceMemberResponse, RotateSpaceKeyRequest,
         RotateSpaceKeyResponse, SpaceLifecycleResponse,
@@ -48,10 +47,8 @@ pub async fn put_recovery_key_package(
 pub async fn list_recovery_key_packages(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<MsgPack<ListRecoveryKeyPackagesResponse>, ApiError> {
-    Ok(MsgPack(
-        services::list_recovery_key_packages(&state, &headers).await?,
-    ))
+) -> Response {
+    services::list_recovery_key_packages(&state, &headers).await
 }
 
 pub async fn put_device_key_package(
@@ -69,20 +66,16 @@ pub async fn list_members(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(space_id): Path<Uuid>,
-) -> Result<MsgPack<ListSpaceMembersResponse>, ApiError> {
-    Ok(MsgPack(
-        services::list_members(&state, &headers, space_id).await?,
-    ))
+) -> Response {
+    services::list_members(&state, &headers, space_id).await
 }
 
 pub async fn list_devices(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(space_id): Path<Uuid>,
-) -> Result<MsgPack<ListSpaceDevicesResponse>, ApiError> {
-    Ok(MsgPack(
-        services::list_devices(&state, &headers, space_id).await?,
-    ))
+) -> Response {
+    services::list_devices(&state, &headers, space_id).await
 }
 
 /// How long a key rotation may work once its body has been read. Past it the

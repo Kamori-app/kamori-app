@@ -28,8 +28,8 @@ pub(crate) use refresh_tokens::{
 };
 pub(crate) use user_passkeys::{
     delete_passkey_for_user, get_user_and_passkey_by_credential_id, get_user_passkey,
-    list_user_passkey_metadata, update_passkey_name_for_user, update_user_passkey,
-    upsert_owned_user_passkey,
+    list_user_passkey_metadata, passkey_list_size, update_passkey_name_for_user,
+    update_user_passkey, upsert_owned_user_passkey,
 };
 pub(crate) use users::{
     NewUser, UserAdmissionResult, UserRow, clear_totp_for_user, find_active_username_by_id,

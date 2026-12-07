@@ -1863,3 +1863,126 @@ async fn one_response_may_pass_the_account_share_when_it_is_alone() {
     assert_busy_with(&beside_list, "this account's share of the response budget is in use");
     assert_eq!(listed.spaces[0].encrypted_metadata.len(), 200 * 1024);
 }
+
+/// Gives `fixture`'s owner a recovery package of its space at the current
+/// epoch, a passkey, and an ownership offer of its space to `target`.
+async fn fill_small_lists(pool: &PgPool, fixture: &Fixture, target: Uuid) {
+    sqlx::query(
+        "INSERT INTO security_space_recovery_keys (space_id, user_id, key_epoch, encrypted_key_package) \
+         SELECT id, $2, current_key_epoch, $3 FROM security_spaces WHERE id = $1",
+    )
+    .bind(fixture.space())
+    .bind(fixture.owner)
+    .bind(vec![4_u8; 64])
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_passkeys (id, user_id, credential_id, passkey_data, encrypted_name) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(fixture.owner)
+    .bind(Uuid::new_v4().as_bytes().to_vec())
+    .bind(vec![1_u8])
+    .bind(vec![2_u8; 16])
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ownership_transfer_offers (id, resource_kind, resource_id, current_owner_id, target_user_id, expires_at) \
+         VALUES ($1, 'security_space', $2, $3, $4, now() + interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(fixture.space())
+    .bind(fixture.owner)
+    .bind(target)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The other lists that can grow past about 1 MiB are under the response
+/// budget too: under an exhausted budget a non-empty list is refused with
+/// 503 and an empty one is served; a non-member is refused with the single
+/// 403 of the space routes, never told that the budget is in use.
+#[tokio::test]
+async fn small_lists_are_bounded_by_the_response_budget() {
+    let pool = test_pool().await;
+    let api = reading_api(|config| config.max_inflight_response_bytes = 256 * 1024).await;
+    let reader = Fixture::new(&pool).await;
+    large_operation(&pool, &reader, 200 * 1024).await;
+    let filled = Fixture::new(&pool).await;
+    let empty = Fixture::new(&pool).await;
+    fill_small_lists(&pool, &filled, empty.owner).await;
+    let space = filled.space();
+    let held = read(&api, reader.owner, Uuid::new_v4(), &page_uri(&reader, 1)).await;
+    let free_while_held = api.state.response_byte_semaphore.available_permits();
+
+    let lists = [
+        "/spaces/recovery-key-packages".to_owned(),
+        format!("/spaces/{space}/members"),
+        format!("/spaces/{space}/devices"),
+        "/devices".to_owned(),
+        "/auth/passkeys".to_owned(),
+        "/ownership-transfers/outgoing".to_owned(),
+    ];
+    let mut refused = Vec::new();
+    for uri in &lists {
+        refused.push((
+            uri.clone(),
+            read_answer(read(&api, filled.owner, Uuid::new_v4(), uri).await).await,
+        ));
+    }
+    let incoming = read_answer(
+        read(&api, empty.owner, Uuid::new_v4(), "/ownership-transfers/incoming").await,
+    )
+    .await;
+    let mut served = Vec::new();
+    for uri in [
+        "/spaces/recovery-key-packages",
+        "/auth/passkeys",
+        "/ownership-transfers/outgoing",
+    ] {
+        served.push((
+            uri,
+            read_answer(read(&api, empty.owner, Uuid::new_v4(), uri).await).await,
+        ));
+    }
+    let mut outsider = Vec::new();
+    for uri in [
+        format!("/spaces/{space}/members"),
+        format!("/spaces/{space}/devices"),
+    ] {
+        outsider.push((
+            uri.clone(),
+            read_answer(read(&api, empty.owner, Uuid::new_v4(), &uri).await).await,
+        ));
+    }
+    drop(held);
+    for fixture in [&reader, &filled, &empty] {
+        fixture.remove(&pool).await;
+    }
+
+    assert_eq!(free_while_held, 0, "the page holds the whole budget");
+    for (uri, answer) in &refused {
+        assert_eq!(
+            answer.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri}: {}",
+            error_code(&answer.2)
+        );
+        assert_busy_with(answer, "response memory budget is exhausted");
+    }
+    assert_busy_with(&incoming, "response memory budget is exhausted");
+    for (uri, answer) in &served {
+        assert_eq!(answer.0, StatusCode::OK, "{uri}: {}", error_code(&answer.2));
+    }
+    for (uri, answer) in &outsider {
+        assert_eq!(
+            answer.0,
+            StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            error_code(&answer.2)
+        );
+    }
+}

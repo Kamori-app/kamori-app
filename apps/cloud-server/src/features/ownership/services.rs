@@ -1,23 +1,28 @@
 //! Ownership transfer policy exposed to authenticated clients.
 
+use axum::{http::HeaderMap, response::Response};
 use uuid::Uuid;
 
 use crate::{
     features::{
         common::{
-            ApiError, bad_request, conflict, internal_error, not_found, quota_exceeded,
-            unauthorized,
+            ApiError, authorize_principal, bad_request, conflict, internal_error, not_found,
+            quota_exceeded, unauthorized, with_retry_after,
         },
+        operations::repositories::begin_read_snapshot,
         ownership::{
             dto::{
                 CreateOwnershipTransferRequest, CreateOwnershipTransferResponse,
                 ListIncomingOwnershipTransfersResponse, ListOutgoingOwnershipTransfersResponse,
-                OwnershipTransferResultResponse,
+                OwnershipTransferOffer, OwnershipTransferResultResponse,
             },
-            repositories::{self, AcceptOfferResult, CreateOfferResult},
+            repositories::{self, AcceptOfferResult, CreateOfferResult, OfferList},
         },
     },
-    platform::state::AppState,
+    platform::{
+        response_budget::{ResponseHold, framed_msgpack, take_read_slot},
+        state::AppState,
+    },
 };
 
 fn storage_limit(value: u64) -> Result<i64, ApiError> {
@@ -56,26 +61,55 @@ pub(crate) async fn create(
     }
 }
 
-pub(crate) async fn list_incoming(
+/// What an offer's encoding adds to its owner's username
+/// (`small_list_estimates_bound_their_encoding`).
+pub(crate) const OFFER_ENCODING_BOUND: u64 = 384;
+
+/// The pending offers to or from the caller, under the response budget
+/// (`platform::response_budget`).
+async fn offers(
     state: &AppState,
-    actor_id: Uuid,
-) -> Result<ListIncomingOwnershipTransfersResponse, ApiError> {
-    Ok(ListIncomingOwnershipTransfersResponse {
-        offers: repositories::list_incoming(&state.pool, actor_id)
-            .await
-            .map_err(internal_error)?,
-    })
+    headers: &HeaderMap,
+    list: OfferList,
+) -> Result<(ResponseHold, Vec<OwnershipTransferOffer>), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_read_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let size = repositories::offer_list_size(&mut tx, principal.user_id, list)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(OFFER_ENCODING_BOUND))?;
+    let offers = repositories::list_offers(&mut tx, principal.user_id, list)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, offers))
 }
 
-pub(crate) async fn list_outgoing(
-    state: &AppState,
-    actor_id: Uuid,
-) -> Result<ListOutgoingOwnershipTransfersResponse, ApiError> {
-    Ok(ListOutgoingOwnershipTransfersResponse {
-        offers: repositories::list_outgoing(&state.pool, actor_id)
-            .await
-            .map_err(internal_error)?,
-    })
+/// The pending offers to the caller.
+pub(crate) async fn list_incoming(state: &AppState, headers: &HeaderMap) -> Response {
+    match offers(state, headers, OfferList::Incoming).await {
+        Ok((hold, offers)) => framed_msgpack(
+            state,
+            hold,
+            ListIncomingOwnershipTransfersResponse { offers },
+        ),
+        Err(error) => with_retry_after(error),
+    }
+}
+
+/// The pending offers from the caller.
+pub(crate) async fn list_outgoing(state: &AppState, headers: &HeaderMap) -> Response {
+    match offers(state, headers, OfferList::Outgoing).await {
+        Ok((hold, offers)) => framed_msgpack(
+            state,
+            hold,
+            ListOutgoingOwnershipTransfersResponse { offers },
+        ),
+        Err(error) => with_retry_after(error),
+    }
 }
 
 pub(crate) async fn accept(

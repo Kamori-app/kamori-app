@@ -1,9 +1,10 @@
 //! Database access for devices.
 
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use uuid::Uuid;
 
 use super::dto::{DevicePlatform, DeviceSummary, RegisterDeviceRequest};
+use crate::platform::response_budget::ListSize;
 
 pub(crate) async fn upsert_device(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -60,23 +61,52 @@ pub(crate) async fn upsert_device(
     device_from_row(&row).map(Some)
 }
 
-pub(crate) async fn list_devices(
-    pool: &PgPool,
-    user_id: Uuid,
-) -> anyhow::Result<Vec<DeviceSummary>> {
-    let rows = sqlx::query(
+/// The caller's active devices, `$1`.
+macro_rules! devices_from {
+    () => {
         r#"
-        SELECT id, signing_public_key, hpke_public_key, encrypted_name, platform,
-               (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms,
-               (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_at_ms
         FROM devices
         WHERE user_id = $1 AND status = 'active'
-        ORDER BY created_at ASC
-        "#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
+        "#
+    };
+}
+
+const DEVICE_ROWS: &str = concat!(
+    "SELECT id, signing_public_key, hpke_public_key, encrypted_name, platform, ",
+    "(extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, ",
+    "(extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_at_ms",
+    devices_from!(),
+    "ORDER BY created_at ASC"
+);
+
+const DEVICE_SIZE: &str = concat!(
+    "SELECT count(*)::bigint AS rows, coalesce(sum(",
+    "octet_length(signing_public_key) + octet_length(hpke_public_key) ",
+    "+ octet_length(encrypted_name)",
+    "), 0)::bigint AS payload_bytes",
+    devices_from!()
+);
+
+/// The size of the caller's device list.
+pub(crate) async fn device_list_size(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> anyhow::Result<ListSize> {
+    let row = sqlx::query(DEVICE_SIZE)
+        .bind(user_id)
+        .fetch_one(connection)
+        .await?;
+    ListSize::from_row(&row)
+}
+
+pub(crate) async fn list_devices(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> anyhow::Result<Vec<DeviceSummary>> {
+    let rows = sqlx::query(DEVICE_ROWS)
+        .bind(user_id)
+        .fetch_all(connection)
+        .await?;
     rows.iter().map(device_from_row).collect()
 }
 

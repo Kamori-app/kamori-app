@@ -1,7 +1,13 @@
 //! The process's budget for the bodies of the reads that can be large:
 //! `GET /operations` (a page of up to 8 MiB, or one rotation snapshot of up
 //! to 25 MiB), `GET /spaces` and `GET /spaces/trash` (metadata and the key
-//! packages of every epoch).
+//! packages of every epoch), and the lists without a count limit:
+//! `GET /spaces/recovery-key-packages` (up to 64 KiB per space),
+//! `GET /spaces/{id}/members` (a key bundle of up to 64 KiB per member),
+//! `GET /spaces/{id}/devices`, `GET /devices` (a name of up to 4 KiB per
+//! device), `GET /auth/passkeys` and `GET /ownership-transfers/incoming` and
+//! `/outgoing`. `GET /auth/sessions` lists at most 100 sessions with a user
+//! agent of at most 512 bytes, so it stays outside.
 //!
 //! A read takes a place of its session (`KAMORI_MAX_READS_PER_SESSION`)
 //! before its query. Once the size of its rows is known, and before their
@@ -149,6 +155,52 @@ impl ResponseHold {
     }
 }
 
+/// The size of a list as its size query reports it, in the same snapshot as
+/// its rows: how many rows, and the bytes of their variable fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListSize {
+    pub(crate) rows: u64,
+    pub(crate) payload_bytes: u64,
+}
+
+/// What a list's encoding adds once, beside its rows: its map and array
+/// headers.
+pub(crate) const LIST_ENCODING_BOUND: u64 = 64;
+
+impl ListSize {
+    /// Reads the `rows` and `payload_bytes` columns of a size query.
+    pub(crate) fn from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<Self> {
+        use sqlx::Row;
+        Ok(Self {
+            rows: u64::try_from(row.try_get::<i64, _>("rows")?)?,
+            payload_bytes: u64::try_from(row.try_get::<i64, _>("payload_bytes")?)?,
+        })
+    }
+
+    /// An upper bound of the list's encoding, when each row's fixed fields
+    /// and headers take at most `row_bound`; an empty list takes nothing.
+    pub(crate) fn estimate(self, row_bound: u64) -> u64 {
+        if self.rows == 0 {
+            return 0;
+        }
+        self.payload_bytes
+            .saturating_add(self.rows.saturating_mul(row_bound))
+            .saturating_add(LIST_ENCODING_BOUND)
+    }
+}
+
+/// Answers a budgeted read: its body in frames under its hold, or its
+/// refusal, with `Retry-After` when it is `server_busy`.
+pub(crate) fn respond<T: Serialize>(
+    state: &AppState,
+    read: Result<(ResponseHold, T), ApiError>,
+) -> Response {
+    match read {
+        Ok((hold, value)) => framed_msgpack(state, hold, value),
+        Err(error) => with_retry_after(error),
+    }
+}
+
 /// Encodes `value` once and sends it in frames under `hold`; see the module.
 pub(crate) fn framed_msgpack<T: Serialize>(
     state: &AppState,
@@ -220,4 +272,159 @@ pub(crate) fn framed_msgpack<T: Serialize>(
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    /// Encodes `value` as the server does and checks that a list of `size`
+    /// with `row_bound` covers it.
+    fn assert_covered<T: Serialize>(what: &str, value: &T, size: ListSize, row_bound: u64) {
+        let encoded = encode_msgpack(value).unwrap().len() as u64;
+        let bound = body_bound(size.estimate(row_bound));
+        assert!(encoded <= bound, "{what} {size:?}: {encoded} > {bound}");
+    }
+
+    /// Every list under the budget estimates at least its encoding, with its
+    /// fixed fields at their widest: `u32::MAX`, `i64::MIN`, the longest enum
+    /// variant, `Some`. An empty list fits `EMPTY_BODY_BYTES`.
+    #[test]
+    fn small_list_estimates_bound_their_encoding() {
+        use crate::features::{
+            auth::dto::{PasskeyListResponse, PasskeyMetadata},
+            devices::dto::{DevicePlatform, DeviceSummary, ListDevicesResponse},
+            ownership::dto::{
+                ListIncomingOwnershipTransfersResponse, OwnershipResourceKind,
+                OwnershipTransferOffer,
+            },
+            spaces::dto::{
+                ListRecoveryKeyPackagesResponse, ListSpaceDevicesResponse,
+                ListSpaceMembersResponse, RecoverySpaceKeyPackage, SpaceDeviceSummary,
+                SpaceMemberSummary, SpaceRole,
+            },
+        };
+        use crate::features::{
+            auth::services::PASSKEY_ENCODING_BOUND,
+            devices::services::DEVICE_ENCODING_BOUND,
+            ownership::services::OFFER_ENCODING_BOUND,
+            spaces::services::{
+                MEMBER_ENCODING_BOUND, RECOVERY_PACKAGE_ENCODING_BOUND, SPACE_DEVICE_ENCODING_BOUND,
+            },
+        };
+        for rows in [0_usize, 1, 2, 100] {
+            for payload in [0_usize, 1, 32, 300, 70_000] {
+                let size = |per_row: usize| ListSize {
+                    rows: rows as u64,
+                    payload_bytes: (rows * per_row) as u64,
+                };
+                let packages = ListRecoveryKeyPackagesResponse {
+                    packages: (0..rows)
+                        .map(|_| RecoverySpaceKeyPackage {
+                            space_id: Uuid::new_v4(),
+                            key_epoch: u32::MAX,
+                            encrypted_key_package: vec![1; payload],
+                        })
+                        .collect(),
+                };
+                assert_covered(
+                    "recovery",
+                    &packages,
+                    size(payload),
+                    RECOVERY_PACKAGE_ENCODING_BOUND,
+                );
+                let username = "u".repeat(payload.min(64));
+                let members = ListSpaceMembersResponse {
+                    members: (0..rows)
+                        .map(|_| SpaceMemberSummary {
+                            user_id: Uuid::new_v4(),
+                            username: username.clone(),
+                            role: SpaceRole::Editor,
+                            key_epoch: u32::MAX,
+                            public_key_bundle: vec![1; payload],
+                            suspended: true,
+                        })
+                        .collect(),
+                };
+                assert_covered(
+                    "members",
+                    &members,
+                    size(username.len() + payload),
+                    MEMBER_ENCODING_BOUND,
+                );
+                let space_devices = ListSpaceDevicesResponse {
+                    devices: (0..rows)
+                        .map(|_| SpaceDeviceSummary {
+                            device_id: Uuid::new_v4(),
+                            user_id: Uuid::new_v4(),
+                            active: true,
+                            signing_public_key: vec![1; payload],
+                            hpke_public_key: vec![2; payload],
+                        })
+                        .collect(),
+                };
+                assert_covered(
+                    "space devices",
+                    &space_devices,
+                    size(2 * payload),
+                    SPACE_DEVICE_ENCODING_BOUND,
+                );
+                let devices = ListDevicesResponse {
+                    devices: (0..rows)
+                        .map(|_| DeviceSummary {
+                            device_id: Uuid::new_v4(),
+                            signing_public_key: vec![1; payload],
+                            hpke_public_key: vec![2; payload],
+                            encrypted_name: vec![3; payload],
+                            platform: DevicePlatform::Desktop,
+                            created_at_unix_ms: i64::MIN,
+                            last_seen_at_unix_ms: Some(i64::MIN),
+                        })
+                        .collect(),
+                };
+                assert_covered(
+                    "devices",
+                    &devices,
+                    size(3 * payload),
+                    DEVICE_ENCODING_BOUND,
+                );
+                let passkeys = PasskeyListResponse {
+                    passkeys: (0..rows)
+                        .map(|_| PasskeyMetadata {
+                            id: Uuid::new_v4(),
+                            credential_id: vec![1; payload],
+                            encrypted_name: vec![2; payload],
+                        })
+                        .collect(),
+                };
+                assert_covered(
+                    "passkeys",
+                    &passkeys,
+                    size(2 * payload),
+                    PASSKEY_ENCODING_BOUND,
+                );
+                let offers = ListIncomingOwnershipTransfersResponse {
+                    offers: (0..rows)
+                        .map(|_| OwnershipTransferOffer {
+                            transfer_id: Uuid::new_v4(),
+                            resource_kind: OwnershipResourceKind::SecuritySpace,
+                            resource_id: Uuid::new_v4(),
+                            current_owner_id: Uuid::new_v4(),
+                            current_owner_username: username.clone(),
+                            target_user_id: Uuid::new_v4(),
+                            expires_at_unix_ms: i64::MIN,
+                            created_at_unix_ms: i64::MIN,
+                        })
+                        .collect(),
+                };
+                assert_covered(
+                    "offers",
+                    &offers,
+                    size(username.len()),
+                    OFFER_ENCODING_BOUND,
+                );
+            }
+        }
+    }
 }
