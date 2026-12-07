@@ -1156,3 +1156,8 @@ mod readiness_contention {
     use super::*;
     include!("readiness_contention.rs");
 }
+
+mod shutdown_regressions {
+    use super::*;
+    include!("shutdown_regressions.rs");
+}

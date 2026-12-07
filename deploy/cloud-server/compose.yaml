@@ -31,6 +31,8 @@ services:
       - /config:noexec,nosuid,size=8m
       - /data:noexec,nosuid,size=8m
     restart: unless-stopped
+    # Outlasts the cloud server's drain (20 s by default).
+    stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -50,6 +52,8 @@ services:
   cloud:
     <<: *cloud-runtime
     restart: unless-stopped
+    # SIGTERM starts a drain of up to KAMORI_SHUTDOWN_GRACE_SECONDS (20 s by default).
+    stop_grace_period: 30s
     networks:
       kamori_internal:
         ipv4_address: 172.30.0.3

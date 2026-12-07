@@ -14,7 +14,10 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 pub async fn run(state: AppState) {
     let mut interval = tokio::time::interval(MAINTENANCE_INTERVAL);
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            () = state.lifecycle.shutdown_requested() => return,
+        }
         if let Err(error) = record_heartbeat(&state, "running", false, None).await {
             tracing::warn!(%error, "maintenance heartbeat start failed");
         }
@@ -30,6 +33,9 @@ pub async fn run(state: AppState) {
         }
         let mut failed = None;
         for _ in 0..100 {
+            if state.lifecycle.is_shutting_down() {
+                break;
+            }
             match delete_one_object(&state).await {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -39,6 +45,10 @@ pub async fn run(state: AppState) {
                     break;
                 }
             }
+        }
+        if state.lifecycle.is_shutting_down() {
+            // An interrupted cycle is not a success; the next node resumes it.
+            return;
         }
         let heartbeat = match failed.as_deref() {
             Some(error) => record_heartbeat(&state, "failed", false, Some(error)).await,

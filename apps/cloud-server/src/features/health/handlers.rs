@@ -23,6 +23,17 @@ pub async fn live() -> impl IntoResponse {
 
 /// Dependency readiness check used by the load balancer.
 pub async fn ready(State(state): State<AppState>) -> Response {
+    // A draining node leaves rotation at once. The flag is read before the
+    // cache, so a cached "ready" cannot keep the node in rotation.
+    if state.lifecycle.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                status: "draining".to_string(),
+            }),
+        )
+            .into_response();
+    }
     // Readiness depends on PostgreSQL only. Valkey is reported by the
     // `kamori_valkey_up` metric: without it, sign-in is refused but encrypted
     // sync and token refresh keep working, so the node must stay in rotation.

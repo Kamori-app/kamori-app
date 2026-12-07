@@ -4,9 +4,9 @@
 //! depend on the request rate: at most one probe runs at a time, and its
 //! result, success or failure, is reused for about a second.
 //!
-//! Task 6 makes readiness go not-ready on shutdown. That flag must be checked
-//! before this cache (and override a cached "ready"), so a draining node is
-//! never reported ready from a cached result.
+//! The shutdown flag is not part of this cache: the handler reads
+//! `Lifecycle::is_shutting_down` first and answers "draining" without asking
+//! the cache, so a cached "ready" can never keep a draining node in rotation.
 
 use std::{
     future::Future,

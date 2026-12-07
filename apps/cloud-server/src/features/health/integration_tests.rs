@@ -97,6 +97,24 @@ async fn readiness_ignores_valkey() {
     );
 }
 
+#[tokio::test]
+async fn readiness_is_unavailable_while_draining() {
+    let (app, state) = app(pool().await, valkey_store("valkey://127.0.0.1:1/0"));
+    // A first answer warms the one-second cache with "ready".
+    let (status, _) = get(&app, "/health/ready", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!state.lifecycle.is_shutting_down());
+
+    state.lifecycle.begin_shutdown();
+    // The very next call, still inside the cache window, must be draining.
+    let (status, body) = get(&app, "/health/ready", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("\"status\":\"draining\""), "{body}");
+    // Liveness stays up so the orchestrator does not kill a draining node.
+    let (status, _) = get(&app, "/health/live", None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 async fn metrics_text(app: &Router, state: &AppState) -> String {
     let (status, metrics) = get(
         app,

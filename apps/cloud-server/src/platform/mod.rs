@@ -3,6 +3,7 @@
 pub mod config;
 pub mod db;
 pub mod jwt;
+pub mod lifecycle;
 pub mod maintenance;
 pub mod metrics;
 pub mod object_storage;

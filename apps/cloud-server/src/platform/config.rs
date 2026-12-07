@@ -66,6 +66,8 @@ pub struct Config {
     pub valkey_key_prefix: String,
     /// Valkey default TTL in seconds.
     pub valkey_ttl_seconds: u64,
+    /// How long a stopping node waits for requests in flight, in seconds (1-120).
+    pub shutdown_grace_seconds: u64,
     /// Maximum authentication requests per source IP per minute.
     pub auth_rate_limit_per_minute: u64,
     /// Maximum total API requests per source IP per minute.
@@ -247,6 +249,17 @@ impl Config {
         Ok(value)
     }
 
+    /// `KAMORI_SHUTDOWN_GRACE_SECONDS`: 1 to 120, 20 when unset.
+    pub(crate) fn parse_shutdown_grace(raw: Option<&str>) -> Result<u64> {
+        let Some(raw) = raw else {
+            return Ok(20);
+        };
+        match raw.trim().parse::<u64>() {
+            Ok(value) if (1..=120).contains(&value) => Ok(value),
+            _ => bail!("KAMORI_SHUTDOWN_GRACE_SECONDS must be an integer from 1 to 120"),
+        }
+    }
+
     fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
         let Ok(value) = env::var(name) else {
             return Ok(default);
@@ -425,6 +438,8 @@ impl Config {
         let valkey_key_prefix =
             env::var("KAMORI_VALKEY_KEY_PREFIX").unwrap_or_else(|_| "kamori:".to_string());
         let valkey_ttl_seconds = Self::parse_positive_u64_env("KAMORI_VALKEY_TTL_SECONDS", 300)?;
+        let shutdown_grace_seconds =
+            Self::parse_shutdown_grace(env::var("KAMORI_SHUTDOWN_GRACE_SECONDS").ok().as_deref())?;
         let auth_rate_limit_per_minute =
             Self::parse_positive_u64_env("KAMORI_AUTH_RATE_LIMIT_PER_MINUTE", 30)?;
         let api_rate_limit_per_minute =
@@ -644,6 +659,7 @@ impl Config {
             valkey_url,
             valkey_key_prefix,
             valkey_ttl_seconds,
+            shutdown_grace_seconds,
             auth_rate_limit_per_minute,
             api_rate_limit_per_minute,
             session_rate_limit_units_per_minute,
@@ -687,6 +703,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn shutdown_grace_must_be_between_1_and_120() {
+        assert_eq!(Config::parse_shutdown_grace(None).unwrap(), 20);
+        assert_eq!(Config::parse_shutdown_grace(Some("1")).unwrap(), 1);
+        assert_eq!(Config::parse_shutdown_grace(Some("120")).unwrap(), 120);
+        for bad in ["0", "121", "-1", "", "abc", "1.5"] {
+            assert!(Config::parse_shutdown_grace(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn cookie_names_accept_tokens_and_reject_header_delimiters() {

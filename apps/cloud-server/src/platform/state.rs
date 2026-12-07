@@ -1,13 +1,12 @@
 //! Shared server state and Valkey-backed ephemeral stores.
 
 use crate::platform::config::Config;
-use crate::platform::db::assert_postgres_url;
 use crate::platform::jwt::{JwtManager, TokenKind};
 use crate::platform::metrics::HttpMetrics;
 use crate::platform::object_storage::build_object_store;
 use crate::platform::security::opaque::OpaqueServer;
 use crate::platform::security::passkey::PasskeyService;
-use crate::platform::state_store::{StateStore, ValkeyConfig, ValkeyStore};
+use crate::platform::state_store::StateStore;
 use anyhow::{Result, anyhow};
 use object_store::ObjectStore;
 use sqlx::PgPool;
@@ -49,6 +48,8 @@ pub struct AppState {
     pub account_state_checks_enabled: bool,
     /// Short-lived single-flight cache of the readiness probe.
     pub readiness: Arc<crate::platform::readiness::ReadinessCache>,
+    /// Shutdown flag: readiness, maintenance and the HTTP server follow it.
+    pub lifecycle: Arc<crate::platform::lifecycle::Lifecycle>,
 }
 
 /// Decoded and validated JWT claims used by feature-level auth helpers.
@@ -103,6 +104,7 @@ impl AppState {
             admin_passkeys,
             account_state_checks_enabled: true,
             readiness: Arc::default(),
+            lifecycle: Arc::default(),
         })
     }
 
@@ -167,26 +169,11 @@ impl AppState {
     }
 }
 
-/// Loads configuration, DB pool, and Valkey store.
-pub async fn load_state(database_url: &str) -> Result<AppState> {
-    let config = Config::load()?;
-    assert_postgres_url(&config.database_url)?;
-
-    let pool =
-        crate::platform::db::create_pool(database_url, config.database_max_connections).await?;
-
-    let valkey = ValkeyStore::new(ValkeyConfig::new(
-        config.valkey_url.clone(),
-        config.valkey_key_prefix.clone(),
-        std::time::Duration::from_secs(config.valkey_ttl_seconds),
-    ))?;
-
-    let state = AppState::new(pool, config, Arc::new(valkey))?;
-    verify_opaque_setup_fingerprint(&state.pool, &state.opaque.setup_fingerprint()).await?;
-    Ok(state)
-}
-
-async fn verify_opaque_setup_fingerprint(pool: &PgPool, fingerprint: &[u8; 32]) -> Result<()> {
+/// Records the OPAQUE setup fingerprint on first start and refuses a different one later.
+pub(crate) async fn verify_opaque_setup_fingerprint(
+    pool: &PgPool,
+    fingerprint: &[u8; 32],
+) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO server_security_config (singleton, opaque_setup_version, opaque_setup_fingerprint)

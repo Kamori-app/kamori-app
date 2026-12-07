@@ -278,6 +278,11 @@ Important settings:
 - `KAMORI_VALKEY_URL`
 - `KAMORI_VALKEY_KEY_PREFIX`
 - `KAMORI_VALKEY_TTL_SECONDS`
+- `KAMORI_SHUTDOWN_GRACE_SECONDS` (default `20`, allowed `1` to `120`; how long
+  a node that got SIGTERM or Ctrl-C waits for requests in flight. At once it
+  answers `/health/ready` with 503 `{"status":"draining"}` and stops accepting
+  connections. Keep the container's `stop_grace_period` above this value: the
+  compose file uses `30s` for the default.)
 - `KAMORI_TRUSTED_PROXY_CIDRS` (comma-separated proxy source CIDRs; forwarding
   headers are ignored for every other peer)
 - `KAMORI_REGISTRATION_ENABLED` (default `false`)

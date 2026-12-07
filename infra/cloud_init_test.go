@@ -307,6 +307,29 @@ func TestEveryContainerHasBoundedLocalLogs(t *testing.T) {
 	}
 }
 
+func TestCloudAndEdgeHaveAStopGracePeriod(t *testing.T) {
+	t.Parallel()
+	contents, err := deploymentAsset("cloud-server/compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compose struct {
+		Services map[string]struct {
+			StopGracePeriod string `yaml:"stop_grace_period"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(contents), &compose); err != nil {
+		t.Fatal(err)
+	}
+	// The cloud server drains for 20 seconds by default; the stop must
+	// outlast that, or the container is killed with requests in flight.
+	for _, service := range []string{"cloud", "edge"} {
+		if got := compose.Services[service].StopGracePeriod; got != "30s" {
+			t.Errorf("service %s stop_grace_period = %q, want 30s", service, got)
+		}
+	}
+}
+
 func TestHostDiskAlertsHaveEarlyAndCriticalThresholds(t *testing.T) {
 	t.Parallel()
 	alerts, err := deploymentAsset("ops/alerts.yml")

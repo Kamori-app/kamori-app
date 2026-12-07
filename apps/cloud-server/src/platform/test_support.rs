@@ -92,6 +92,7 @@ pub fn test_config() -> Config {
         valkey_url: "valkey://127.0.0.1:6379/0".to_string(),
         valkey_key_prefix: "kamori:".to_string(),
         valkey_ttl_seconds: 300,
+        shutdown_grace_seconds: 20,
         auth_rate_limit_per_minute: 1000,
         api_rate_limit_per_minute: 10000,
         session_rate_limit_units_per_minute: 20000,
