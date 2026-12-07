@@ -31,6 +31,9 @@
 
 	@api host api.kamori.app
 	handle @api {
+		# /metrics is for Prometheus on the private network (the host-less
+		# handler below); from the internet it does not exist.
+		respond /metrics 404
 		reverse_proxy cloud:8080
 	}
 

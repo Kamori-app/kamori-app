@@ -398,6 +398,37 @@ func TestCaddyTimeoutsCoverTheLongestBodyDeadline(t *testing.T) {
 	}
 }
 
+func TestCaddyHidesMetricsFromTheAPIHost(t *testing.T) {
+	t.Parallel()
+	caddyfile, err := deploymentAsset("edge/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The public API host answers 404 for /metrics before it proxies anything;
+	// only the bearer token would protect it otherwise.
+	api := caddyBlock(t, caddyfile, "handle @api")
+	metrics, proxy := -1, -1
+	for index, line := range api {
+		switch line {
+		case "respond /metrics 404":
+			metrics = index
+		case "reverse_proxy cloud:8080":
+			proxy = index
+		}
+	}
+	if metrics < 0 {
+		t.Fatalf("handle @api must answer 404 for /metrics: %q", api)
+	}
+	if proxy < 0 || proxy < metrics {
+		t.Fatalf("handle @api must still proxy the API after the /metrics refusal: %q", api)
+	}
+	// Prometheus scrapes over the private network without the API host name.
+	hostless := caddyBlock(t, caddyfile, "handle /metrics")
+	if len(hostless) != 1 || hostless[0] != "reverse_proxy cloud:8080" {
+		t.Fatalf("the host-less /metrics handler must proxy to the cloud server: %q", hostless)
+	}
+}
+
 // composeBytes parses a Compose byte value such as 512m or 1g (binary units).
 func composeBytes(t *testing.T, value string) int64 {
 	t.Helper()
