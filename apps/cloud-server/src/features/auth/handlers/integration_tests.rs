@@ -2262,3 +2262,5 @@ async fn refresh_works_while_valkey_is_down() {
 
     app.shutdown().await;
 }
+
+mod logout_chain;

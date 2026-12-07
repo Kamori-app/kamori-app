@@ -1,10 +1,11 @@
 //! Service logic for refresh rotation and session revocation endpoints.
 
 use axum::{
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::{
     features::auth::dto::{
@@ -13,9 +14,8 @@ use crate::{
     },
     features::auth::{
         repositories::{
-            RefreshRotation, list_refresh_sessions, revoke_refresh_session,
-            revoke_refresh_token_by_hash, revoke_refresh_token_by_id_for_user,
-            rotate_refresh_token,
+            LogoutClient, LogoutResult, LogoutTarget, RefreshRotation, list_refresh_sessions,
+            logout_refresh_session, revoke_refresh_token_by_id_for_user, rotate_refresh_token,
         },
         transport::{
             RefreshTransport, clear_csrf_cookie, clear_refresh_cookie,
@@ -28,7 +28,7 @@ use crate::{
         ApiError, MsgPack, authorize_principal_with_device_policy, bad_request, internal_error,
         unauthenticated,
     },
-    platform::{security::auth::bearer_from_headers, state::AppState},
+    platform::{jwt::TokenKind, security::auth::bearer_from_headers, state::AppState},
 };
 
 pub(crate) async fn refresh(
@@ -156,21 +156,65 @@ pub(crate) async fn logout(
         }
     };
 
+    let client = client_metadata_from_headers(headers);
+    let client = LogoutClient {
+        user_agent: client.user_agent.as_deref(),
+        ip_address: client.ip_address.as_deref(),
+    };
     let revoked = if let Some(refresh_token) = refresh_token {
         let token_hash = hash_refresh_token(&refresh_token)?;
-        revoke_refresh_token_by_hash(&state.pool, &token_hash).await?
+        logout_refresh_session(
+            &state.pool,
+            LogoutTarget::RefreshToken(&token_hash),
+            true,
+            client,
+        )
+        .await?
+        .revoked()
     } else if bearer_from_headers(headers).is_some() {
         // No refresh token: the access token names its own session. A body
         // client with a token the server refuses hears it (401); a browser
-        // still gets its cookies cleared.
+        // still gets its cookies cleared. Any other failure is an error.
         match authorize_principal_with_device_policy(state, headers, false).await {
-            Ok(principal) => {
-                revoke_refresh_session(&state.pool, principal.user_id, principal.session_id).await?
+            Ok(principal) => logout_refresh_session(
+                &state.pool,
+                LogoutTarget::Session {
+                    user_id: principal.user_id,
+                    session_id: principal.session_id,
+                },
+                true,
+                client,
+            )
+            .await?
+            .revoked(),
+            Err(error) if error.0 != StatusCode::UNAUTHORIZED => return Err(error),
+            Err(error) => {
+                // A valid access token whose session was rotated by someone
+                // else: revoke that rotation's descendants (S3-SEC-3).
+                let rotated = match session_of_access_token(state, headers) {
+                    Some((user_id, session_id)) => {
+                        logout_refresh_session(
+                            &state.pool,
+                            LogoutTarget::Session {
+                                user_id,
+                                session_id,
+                            },
+                            false,
+                            client,
+                        )
+                        .await?
+                            == LogoutResult::RotationChainRevoked
+                    }
+                    None => false,
+                };
+                if rotated {
+                    true
+                } else if matches!(refresh_transport, RefreshTransport::Body) {
+                    return Err(error);
+                } else {
+                    false
+                }
             }
-            Err(error) if matches!(refresh_transport, RefreshTransport::Body) => {
-                return Err(error);
-            }
-            Err(_) => false,
         }
     } else if matches!(refresh_transport, RefreshTransport::Body) {
         return Err(bad_request("refresh_token is required"));
@@ -187,6 +231,18 @@ pub(crate) async fn logout(
     Ok(response)
 }
 
+/// The user and session of a well-signed, unexpired session access token,
+/// without any database check.
+fn session_of_access_token(state: &AppState, headers: &HeaderMap) -> Option<(Uuid, Uuid)> {
+    let token = bearer_from_headers(headers)?;
+    let claims = state.validate_token(&token).ok()?;
+    if claims.kind != TokenKind::Session {
+        return None;
+    }
+    let session_id = claims.session_id.filter(|id| !id.is_nil())?;
+    Some((claims.user_id, session_id))
+}
+
 pub(crate) async fn revoke(
     state: &AppState,
     headers: &HeaderMap,
@@ -201,11 +257,19 @@ pub(crate) async fn revoke(
         crate::features::auth::dto::ReauthAction::SecuritySettings,
     )
     .await?;
+    let client = client_metadata_from_headers(headers);
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     binding.lock(&mut tx).await?;
-    let revoked =
-        revoke_refresh_token_by_id_for_user(&mut tx, principal.user_id, payload.refresh_token_id)
-            .await?;
+    let revoked = revoke_refresh_token_by_id_for_user(
+        &mut tx,
+        principal.user_id,
+        payload.refresh_token_id,
+        LogoutClient {
+            user_agent: client.user_agent.as_deref(),
+            ip_address: client.ip_address.as_deref(),
+        },
+    )
+    .await?;
 
     tx.commit().await.map_err(internal_error)?;
     Ok(RevokeSessionResponse { revoked })
