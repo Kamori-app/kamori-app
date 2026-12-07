@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.100.0, axum 0.8, tower-http 0.7, sqlx 0.9, redis 1.6 (`tokio-comp`, `connection-manager`), PostgreSQL 18, Valkey 9, wasm-bindgen 0.2.130, LLVM 23.1.6, flutter_rust_bridge 2.13.0, Bun 1.4.5, Playwright 1.65.1, Flutter 3.47.0, Go (infra).
 
-**Spec:** `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`: «Решения владельца», «Этап 3. Сервер» с «Готово, когда», «Этап 3Б» (зависит от W18), строки реестра S1–S12, D6, D9, W15, W18, W20, W27 и «Переносы из плана 2Б» → «Этап 3». План проверен моделью Fable в три прохода (11 важных и 15 мелких замечаний, оценка решений владельца, финальная проверка); все учтены, решения — в «Итогах».
+**Spec:** `docs/superpowers/specs/2026-12-03-kamori-completion-design.md`: «Решения владельца», «Этап 3. Сервер» с «Готово, когда», «Этап 3Б» (зависит от W18), строки реестра S1–S12, D6, D9, W15, W18, W20, W27 и «Переносы из плана 2Б» → «Этап 3». План проверен моделью Fable в четыре прохода (11 важных и 15 мелких замечаний, оценка решений владельца, финальная проверка, ревью перед выполнением: 9 важных и 17 мелких); все учтены, решения — в «Итогах».
 
 ## Границы
 
@@ -25,11 +25,11 @@
 
 | PR | Задачи | Исполнитель | Готово, когда |
 |---|---|---|---|
-| 1. Сборка | 1–2 | Opus (цепочка поставки) | задание `wasm` зелёное на PR, повторный запуск даёт те же байты (критерий W18); этап 3Б может начинаться |
-| 2. Сервер | 3–11 (с 8a и 8b) | Sonnet: 3, 4, 5, 6, 9, 10, 11; Opus: 7, 8a, 8b (порядок блокировок, гонки, допуск больших запросов) | все серверные тесты на PostgreSQL и Valkey зелёные, замеры задачи 8a записаны |
+| 1. Сборка | 1–2 | Opus (цепочка поставки) | задание `wasm` зелёное на PR, повторный запуск даёт те же байты (критерий W18) |
+| 2. Сервер | 3–11 (с 8a и 8b) | Sonnet: 3, 4, 5, 6, 9, 10, 11; Opus: 7, 8a, 8b (порядок блокировок, гонки, допуск больших запросов) | все серверные тесты на PostgreSQL и Valkey зелёные, замеры задачи 8a записаны; ревью безопасности серверных тем (Fable) — до push PR 2 |
 | 3. Клиенты и документы | 12–18 | Opus: 12, 13, 15, 17 (ядро, логика ведущей вкладки); Sonnet: 14, 16, документы задачи 18 | полная проверка задачи 18; итоговое ревью и ревью безопасности — Fable |
 
-Ревью каждой задачи делает модель, отличная от исполнителя. Push, PR и слияние каждого PR — только после «да» владельца. Последний коммит каждого PR несёт байты модулей WASM из образа (задание `wasm` входит в `required`).
+**Этап 3Б начинается только после слияния всех трёх PR этапа 3** (порядок спецификации: 3Б идёт после этапа 3; решение контроллера 7 декабря 2026), поэтому пути задач 12, 13, 15 и входы WASM не сдвигаются. Ревью каждой задачи делает модель, отличная от исполнителя. Повторный push байтов из артефакта CI в уже одобренный PR нового «да» не требует. Push, PR и слияние каждого PR — только после «да» владельца. Последний коммит каждого PR несёт байты модулей WASM из образа (задание `wasm` входит в `required`).
 
 ## Global Constraints
 
@@ -43,10 +43,13 @@
   - `DATABASE_URL=postgres://kamori:kamori-ci@127.0.0.1:55432/kamori_ci KAMORI_TEST_VALKEY_URL=valkey://127.0.0.1:56379/0 cargo test --workspace`
   - Контейнеры lukero-sdd-test-db, darilist-dev-db-1, campaigns, tempo_campaigns, lukero-local-db, deploy-db-1, ta-firm-payments-challenge-db-1 не трогать никогда. Удалять только свои: `podman rm -f kamori-stage3-test-db kamori-stage3-test-valkey`.
   - **Машину Podman не перезапускать и не перенастраивать:** `podman machine stop`, `start`, `set`, `rm`, `init` запрещены — это остановит чужие контейнеры. Если сборке в образе не хватает памяти машины (3,8 ГБ), используется путь с артефактом CI (задача 1).
-- Тесты Valkey, как тесты PostgreSQL, без адреса падают с понятным текстом (`required_test_valkey_url()`), а не проходят молча; каждый тест пишет под своим случайным префиксом ключей.
-- **Входы WASM.** Задача, которая меняет вход сборки модулей (корневой `Cargo.toml`, `Cargo.toml` любого участника рабочего пространства, в том числе `apps/cloud-server/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, любой `.rs` в `packages/crypto-core-lib/src`, `scripts/web-crypto-wasm.mjs`, `scripts/wasm-builder/*`), в том же коммите пересобирает оба модуля и коммитит их с манифестами: `bun run wasm:build` (образ) или, если образ недоступен, `bun run wasm:build:native`. Нативная сборка пишет в манифест `builder.platform: "native"`; `wasm:check` принимает обе платформы и сверяет хеши, поэтому промежуточные коммиты проходят. В main попадают только байты образа: это проверяет задание `wasm`, а перед push каждого PR модули пересобираются в образе или берутся из артефакта CI.
+- Тесты Valkey, как тесты PostgreSQL, без адреса падают с понятным текстом (`required_test_valkey_url()`), а не проходят молча; каждый тест пишет под своим случайным префиксом ключей. Изоляция выбрана по соединению: тесты не читают и не меняют состояние всего сервера (`INFO`, `CLIENT KILL TYPE`, `FLUSHDB`), а проверяют своё соединение через `CLIENT ID` и `CLIENT LIST ID`; поэтому они идут параллельно на одном контейнере.
+- Этап 3Б не начинается, пока все три PR этапа 3 не слиты.
+- **Входы WASM.** Задача, которая меняет вход сборки модулей (корневой `Cargo.toml`, `Cargo.toml` любого участника рабочего пространства, в том числе `apps/cloud-server/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config*`, `packages/crypto-core-lib/build.rs`, любой `.rs` в `packages/crypto-core-lib/src`, `scripts/web-crypto-wasm.mjs`, `scripts/wasm-builder/*`), в том же коммите пересобирает оба модуля и коммитит их с манифестами: `bun run wasm:build` (образ) или, если образ недоступен, `bun run wasm:build:native`. Нативная сборка пишет в манифест `builder.platform: "native"`; `wasm:check` принимает обе платформы и сверяет хеши, поэтому промежуточные коммиты проходят. В main попадают только байты образа: это проверяет задание `wasm`, а перед push каждого PR модули пересобираются в образе или берутся из артефакта CI.
 - Изменение поверхности FRB сопровождается `flutter_rust_bridge_codegen generate` (2.13.0) и закоммиченными сгенерированными файлами; `cargo test -p crypto-core-lib --features frb` проходит.
-- На каждом коммите: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, затронутые тесты. Каждую команду запускать отдельно и смотреть код выхода.
+- На каждом коммите: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `bun run wasm:check` (ловит пропущенный вход WASM), затронутые тесты. Каждую команду запускать отдельно и смотреть код выхода.
+- **Фильтры тестов.** `cargo test` принимает один позиционный фильтр; несколько передаются после `--` (`cargo test -p cloud-server -- wal metrics_endpoint`). Ошибка разбора команды или сборки не считается ожидаемым падением: в шаге 1 падает сам тест (утверждение или отсутствующий символ нового интерфейса), а исполнитель проверяет, что фильтры выбрали все названные тесты.
+- Правки `deploy/ops/alerts.yml` и `deploy/cloud-server/compose.yaml` вшиваются в cloud-init с пределом размера: если `go test` падает на `TestEveryRoleCloudInitIsValidAndBelowProviderLimit` — остановиться с отчётом.
 - Каждое принятое ограничение приватности, безопасности или сохранности — запись C в `docs/CAVEATS.md` по-русски (новые с C39; существующие записи дописываются, не удаляются). Каждая ручная проверка — строка по-английски в `docs/runbooks/owner-manual-checks.md`.
 - Новый код начинается с падающего теста. Новые поля обмена получают тест круга MessagePack. «Expected: FAIL» относится к новым тестам; тесты с пометкой «(защитный)» уже зелёные и охраняют поведение.
 - Коммиты заканчиваются строкой `Co-Authored-By:` с моделью, которая писала коммит.
@@ -96,7 +99,7 @@
 | Готовность — только PostgreSQL; Valkey — метрика `kamori_valkey_up` и оповещение. При ошибке хранилища `/auth/refresh` пропускается, как обычные запросы; остальные пути входа отвечают 503 | Токен обновления — случайный секрет, подбор невозможен, повторное использование ловит PostgreSQL; без этого синхронизация остановилась бы через 5 минут | `/auth/refresh` и синхронизация без лимита на время сбоя (C51, принята владельцем 7 декабря 2026) |
 | После переноса CORS наружу preflight-запросы не попадают в метрики | Их отвечает слой CORS до метрик | Нет |
 | Остановка: готовность сразу 503, приём соединений прекращается, срок `KAMORI_SHUTDOWN_GRACE_SECONDS` = 20 с; у `cloud` и `edge` `stop_grace_period: 30s` | Один сервер без балансировщика (решение 2) | Запросы во время перезапуска повторяются клиентом |
-| **Решение владельца 7 декабря 2026: проверка при допуске.** На больших маршрутах (`POST /operations`, загрузка объектов, `rotate-key`, `/revoke`) `request_guard` проверяет сеанс до тела, а истечение токена доступа во время отправки прощается: после чтения тела сервер перепроверяет в базе, что сеанс и устройство не отозваны, а аккаунт не заблокирован; членство и роль владельца проверяются в транзакции, как сейчас. Клиент обновляет токен прямо перед сменой. 25 МиБ остаются | Токен живёт 5 минут, а отправка 25 МиБ при 1 Мбит/с — около 4 минут плюс повторы | Запрос, допущенный со свежим токеном, принимается и после его истечения (C53) |
+| **Решение владельца 7 декабря 2026: проверка при допуске.** На больших маршрутах (`POST /operations`, загрузка объектов, `rotate-key`, `/revoke`) `request_guard` проверяет сеанс до тела, а истечение токена доступа во время отправки прощается: после чтения тела сервер перепроверяет в базе, что сеанс и устройство не отозваны, а аккаунт не заблокирован; членство и роль владельца проверяются в транзакции, как сейчас. Клиент обновляет токен прямо перед сменой. 25 МиБ остаются | Токен живёт 5 минут плюс 60 с допуска проверки JWT (`platform/jwt.rs:99`), а отправка 25 МиБ при 1 Мбит/с — около 4 минут плюс повторы | Запрос, допущенный со свежим токеном, принимается и после его истечения (C53) |
 | Смены (`rotate-key`, `/revoke`): одна на сеанс одновременно и две на процесс (`KAMORI_MAX_CONCURRENT_ROTATIONS` = 2), внутри общего бюджета (16 слотов, 128 МиБ); сверх — 503 `server_busy`, `Retry-After: 5` | Медленные смены не останавливают записи всех: остаётся не меньше 14 слотов и 64 МиБ | Третья одновременная смена повторяется позже |
 | Сроки тела: простой 30 с между частями (`TimeoutBody` tower-http 0.7.1) на всех маршрутах; общий (`DeadlineBody`) — 30 с для малых маршрутов и 90 с + `Content-Length` / 125 000 Б/с, не больше 660 с, для больших; сверх — 408 `request_timeout`, отсчёт после допуска. Caddy задаёт сроки на весь сервер: `read_header 10s`, `read_body 12m`, `idle 2m`, `write` не задаётся. Значения Caddy по умолчанию офлайн не проверены и считаются неизвестными, поэтому нужные заданы явно; `axum::serve` 0.8.9 таймера hyper не задаёт, срок заголовков держит только Caddy | Сейчас сроков нет (slowloris); один простой позволяет слать по байту раз в 29 с, один общий режет честную медленную отправку | Узел перед Caddy, обрывающий отправку раньше 11 минут, ломает большие смены (C52, этап 7) |
 | Память: тело читается целиком, пик — около трёх размеров тела; худший случай при полном бюджете 128 МиБ — около 400 МБ. Это оценка только для больших тел: чтение (`GET /operations`, страница до 8 МиБ) по числу запросов не ограничено. Замер задачи 8a печатает пиковый RSS; у `cloud` в compose — `mem_limit`, **предварительно** `1g` (только файл, без развёртывания); окончательное число — удвоенный замер задачи 8a и память настоящего сервера в этапе 7 | Предел двух смен и бюджет ограничивают худший случай больших тел | Выход за предел убивает процесс и обрывает все текущие запросы; данные не теряются, транзакции откатываются (C54) |
@@ -164,11 +167,12 @@
 
 **Interfaces:**
 - Produces: рецепт манифеста получает `builder: {containerfile: <sha256 файла>, platform: "linux/amd64" | "native"}`; `wasm:check` принимает обе платформы, сверяет хеши и падает, если `Containerfile` изменён без пересборки. `bun run wasm:build` — сборка в образе (`podman`, иначе `docker`; `--platform linux/amd64`; репозиторий в `/kamori`, `CARGO_HOME=/cargo`, отдельный том `CARGO_TARGET_DIR`, чтобы не делить `target/` с хостом). `bun run wasm:build:native` — прежняя сборка на хосте. Выход `det`: `wasm=true` для входов из Global Constraints, `packages/*`, `scripts/wasm-builder/*`, `apps/web-frontend/src/lib/wasm/*` и в `mark_all`.
-- Задание CI `wasm`: строит образ (buildx и кэш, действия закреплены по SHA), собирает оба модуля, затем `git status --porcelain -- apps/web-frontend/src/lib/wasm` должен быть пуст; иначе выкладывает каталог артефактом `wasm-modules-<sha>` и падает. Входит в `required`. По `schedule` раз в неделю — сборка образа без кэша и то же сравнение.
+- `Containerfile`: `RUSTUP_TOOLCHAIN=1.100.0` и `rustup target add wasm32-unknown-unknown` (иначе `rust-toolchain.toml` при каждом запуске качает цели Android и iOS и `rust-src`); из архива LLVM копируется файл `clang-23`, а не ссылка `clang`. `det` также ставит `wasm=true` для `.cargo/config`, `.cargo/config.toml` и `packages/crypto-core-lib/build.rs`; все ожидаемые блоки `detect-affected.test.sh` получают строки `wasm=` и `web_engine=`, задание `changes` — новые `outputs`.
+- Задание CI `wasm`: строит образ (buildx и кэш, действия закреплены по SHA), собирает оба модуля, затем `git status --porcelain -- apps/web-frontend/src/lib/wasm` должен быть пуст; иначе выкладывает каталог артефактом `wasm-modules-${{ github.event.pull_request.head.sha || github.sha }}` (на `pull_request` `github.sha` — коммит слияния) и падает. Входит в `required`. По `schedule` раз в неделю — сборка образа без кэша и то же сравнение.
 
-- [ ] **Step 0: Эмуляция** — `podman run --rm --platform linux/amd64 docker.io/library/rust:1.100.0-slim-bookworm uname -m`. Expected: `x86_64`. Иначе — путь с артефактом из «Итогов».
+- [ ] **Step 0: Проверки до работы** — (а) `podman run --rm --platform linux/amd64 docker.io/library/rust:1.100.0-slim-bookworm uname -m` → `x86_64`, иначе путь с артефактом; (б) архив `LLVM-23.1.6-Linux-X64.tar.xz` существует в выпусках LLVM и его SHA-256 совпадает с опубликованной; если архива нет — ближайший доступный выпуск 23.x, и закрепление clang меняется в обоих местах (`Containerfile` и `engineClang` в `scripts/web-crypto-wasm.mjs`) с записью в отчёт.
 
-- [ ] **Step 1: Тесты** — `web-crypto-wasm.test.mjs`: `the recipe names the builder image and platform`, `a changed Containerfile fails the check`, `a native build passes the local check`; `detect-affected.test.sh`: `apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm` → `wasm=true`; `apps/cloud-server/Cargo.toml` → `wasm=true`; `packages/kamori-pim/src/lib.rs` → `wasm=true`; `apps/cloud-server/src/main.rs` → `wasm=false`; `mark_all` → `wasm=true`.
+- [ ] **Step 1: Тесты** — `web-crypto-wasm.test.mjs`: `the recipe names the builder image and platform`, `a changed Containerfile fails the check`, `a native build passes the local check`; `detect-affected.test.sh`: `apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm` → `wasm=true`; `apps/cloud-server/Cargo.toml` → `wasm=true`; `packages/kamori-pim/src/lib.rs` → `wasm=true`; `apps/cloud-server/src/main.rs` → `wasm=false`; `mark_all` → `wasm=true`; `packages/crypto-core-lib/build.rs` → `wasm=true`.
 
 Run: `node --test scripts/web-crypto-wasm.test.mjs`; `bash scripts/ci/detect-affected.test.sh`. Expected: FAIL.
 
@@ -190,7 +194,9 @@ Run: `node --test scripts/web-crypto-wasm.test.mjs`; `bash scripts/ci/detect-aff
 - Modify: `ci` (`mobile-checks`, `frontend`, `server-image`), `det`, `acc/package.json` (`web`, `check`, `typescript`), `scripts/acceptance.sh` (набор `web`), файлы `acc` с ошибками типов, при расхождении — `core/frb_generated.rs` и `mob/rust/gen/*`
 
 **Interfaces:**
-- Produces: в `mobile-checks` — Rust 1.100.0, `cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked`, `flutter_rust_bridge_codegen generate` из корня, затем `git status --porcelain -- packages/crypto-core-lib/src apps/kamori-mobile/lib/src/rust/gen` пуст. Генератор не должен ставить незакреплённый `cargo-expand`: если ставит, закрепить версию в шаге. `det`: `packages/*` и `flutter_rust_bridge.yaml` → `mobile=true`; выход `web_engine=true` для `apps/web-frontend/*`, `packages/*`, `Cargo.lock`, `acc/specs/web-sync.spec.ts`, `acc/specs/browser-durability.spec.ts`, `acc/support/*`, `acc/fixtures/browserDurability*`. `acc/package.json`: `"web": "playwright test specs/web-sync.spec.ts specs/browser-durability.spec.ts"`, `"check": "tsc --noEmit -p tsconfig.json"`. В `server-image` для PR после smoke — `bash scripts/acceptance.sh web` при `web_engine`; в `frontend` — `bun run --cwd tests/acceptance check`.
+- Produces: в `mobile-checks` — Rust 1.100.0, `cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked`, `flutter_rust_bridge_codegen generate` из корня, затем `git status --porcelain -- packages/crypto-core-lib/src apps/kamori-mobile/lib/src/rust/gen` пуст. Генератор не должен ставить незакреплённый `cargo-expand`: если ставит, закрепить версию в шаге. `acc/package.json`: `typescript` той же версии, что у `apps/web-frontend`. `det`: `packages/*` и `flutter_rust_bridge.yaml` → `mobile=true`; выход `web_engine=true` для `apps/web-frontend/*`, `packages/*`, `Cargo.lock`, `acc/specs/web-sync.spec.ts`, `acc/specs/browser-durability.spec.ts`, `acc/support/*`, `acc/fixtures/browserDurability*`. `acc/package.json`: `"web": "playwright test specs/web-sync.spec.ts specs/browser-durability.spec.ts"`, `"check": "tsc --noEmit -p tsconfig.json"`. В `server-image` для PR после smoke — `bash scripts/acceptance.sh web` при `web_engine`; условия шагов логов и артефактов при сбое включают этот шаг. Задание `server-image` идёт только при `server == 'true'`, поэтому будущие `packages/*` покроет этап 3Б (записать). В `frontend` — `bun run --cwd tests/acceptance check`.
+
+- [ ] **Step 0: Поведение генератора FRB** — до проверки дрейфа запустить `flutter_rust_bridge_codegen generate` 2.13.0 на чистом дереве и записать в отчёт: меняет ли он файлы, какие пути пишет, ставит ли `cargo-expand` или другие инструменты, нужна ли сеть. Проверку дрейфа писать по этому факту.
 
 - [ ] **Step 1: Тесты** — `detect-affected.test.sh`: `apps/web-frontend/src/lib/engine/client.ts` → `web_engine=true`; `apps/cloud-server/src/main.rs` → `web_engine=false`; `packages/crypto-core-lib/src/frb_api/invites.rs` → `mobile=true`.
 
@@ -201,12 +207,14 @@ Run: `bash scripts/ci/detect-affected.test.sh`; `bun run --cwd tests/acceptance 
 
 `git commit -m "ci: check generated FRB files and run the web sync suites on pull requests"`
 
+- [ ] **Step 4: Байты образа перед push PR 1** — пересобрать модули в образе (или взять артефакт) и закоммитить при расхождении; `bun run wasm:check`.
+
 ---
 
 ### Task 3: Valkey — одно соединение, готовность без Valkey, обновление токена при сбое (S4, S5)
 
 **Files:**
-- Modify: `apps/cloud-server/Cargo.toml` (`redis` + `connection-manager`), `srv/platform/state_store.rs`, `srv/platform/test_support.rs`, `srv/platform/rate_limit.rs`, `srv/features/health/handlers.rs`, `deploy/ops/alerts.yml`, `infra/cloud_init_test.go`, `ci` (служба `valkey` в задании `rust`, `KAMORI_TEST_VALKEY_URL`), `apps/cloud-server/README.md`, модули WASM (вход изменён)
+- Modify: `apps/cloud-server/Cargo.toml` (`redis` + `connection-manager`), `srv/platform/state_store.rs`, `srv/platform/test_support.rs`, `srv/platform/rate_limit.rs`, `srv/features/health/handlers.rs`, `deploy/ops/alerts.yml`, `infra/cloud_init_test.go`, `ci` (служба `valkey` в задании `rust`, `KAMORI_TEST_VALKEY_URL`), `turbo.json` (`KAMORI_TEST_VALKEY_URL` в `passThroughEnv` у `cloud-server#test`), `AGENTS.md` (переменная и команда контейнера Valkey), `apps/cloud-server/README.md`, модули WASM (вход изменён)
 
 **Interfaces:**
 - Produces:
@@ -217,15 +225,15 @@ Run: `bash scripts/ci/detect-affected.test.sh`; `bun run --cwd tests/acceptance 
 
 - [ ] **Step 1: Тесты**
 
-- Valkey: `valkey_store_reuses_one_connection` (после 100 операций `connected_clients` вырос не больше чем на 1), `valkey_store_reconnects_after_the_connection_is_killed` (`CLIENT KILL TYPE normal`; не позже третьей попытки проходит), `increment_many_counts_both_keys_in_one_script` (`TTL` ≤ 60, `cmdstat_eval` + `cmdstat_evalsha` выросли ровно на 1).
+- Valkey: `valkey_store_reuses_one_connection` (100 операций, `CLIENT ID` у всех один), `valkey_store_reconnects_after_the_connection_is_killed` (`CLIENT KILL ID <id>`, где id получен `CLIENT ID` через то же соединение; не позже третьей попытки проходит), `increment_many_counts_both_keys_in_one_script` (`TTL` ≤ 60; `tot-cmds` своего соединения из `CLIENT LIST ID <id>` вырос на 1, не считая самой проверки; если поля нет — счёт вызовов обёрткой над соединением).
 - PG: `readiness_ignores_valkey` (хранилище на `valkey://127.0.0.1:1/0` → 200, `kamori_valkey_up 0`), `readiness_is_unavailable_without_postgres` (защитный), `refresh_works_while_valkey_is_down` (Valkey `127.0.0.1:1`: `/auth/refresh` выдаёт новую пару, `/auth/signin/start` — 503).
 - PG + молчащий Valkey: `a_hanging_valkey_does_not_stall_requests` (локальный `TcpListener` принимает и молчит; общий контейнер не останавливать; `GET /operations` отвечает меньше чем за 2 с, `/auth/signin/start` — 503), `a_failed_connection_is_remembered_briefly` (10 запросов подряд к `127.0.0.1:1` — одна попытка подключения).
 - Unit: `in_memory_increment_many_matches_the_contract`. Go: `TestValkeyAlertExists`.
 
-Run: команды из Global Constraints с фильтром `state_store health rate_limit refresh`; `cd infra && go test ./...`. Expected: FAIL.
+Run: с переменными из Global Constraints `cargo test -p cloud-server -- valkey increment_many readiness failed_connection`; `cd infra && go test ./...`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
-- [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `bun run wasm:build`; `bun run wasm:check`. Expected: PASS.
+- [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `bun run wasm:build`; `bun run wasm:check`; `bun run test --filter=cloud-server` с обеими переменными. Expected: PASS.
 
 `git commit -m "cloud-server: share one Valkey connection, keep readiness on PostgreSQL and let refresh through a Valkey outage"`
 
@@ -237,11 +245,11 @@ Run: команды из Global Constraints с фильтром `state_store hea
 - Modify: `srv/features/health/handlers.rs`, `deploy/ops/alerts.yml`, `infra/cloud_init_test.go`
 
 **Interfaces:**
-- Produces: `kamori_postgres_wal_archive_last_success_timestamp_seconds`, `…_last_failure_timestamp_seconds`, `kamori_postgres_wal_archive_pending_segments` (из `pg_stat_archiver` и `pg_walfile_name(pg_current_wal_lsn())`), без меток. Чистые `wal_segment_number(name: &str) -> Option<u64>` (`log × 256 + seg`) и `pending_wal_segments(current: &str, last_archived: Option<&str>) -> u64` (без архивации — 0). Оповещения `KamoriWalArchiveFailing` (сбой позже успеха, `for: 10m`, critical), `KamoriWalArchiveLagging` (`> 3`, `for: 15m`, warning).
+- Produces: `kamori_postgres_wal_archive_last_success_timestamp_seconds`, `…_last_failure_timestamp_seconds`, `kamori_postgres_wal_archive_pending_segments` (из `pg_stat_archiver` и `pg_walfile_name(pg_current_wal_lsn())`), без меток. Чистые `wal_segment_number(name: &str) -> Option<u64>` (`log × 256 + seg`) и `pending_wal_segments(current: &str, last_archived: Option<&str>) -> u64` = номер текущего − номер последнего архивного − 1, не меньше 0; без архивации или если `last_archived_wal` — имя `.history` или `.backup` — 0. Оповещения `KamoriWalArchiveFailing` (сбой позже успеха, `for: 10m`, critical), `KamoriWalArchiveLagging` (`> 3`, `for: 15m`, warning).
 
-- [ ] **Step 1: Тесты** — PG: `metrics_report_the_wal_archiver` (строки есть; без архивации `pending_segments 0`); тест «метрики без меток» расширен на новые строки и на `kamori_valkey_up`. Unit: `pending_wal_segments_counts_across_a_log_boundary` (`000000010000000100000002` после `0000000100000000000000FF` → 2). Go: `TestWalArchiveAlertsExist`.
+- [ ] **Step 1: Тесты** — PG: `metrics_report_the_wal_archiver` (строки есть; без архивации `pending_segments 0`); `metrics_endpoint_has_no_dynamic_labels` читает ответ обработчика `/metrics` (имеющийся `platform/metrics.rs::output_has_no_dynamic_labels` проверяет только `HttpMetrics::render`) и покрывает новые строки и `kamori_valkey_up`. Unit: `pending_wal_segments_counts_across_a_log_boundary` (`000000010000000100000002` после `0000000100000000000000FF` → 2), `pending_wal_segments_ignores_history_and_backup_names`. Go: `TestWalArchiveAlertsExist`.
 
-Run: `cargo test -p cloud-server metrics wal`; `cd infra && go test ./...`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- wal metrics_endpoint`; `cd infra && go test ./...`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1. Expected: PASS.
@@ -267,12 +275,12 @@ Run: `cargo test -p cloud-server metrics wal`; `cd infra && go test ./...`. Expe
 - `a_rate_limited_answer_carries_cors_and_exposes_retry_after` (лимит API 1; второй — 429 с `access-control-allow-origin` и `retry-after` в `access-control-expose-headers`).
 - `a_request_guard_refusal_carries_cors` (PG + Valkey: `request_guard` сначала проверяет сеанс; `POST /operations` без `Content-Length` → 411 с CORS).
 - `rejected_requests_are_counted` (`kamori_http_responses_4xx_total` включает 429; счёт 411 — защитный).
-- `admin_origin_gets_no_consumer_cors_on_rejection` (защитный); `consumer_and_admin_origins_are_not_interchangeable` зелёный.
+- `admin_origin_gets_no_consumer_cors_on_rejection` (новый, зелёный сразу); `consumer_and_admin_origins_are_not_interchangeable` зелёный.
 - `browser_sign_in_polls_are_limited_per_attempt_not_per_ip` (лимит входов 30: 40 опросов попытки A с одного IP — `pending`, 41-й — 429 с `Retry-After: 2`; попытка B и `/auth/signin/start` с того же IP не отклонены).
 - `polls_with_a_wrong_secret_do_not_use_the_attempt_budget` (50 опросов с неверным секретом, затем опрос с верным — `pending`; ключа попытки для неизвестного `flow_id` в Valkey нет).
 - Go: `TestApiRateLimitIsSetOnce` (одна строка, 1200).
 
-Run: `cargo test -p cloud-server router rate_limit device_authorization`; `cd infra && go test ./...`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- cors rejected polls origins`; `cd infra && go test ./...`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `bun run acceptance:smoke`. Expected: PASS.
@@ -284,7 +292,7 @@ Run: `cargo test -p cloud-server router rate_limit device_authorization`; `cd in
 ### Task 6: Корректная остановка и сверка OPAQUE (S8, S12)
 
 **Files:**
-- Modify: `srv/app/bootstrap.rs`, `srv/platform/state.rs`, `srv/platform/config.rs`, `srv/platform/maintenance.rs`, `srv/features/health/handlers.rs`, `deploy/cloud-server/compose.yaml`, `infra/cloud_init_test.go`, `apps/cloud-server/README.md`
+- Modify: `srv/app/bootstrap.rs`, `srv/platform/{state,config,maintenance,test_support}.rs`, `srv/features/health/handlers.rs`, `apps/cloud-server/Cargo.toml` (`tokio` + `signal`: в дереве `cloud-server` его нет), `deploy/cloud-server/compose.yaml`, `infra/cloud_init_test.go`, `apps/cloud-server/README.md`, модули WASM (вход изменён)
 
 **Interfaces:**
 - Produces:
@@ -302,10 +310,10 @@ Run: `cargo test -p cloud-server router rate_limit device_authorization`; `cd in
 - `prepare_records_the_first_opaque_fingerprint`, `prepare_refuses_a_mismatched_opaque_setup` — в своей схеме (как `admission_database()` в `lock_regressions.rs`); постоянная настройка пишется `opaque-setup generate` во временный файл: с эфемерной сверка пропускается, и тест прошёл бы впустую.
 - `prepare_skips_the_check_for_an_ephemeral_setup`, `shutdown_grace_must_be_between_1_and_120`. Go (`infra/cloud_init_test.go`): `TestCloudAndEdgeHaveAStopGracePeriod`.
 
-Run: `cargo test -p cloud-server bootstrap shutdown prepare readiness`; `cd infra && go test ./...`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- draining shutdown prepare_`; `cd infra && go test ./...`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
-- [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1. Expected: PASS.
+- [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `bun run wasm:build`; `bun run wasm:check`. Expected: PASS.
 
 `git commit -m "cloud-server: drain in-flight requests on SIGTERM and check the OPAQUE setup at startup"`
 
@@ -325,11 +333,11 @@ Run: `cargo test -p cloud-server bootstrap shutdown prepare readiness`; `cd infr
 - [ ] **Step 1: Тесты** (PG)
 
 - `a_read_does_not_wait_for_a_locked_space`, `a_devices_read_does_not_wait_for_a_locked_space` (другое соединение держит `FOR UPDATE`; ответ меньше чем за 1 с).
-- `devices_query_uses_indexes` (`SET LOCAL enable_seqscan = off`; в `EXPLAIN (FORMAT JSON)` нет `Seq Scan` по `devices` и `operation_log`).
+- `devices_query_uses_indexes` — в своей схеме с реалистичным объёмом (20 000 устройств у 2 000 пользователей, 50 000 операций в других пространствах), затем `ANALYZE`; без `enable_seqscan = off` каждый узел по `devices` и `operation_log` в `EXPLAIN (FORMAT JSON)` имеет `Index Cond`, использованы `idx_operation_log_space_device_seq` и `idx_devices_user_active`.
 - `a_reader_write_is_refused_without_locking_the_space`, `a_stale_epoch_write_is_refused_without_locking_the_space`; `an_exact_retry_after_demotion_still_answers_the_first_seq` (защитный).
 - `former_member_read_waits_for_the_space_without_holding_the_member_row` переписывается в `former_member_read_does_not_wait_for_a_locked_space` (`MembershipEnded` меньше чем за 1 с; повторное вступление под блокировкой проходит).
 
-Run: `cargo test -p cloud-server operations spaces lock_regressions`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- locked_space devices_query without_locking exact_retry_after_demotion`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; весь `cargo test -p cloud-server`. Expected: PASS.
@@ -342,7 +350,7 @@ Run: `cargo test -p cloud-server operations spaces lock_regressions`. Expected: 
 
 **Files:**
 - Create: `mig/202612070001_statement_level_usage_triggers.sql`, `srv/features/spaces/rotation_bench.rs`
-- Modify: `srv/features/spaces/{services,repositories}.rs`, `srv/features/common/errors.rs`, `srv/main.rs` (`storage recount`), `apps/cloud-server/README.md`
+- Modify: `srv/features/spaces/{services,repositories}.rs`, `srv/features/common/errors.rs`, `srv/main.rs` (`storage recount`), `apps/cloud-server/Cargo.toml` (`libc` в `[dev-dependencies]` для `getrusage`), `apps/cloud-server/README.md`, модули WASM (вход изменён)
 
 **Interfaces:**
 - Produces:
@@ -356,17 +364,17 @@ Run: `cargo test -p cloud-server operations spaces lock_regressions`. Expected: 
 - [ ] **Step 1: Тесты** (PG)
 
 - `a_rotation_updates_the_space_and_account_rows_a_fixed_number_of_times` — в своей схеме, пул на одно соединение; смена с 500 снимками; затем `SELECT pg_stat_force_next_flush()` и в читающем соединении `SELECT pg_stat_clear_snapshot()`; прирост `n_tup_upd` у `security_spaces` и `users` не больше 4 каждый.
-- `a_rotation_charges_its_snapshots_exactly`, `a_space_purge_releases_usage_once`; `readiness_sixteen_workers_preserve_exact_usage_and_sequences` зелёный.
-- `a_snapshot_from_a_device_revoked_after_verification_is_refused` (ничего не записано).
+- `a_rotation_charges_its_snapshots_exactly` (защитный), `a_space_purge_releases_usage_once` (защитный); `readiness_sixteen_workers_preserve_exact_usage_and_sequences` зелёный.
+- `a_snapshot_from_a_device_revoked_after_verification_is_refused` (защитный; ничего не записано).
 - `a_retry_behind_a_running_rotation_is_busy_not_internal` (первая смена держит блокировку дольше 5 с; повтор с тем же `rotation_id` — 503 `server_busy`; после фиксации — успех с той же эпохой). Тест ограничен своим `tokio::time::timeout(10 s)`: до исправления он висит, а не падает.
-- `usage_counters_equal_the_real_sum` (после записей, смен, удаления пространства счётчики равны сумме по журналу), `recount_fixes_a_drifted_counter`, `recount_beside_concurrent_appends_is_exact` (16 потоков записи и пересчёт одновременно; после — счётчики равны сумме).
+- `usage_counters_equal_the_real_sum` (защитный; после записей, смен, удаления пространства счётчики равны сумме по журналу), `recount_fixes_a_drifted_counter`, `recount_beside_concurrent_appends_is_exact` (16 потоков записи и пересчёт одновременно; после — счётчики равны сумме).
 - `#[ignore] append_throughput_with_the_statement_trigger` — 10 000 записей одним и 16 потоками; записи в секунду до и после изменения — в отчёт; падение больше 10 % — остановиться с отчётом.
-- `#[ignore] rotation_at_the_limits_fits_the_client_timeout` — через роутер (`oneshot`, MessagePack): 10 000 потоков × 2 621 байт и 1 поток × 25 МиБ; печатает время, размер тела, пиковый RSS (`getrusage`) и запас до 30 с и до 90 с. Тело около 29 МБ при пределе маршрута 32 МиБ: ответ 413 — результат о размере; тогда предел снимков снижается.
+- `#[ignore] rotation_at_the_limits_fits_the_client_timeout` — через роутер (`oneshot`, MessagePack): 10 000 потоков × 2 621 байт и 1 поток × 25 МиБ; печатает время, размер тела, пиковый RSS (`getrusage`) и запас до 30 с и до 90 с. Тело около 29 МБ при пределе маршрута 32 МиБ: ответ 400 `invalid_request` (`MsgPack` сейчас так отвечает на превышение размера; 413 — после задачи 8b) — результат о размере; тогда предел снимков снижается.
 
-Run: `cargo test -p cloud-server rotation usage recount`; оба замера `--release -- --ignored --nocapture`. Expected: FAIL (замеры до изменения — в отчёт).
+Run: `cargo test -p cloud-server -- rotation usage recount snapshot_from sixteen_workers`; `cargo test -p cloud-server --release -- --ignored --nocapture append_throughput rotation_at_the_limits`. Expected: FAIL (замеры до изменения — в отчёт).
 
 - [ ] **Step 2: Реализация** — по Interfaces.
-- [ ] **Step 3: Замер и предел** — три запуска каждого замера, медиана, запас и пиковый RSS в отчёт и в «Итоги выполнения». Больше 30 с — пропорционально уменьшить оба предела и записать новые числа для SPEC (задача 18). Run: замеры; все тесты шага 1. Expected: PASS, медиана не больше 30 с.
+- [ ] **Step 3: Замер и предел** — три запуска каждого замера, медиана, запас и пиковый RSS в отчёт и в «Итоги выполнения». Больше 30 с — пропорционально уменьшить оба предела и записать новые числа для SPEC (задача 18). Run: замеры; все тесты шага 1; `bun run wasm:build`; `bun run wasm:check`. Expected: PASS, медиана не больше 30 с.
 
 `git commit -m "cloud-server: rotate space keys with batched statements and signatures checked outside locks"`
 
@@ -375,24 +383,24 @@ Run: `cargo test -p cloud-server rotation usage recount`; оба замера `-
 ### Task 8b: Большие запросы — допуск, сроки тела, бюджет смен, Caddy, память
 
 **Files:**
-- Modify: `srv/platform/{request_guard,config,state}.rs`, `srv/features/common/{authz,msgpack,errors}.rs`, `srv/features/{spaces,operations,cas}/handlers.rs`, `apps/cloud-server/Cargo.toml` (`tower-http` + `timeout`), `deploy/edge/Caddyfile`, `deploy/cloud-server/compose.yaml`, `infra/cloud_init_test.go`, `apps/cloud-server/README.md`, модули WASM (вход изменён)
+- Modify: `srv/platform/{request_guard,config,state,test_support}.rs`, `srv/features/common/{authz,msgpack,errors}.rs`, `srv/features/{spaces,operations,cas}/{handlers,services}.rs` (`authorize_session` вызывается в сервисах: `spaces/services.rs:223`, `operations/services.rs:27`, `cas/services.rs:47`), `apps/cloud-server/Cargo.toml` (`tower-http` + `timeout`), `deploy/edge/Caddyfile`, `deploy/cloud-server/compose.yaml`, `infra/cloud_init_test.go`, `apps/cloud-server/README.md`, модули WASM (вход изменён)
 
 **Interfaces:**
 - Consumes: пиковый RSS замера задачи 8a.
 - Produces:
-  - Допуск: `request_guard` на больших маршрутах после `authorize_session` кладёт в расширения запроса `AdmittedSession { user_id, session_id, device_id }`; `authorize_admitted(state, &AdmittedSession) -> Result<Uuid, ApiError>` проверяет в базе строку сеанса (не отозвана, `expires_at > now()`), устройство и блокировку аккаунта, но не срок токена доступа. Обработчики четырёх больших маршрутов вызывают её вместо `authorize_session`; без `AdmittedSession` в расширениях обработчик отвечает отказом (401), а не пропускает.
+  - Допуск: `request_guard` на больших маршрутах вызывает `authorize_principal` и кладёт в расширения запроса `AdmittedSession { user_id, session_id, device_id }`; `device_id` — `refresh_tokens.device_id` строки `session_id`: запрос `authorize_principal_with_device_policy` возвращает его дополнительно. `authorize_admitted(state, &AdmittedSession) -> Result<Uuid, ApiError>` проверяет в базе строку сеанса (не отозвана, `expires_at > now()`), устройство и блокировку аккаунта, но не срок токена доступа; при `account_state_checks_enabled == false` возвращает `user_id` без запроса, как `authorize_principal`. Сервисы четырёх больших маршрутов вызывают её вместо `authorize_session`; без `AdmittedSession` в расширениях обработчик отвечает 401, а не пропускает. Новые поля `Config` дописываются в литерал `test_support.rs`.
   - Бюджет смен: `AppState.rotation_semaphore` (`KAMORI_MAX_CONCURRENT_ROTATIONS`, 2) и `active_rotation_sessions: Mutex<HashSet<Uuid>>`, берутся в `request_guard` до байтов; сверх — 503 `server_busy`. Запись сеанса снимается охранным объектом при любом завершении запроса, включая обрыв.
-  - Сроки тела: `BodyTimeouts { idle: 30 s, small_total: 30 s, max_total: 660 s }` (`KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, `KAMORI_SMALL_BODY_TIMEOUT_SECONDS`, `KAMORI_MAX_BODY_TIMEOUT_SECONDS`); `large_body_deadline(content_length) -> Duration` = 90 с + длина / 125 000, не больше `max_total`; `request_guard` оборачивает тело `DeadlineBody::new(total, TimeoutBody::new(idle, body))` для всех маршрутов. axum по умолчанию превращает ошибку тела в 400, поэтому 408 `request_timeout` ставит извлекатель `MsgPack` (`common/msgpack.rs`), находя `TimeoutError` в источнике ошибки тела; им же читают загрузку объектов, смену и запись.
+  - Сроки тела: `BodyTimeouts { idle: 30 s, small_total: 30 s, max_total: 660 s }` (`KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, `KAMORI_SMALL_BODY_TIMEOUT_SECONDS`, `KAMORI_MAX_BODY_TIMEOUT_SECONDS`); `large_body_deadline(content_length) -> Duration` = 90 с + длина / 125 000, не больше `max_total`; `request_guard` оборачивает тело `DeadlineBody::new(total, TimeoutBody::new(idle, body))` для всех маршрутов. axum по умолчанию превращает ошибку тела в 400, поэтому 408 `request_timeout` ставит извлекатель `MsgPack` (`common/msgpack.rs`), находя `TimeoutError` в источнике ошибки тела; им же читают загрузку объектов, смену и запись. Там же `LengthLimitError` → 413 `payload_too_large` (сейчас 400).
   - Caddy: `servers { timeouts { read_header 10s read_body 12m idle 2m } }`. Compose: `mem_limit` у `cloud` — предварительно `1g`; если удвоенный пиковый RSS задачи 8a больше, — он, округлённый вверх до 256 МиБ.
 
-- [ ] **Step 1: Тесты** (PG; срок токена в тесте 1 с, тело — поток с паузой 2 с)
+- [ ] **Step 1: Тесты** (PG; тело — поток с паузой 3 с). Токен тестов истечения подписывается вручную с `exp = now − 58 с`: у проверки JWT допуск 60 с (`platform/jwt.rs:99`), поэтому при допуске токен ещё действителен, а после паузы — уже нет; на нынешнем коде эти тесты падают с 401.
 
-- Смена: `a_rotation_whose_token_expires_mid_upload_succeeds`, `a_rotation_whose_session_is_revoked_mid_upload_is_refused`, `a_rotation_whose_device_is_revoked_mid_upload_is_refused`, `a_membership_change_mid_upload_is_refused` (ничего не записано).
-- Запись и объекты: `an_append_whose_token_expires_mid_upload_succeeds`, `an_append_whose_device_is_revoked_mid_upload_is_refused`, `an_append_after_a_demotion_mid_upload_is_read_only`, `a_blob_upload_whose_session_is_revoked_mid_upload_is_refused`, `a_large_route_without_admission_is_refused`, `an_expired_session_row_is_refused_after_upload`.
+- Смена: `a_rotation_whose_token_expires_mid_upload_succeeds`; защитные (обработчик и сейчас проверяет после тела): `a_rotation_whose_session_is_revoked_mid_upload_is_refused`, `a_rotation_whose_device_is_revoked_mid_upload_is_refused`, `a_membership_change_mid_upload_is_refused` (ничего не записано).
+- Запись и объекты: `an_append_whose_token_expires_mid_upload_succeeds`, `a_blob_upload_whose_token_expires_mid_upload_succeeds`, `a_large_route_without_admission_is_refused`, `an_expired_session_row_is_refused_after_upload`, `an_oversized_body_is_413`; защитные: `an_append_whose_device_is_revoked_mid_upload_is_refused`, `an_append_after_a_demotion_mid_upload_is_read_only`, `an_append_whose_session_is_revoked_mid_upload_is_refused`, `a_blob_upload_whose_session_is_revoked_mid_upload_is_refused`, `a_blob_upload_whose_device_is_revoked_mid_upload_is_refused`, `a_blob_upload_after_a_demotion_mid_upload_is_refused`.
 - Бюджет: `slow_rotations_do_not_make_appends_busy` (две смены висят на теле: `POST /operations` — 200, третья смена — 503, вторая смена того же сеанса — 503), `a_dropped_rotation_frees_its_session_slot`.
 - Сроки тела (в тесте 1 и 3 с): `a_stalled_body_is_cut_after_the_idle_timeout` (408, не 400), `a_trickling_body_is_cut_at_the_total_deadline`, `a_large_body_gets_a_deadline_by_its_size`, `body_timeouts_must_be_ordered`. Go: `TestCaddyTimeoutsCoverTheLongestBodyDeadline` (`read_header`, `idle`, `read_body` ≥ 660 с), `TestCloudHasAMemoryLimit`.
 
-Run: `cargo test -p cloud-server admitted mid_upload body_timeout rotations`; `cd infra && go test ./...`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- mid_upload admission session_row rotation body`; `cd infra && go test ./...`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `cargo test -p cloud-server`; `bun run acceptance:smoke`; `bun run wasm:build`; `bun run wasm:check`. Expected: PASS.
@@ -419,11 +427,11 @@ Run: `cargo test -p cloud-server admitted mid_upload body_timeout rotations`; `c
 
 - `append_reports_usage_and_both_limits`, `list_reports_usage`, `space_list_reports_usage`, `a_member_sees_the_account_state_but_not_the_owner_numbers`.
 - `soft_limit_is_ninety_percent_rounded_down` (1000 → 900, 999 → 899, `u64::MAX` без переполнения).
-- `an_invite_rotation_over_the_soft_limit_is_refused` (85 % + снимки → 91 %: 429, эпоха и расход прежние), `an_invite_rotation_under_the_soft_limit_passes`, `an_account_over_the_soft_limit_refuses_an_invite_rotation`.
-- `a_removal_rotation_over_the_hard_limit_passes` (расход 101 %: удаление проходит).
+- `an_invite_rotation_over_the_soft_limit_is_refused` (85 % + снимки → 91 %: 429, эпоха и расход прежние), `an_invite_rotation_under_the_soft_limit_passes` (защитный), `an_account_over_the_soft_limit_refuses_an_invite_rotation`.
+- `a_removal_rotation_over_the_hard_limit_passes` (защитный; расход 101 %: удаление проходит).
 - `the_hard_limit_refuses_any_append` (защитный), `operation_bytes_must_still_fit_a_page` (config, `platform/config.rs:482`), `storage_usage_round_trips_in_msgpack`.
 
-Run: `cargo test -p cloud-server storage usage rotation quota`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- usage account_state soft_limit rotation hard_limit fit_a_page`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `cargo test -p cloud-server`; `cd infra && go test ./...`; `bun run acceptance:smoke`. Expected: PASS.
@@ -452,7 +460,7 @@ Run: `cargo test -p cloud-server storage usage rotation quota`. Expected: FAIL.
 - `an_expired_chain_is_cleaned_in_one_pass` (50 связанных строк за окном удалены за один проход).
 - `cleanup_deletes_in_batches` (2 500 строк за проход; ни один оператор не трогает больше 1000), `cleanup_runs_on_one_node_at_a_time`.
 
-Run: `cargo test -p cloud-server maintenance cleanup`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- cleanup cleaned replacement replaced_by`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1. Expected: PASS.
@@ -469,40 +477,42 @@ Run: `cargo test -p cloud-server maintenance cleanup`. Expected: FAIL.
 **Interfaces:**
 - Produces:
   - `SpaceMemberSummary.suspended: bool` (`#[serde(default)]`); `list_members` возвращает заблокированных, фильтр `deleted_at IS NULL` остаётся; `suspended = true` видит только владелец пространства, остальным — `false`. Членство при блокировке не снимается. `MobileSpaceMemberSummary` лишнее поле пропускает, перегенерация FRB не нужна.
-  - `authorize_principal_with_device_policy` становится `pub(crate)`. `/auth/logout` без `refresh_token`, но с действующим токеном доступа (`…(…, false)`) отзывает сеанс `session_id` и отвечает `revoked: true`; без того и другого — 400.
+  - `authorize_principal_with_device_policy` становится `pub(crate)`. `/auth/logout` без `refresh_token`, но с действующим токеном доступа (`…(…, false)`) отзывает сеанс `session_id` и отвечает `revoked: true`; без того и другого — 400, но только для передачи токена в теле: при передаче через cookie без cookie и без токена доступа ответ остаётся 200 `revoked: false` с очисткой cookie, как сейчас.
 
 - [ ] **Step 1: Тесты** (PG)
 
-- `a_suspended_member_is_listed_with_a_mark`, `a_non_owner_does_not_see_the_suspension_mark`, `suspension_keeps_the_membership`, `an_invite_rotation_with_a_suspended_member_passes`, `the_owner_can_remove_a_suspended_member`, `suspended_member_summary_round_trips_in_msgpack`.
-- `logout_with_only_an_access_token_revokes_its_session` (токен доступа после выхода — 401, токен обновления сеанса не обновляется), `logout_with_an_access_token_revokes_only_its_own_session`, `logout_with_nothing_is_still_a_bad_request`.
+- `a_suspended_member_is_listed_with_a_mark`, `a_non_owner_does_not_see_the_suspension_mark`, `suspension_keeps_the_membership` (защитный), `an_invite_rotation_with_a_suspended_member_passes` (пакеты восстановления строятся из ответа `GET /spaces/{id}/members`, поэтому сначала падает), `the_owner_can_remove_a_suspended_member` (защитный), `suspended_member_summary_round_trips_in_msgpack`.
+- `logout_with_only_an_access_token_revokes_its_session` (токен доступа после выхода — 401, токен обновления сеанса не обновляется), `logout_with_an_access_token_revokes_only_its_own_session`, `logout_with_nothing_is_still_a_bad_request` (защитный), `cookie_logout_without_a_cookie_still_clears_it` (защитный).
 
-Run: `cargo test -p cloud-server suspended logout`. Expected: FAIL.
+Run: `cargo test -p cloud-server -- suspen logout`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `bun run acceptance:smoke`. Expected: PASS.
 
 `git commit -m "cloud-server: list suspended members to the owner and revoke a session by its access token"`
 
+- [ ] **Step 4: Перед push PR 2** — байты модулей из образа (или артефакт) и `bun run wasm:check`; ревью безопасности серверных тем Fable (допуск, выход по токену доступа, `/auth/refresh` при сбое Valkey, лимит опроса, CORS на отказах, очистка токенов); находки — до push.
+
 ---
 
 ### Task 12: Ядро — мягкий предел (S1 клиенты)
 
 **Files:**
-- Modify: `lbr/{cloud,cache,mod,types,dav}.rs`, `web/lib/sync/engineText.ts`, `mob/i18n/app_localizations.dart`, модули WASM
+- Modify: `lbr/{cloud,cache,mod,types,dav}.rs`, `web/lib/sync/engineText.ts`, `mob/i18n/app_localizations.dart`, `mob/rust/rust_bridge_mock.dart` (виджет-тест отказа), модули WASM
 
 **Interfaces:**
-- Consumes: `storage` в ответах операций (задача 9).
+- Consumes: поля `storage.space_used_bytes`, `storage.space_soft_limit_bytes`, `storage.account_state` в ответах операций (задача 9).
 - Produces:
   - Таблица кэша `space_storage (space_id PRIMARY KEY, space_used, space_soft, account_state, updated_at_ms)`, обновляется из каждого ответа `POST`/`GET /operations`; `space_storage(space_id) -> Option<SpaceStorage>` — внутренний вызов ядра для `frb_api/invites.rs` (поверхность FRB не меняется) и сообщение движка web `spaceStorage`.
-  - Создание, правка и восстановление (`upsert_pim_*`, `restore_*`) отказывают `SpaceFull`, код `space_full`, до записи, если `space_used ≥ space_soft` или `account_state ≠ "ok"`; удаление принимается. Без данных — разрешено. DAV: `PUT` → 507, `DELETE` проходит.
+  - Создание, правка и восстановление (`upsert_pim_*`, `restore_*`) отказывают `SpaceFull`, код `space_full`, до записи, если `space_used` + размер неотправленных правок пространства ≥ `space_soft` или `account_state ≠ "ok"` (иначе устройство без сети набрало бы правок больше оставшихся 10 %); удаление принимается. Без данных — разрешено. DAV: `PUT` → 507, `DELETE` проходит.
   - Фраза `space_full` (RU/EN): «В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. Удаление место не освобождает. Место освободит владелец сервера, подняв предел; новые элементы можно создавать в новом пространстве». Если предел у аккаунта владельца (`account_state ≠ "ok"`), код `owner_storage_full` и фраза «У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу».
 
 - [ ] **Step 1: Тесты**
 
-- Нативные: `a_create_over_the_soft_limit_is_refused`, `an_edit_over_the_soft_limit_is_refused`, `a_deletion_over_the_soft_limit_is_accepted`, `an_owner_account_over_the_soft_limit_refuses_writes`, `the_soft_limit_follows_the_latest_answer`, `a_refused_create_writes_nothing`, `dav_put_over_the_soft_limit_is_507`, `dav_delete_over_the_soft_limit_is_accepted`.
+- Нативные: `a_create_over_the_soft_limit_is_refused`, `an_edit_over_the_soft_limit_is_refused`, `a_deletion_over_the_soft_limit_is_accepted`, `an_owner_account_over_the_soft_limit_refuses_writes`, `the_soft_limit_follows_the_latest_answer`, `a_refused_create_writes_nothing`, `unsent_edits_count_toward_the_soft_limit`, `dav_put_over_the_soft_limit_is_507`, `dav_delete_over_the_soft_limit_is_accepted`.
 - Bun: `space_full_has_a_phrase`, `owner_storage_full_has_a_phrase`; Flutter: то же. Набранное не теряется: приёмка `a_refused_save_keeps_the_form_and_its_text` (`web-sync.spec.ts`); Flutter-виджет `a refused save keeps the editor and its text`.
 
-Run: `cargo test -p crypto-core-lib soft_limit space_full dav_`; `bun test apps/web-frontend/src/lib/sync`; `cd apps/kamori-mobile && flutter test`; `bash scripts/acceptance.sh web`. Expected: FAIL.
+Run: `cargo test -p crypto-core-lib -- soft_limit refused_create`; `bun test apps/web-frontend/src/lib/sync`; `cd apps/kamori-mobile && flutter test`; `bash scripts/acceptance.sh web`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `cargo test -p crypto-core-lib --features frb`; clippy ядра для wasm32 (`web-runner`); `bun run wasm:build`; `bun run wasm:check`; `bun run --cwd tests/acceptance engine`. Expected: PASS.
@@ -519,19 +529,19 @@ Run: `cargo test -p crypto-core-lib soft_limit space_full dav_`; `bun test apps/
 **Interfaces:**
 - Consumes: 503 `server_busy` (задачи 8a и 8b), 429 `quota_exceeded` при смене (задача 9), `space_storage` (задача 12).
 - Produces:
-  - `rotation_timeout(body_len: usize) -> Duration` = 90 с + `body_len / 125_000` с, не больше 600 с (ядро и `rotationTimeoutMs(bodyBytes)` в web); срок попытки — меньшее из него и остатка общего срока операции `ROTATION_TOTAL_BUDGET` = 15 минут. Перед первой отправкой клиент принудительно обновляет токен доступа.
-  - Ядро: `post_rotation<T>(path: &str, body: Vec<u8>) -> Result<T, String>` отправляет одни и те же байты; после клиентского таймаута и 408 — не больше одного повтора; после сбоя соединения, 5xx, `server_busy` и 429 `rate_limited` — через 2, 5 с или по `Retry-After`; всего не больше трёх отправок тела. 409, 429 `quota_exceeded` (различаются по коду) и прочие 4xx не повторяются. Web: `postMsgpack(…, { timeoutMs })` у `rotateSpaceKey` и `revokeSpaceMember`, `ws` повторяет тот же `payload` по тем же правилам.
-  - Перед сборкой снимков приглашения ядро и `ws` читают `space_storage`: предел достигнут → отказ сразу, ничего не собирается и не отправляется. Фраза `quota_exceeded` при смене (RU/EN): «Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов».
+  - `rotation_timeout(body_len: usize) -> Duration` = 90 с + `body_len / 125_000` с, не больше 600 с (ядро и `rotationTimeoutMs(bodyBytes)` в web); сроки и паузы передаются параметром `RotationTiming`, тесты задают миллисекунды; срок попытки — меньшее из него и остатка общего срока операции `ROTATION_TOTAL_BUDGET` = 15 минут. Перед первой отправкой клиент принудительно обновляет токен доступа.
+  - Ядро: `post_rotation<T>(path: &str, body: Vec<u8>) -> Result<T, String>` отправляет одни и те же байты; после клиентского таймаута и 408 — не больше одного повтора; после сбоя соединения, 5xx, `server_busy` и 429 `rate_limited` — через 5 с или по `Retry-After`, не меньше 5 с (`server_busy` из `request_guard` приходит, пока тело ещё идёт, и клиент может увидеть обрыв); всего не больше трёх отправок тела. 409, 429 `quota_exceeded` (различаются по коду) и прочие 4xx не повторяются. Web: `postMsgpack(…, { timeoutMs })` у `rotateSpaceKey` и `revokeSpaceMember`, `ws` повторяет тот же `payload` по тем же правилам.
+  - Перед сборкой снимков приглашения ядро и `ws` читают `space_storage`: предел достигнут → отказ сразу, ничего не собирается и не отправляется. После сборки снимков и до отправки — вторая проверка, как у сервера: `space_used` + начисление снимков > `space_soft` → отказ. Фраза `quota_exceeded` при смене (RU/EN): «Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов».
   - 409 от `base_space_seq` или эпохи (другой участник записал во время отправки): клиент один раз синхронизируется, собирает снимки заново с новым `rotation_id` и отправляет; второй 409 — «Пространство изменилось во время смены ключей. Повторите позже» (RU/EN).
-  - После исчерпания повторов или общего срока — «Смена ключей не подтверждена сервером. Синхронизируйте и повторите» (RU/EN); новый ключ не регистрируется.
+  - После исчерпания повторов или общего срока клиент один раз синхронизируется и проверяет эпоху: если смена прошла — успех; иначе «Смена ключей не подтверждена сервером. Синхронизируйте и повторите» (RU/EN), новый ключ не регистрируется.
 
 - [ ] **Step 1: Тесты**
 
-- Нативные: `rotation_timeout_grows_with_the_body` (пустое тело — 90 с; 29 МБ — 322 с; 100 МБ — 600 с), `a_timed_out_rotation_is_retried_once` (имитация сервера дважды молчит дольше таймаута: две попытки, байты равны, `rotation_id` один), `rotation_retries_after_server_busy`, `rotation_does_not_retry_a_conflict`, `rotation_does_not_retry_quota_exceeded`, `rotation_retries_rate_limited`, `a_rotation_sends_its_body_at_most_three_times`, `an_invite_over_the_soft_limit_is_refused_before_upload` (сервер запросов смены не получил), `a_rotation_starts_with_a_fresh_token`, `a_rotation_stops_at_the_total_budget`, `a_conflict_resyncs_and_rebuilds_once` (первая отправка — 409, вторая с новыми снимками — успех; второй 409 — текст).
+- Нативные: `rotation_timeout_grows_with_the_body` (пустое тело — 90 с; 29 МБ — 322 с; 100 МБ — 600 с), `a_timed_out_rotation_is_retried_once` (имитация сервера дважды молчит дольше таймаута: две попытки, байты равны, `rotation_id` один), `rotation_retries_after_server_busy`, `rotation_does_not_retry_a_conflict`, `rotation_does_not_retry_quota_exceeded`, `rotation_retries_rate_limited`, `a_rotation_sends_its_body_at_most_three_times`, `an_invite_over_the_soft_limit_is_refused_before_upload` (сервер запросов смены не получил), `a_rotation_starts_with_a_fresh_token`, `a_rotation_stops_at_the_total_budget`, `a_conflict_resyncs_and_rebuilds_once` (первая отправка — 409, вторая с новыми снимками — успех; второй 409 — текст), `an_invite_whose_snapshots_exceed_the_soft_limit_is_refused_before_upload`, `an_unconfirmed_rotation_checks_the_epoch_first`, `rotation_waits_at_least_five_seconds_after_server_busy`.
 - Bun: `a_rotation_request_timeout_follows_its_size`, `a_timed_out_rotation_is_resent_once_with_the_same_bytes`, `quota_exceeded_on_rotation_has_a_phrase`, `a_rotation_conflict_rebuilds_once`; Flutter: `invite quota phrase`.
-- Приёмка (`web-sync.spec.ts`, прокси): `a_rotation_whose_answer_is_lost_is_retried_and_succeeds` (одна новая эпоха, приглашение создано).
+- Приёмка (`web-sync.spec.ts`, прокси): `a_rotation_whose_answer_is_lost_is_retried_and_succeeds` (прокси закрывает соединение после ответа сервера, а не молчит: таймаут Playwright — 60 с; одна новая эпоха, приглашение создано).
 
-Run: `cargo test -p crypto-core-lib --features frb rotation_`; `bun test apps/web-frontend/src/lib/api`; `cd apps/kamori-mobile && flutter test`; `bash scripts/acceptance.sh web`. Expected: FAIL.
+Run: `cargo test -p crypto-core-lib --features frb -- rotation invite_ conflict_resyncs`; `bun test apps/web-frontend/src/lib/api`; `cd apps/kamori-mobile && flutter test`; `bash scripts/acceptance.sh web`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `bun run wasm:build`; `bun run wasm:check`. Expected: PASS.
@@ -557,7 +567,9 @@ Run: `cargo test -p crypto-core-lib --features frb rotation_`; `bun test apps/we
 - Rust: `browser_poll_429_keeps_waiting`, `browser_poll_503_keeps_waiting`, `browser_poll_refused_connection_keeps_waiting`, `browser_poll_unknown_flow_still_fails`, `a_session_without_a_refresh_token_is_revoked_with_its_access_token`.
 - UI gate: `browser sign-in keeps waiting through 429, 503 and a dropped connection` (подменённый IPC: `retry` три раза, затем `approved`).
 
-Run: `cargo test -p kamori-desktop browser_poll session_without`; `bun run --filter kamori-desktop test`. Expected: FAIL.
+Новых зависимостей не добавлять; если без них нельзя — пересобрать модули WASM.
+
+Run: `cargo test -p kamori-desktop -- browser_poll session_without`; `bun run --filter kamori-desktop test`. Expected: FAIL.
 
 - [ ] **Step 2: Реализация** — по Interfaces.
 - [ ] **Step 3: Проверить и сделать коммит.** Run: шаг 1; `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS.
@@ -569,7 +581,7 @@ Run: `cargo test -p kamori-desktop browser_poll session_without`; `bun run --fil
 ### Task 15: Телефон — удаление правки с ожидаемым числом (D9)
 
 **Files:**
-- Modify: `core/frb_api/*` (`mobile_discard_blocked_edit`), `core/frb_generated.rs`, `mob/rust/gen/*`, `mob/rust/{rust_bridge_api,rust_bridge_frb,rust_bridge_mock}.dart`, `mob/state/bridge_controller.dart`, `mob/ui/held_edits_screen.dart`, тесты `core/frb_api/credential_tests.rs` и `apps/kamori-mobile/test/`, модули WASM
+- Modify: `core/frb_api.rs` (объявление `mobile_discard_blocked_edit`), `core/frb_api/bridge.rs` (реализация), `core/frb_generated.rs`, `mob/rust/gen/*`, `mob/rust/{rust_bridge_api,rust_bridge_frb,rust_bridge_mock}.dart`, `mob/state/bridge_controller.dart`, `mob/ui/held_edits_screen.dart`, тесты `core/frb_api/credential_tests.rs` и `apps/kamori-mobile/test/`, модули WASM
 
 **Interfaces:**
 - Produces: `mobile_discard_blocked_edit(lease, space_id: String, operation_id: String, shown_dependents: u32) -> Result<u32, String>`; ошибка с кодом `edit_changed`. Dart: `discardBlockedEdit(edit)` передаёт `edit.dependents`; при `edit_changed` контроллер перечитывает правки, экран спрашивает с новым числом; без подтверждения ничего не удаляется.
@@ -593,14 +605,16 @@ Run: `cargo test -p crypto-core-lib --features frb mobile_discard`; `cd apps/kam
 
 **Interfaces:**
 - Produces:
-  - `cspDirectives(apiOrigin: string) -> { page: Record<string, string[]>, worker: Record<string, string[]> }`; `page` идёт в `vite.config.ts`; `worker` = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' <API>`. Плагин сборки (`writeBundle`) пишет `build/worker-csp.json` с обеими строками; `frontend-server.mjs` ставит `worker` на `/_app/immutable/workers/*`, `page` — на `/service-worker.js`; экспортирует `applyWorkerCsp(response, apiOrigin)`, которая ставит заголовок по `cspDirectives(apiOrigin).worker`.
+  - `apps/web-frontend/csp.config.js` — модуль без побочных действий и без других импортов: `cspDirectives(apiOrigin: string) -> { page, worker }` и чистая `cspHeader(directives): string`; `page` идёт в `vite.config.ts`; `worker` = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' <API>`. Плагин сборки (`writeBundle`) пишет `build/worker-csp.json` с готовыми строками обеих политик.
+  - `scripts/frontend-server.mjs` ничего не импортирует из приложения (в рабочий образ копируются только `build/` и `server.mjs`; этот же файл служит `admin-frontend`): читает `build/worker-csp.json`, если файл есть, и ставит `worker` на `/_app/immutable/workers/*`, `page` — на `/service-worker.js`; без файла (admin) заголовков не ставит.
+  - Сервер стенда движка импортирует `cspDirectives` и `cspHeader` из `csp.config.js` и ставит скрипту воркера `cspHeader(cspDirectives(<свой адрес>).worker)`.
   - `SpaceMemberSummary.suspended?: boolean`; список участников владельца показывает «заблокирован» (RU/EN), кнопка удаления остаётся.
 
 - [ ] **Step 1: Тесты**
 
-- `frontend-server.test.mjs` (собранный web): `engine worker scripts carry the worker CSP` (содержит `wasm-unsafe-eval` и адрес API в `connect-src`, не содержит `api.github.com`), `the service worker carries the page CSP`.
+- `frontend-server.test.mjs` (собранный web): `engine worker scripts carry the worker CSP` (заголовок равен `cspHeader(cspDirectives(<API сборки>).worker)`, не содержит `api.github.com`), `the service worker carries the page CSP`, `admin-frontend starts without worker-csp.json`.
 - Smoke: `@smoke the engine worker is served with a CSP`.
-- Стенд движка (`acc/specs/web-engine.spec.ts`, собранного web не требует): его сервер ставит заголовок скрипту воркера функцией `applyWorkerCsp`, экспортированной из `scripts/frontend-server.mjs`, со своим адресом в `connect-src`; `the engine runs under the production worker CSP` (запуск, запись, синхронизация) в Chromium, Firefox и WebKit. Что рабочий сервер ставит ту же политику, проверяет `frontend-server.test.mjs`.
+- Стенд движка (`acc/specs/web-engine.spec.ts`, собранного web не требует): `the engine runs under the production worker CSP` (запуск, запись, синхронизация) и `the worker CSP refuses a foreign fetch` (`fetch` из воркера на чужой адрес отклонён политикой) в Chromium, Firefox и WebKit. Если браузер политику ответа скрипта воркера не применяет — записать в отчёт и в C35.
 - Приёмка: `a_suspended_member_is_marked_and_can_be_removed` (`sharing.spec.ts`; блокировка через операторскую консоль стенда, если помощника нет — запросом к PostgreSQL стенда).
 
 Run: `bun run --filter web-frontend build && node --test scripts/frontend-server.test.mjs`; `bun run --cwd tests/acceptance engine`; `bun run acceptance:smoke`; `bash scripts/acceptance.sh web`. Expected: FAIL.
@@ -681,7 +695,7 @@ Run: `bun test apps/web-frontend/src/lib/sync`; `bash scripts/acceptance.sh web`
 Run, каждую отдельно, с кодом выхода: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; clippy `web-runner` для wasm32; `cargo test --workspace` с PostgreSQL и Valkey; `cargo test -p crypto-core-lib --features frb`; замеры задачи 8a (`--ignored`); `bun run wasm:check`; проверка FRB (`generate` + `git status --porcelain`); `bun run verify`; `bun run --cwd tests/acceptance check`; `bun run --cwd tests/acceptance engine`; `bun run acceptance:smoke`; `bash scripts/acceptance.sh web`; `bun run acceptance:full`; `cd apps/kamori-mobile && flutter analyze && flutter test`; `cd infra && go test ./...`.
 Expected: PASS каждой; рабочее дерево чистое; свои контейнеры удалены.
 
-- [ ] **Step 4: Итоговое ревью и ревью безопасности (решение 15, Fable)** — отдельное ИИ-ревью с позиции атакующего. Темы: выход по токену доступа; `/auth/refresh` при сбое Valkey; лимит опроса по попытке и место счётчика; проверка при допуске и отзыв во время отправки; сроки чтения тела, бюджет смен и slowloris; CORS на отказах; раскрытие расхода участнику; пометка блокировки только владельцу; окна очистки и обнаружение повторного токена; отказ без блокировки; CSP воркеров; отметка W27 в `localStorage`; цепочка поставки образа WASM. Находки и решения — в «Итоги выполнения»; принятые риски — в CAVEATS.
+- [ ] **Step 4: Итоговое ревью и ревью безопасности (решение 15, Fable)** — отдельное ИИ-ревью с позиции атакующего; серверные темы уже прошли ревью перед push PR 2 (задача 11, шаг 4), здесь — повторно вместе с клиентскими. Темы: выход по токену доступа; `/auth/refresh` при сбое Valkey; лимит опроса по попытке и место счётчика; проверка при допуске и отзыв во время отправки; сроки чтения тела, бюджет смен и slowloris; CORS на отказах; раскрытие расхода участнику; пометка блокировки только владельцу; окна очистки и обнаружение повторного токена; отказ без блокировки; CSP воркеров; отметка W27 в `localStorage`; цепочка поставки образа WASM. Находки и решения — в «Итоги выполнения»; принятые риски — в CAVEATS.
 
 `git commit -m "docs: describe log limits, rotation bounds and the stage 3 server behaviour"`
 
