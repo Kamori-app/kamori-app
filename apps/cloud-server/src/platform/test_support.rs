@@ -122,6 +122,11 @@ pub fn test_config() -> Config {
             per_account: 8,
             account_bytes: 40 * 1024 * 1024,
         },
+        max_inflight_response_bytes: 96 * 1024 * 1024,
+        read_shares: crate::platform::config::ReadShares {
+            per_session: 4,
+            account_bytes: 40 * 1024 * 1024,
+        },
         max_concurrent_rotations: 2,
         body_timeouts: crate::platform::config::BodyTimeouts {
             idle: Duration::from_secs(30),

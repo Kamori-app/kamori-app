@@ -17,11 +17,12 @@ use crate::{
 use super::{
     dto::{
         CreateSpaceRequest, CreateSpaceResponse, ListRecoveryKeyPackagesResponse,
-        ListSpaceDevicesResponse, ListSpaceMembersResponse, ListSpacesResponse,
-        PutDeviceKeyPackageRequest, PutDeviceKeyPackageResponse, PutRecoveryKeyPackageRequest,
-        PutRecoveryKeyPackageResponse, RevokeSpaceMemberRequest, RevokeSpaceMemberResponse,
-        RotateSpaceKeyRequest, RotateSpaceKeyResponse, SpaceLifecycleResponse,
+        ListSpaceDevicesResponse, ListSpaceMembersResponse, PutDeviceKeyPackageRequest,
+        PutDeviceKeyPackageResponse, PutRecoveryKeyPackageRequest, PutRecoveryKeyPackageResponse,
+        RevokeSpaceMemberRequest, RevokeSpaceMemberResponse, RotateSpaceKeyRequest,
+        RotateSpaceKeyResponse, SpaceLifecycleResponse,
     },
+    repositories::SpaceList,
     services,
 };
 
@@ -134,18 +135,14 @@ pub async fn rotate_key(
     .await
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<MsgPack<ListSpacesResponse>, ApiError> {
-    Ok(MsgPack(services::list(&state, &headers).await?))
+/// The active spaces, sent in frames under the response budget.
+pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    services::list(&state, &headers, SpaceList::Active).await
 }
 
-pub async fn list_trash(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<MsgPack<ListSpacesResponse>, ApiError> {
-    Ok(MsgPack(services::list_trash(&state, &headers).await?))
+/// The spaces in the trash, sent in frames under the response budget.
+pub async fn list_trash(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    services::list(&state, &headers, SpaceList::Trash).await
 }
 
 pub async fn move_to_trash(

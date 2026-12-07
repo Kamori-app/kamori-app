@@ -242,125 +242,198 @@ pub(crate) async fn list_recovery_key_packages(
         .collect()
 }
 
-pub(crate) async fn list_spaces(
-    pool: &PgPool,
-    user_id: Uuid,
-    limits: &StorageLimits,
-) -> anyhow::Result<Vec<SpaceSummary>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT s.id AS space_id, s.workspace_id, sm.role, s.current_key_epoch,
-               sm.history_start_seq,
-               s.current_state_start_seq,
-               s.encrypted_metadata,
-               (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms,
-               s.owner_user_id, s.operation_bytes AS space_bytes,
-               u.operation_bytes AS account_bytes
+/// Which spaces a list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceList {
+    /// The active spaces the user is an active member of, oldest first.
+    Active,
+    /// The user's own spaces in the trash for under 30 days, newest first.
+    Trash,
+}
+
+const ACTIVE_SPACE_ROWS: &str = r#"
+    SELECT s.id AS space_id, s.workspace_id, sm.role, s.current_key_epoch,
+           sm.history_start_seq,
+           s.current_state_start_seq,
+           s.encrypted_metadata,
+           (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms,
+           s.owner_user_id, s.operation_bytes AS space_bytes,
+           u.operation_bytes AS account_bytes
+    FROM security_space_members sm
+    JOIN security_spaces s ON s.id = sm.space_id
+    JOIN users u ON u.id = s.owner_user_id
+    WHERE sm.user_id = $1
+      AND sm.status = 'active'
+      AND s.status = 'active'
+    ORDER BY s.created_at ASC
+"#;
+
+const TRASHED_SPACE_ROWS: &str = r#"
+    SELECT s.id AS space_id, s.workspace_id, sm.role, s.current_key_epoch,
+           sm.history_start_seq,
+           s.current_state_start_seq,
+           s.encrypted_metadata,
+           (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms,
+           s.owner_user_id, s.operation_bytes AS space_bytes,
+           u.operation_bytes AS account_bytes
+    FROM security_space_members sm
+    JOIN security_spaces s ON s.id = sm.space_id
+    JOIN users u ON u.id = s.owner_user_id
+    WHERE sm.user_id = $1
+      AND sm.status = 'active'
+      AND s.owner_user_id = $1
+      AND s.status = 'deleted'
+      AND s.deleted_at > now() - interval '30 days'
+    ORDER BY s.deleted_at DESC
+"#;
+
+// The sizes of the same spaces as the rows above, and of the user's key
+// packages in them, without their bytes.
+const ACTIVE_SPACE_SIZES: &str = r#"
+    WITH listed AS (
+        SELECT s.id, octet_length(s.encrypted_metadata) AS metadata_bytes
         FROM security_space_members sm
         JOIN security_spaces s ON s.id = sm.space_id
-        JOIN users u ON u.id = s.owner_user_id
         WHERE sm.user_id = $1
           AND sm.status = 'active'
           AND s.status = 'active'
-        ORDER BY s.created_at ASC
-        "#,
+    ), packages AS (
+        SELECT octet_length(k.encrypted_key_package) AS package_bytes
+        FROM security_space_device_keys k
+        WHERE k.user_id = $1 AND k.space_id IN (SELECT id FROM listed)
     )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    let space_ids = rows
-        .iter()
-        .map(|row| row.try_get("space_id"))
-        .collect::<Result<Vec<Uuid>, sqlx::Error>>()?;
-    let mut packages_by_space =
-        list_device_key_packages_for_spaces(pool, user_id, &space_ids).await?;
+    SELECT (SELECT count(*) FROM listed)::bigint AS spaces,
+           (SELECT count(*) FROM packages)::bigint AS packages,
+           ((SELECT coalesce(sum(metadata_bytes), 0) FROM listed) +
+            (SELECT coalesce(sum(package_bytes), 0) FROM packages))::bigint AS payload_bytes
+"#;
 
-    let mut spaces = Vec::with_capacity(rows.len());
-    for row in rows {
-        let role: String = row.try_get("role")?;
-        let key_epoch: i32 = row.try_get("current_key_epoch")?;
-        let space_id: Uuid = row.try_get("space_id")?;
-        spaces.push(SpaceSummary {
-            space_id,
-            workspace_id: row.try_get("workspace_id")?,
-            role: SpaceRole::from_db(&role)?,
-            key_epoch: u32::try_from(key_epoch)?,
-            history_start_seq: u64::try_from(row.try_get::<i64, _>("history_start_seq")?)?,
-            current_state_start_seq: u64::try_from(
-                row.try_get::<i64, _>("current_state_start_seq")?,
-            )?,
-            encrypted_metadata: row.try_get("encrypted_metadata")?,
-            device_key_packages: packages_by_space.remove(&space_id).unwrap_or_default(),
-            created_at_unix_ms: row.try_get("created_at_ms")?,
-            storage: limits.usage(
-                row.try_get("space_bytes")?,
-                row.try_get("account_bytes")?,
-                row.try_get::<Uuid, _>("owner_user_id")? == user_id,
-            )?,
-        });
-    }
-    Ok(spaces)
-}
-
-pub(crate) async fn list_trashed_spaces(
-    pool: &PgPool,
-    user_id: Uuid,
-    limits: &StorageLimits,
-) -> anyhow::Result<Vec<SpaceSummary>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT s.id AS space_id, s.workspace_id, sm.role, s.current_key_epoch,
-               sm.history_start_seq,
-               s.current_state_start_seq,
-               s.encrypted_metadata,
-               (extract(epoch FROM s.created_at) * 1000)::bigint AS created_at_ms,
-               s.owner_user_id, s.operation_bytes AS space_bytes,
-               u.operation_bytes AS account_bytes
+const TRASHED_SPACE_SIZES: &str = r#"
+    WITH listed AS (
+        SELECT s.id, octet_length(s.encrypted_metadata) AS metadata_bytes
         FROM security_space_members sm
         JOIN security_spaces s ON s.id = sm.space_id
-        JOIN users u ON u.id = s.owner_user_id
         WHERE sm.user_id = $1
           AND sm.status = 'active'
           AND s.owner_user_id = $1
           AND s.status = 'deleted'
           AND s.deleted_at > now() - interval '30 days'
-        ORDER BY s.deleted_at DESC
-        "#,
+    ), packages AS (
+        SELECT octet_length(k.encrypted_key_package) AS package_bytes
+        FROM security_space_device_keys k
+        WHERE k.user_id = $1 AND k.space_id IN (SELECT id FROM listed)
     )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    let space_ids = rows
-        .iter()
-        .map(|row| row.try_get("space_id"))
-        .collect::<Result<Vec<Uuid>, sqlx::Error>>()?;
-    let mut packages_by_space =
-        list_device_key_packages_for_spaces(pool, user_id, &space_ids).await?;
-    let mut spaces = Vec::with_capacity(rows.len());
-    for row in rows {
-        let role: String = row.try_get("role")?;
-        let key_epoch: i32 = row.try_get("current_key_epoch")?;
-        let space_id: Uuid = row.try_get("space_id")?;
-        spaces.push(SpaceSummary {
-            space_id,
-            workspace_id: row.try_get("workspace_id")?,
-            role: SpaceRole::from_db(&role)?,
-            key_epoch: u32::try_from(key_epoch)?,
-            history_start_seq: u64::try_from(row.try_get::<i64, _>("history_start_seq")?)?,
-            current_state_start_seq: u64::try_from(
-                row.try_get::<i64, _>("current_state_start_seq")?,
-            )?,
-            encrypted_metadata: row.try_get("encrypted_metadata")?,
-            device_key_packages: packages_by_space.remove(&space_id).unwrap_or_default(),
-            created_at_unix_ms: row.try_get("created_at_ms")?,
-            storage: limits.usage(
-                row.try_get("space_bytes")?,
-                row.try_get("account_bytes")?,
-                row.try_get::<Uuid, _>("owner_user_id")? == user_id,
-            )?,
-        });
+    SELECT (SELECT count(*) FROM listed)::bigint AS spaces,
+           (SELECT count(*) FROM packages)::bigint AS packages,
+           ((SELECT coalesce(sum(metadata_bytes), 0) FROM listed) +
+            (SELECT coalesce(sum(package_bytes), 0) FROM packages))::bigint AS payload_bytes
+"#;
+
+/// A list of spaces read in one read-only snapshot: first its size, then,
+/// once the response budget is reserved, its rows.
+pub(crate) struct SpaceListRead {
+    transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    user_id: Uuid,
+    list: SpaceList,
+}
+
+/// How many spaces and key packages a list holds, and their metadata and
+/// package bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpaceListSize {
+    pub(crate) spaces: u64,
+    pub(crate) packages: u64,
+    pub(crate) payload_bytes: u64,
+}
+
+pub(crate) async fn open_space_list(
+    pool: &PgPool,
+    user_id: Uuid,
+    list: SpaceList,
+) -> anyhow::Result<SpaceListRead> {
+    Ok(SpaceListRead {
+        transaction: crate::features::operations::repositories::begin_read_snapshot(pool).await?,
+        user_id,
+        list,
+    })
+}
+
+impl SpaceListRead {
+    pub(crate) async fn size(&mut self) -> anyhow::Result<SpaceListSize> {
+        let query = match self.list {
+            SpaceList::Active => ACTIVE_SPACE_SIZES,
+            SpaceList::Trash => TRASHED_SPACE_SIZES,
+        };
+        let row = sqlx::query(query)
+            .bind(self.user_id)
+            .fetch_one(&mut *self.transaction)
+            .await?;
+        Ok(SpaceListSize {
+            spaces: u64::try_from(row.try_get::<i64, _>("spaces")?)?,
+            packages: u64::try_from(row.try_get::<i64, _>("packages")?)?,
+            payload_bytes: u64::try_from(row.try_get::<i64, _>("payload_bytes")?)?,
+        })
     }
-    Ok(spaces)
+
+    pub(crate) async fn fetch(
+        mut self,
+        limits: &StorageLimits,
+    ) -> anyhow::Result<Vec<SpaceSummary>> {
+        let query = match self.list {
+            SpaceList::Active => ACTIVE_SPACE_ROWS,
+            SpaceList::Trash => TRASHED_SPACE_ROWS,
+        };
+        let user_id = self.user_id;
+        let rows = sqlx::query(query)
+            .bind(user_id)
+            .fetch_all(&mut *self.transaction)
+            .await?;
+        let space_ids = rows
+            .iter()
+            .map(|row| row.try_get("space_id"))
+            .collect::<Result<Vec<Uuid>, sqlx::Error>>()?;
+        let mut packages_by_space =
+            list_device_key_packages_for_spaces(&mut self.transaction, user_id, &space_ids).await?;
+        let mut spaces = Vec::with_capacity(rows.len());
+        for row in rows {
+            let role: String = row.try_get("role")?;
+            let key_epoch: i32 = row.try_get("current_key_epoch")?;
+            let space_id: Uuid = row.try_get("space_id")?;
+            spaces.push(SpaceSummary {
+                space_id,
+                workspace_id: row.try_get("workspace_id")?,
+                role: SpaceRole::from_db(&role)?,
+                key_epoch: u32::try_from(key_epoch)?,
+                history_start_seq: u64::try_from(row.try_get::<i64, _>("history_start_seq")?)?,
+                current_state_start_seq: u64::try_from(
+                    row.try_get::<i64, _>("current_state_start_seq")?,
+                )?,
+                encrypted_metadata: row.try_get("encrypted_metadata")?,
+                device_key_packages: packages_by_space.remove(&space_id).unwrap_or_default(),
+                created_at_unix_ms: row.try_get("created_at_ms")?,
+                storage: limits.usage(
+                    row.try_get("space_bytes")?,
+                    row.try_get("account_bytes")?,
+                    row.try_get::<Uuid, _>("owner_user_id")? == user_id,
+                )?,
+            });
+        }
+        self.transaction.commit().await?;
+        Ok(spaces)
+    }
+}
+
+/// The active spaces of `user_id`, without a response budget, for tests.
+#[cfg(test)]
+pub(crate) async fn list_spaces(
+    pool: &PgPool,
+    user_id: Uuid,
+    limits: &StorageLimits,
+) -> anyhow::Result<Vec<SpaceSummary>> {
+    open_space_list(pool, user_id, SpaceList::Active)
+        .await?
+        .fetch(limits)
+        .await
 }
 
 pub(crate) async fn move_to_trash(
@@ -407,7 +480,7 @@ pub(crate) async fn restore_from_trash(
 }
 
 async fn list_device_key_packages_for_spaces(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     user_id: Uuid,
     space_ids: &[Uuid],
 ) -> anyhow::Result<HashMap<Uuid, Vec<DeviceKeyPackage>>> {
@@ -424,7 +497,7 @@ async fn list_device_key_packages_for_spaces(
     )
     .bind(user_id)
     .bind(space_ids)
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await?;
     let mut packages = HashMap::<Uuid, Vec<DeviceKeyPackage>>::new();
     for row in rows {

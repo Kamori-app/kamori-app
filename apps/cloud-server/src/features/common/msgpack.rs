@@ -89,19 +89,25 @@ fn body_rejection(rejection: BytesRejection) -> ApiError {
     )
 }
 
+/// Encodes a response body as every response is encoded: a map per struct,
+/// UUIDs as strings, bytes as MessagePack binaries.
+pub(crate) fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+    let mut body = Vec::new();
+    value.serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )?;
+    Ok(body)
+}
+
 impl<T> IntoResponse for MsgPack<T>
 where
     T: Serialize,
 {
     fn into_response(self) -> Response {
-        let mut body = Vec::new();
-        let result = self.0.serialize(
-            &mut rmp_serde::Serializer::new(&mut body)
-                .with_struct_map()
-                .with_human_readable(),
-        );
-        match result {
-            Ok(()) => (
+        match encode_msgpack(&self.0) {
+            Ok(body) => (
                 [(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/msgpack"),

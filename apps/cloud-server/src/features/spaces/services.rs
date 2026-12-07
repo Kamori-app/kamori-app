@@ -5,20 +5,24 @@ use std::{
     sync::Arc,
 };
 
-use axum::http::HeaderMap;
+use axum::{http::HeaderMap, response::Response};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     features::{
         common::{
-            AdmittedSession, ApiError, authorize_admitted, authorize_session, bad_request,
-            conflict, database_error, internal_error, quota_exceeded, storage::StorageLimits,
-            unauthorized,
+            AdmittedSession, ApiError, authorize_admitted, authorize_principal, authorize_session,
+            bad_request, conflict, database_error, internal_error, quota_exceeded,
+            storage::StorageLimits, unauthorized, with_retry_after,
         },
         workspaces::repositories::ensure_personal_workspace_for_user,
     },
-    platform::{request_guard::RotationPermit, state::AppState},
+    platform::{
+        request_guard::RotationPermit,
+        response_budget::{ResponseHold, framed_msgpack, take_read_slot},
+        state::AppState,
+    },
 };
 
 use super::{
@@ -27,12 +31,12 @@ use super::{
         ListSpaceDevicesResponse, ListSpaceMembersResponse, ListSpacesResponse,
         PutDeviceKeyPackageRequest, PutDeviceKeyPackageResponse, PutRecoveryKeyPackageRequest,
         PutRecoveryKeyPackageResponse, RevokeSpaceMemberRequest, RevokeSpaceMemberResponse,
-        RotateSpaceKeyRequest, RotateSpaceKeyResponse, SpaceLifecycleResponse,
+        RotateSpaceKeyRequest, RotateSpaceKeyResponse, SpaceLifecycleResponse, SpaceSummary,
     },
     repositories,
 };
 
-const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
 const ROTATION_SNAPSHOT_MAX_COUNT: usize = 10_000;
 const MAX_DATABASE_KEY_EPOCH: u32 = i32::MAX as u32;
 
@@ -537,28 +541,51 @@ fn rotation_request_hash(
     hasher.finalize().into()
 }
 
+/// Bytes the MessagePack encoding of one `SpaceSummary` takes besides its
+/// metadata and key packages (`a_space_list_estimate_bounds_its_encoding`).
+pub(crate) const SPACE_ENCODING_BOUND: u64 = 1024;
+/// Bytes one `DeviceKeyPackage` takes besides its package.
+pub(crate) const PACKAGE_ENCODING_BOUND: u64 = 256;
+/// Bytes a list response takes besides its spaces.
+pub(crate) const SPACE_LIST_ENCODING_BOUND: u64 = 64;
+
+/// An upper bound of a space list's encoded size.
+pub(crate) fn space_list_estimate(size: &repositories::SpaceListSize) -> u64 {
+    size.payload_bytes
+        .saturating_add(size.spaces.saturating_mul(SPACE_ENCODING_BOUND))
+        .saturating_add(size.packages.saturating_mul(PACKAGE_ENCODING_BOUND))
+        .saturating_add(SPACE_LIST_ENCODING_BOUND)
+}
+
+/// A list of spaces under the response budget (`platform::response_budget`):
+/// it carries the metadata of every listed space and the caller's key
+/// packages of every epoch.
 pub(crate) async fn list(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListSpacesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let limits = StorageLimits::effective(state).await?;
-    let spaces = repositories::list_spaces(&state.pool, user_id, &limits)
-        .await
-        .map_err(internal_error)?;
-    Ok(ListSpacesResponse { spaces })
+    list: repositories::SpaceList,
+) -> Response {
+    match list_spaces(state, headers, list).await {
+        Ok((hold, spaces)) => framed_msgpack(state, hold, ListSpacesResponse { spaces }),
+        Err(error) => with_retry_after(error),
+    }
 }
 
-pub(crate) async fn list_trash(
+async fn list_spaces(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListSpacesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
+    list: repositories::SpaceList,
+) -> Result<(ResponseHold, Vec<SpaceSummary>), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_read_slot(state, &principal)?;
     let limits = StorageLimits::effective(state).await?;
-    let spaces = repositories::list_trashed_spaces(&state.pool, user_id, &limits)
+    let mut read = repositories::open_space_list(&state.pool, principal.user_id, list)
         .await
         .map_err(internal_error)?;
-    Ok(ListSpacesResponse { spaces })
+    let size = read.size().await.map_err(internal_error)?;
+    let hold = slot.reserve(state, space_list_estimate(&size))?;
+    let spaces = read.fetch(&limits).await.map_err(internal_error)?;
+    Ok((hold, spaces))
 }
 
 pub(crate) async fn move_to_trash(
@@ -594,6 +621,60 @@ pub(crate) async fn restore_from_trash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The permits a space list takes cover its encoding.
+    #[test]
+    fn a_space_list_estimate_bounds_its_encoding() {
+        use crate::features::{
+            common::{encode_msgpack, storage::StorageUsage},
+            spaces::dto::{DeviceKeyPackage, ListSpacesResponse, SpaceRole, SpaceSummary},
+        };
+        let package = |bytes: usize| DeviceKeyPackage {
+            device_id: Uuid::max(),
+            key_epoch: u32::MAX,
+            encrypted_key_package: vec![0xff; bytes],
+        };
+        let space = |metadata: usize, packages: Vec<DeviceKeyPackage>| SpaceSummary {
+            space_id: Uuid::max(),
+            workspace_id: Uuid::max(),
+            role: SpaceRole::Editor,
+            key_epoch: u32::MAX,
+            history_start_seq: u64::MAX,
+            current_state_start_seq: u64::MAX,
+            encrypted_metadata: vec![0xff; metadata],
+            device_key_packages: packages,
+            created_at_unix_ms: i64::MIN,
+            storage: StorageUsage::new(u64::MAX, u64::MAX, u64::MAX, u64::MAX, true),
+        };
+        for (spaces, packages, metadata, package_bytes) in [
+            (0, 0, 0, 0),
+            (1, 0, 1, 0),
+            (3, 2, 300, 70_000),
+            (50, 5, 70_000, 300),
+        ] {
+            let list = ListSpacesResponse {
+                spaces: (0..spaces)
+                    .map(|_| {
+                        space(
+                            metadata,
+                            (0..packages).map(|_| package(package_bytes)).collect(),
+                        )
+                    })
+                    .collect(),
+            };
+            let size = repositories::SpaceListSize {
+                spaces: spaces as u64,
+                packages: (spaces * packages) as u64,
+                payload_bytes: (spaces * (metadata + packages * package_bytes)) as u64,
+            };
+            let encoded = encode_msgpack(&list).unwrap().len() as u64;
+            assert!(
+                encoded <= space_list_estimate(&size),
+                "{size:?}: {encoded} > {}",
+                space_list_estimate(&size)
+            );
+        }
+    }
     use crate::features::spaces::dto::{DeviceKeyPackage, MemberRecoveryKeyPackage};
     use crypto_core_lib::operation_envelope::{
         EnvelopeCipherSuite, EnvelopeKind, OperationEnvelopeV1,

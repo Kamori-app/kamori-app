@@ -304,14 +304,30 @@ pub(crate) async fn append_operation(
     Ok(result)
 }
 
-pub(crate) async fn list_operations(
+/// One page read in one read-only snapshot: first the sizes of its rows,
+/// then, once the response budget is reserved, their payloads.
+pub(crate) struct PageRead {
+    transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    space_id: Uuid,
+    effective_since: u64,
+}
+
+/// The rows a page will hold, chosen by their sizes before any payload is
+/// read.
+pub(crate) struct PagePlan {
+    pub(crate) rows: u64,
+    /// The nonces, ciphertexts and signatures of those rows.
+    pub(crate) payload_bytes: u64,
+    last_seq: Option<i64>,
+}
+
+/// Decides read access in a new snapshot; `Err` inside is a refusal.
+pub(crate) async fn open_page_read(
     pool: &PgPool,
     user_id: Uuid,
     space_id: Uuid,
     since: u64,
-    limit: u16,
-    max_page_bytes: u64,
-) -> anyhow::Result<Result<OperationPage, SpaceRefusal>> {
+) -> anyhow::Result<Result<PageRead, SpaceRefusal>> {
     let mut transaction = begin_read_snapshot(pool).await?;
     let history_start_seq = match read_access(&mut transaction, user_id, space_id).await? {
         Ok(history_start_seq) => history_start_seq,
@@ -320,52 +336,115 @@ pub(crate) async fn list_operations(
             return Ok(Err(refusal));
         }
     };
-    let effective_since = since.max(u64::try_from(history_start_seq)?);
-
-    let rows = sqlx::query(
-        r#"
-        WITH candidates AS (
-            SELECT space_seq, stream_id, client_op_id, author_device_id, key_epoch,
-                   envelope_kind, cipher_suite, nonce, ciphertext, signature,
-                   (extract(epoch FROM received_at) * 1000)::bigint AS received_at_ms,
-                   row_number() OVER (ORDER BY space_seq ASC) AS page_row,
-                   sum(
-                       octet_length(nonce) + octet_length(ciphertext) +
-                       octet_length(signature) + 192
-                   ) OVER (ORDER BY space_seq ASC) AS cumulative_bytes
-            FROM operation_log
-            WHERE space_id = $1 AND space_seq > $2
-            ORDER BY space_seq ASC
-            LIMIT $3
-        )
-        SELECT space_seq, stream_id, client_op_id, author_device_id, key_epoch,
-               envelope_kind, cipher_suite, nonce, ciphertext, signature,
-               received_at_ms
-        FROM candidates
-        WHERE cumulative_bytes <= $4 OR page_row = 1
-        ORDER BY space_seq ASC
-        "#,
-    )
-    .bind(space_id)
-    .bind(i64::try_from(effective_since)?)
-    .bind(i64::from(limit))
-    .bind(i64::try_from(max_page_bytes)?)
-    .fetch_all(&mut *transaction)
-    .await?;
-
-    let operations = rows
-        .iter()
-        .map(|row| operation_from_row(space_id, row))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let counters = read_counters(&mut *transaction, space_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("a readable space has no usage counters"))?;
-    transaction.commit().await?;
-    Ok(Ok(OperationPage {
-        operations,
-        effective_since,
-        counters,
+    Ok(Ok(PageRead {
+        transaction,
+        space_id,
+        effective_since: since.max(u64::try_from(history_start_seq)?),
     }))
+}
+
+impl PageRead {
+    /// Chooses the page without reading payloads: at most `limit` rows
+    /// after the cursor whose sizes, 192 bytes each added, stay within
+    /// `max_page_bytes`; the first row always, whatever its size.
+    pub(crate) async fn plan(
+        &mut self,
+        limit: u16,
+        max_page_bytes: u64,
+    ) -> anyhow::Result<PagePlan> {
+        let row = sqlx::query(
+            r#"
+            WITH candidates AS (
+                SELECT space_seq,
+                       octet_length(nonce) + octet_length(ciphertext) +
+                       octet_length(signature) AS payload_bytes,
+                       row_number() OVER (ORDER BY space_seq ASC) AS page_row,
+                       sum(
+                           octet_length(nonce) + octet_length(ciphertext) +
+                           octet_length(signature) + 192
+                       ) OVER (ORDER BY space_seq ASC) AS cumulative_bytes
+                FROM operation_log
+                WHERE space_id = $1 AND space_seq > $2
+                ORDER BY space_seq ASC
+                LIMIT $3
+            )
+            SELECT count(*)::bigint AS rows,
+                   coalesce(sum(payload_bytes), 0)::bigint AS payload_bytes,
+                   max(space_seq) AS last_seq
+            FROM candidates
+            WHERE cumulative_bytes <= $4 OR page_row = 1
+            "#,
+        )
+        .bind(self.space_id)
+        .bind(i64::try_from(self.effective_since)?)
+        .bind(i64::from(limit))
+        .bind(i64::try_from(max_page_bytes)?)
+        .fetch_one(&mut *self.transaction)
+        .await?;
+        Ok(PagePlan {
+            rows: u64::try_from(row.try_get::<i64, _>("rows")?)?,
+            payload_bytes: u64::try_from(row.try_get::<i64, _>("payload_bytes")?)?,
+            last_seq: row.try_get("last_seq")?,
+        })
+    }
+
+    /// Reads the planned rows, in the plan's snapshot, one at a time: each
+    /// database row is freed once its operation is built.
+    pub(crate) async fn fetch(mut self, plan: &PagePlan) -> anyhow::Result<OperationPage> {
+        use futures_util::TryStreamExt;
+
+        let mut operations = Vec::with_capacity(usize::try_from(plan.rows)?);
+        if let Some(last_seq) = plan.last_seq {
+            let mut rows = sqlx::query(
+                r#"
+                SELECT space_seq, stream_id, client_op_id, author_device_id, key_epoch,
+                       envelope_kind, cipher_suite, nonce, ciphertext, signature,
+                       (extract(epoch FROM received_at) * 1000)::bigint AS received_at_ms
+                FROM operation_log
+                WHERE space_id = $1 AND space_seq > $2 AND space_seq <= $3
+                ORDER BY space_seq ASC
+                "#,
+            )
+            .bind(self.space_id)
+            .bind(i64::try_from(self.effective_since)?)
+            .bind(last_seq)
+            .fetch(&mut *self.transaction);
+            while let Some(row) = rows.try_next().await? {
+                operations.push(operation_from_row(self.space_id, &row)?);
+            }
+        }
+        anyhow::ensure!(
+            operations.len() as u64 == plan.rows,
+            "a page's rows changed within its snapshot"
+        );
+        let counters = read_counters(&mut *self.transaction, self.space_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("a readable space has no usage counters"))?;
+        self.transaction.commit().await?;
+        Ok(OperationPage {
+            operations,
+            effective_since: self.effective_since,
+            counters,
+        })
+    }
+}
+
+/// A page without a response budget, for tests.
+#[cfg(test)]
+pub(crate) async fn list_operations(
+    pool: &PgPool,
+    user_id: Uuid,
+    space_id: Uuid,
+    since: u64,
+    limit: u16,
+    max_page_bytes: u64,
+) -> anyhow::Result<Result<OperationPage, SpaceRefusal>> {
+    let mut read = match open_page_read(pool, user_id, space_id, since).await? {
+        Ok(read) => read,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let plan = read.plan(limit, max_page_bytes).await?;
+    Ok(Ok(read.fetch(&plan).await?))
 }
 
 /// Opens a read-only transaction whose every statement sees one snapshot. It

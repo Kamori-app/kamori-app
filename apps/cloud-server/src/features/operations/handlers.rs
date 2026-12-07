@@ -3,6 +3,7 @@
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
+    response::Response,
 };
 
 use crate::{
@@ -11,10 +12,7 @@ use crate::{
 };
 
 use super::{
-    dto::{
-        AppendOperationRequest, AppendOperationResponse, ListOperationsQuery,
-        ListOperationsResponse,
-    },
+    dto::{AppendOperationRequest, AppendOperationResponse, ListOperationsQuery},
     services,
 };
 
@@ -28,12 +26,11 @@ pub async fn append(
     ))
 }
 
+/// A page of the log, sent in frames under the response budget.
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListOperationsQuery>,
-) -> Result<MsgPack<ListOperationsResponse>, ApiError> {
-    Ok(MsgPack(
-        services::list(&state, &headers, query.space_id, query.since, query.limit).await?,
-    ))
+) -> Response {
+    services::list(&state, &headers, query.space_id, query.since, query.limit).await
 }

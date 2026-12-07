@@ -46,6 +46,17 @@ impl BodyTimeouts {
     }
 }
 
+/// What one session or one account may hold of the response budget of the
+/// large reads (`GET /operations`, `/spaces`, `/spaces/trash`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadShares {
+    /// Large reads in flight per session, from before the query until the
+    /// last frame of the response is accepted.
+    pub per_session: u32,
+    /// Response bytes in flight per account, all its sessions together.
+    pub account_bytes: u64,
+}
+
 /// The largest `KAMORI_MAX_OPERATION_BYTES`: the append route's body limit is
 /// this plus the envelope's encoding, fixed at build time.
 pub const MAX_OPERATION_BYTES_CEILING: u64 = 1024 * 1024;
@@ -178,6 +189,10 @@ pub struct Config {
     pub max_inflight_request_bytes: u64,
     /// One session's and one account's caps within the large-request budget.
     pub large_request_shares: LargeRequestShares,
+    /// Maximum aggregate bytes of large-read responses per process.
+    pub max_inflight_response_bytes: u64,
+    /// One session's and one account's caps within the response budget.
+    pub read_shares: ReadShares,
     /// Maximum key rotations per process whose bodies are read or processed.
     pub max_concurrent_rotations: u64,
     /// Request body read deadlines.
@@ -379,6 +394,45 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// `KAMORI_MAX_INFLIGHT_RESPONSE_BYTES`, `KAMORI_MAX_READS_PER_SESSION`
+    /// and `KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES`: 96 MiB, 4 and 40 MiB
+    /// when unset. An account's share holds the largest page, so every page
+    /// can be served, and fits the process's budget.
+    pub(crate) fn parse_read_budget(
+        total: Option<&str>,
+        per_session: Option<&str>,
+        account_bytes: Option<&str>,
+        largest_page: u64,
+    ) -> Result<(u64, ReadShares)> {
+        let total = positive(
+            total,
+            96 * 1024 * 1024,
+            "KAMORI_MAX_INFLIGHT_RESPONSE_BYTES",
+        )?;
+        let per_session = positive(per_session, 4, "KAMORI_MAX_READS_PER_SESSION")?;
+        let account_bytes = positive(
+            account_bytes,
+            40 * 1024 * 1024,
+            "KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES",
+        )?;
+        if total > 4 * 1024 * 1024 * 1024 || per_session > 1024 {
+            bail!("response budget limits exceed their safety ceilings");
+        }
+        if account_bytes < largest_page || account_bytes > total {
+            bail!(
+                "KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES must hold the largest page \
+                 ({largest_page}) and not exceed KAMORI_MAX_INFLIGHT_RESPONSE_BYTES"
+            );
+        }
+        Ok((
+            total,
+            ReadShares {
+                per_session: u32::try_from(per_session)?,
+                account_bytes,
+            },
+        ))
     }
 
     /// `KAMORI_MAX_LARGE_REQUESTS_PER_SESSION`, `KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT`
@@ -690,6 +744,16 @@ impl Config {
             max_inflight_request_bytes,
             crate::platform::request_guard::largest_request_body(),
         )?;
+        let (max_inflight_response_bytes, read_shares) = Self::parse_read_budget(
+            env::var("KAMORI_MAX_INFLIGHT_RESPONSE_BYTES")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_READS_PER_SESSION").ok().as_deref(),
+            env::var("KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES")
+                .ok()
+                .as_deref(),
+            crate::features::operations::services::largest_page_estimate(max_operation_page_bytes),
+        )?;
         let max_concurrent_rotations =
             Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_ROTATIONS", 2)?;
         if max_concurrent_rotations > max_concurrent_large_requests {
@@ -873,6 +937,8 @@ impl Config {
             max_concurrent_large_requests,
             max_inflight_request_bytes,
             large_request_shares,
+            max_inflight_response_bytes,
+            read_shares,
             max_concurrent_rotations,
             body_timeouts,
             max_blob_bytes,
@@ -959,6 +1025,53 @@ mod tests {
             assert!(
                 parse(session, account, bytes).is_err(),
                 "{session:?} {account:?} {bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_read_budget_holds_the_largest_page() {
+        use super::ReadShares;
+        const MIB: u64 = 1024 * 1024;
+        let largest_page = 26 * MIB;
+        let parse = |total, session, account| {
+            Config::parse_read_budget(total, session, account, largest_page)
+        };
+        assert_eq!(
+            parse(None, None, None).unwrap(),
+            (
+                96 * MIB,
+                ReadShares {
+                    per_session: 4,
+                    account_bytes: 40 * MIB,
+                }
+            )
+        );
+        assert_eq!(
+            parse(Some("27262976"), Some("1"), Some("27262976")).unwrap(),
+            (
+                26 * MIB,
+                ReadShares {
+                    per_session: 1,
+                    account_bytes: 26 * MIB,
+                }
+            )
+        );
+        for (total, session, account) in [
+            // An account must be able to take the largest page.
+            (None, None, Some("27262975")),
+            // And may not hold more than the process's budget.
+            (Some("33554432"), None, None),
+            (Some("5000000000"), None, Some("33554432")),
+            (None, Some("1025"), None),
+            (Some("0"), None, None),
+            (None, Some("0"), None),
+            (None, None, Some("0")),
+            (Some("lots"), None, None),
+        ] {
+            assert!(
+                parse(total, session, account).is_err(),
+                "{total:?} {session:?} {account:?}"
             );
         }
     }

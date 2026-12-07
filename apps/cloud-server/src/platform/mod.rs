@@ -13,6 +13,7 @@ pub mod rate_limit;
 mod rate_limit_integration_tests;
 pub mod readiness;
 pub mod request_guard;
+pub mod response_budget;
 pub mod secret_box;
 pub mod security;
 pub mod state;

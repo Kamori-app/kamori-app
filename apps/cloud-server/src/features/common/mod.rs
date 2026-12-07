@@ -19,3 +19,4 @@ pub(crate) use errors::{
     refusal_error, request_timeout, server_busy, with_retry_after,
 };
 pub use msgpack::MsgPack;
+pub(crate) use msgpack::encode_msgpack;

@@ -1454,3 +1454,344 @@ async fn a_large_body_gets_a_deadline_by_its_size() {
     assert_eq!(large.0, StatusCode::OK, "{}", error_code(&large.2));
     assert_eq!(blobs, 1);
 }
+
+// --- Read budget ------------------------------------------------------------
+
+/// Appends an operation of the owner's device with `bytes` of ciphertext,
+/// past the page limit of these tests, so that a page holds it alone.
+async fn large_operation(pool: &PgPool, fixture: &Fixture, bytes: usize) {
+    let mut operation = fixture.operation();
+    operation.ciphertext = vec![0x5a; bytes];
+    operation.sign(&SigningKey::from_bytes(&[17; 32]));
+    let appended = append_operation(pool, fixture.owner, &operation, 1 << 40, 1 << 40)
+        .await
+        .unwrap();
+    assert!(matches!(appended, AppendResult::Accepted(2)));
+}
+
+/// A server whose pages hold 64 KiB, so a 200 KiB operation is an oversized
+/// first row, with `adjust` on top.
+async fn reading_api(adjust: impl FnOnce(&mut crate::platform::config::Config)) -> Http {
+    unchecked_api(|config| {
+        patient(config);
+        config.max_operation_bytes = 64 * 1024;
+        config.max_operation_page_bytes = 64 * 1024;
+        adjust(config);
+    })
+    .await
+}
+
+/// Sends a read and returns its response without reading the body.
+async fn read(api: &Http, user: Uuid, session: Uuid, uri: &str) -> axum::response::Response {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", fresh_token(api, user, session)),
+        )
+        .header(header::ACCEPT, "application/msgpack")
+        .body(Body::empty())
+        .unwrap();
+    tokio::time::timeout(ANSWER, api.app.clone().oneshot(request))
+        .await
+        .expect("a read must be answered")
+        .unwrap()
+}
+
+fn page_uri(fixture: &Fixture, since: u64) -> String {
+    format!("/operations?space_id={}&since={since}", fixture.space())
+}
+
+/// The status, headers and body of a response answered at once.
+async fn read_answer(response: axum::response::Response) -> Answer {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = tokio::time::timeout(ANSWER, to_bytes(response.into_body(), 64 << 20))
+        .await
+        .expect("a body must arrive")
+        .unwrap();
+    (status, headers, body.to_vec())
+}
+
+/// Waits until the response budget has `expected` free permits.
+async fn response_permits(api: &Http, expected: usize, what: &str) {
+    tokio::time::timeout(ANSWER, async {
+        while api.state.response_byte_semaphore.available_permits() != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{what}: {} free response permits, expected {expected}",
+            api.state.response_byte_semaphore.available_permits()
+        )
+    });
+}
+
+/// Decodes a response as clients do: UUIDs as strings.
+fn decoded<T: serde::de::DeserializeOwned>(body: &[u8]) -> T {
+    let mut deserializer = rmp_serde::Deserializer::new(body).with_human_readable();
+    T::deserialize(&mut deserializer).unwrap()
+}
+
+fn assert_busy_with(answer: &Answer, message: &str) {
+    assert_busy(answer, message);
+    assert_eq!(
+        rmp_serde::from_slice::<ErrorResponse>(&answer.2)
+            .unwrap()
+            .message,
+        message
+    );
+}
+
+/// A page takes permits for its exact size, an oversized first row
+/// included, holds them until its body is read or dropped, and a read past
+/// the budget is refused with 503.
+#[tokio::test]
+async fn concurrent_reads_are_bounded_by_the_response_budget() {
+    let pool = test_pool().await;
+    // Eight permits of 64 KiB.
+    let api = reading_api(|config| config.max_inflight_response_bytes = 512 * 1024).await;
+    let all = api.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 200 * 1024).await;
+    let owner = fixture.owner;
+
+    // 200 KiB and its encoding: four permits each.
+    let first = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let second = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let free_while_held = api.state.response_byte_semaphore.available_permits();
+    let third = read_answer(read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await).await;
+
+    // The first is read to its end and frees its permits.
+    let first = read_answer(first).await;
+    response_permits(&api, all - 4, "after the first page was read").await;
+    let page: crate::features::operations::dto::ListOperationsResponse = decoded(&first.2);
+    // A fourth read gets them, and frees them when it is dropped unread.
+    let fourth = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let fourth_status = fourth.status();
+    let free_with_fourth = api.state.response_byte_semaphore.available_permits();
+    drop(fourth);
+    response_permits(&api, all - 4, "after the fourth page was dropped").await;
+    drop(second);
+    response_permits(&api, all, "after every page was dropped").await;
+    // An empty poll is answered and keeps nothing.
+    let empty = read_answer(read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 2)).await).await;
+    let free_after_empty = api.state.response_byte_semaphore.available_permits();
+    fixture.remove(&pool).await;
+
+    assert_eq!(free_while_held, all - 8, "two pages hold four permits each");
+    assert_busy_with(&third, "response memory budget is exhausted");
+    assert_eq!(first.0, StatusCode::OK, "{}", error_code(&first.2));
+    assert_eq!(
+        first
+            .1
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some(first.2.len().to_string().as_str())
+    );
+    assert_eq!(page.operations.len(), 1);
+    assert_eq!(page.operations[0].envelope.ciphertext.len(), 200 * 1024);
+    assert_eq!(page.next_cursor, 2);
+    assert_eq!(fourth_status, StatusCode::OK);
+    assert_eq!(free_with_fourth, all - 8);
+    assert_eq!(empty.0, StatusCode::OK, "{}", error_code(&empty.2));
+    assert_eq!(free_after_empty, all);
+}
+
+/// One session reads at most four pages at once; its other sessions and the
+/// session's next read after one ends are served.
+#[tokio::test]
+async fn one_session_reads_at_most_four_pages_at_once() {
+    let pool = test_pool().await;
+    let api = reading_api(|_| {}).await;
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 200 * 1024).await;
+    let owner = fixture.owner;
+    let session = Uuid::new_v4();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(read(&api, owner, session, &page_uri(&fixture, 1)).await);
+    }
+    let held_statuses = held.iter().map(|page| page.status()).collect::<Vec<_>>();
+    let fifth = read_answer(read(&api, owner, session, &page_uri(&fixture, 1)).await).await;
+    let other_session =
+        read_answer(read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await).await;
+    // One page is read: the session may read again.
+    let read_page = read_answer(held.pop().unwrap()).await;
+    let again = read_answer(read(&api, owner, session, &page_uri(&fixture, 1)).await).await;
+    drop(held);
+    tokio::time::timeout(ANSWER, async {
+        while api.state.read_shares.tracked() != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("finished reads leave no entries");
+    fixture.remove(&pool).await;
+
+    assert_eq!(held_statuses, vec![StatusCode::OK; 4]);
+    assert_busy_with(&fifth, "this session has too many reads in flight");
+    assert_eq!(other_session.0, StatusCode::OK);
+    assert_eq!(read_page.0, StatusCode::OK);
+    assert_eq!(again.0, StatusCode::OK, "{}", error_code(&again.2));
+}
+
+/// One account's pages hold at most its share of the response budget;
+/// another account reads beside it.
+#[tokio::test]
+async fn one_account_cannot_hold_the_response_budget() {
+    let pool = test_pool().await;
+    let api = reading_api(|config| config.read_shares.account_bytes = 512 * 1024).await;
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 200 * 1024).await;
+    let (member, _, _) = other_user(&pool, [45; 32]).await;
+    join(&pool, fixture.space(), member, "reader", "active").await;
+    let owner = fixture.owner;
+    let first = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let second = read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let third = read_answer(read(&api, owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await).await;
+    let other_account =
+        read_answer(read(&api, member, Uuid::new_v4(), &page_uri(&fixture, 1)).await).await;
+    let statuses = (first.status(), second.status());
+    drop((first, second));
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(member)
+        .execute(&pool)
+        .await
+        .unwrap();
+    fixture.remove(&pool).await;
+
+    assert_eq!(statuses, (StatusCode::OK, StatusCode::OK));
+    assert_busy_with(&third, "this account's share of the response budget is in use");
+    assert_eq!(other_account.0, StatusCode::OK, "{}", error_code(&other_account.2));
+}
+
+/// A reader that takes no frame for the idle timeout is cut: its permits go
+/// back, and its body ends with an error, not as a short page.
+#[tokio::test]
+async fn a_stalled_reader_is_cut_after_the_idle_timeout() {
+    let pool = test_pool().await;
+    let api = reading_api(|config| {
+        config.body_timeouts = BodyTimeouts {
+            idle: Duration::from_secs(1),
+            small_total: Duration::from_secs(600),
+            max_total: Duration::from_secs(600),
+        };
+    })
+    .await;
+    let all = api.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 200 * 1024).await;
+    let started = Instant::now();
+    let stalled = read(&api, fixture.owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let status = stalled.status();
+    let held = api.state.response_byte_semaphore.available_permits();
+    response_permits(&api, all, "after the idle timeout").await;
+    let freed_after = started.elapsed();
+    let body = to_bytes(stalled.into_body(), 64 << 20).await;
+    fixture.remove(&pool).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(held < all, "the page holds permits while it is sent");
+    assert!(freed_after < Duration::from_secs(10), "{freed_after:?}");
+    assert!(body.is_err(), "a cut page must not look complete");
+}
+
+/// A reader that keeps taking frames, too slowly for the whole page's
+/// deadline, is cut at that deadline.
+#[tokio::test]
+async fn a_trickling_reader_is_cut_at_the_total_deadline() {
+    let pool = test_pool().await;
+    let api = reading_api(|config| {
+        config.body_timeouts = BodyTimeouts {
+            idle: Duration::from_secs(1),
+            small_total: Duration::from_secs(2),
+            max_total: Duration::from_secs(2),
+        };
+    })
+    .await;
+    let all = api.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    large_operation(&pool, &fixture, 1024 * 1024).await;
+    let response = read(&api, fixture.owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await;
+    let started = Instant::now();
+    let mut body = response.into_body().into_data_stream();
+    let mut received = 0;
+    let mut failed = false;
+    // A frame every 300 ms: 17 frames take about 5 s, past the 2 s total.
+    while let Some(frame) = body.next().await {
+        match frame {
+            Ok(frame) => received += frame.len(),
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let elapsed = started.elapsed();
+    response_permits(&api, all, "after the total deadline").await;
+    fixture.remove(&pool).await;
+
+    assert!(failed, "the page must end with an error after {received} bytes");
+    assert!(received < 1024 * 1024);
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+/// `GET /spaces` and `GET /spaces/trash` carry metadata and key packages of
+/// every epoch: they take the same budget.
+#[tokio::test]
+async fn space_lists_are_bounded_by_the_response_budget() {
+    let pool = test_pool().await;
+    // Four permits: one list of about 200 KiB.
+    let api = reading_api(|config| config.max_inflight_response_bytes = 256 * 1024).await;
+    let all = api.state.response_byte_semaphore.available_permits();
+    let active = Fixture::new(&pool).await;
+    let owner = active.owner;
+    // A second space of the same owner, in the trash.
+    let trashed = Uuid::new_v4();
+    sqlx::query("INSERT INTO security_spaces (id, workspace_id, owner_user_id, created_by, encrypted_metadata, status, deleted_at) VALUES ($1, $2, $3, $3, $4, 'deleted', now())")
+        .bind(trashed)
+        .bind(active.workspace)
+        .bind(owner)
+        .bind(vec![8_u8; 150 * 1024])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO security_space_members (id, space_id, user_id, role, key_epoch) VALUES ($1, $2, $3, 'owner', 1)")
+        .bind(Uuid::new_v4())
+        .bind(trashed)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE security_spaces SET encrypted_metadata=$2 WHERE id=$1")
+        .bind(active.space())
+        .bind(vec![9_u8; 150 * 1024])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let spaces = read(&api, owner, Uuid::new_v4(), "/spaces").await;
+    let spaces_status = spaces.status();
+    let trash_while_held = read_answer(read(&api, owner, Uuid::new_v4(), "/spaces/trash").await).await;
+    drop(spaces);
+    response_permits(&api, all, "after the list was dropped").await;
+    let trash = read(&api, owner, Uuid::new_v4(), "/spaces/trash").await;
+    let spaces_while_held = read_answer(read(&api, owner, Uuid::new_v4(), "/spaces").await).await;
+    let trash = read_answer(trash).await;
+    let listed: crate::features::spaces::dto::ListSpacesResponse = decoded(&trash.2);
+    response_permits(&api, all, "after the trash was read").await;
+    active.remove(&pool).await;
+
+    assert_eq!(spaces_status, StatusCode::OK);
+    assert_busy_with(&trash_while_held, "response memory budget is exhausted");
+    assert_busy_with(&spaces_while_held, "response memory budget is exhausted");
+    assert_eq!(trash.0, StatusCode::OK, "{}", error_code(&trash.2));
+    assert_eq!(listed.spaces.len(), 1);
+    assert_eq!(listed.spaces[0].space_id, trashed);
+    assert_eq!(listed.spaces[0].encrypted_metadata.len(), 150 * 1024);
+}

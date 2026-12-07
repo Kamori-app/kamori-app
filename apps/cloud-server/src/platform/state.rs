@@ -43,6 +43,11 @@ pub struct AppState {
     /// Large requests and their declared bytes in flight per session and
     /// per account.
     pub large_request_shares: Arc<PrincipalLedger>,
+    /// Aggregate budget of large-read responses measured in 64 KiB permits.
+    pub response_byte_semaphore: Arc<Semaphore>,
+    /// Large reads and their response bytes in flight per session and per
+    /// account.
+    pub read_shares: Arc<PrincipalLedger>,
     /// Process-local cap on key rotations being read or processed.
     pub rotation_semaphore: Arc<Semaphore>,
     /// Sessions with a key rotation in flight: one at a time per session.
@@ -103,6 +108,14 @@ impl AppState {
         let shares = config.large_request_shares;
         let large_request_shares =
             PrincipalLedger::new(shares.per_session, shares.per_account, shares.account_bytes);
+        let response_byte_semaphore = Arc::new(Semaphore::new(usize::try_from(
+            config.max_inflight_response_bytes.div_ceil(64 * 1024),
+        )?));
+        let read_shares = PrincipalLedger::new(
+            config.read_shares.per_session,
+            u32::MAX,
+            config.read_shares.account_bytes,
+        );
 
         Ok(Self {
             pool,
@@ -115,6 +128,8 @@ impl AppState {
             large_request_semaphore,
             request_byte_semaphore,
             large_request_shares,
+            response_byte_semaphore,
+            read_shares,
             rotation_semaphore,
             active_rotation_sessions: Arc::default(),
             opaque,
