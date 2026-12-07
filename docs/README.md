@@ -6,6 +6,8 @@ decisions and implementation-facing documentation.
 - `architecture/overview.md` — system boundaries and data flow.
 - `adr/` — accepted architecture decisions.
 - `ROADMAP.md` — milestone order and exit criteria.
+- `CAVEATS.md` — accepted privacy, security and data-safety trade-offs, each
+  with its reason, cost and when to revisit it (in Russian).
 - `whitepapers/` — user-facing EN/RU security/privacy, mobile integration, and
   desktop DAV papers.
 - `runbooks/` — hosted deployment, recovery, client-release, and evidence
