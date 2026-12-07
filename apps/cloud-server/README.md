@@ -332,10 +332,13 @@ Important settings:
   query; once the sizes of its rows are known, and before their payloads are
   read, it takes exactly that many bytes of its account's share and of the
   process's budget, in 64 KiB units. Past one of them it is answered 503
-  `server_busy` with `Retry-After: 5`. An empty page or list takes nothing.
-  An account that holds no other response bytes may take one response above
-  its share, up to the process's whole budget; a response above the
-  process's budget is always refused. The body is sent in 64 KiB frames and
+  `server_busy` with `Retry-After: 5`. An empty page or list takes nothing,
+  and is served even beside its account's over-share response. An account
+  that holds no other response bytes may take one response above its share,
+  up to the process's budget less the largest single page (one 25 MiB
+  rotation snapshot row with its encoding, 401 units): 70.9 MiB at the
+  defaults, so that page always fits beside it. A larger response is
+  refused. The body is sent in 64 KiB frames and
   the bytes go back when the last frame is taken or the client goes away. A
   reader that takes no frame for `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, or not
   the whole body within 90 s plus its size at 40 000 bytes per second (at

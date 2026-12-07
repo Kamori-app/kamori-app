@@ -39,15 +39,30 @@ pub struct PrincipalLedger {
     per_session: u32,
     per_account: u32,
     account_bytes: u64,
+    /// What one place may hold when its account holds no bytes elsewhere
+    /// (`ShareHold::add_bytes_alone_may_exceed`); at least `account_bytes`.
+    lone_bytes: u64,
 }
 
 impl PrincipalLedger {
     pub fn new(per_session: u32, per_account: u32, account_bytes: u64) -> Arc<Self> {
+        Self::with_lone_bytes(per_session, per_account, account_bytes, account_bytes)
+    }
+
+    /// As `new`, and a place alone in its account may hold up to
+    /// `lone_bytes`.
+    pub fn with_lone_bytes(
+        per_session: u32,
+        per_account: u32,
+        account_bytes: u64,
+        lone_bytes: u64,
+    ) -> Arc<Self> {
         Arc::new(Self {
             table: Mutex::default(),
             per_session,
             per_account,
             account_bytes,
+            lone_bytes: lone_bytes.max(account_bytes),
         })
     }
 
@@ -93,7 +108,8 @@ impl PrincipalLedger {
         if account_use.count >= self.per_account {
             return Err(ShareRefusal::Account);
         }
-        if account_use.bytes.saturating_add(bytes) > self.account_bytes {
+        // A place of no bytes passes even beside an over-share response.
+        if bytes > 0 && account_use.bytes.saturating_add(bytes) > self.account_bytes {
             return Err(ShareRefusal::AccountBytes);
         }
         if let Some(session) = session {
@@ -149,16 +165,24 @@ impl ShareHold {
     }
 
     /// As `add_bytes`, but a place whose account holds no bytes elsewhere may
-    /// grow above the account's share: one response of an account that holds
-    /// nothing else is limited only by the process's budget.
+    /// grow above the account's share, up to the ledger's `lone_bytes`. Zero
+    /// bytes always pass, even beside an over-share place.
     pub fn add_bytes_alone_may_exceed(&mut self, bytes: u64) -> Result<(), ShareRefusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let mut table = self.ledger.table();
         let account = table
             .accounts
             .get_mut(&self.account)
             .expect("a held place has its account's entry");
         let alone = account.bytes == self.bytes;
-        if !alone && account.bytes.saturating_add(bytes) > self.ledger.account_bytes {
+        let limit = if alone {
+            self.ledger.lone_bytes
+        } else {
+            self.ledger.account_bytes
+        };
+        if account.bytes.saturating_add(bytes) > limit {
             return Err(ShareRefusal::AccountBytes);
         }
         account.bytes = account.bytes.saturating_add(bytes);
@@ -235,7 +259,7 @@ mod tests {
 
     #[test]
     fn a_place_alone_in_its_account_may_pass_the_share() {
-        let ledger = PrincipalLedger::new(4, u32::MAX, 100);
+        let ledger = PrincipalLedger::with_lone_bytes(4, u32::MAX, 100, 300);
         let account = Uuid::new_v4();
         let mut first = ledger.take(Uuid::new_v4(), account, 0).unwrap();
         let mut second = ledger.take(Uuid::new_v4(), account, 0).unwrap();
@@ -254,6 +278,22 @@ mod tests {
             Err(ShareRefusal::AccountBytes)
         );
         third.add_bytes_alone_may_exceed(70).unwrap();
+        drop(second);
+        drop(third);
+        // Alone, a place grows to `lone_bytes` and no further; a place of no
+        // bytes still passes beside it.
+        let mut lone = ledger.take(Uuid::new_v4(), account, 0).unwrap();
+        assert_eq!(
+            lone.add_bytes_alone_may_exceed(301),
+            Err(ShareRefusal::AccountBytes)
+        );
+        lone.add_bytes_alone_may_exceed(300).unwrap();
+        let mut empty = ledger.take(Uuid::new_v4(), account, 0).unwrap();
+        empty.add_bytes_alone_may_exceed(0).unwrap();
+        assert_eq!(
+            empty.add_bytes_alone_may_exceed(1),
+            Err(ShareRefusal::AccountBytes)
+        );
     }
 
     #[test]

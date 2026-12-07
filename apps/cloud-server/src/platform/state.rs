@@ -111,10 +111,17 @@ impl AppState {
         let response_byte_semaphore = Arc::new(Semaphore::new(usize::try_from(
             config.max_inflight_response_bytes.div_ceil(64 * 1024),
         )?));
-        let read_shares = PrincipalLedger::new(
+        let read_shares = PrincipalLedger::with_lone_bytes(
             config.read_shares.per_session,
             u32::MAX,
             config.read_shares.account_bytes,
+            crate::platform::response_budget::lone_response_bytes(
+                config.max_inflight_response_bytes,
+                crate::features::operations::services::largest_page_estimate(
+                    config.max_operation_page_bytes,
+                ),
+                config.read_shares.account_bytes,
+            ),
         );
 
         Ok(Self {

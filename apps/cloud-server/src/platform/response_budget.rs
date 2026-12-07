@@ -23,9 +23,12 @@
 //! `KAMORI_MAX_BODY_TIMEOUT_SECONDS` (`BodyTimeouts::response_deadline`). A
 //! cut body ends with an error, never as a short page.
 //!
-//! An empty page or list takes nothing of the budget. An account that holds
-//! no other response bytes may take one response above its share, up to the
-//! process's whole budget; a response above that budget is refused.
+//! An empty page or list takes nothing of the budget, and passes the
+//! account's share even beside an over-share response. An account that
+//! holds no other response bytes may take one response above its share, up
+//! to the process's budget less the largest single page
+//! (`lone_response_bytes`, about 70.9 MiB at the defaults); a larger one is
+//! refused.
 
 use std::io;
 
@@ -62,6 +65,22 @@ pub(crate) fn body_bound(estimate: u64) -> u64 {
     } else {
         estimate
     }
+}
+
+/// The most one response of an account that holds nothing else may take:
+/// the process's budget less the largest single page (one rotation snapshot
+/// row with its encoding), in whole permits, so that page always fits beside
+/// it. Never below the account's share.
+pub(crate) fn lone_response_bytes(
+    budget_bytes: u64,
+    largest_page_bytes: u64,
+    account_bytes: u64,
+) -> u64 {
+    budget_bytes
+        .div_ceil(PERMIT_BYTES)
+        .saturating_sub(permits_for(largest_page_bytes))
+        .saturating_mul(PERMIT_BYTES)
+        .max(account_bytes)
 }
 
 fn permits_for(bytes: u64) -> u64 {
@@ -307,6 +326,22 @@ mod tests {
     /// Every list under the budget estimates at least its encoding, with its
     /// fixed fields at their widest: `u32::MAX`, `i64::MIN`, the longest enum
     /// variant, `Some`. An empty list fits `EMPTY_BODY_BYTES`.
+    /// At the defaults the lone cap is 1 536 − 401 permits, 70.9 MiB; the
+    /// largest page always fits beside it, and it is never below the share.
+    #[test]
+    fn the_lone_cap_leaves_room_for_the_largest_page() {
+        let largest = crate::features::operations::services::largest_page_estimate(8 << 20);
+        assert_eq!(permits_for(largest), 401);
+        let cap = lone_response_bytes(96 << 20, largest, 40 << 20);
+        assert_eq!(cap, 1_135 * PERMIT_BYTES);
+        assert!(permits_for(cap) + permits_for(largest) <= (96_u64 << 20) / PERMIT_BYTES);
+        assert_eq!(
+            lone_response_bytes(27 << 20, largest, 160 << 10),
+            31 * PERMIT_BYTES
+        );
+        assert_eq!(lone_response_bytes(16 << 20, largest, 160 << 10), 160 << 10);
+    }
+
     #[test]
     fn small_list_estimates_bound_their_encoding() {
         use crate::features::{

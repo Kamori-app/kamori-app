@@ -2312,6 +2312,137 @@ async fn a_response_above_the_process_budget_is_refused() {
     let free = api.state.response_byte_semaphore.available_permits();
     fixture.remove(&pool).await;
 
-    assert_busy_with(&refused, "response memory budget is exhausted");
+    // The lone cap is never below the share; here both are 160 KiB.
+    assert_busy_with(&refused, "this account's share of the response budget is in use");
     assert_eq!(free, 4, "a refused read holds nothing");
+}
+
+// --- The lone over-share cap ------------------------------------------------
+
+/// A process budget of 834 permits (52.1 MiB). The largest single page, one
+/// rotation snapshot row, takes 401 of them, and each account's share is
+/// that page (401 permits, as the configuration requires), so a lone
+/// over-share response may take at most 834 - 401 = 433 permits (27.1 MiB).
+async fn capped_api() -> Http {
+    reading_api(|config| {
+        config.max_inflight_response_bytes = 834 * 64 * 1024;
+        config.read_shares.account_bytes = 401 * 64 * 1024;
+    })
+    .await
+}
+
+/// The lone cap of `capped_api`, in bytes.
+const LONE_CAP: usize = 433 * 64 * 1024;
+
+/// A lone list above the cap is refused while the budget is otherwise empty.
+#[tokio::test]
+async fn a_lone_list_above_the_cap_is_refused() {
+    let pool = test_pool().await;
+    let api = capped_api().await;
+    let all = api.state.response_byte_semaphore.available_permits();
+    let fixture = Fixture::new(&pool).await;
+    widen_space_list(&pool, &fixture, LONE_CAP + 1).await;
+    let refused = read_answer(read(&api, fixture.owner, Uuid::new_v4(), "/spaces").await).await;
+    let free = api.state.response_byte_semaphore.available_permits();
+    fixture.remove(&pool).await;
+
+    assert_eq!(all, 834);
+    assert_busy_with(&refused, "this account's share of the response budget is in use");
+    assert_eq!(free, all, "a refused read holds nothing");
+}
+
+/// A lone list just under the cap is served; while it is held, another
+/// account's page of one maximum-size row is served too.
+#[tokio::test]
+async fn a_lone_list_under_the_cap_leaves_room_for_the_largest_page() {
+    let pool = test_pool().await;
+    let api = capped_api().await;
+    let lone = Fixture::new(&pool).await;
+    widen_space_list(&pool, &lone, LONE_CAP - 8 * 1024).await;
+    let other = Fixture::new(&pool).await;
+    large_operation(
+        &pool,
+        &other,
+        crate::features::spaces::services::ROTATION_SNAPSHOT_MAX_BYTES,
+    )
+    .await;
+    let list = read(&api, lone.owner, Uuid::new_v4(), "/spaces").await;
+    let list_status = list.status();
+    let page = read(&api, other.owner, Uuid::new_v4(), &page_uri(&other, 1)).await;
+    let page_status = page.status();
+    let page = if page_status == StatusCode::OK {
+        None
+    } else {
+        Some(read_answer(page).await)
+    };
+    drop(list);
+    for fixture in [&lone, &other] {
+        fixture.remove(&pool).await;
+    }
+
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(
+        page_status,
+        StatusCode::OK,
+        "{}",
+        page.map(|page| error_code(&page.2)).unwrap_or_default()
+    );
+}
+
+/// While an account holds an over-share response, its own empty poll is
+/// still served: a read of zero bytes passes the share.
+#[tokio::test]
+async fn an_empty_poll_is_served_beside_the_accounts_over_share_response() {
+    let pool = test_pool().await;
+    let api = capped_api().await;
+    let fixture = Fixture::new(&pool).await;
+    // Over the share, within the cap.
+    widen_space_list(&pool, &fixture, LONE_CAP - 8 * 1024).await;
+    let list = read(&api, fixture.owner, Uuid::new_v4(), "/spaces").await;
+    let list_status = list.status();
+    let empty = read_answer(read(&api, fixture.owner, Uuid::new_v4(), &page_uri(&fixture, 1)).await).await;
+    drop(list);
+    fixture.remove(&pool).await;
+
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(empty.0, StatusCode::OK, "{}", error_code(&empty.2));
+    let page: crate::features::operations::dto::ListOperationsResponse = decoded(&empty.2);
+    assert!(page.operations.is_empty());
+}
+
+/// Whatever lone list an account asks for, the page of one maximum-size row
+/// of another account still fits beside it: here the list (40 MiB) is over
+/// the cap but within the process's budget.
+#[tokio::test]
+async fn the_largest_page_is_served_beside_any_lone_list() {
+    let pool = test_pool().await;
+    let api = capped_api().await;
+    let lone = Fixture::new(&pool).await;
+    widen_space_list(&pool, &lone, 40 * 1024 * 1024).await;
+    let other = Fixture::new(&pool).await;
+    large_operation(
+        &pool,
+        &other,
+        crate::features::spaces::services::ROTATION_SNAPSHOT_MAX_BYTES,
+    )
+    .await;
+    let list = read(&api, lone.owner, Uuid::new_v4(), "/spaces").await;
+    let page = read(&api, other.owner, Uuid::new_v4(), &page_uri(&other, 1)).await;
+    let page_status = page.status();
+    let page = if page_status == StatusCode::OK {
+        None
+    } else {
+        Some(read_answer(page).await)
+    };
+    drop(list);
+    for fixture in [&lone, &other] {
+        fixture.remove(&pool).await;
+    }
+
+    assert_eq!(
+        page_status,
+        StatusCode::OK,
+        "{}",
+        page.map(|page| error_code(&page.2)).unwrap_or_default()
+    );
 }
