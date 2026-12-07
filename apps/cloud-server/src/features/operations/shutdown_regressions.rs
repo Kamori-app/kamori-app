@@ -124,6 +124,10 @@ async fn shutdown_waits_for_a_request_in_flight() {
     assert!(!request.is_finished());
     assert!(!server.handle.is_finished());
     tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !server.handle.is_finished(),
+        "serve must still be waiting for the request"
+    );
     gate.commit().await.unwrap();
 
     let (status, _) = tokio::time::timeout(Duration::from_secs(10), request)
@@ -175,6 +179,12 @@ async fn shutdown_gives_up_after_the_grace_period() {
         .expect("serve must return after the grace period")
         .unwrap()
         .expect("serve must end cleanly");
+    // A sleep never ends early, so the lower bound holds under load too.
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "serve returned after {:?}, before the grace period ended",
+        started.elapsed()
+    );
     assert!(
         started.elapsed() < Duration::from_millis(1500),
         "serve took {:?} with a one-second grace period",
@@ -223,9 +233,10 @@ fn rotation_body(base: &OperationEnvelopeV1, owner: Uuid, rotation_id: Uuid) -> 
     body
 }
 
-async fn epoch_and_snapshots(pool: &PgPool, space: Uuid) -> (i32, i64) {
+/// Current epoch, stored snapshots and rotation (epoch) rows of a space.
+async fn rotation_state(pool: &PgPool, space: Uuid) -> (i32, i64, i64) {
     sqlx::query_as(
-        "SELECT (SELECT current_key_epoch FROM security_spaces WHERE id=$1), (SELECT count(*) FROM operation_log WHERE space_id=$1 AND envelope_kind='snapshot')",
+        "SELECT (SELECT current_key_epoch FROM security_spaces WHERE id=$1), (SELECT count(*) FROM operation_log WHERE space_id=$1 AND envelope_kind='snapshot'), (SELECT count(*) FROM security_space_epochs WHERE space_id=$1)",
     )
     .bind(space)
     .fetch_one(pool)
@@ -256,9 +267,12 @@ async fn shutdown_during_a_rotation_commits_or_rolls_back_whole() {
         .await;
         let token = server.token(owner);
 
-        // The rotation holds the space row and waits for the account row.
+        // The rotation writes its epoch row and snapshot, then waits for the
+        // member row at its first member update. A share lock does not block
+        // the earlier foreign-key checks, so the writes are really pending.
         let mut gate = pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE")
+        sqlx::query("SELECT id FROM security_space_members WHERE space_id=$1 AND user_id=$2 FOR SHARE")
+            .bind(space)
             .bind(owner)
             .execute(&mut *gate)
             .await
@@ -290,7 +304,7 @@ async fn shutdown_during_a_rotation_commits_or_rolls_back_whole() {
                 .expect("serve must return once the rotation is done")
                 .unwrap()
                 .expect("serve must end cleanly");
-            assert_eq!(epoch_and_snapshots(&pool, space).await, (2, 1));
+            assert_eq!(rotation_state(&pool, space).await, (2, 1, 1));
         } else {
             tokio::time::timeout(Duration::from_secs(10), &mut server.handle)
                 .await
@@ -306,8 +320,8 @@ async fn shutdown_during_a_rotation_commits_or_rolls_back_whole() {
             gate.rollback().await.unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(10), request).await;
             server.state.pool.close().await;
-            // Both old: the epoch did not move and no snapshot was stored.
-            assert_eq!(epoch_and_snapshots(&pool, space).await, (1, 0));
+            // All old: no epoch row, no snapshot and the epoch did not move.
+            assert_eq!(rotation_state(&pool, space).await, (1, 0, 0));
         }
 
         // An exact retry after a restart succeeds and leaves both new.
@@ -317,7 +331,7 @@ async fn shutdown_during_a_rotation_commits_or_rolls_back_whole() {
             .uri(format!("/spaces/{space}/rotate-key"));
         let (status, _, message) = api.call(owner, request, body).await;
         assert_eq!(status, StatusCode::OK, "{message}");
-        assert_eq!(epoch_and_snapshots(&pool, space).await, (2, 1));
+        assert_eq!(rotation_state(&pool, space).await, (2, 1, 1));
     }
     drop_admission_database(&admin, pool, &schema).await;
 }

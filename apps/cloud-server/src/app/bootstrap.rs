@@ -58,7 +58,8 @@ pub async fn prepare(config: Config) -> anyhow::Result<AppState> {
 ///
 /// On the signal the node reports "draining" on readiness, stops starting
 /// maintenance cycles and stops accepting connections, and waits for requests
-/// in flight. After `shutdown_grace_seconds` it returns anyway; the process
+/// in flight. Maintenance is started by `run`, not here, so test servers do
+/// not take the database-wide maintenance locks. After `shutdown_grace_seconds` it returns anyway; the process
 /// then exits and PostgreSQL rolls back any transaction still open.
 pub async fn serve(
     listener: TcpListener,
@@ -75,7 +76,6 @@ pub async fn serve(
         shutdown.await;
         signal_lifecycle.begin_shutdown();
     });
-    let maintenance_task = tokio::spawn(crate::platform::maintenance::run(state));
 
     let server = axum::serve(
         listener,
@@ -102,7 +102,6 @@ pub async fn serve(
         }
     };
     signal_task.abort();
-    maintenance_task.abort();
     if drained_cleanly {
         // Nothing is in flight, so the pool can close; it would otherwise wait
         // for connections that requests past the grace period still hold.
@@ -141,6 +140,8 @@ pub async fn run() -> anyhow::Result<()> {
     let config = Config::load()?;
     let addr: std::net::SocketAddr = config.bind_addr.parse()?;
     let state = prepare(config).await?;
+    // The loop ends by itself when `serve` starts the drain.
+    tokio::spawn(crate::platform::maintenance::run(state.clone()));
     tracing::info!(%addr, "starting cloud-server");
     let listener = TcpListener::bind(addr).await?;
     serve(listener, state, termination_signal()).await
