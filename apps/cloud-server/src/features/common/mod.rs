@@ -5,6 +5,7 @@ mod errors;
 mod msgpack;
 pub mod storage;
 
+pub(crate) use authz::authorize_principal_with_device_policy;
 pub use authz::{
     AdmittedSession, Principal, authorize_admitted, authorize_enrollment_principal,
     authorize_principal, authorize_session,

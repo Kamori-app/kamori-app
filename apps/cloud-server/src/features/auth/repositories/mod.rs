@@ -22,8 +22,8 @@ pub(crate) use account_recovery_codes::{
 };
 pub(crate) use refresh_tokens::{
     DeviceAuthorizationRefresh, RefreshRotation, create_device_authorization_refresh_token,
-    create_refresh_token, list_refresh_sessions, revoke_refresh_token_by_hash,
-    revoke_refresh_token_by_id_for_user, rotate_refresh_token,
+    create_refresh_token, list_refresh_sessions, revoke_refresh_session,
+    revoke_refresh_token_by_hash, revoke_refresh_token_by_id_for_user, rotate_refresh_token,
     update_user_password_file_and_revoke_refresh_sessions,
 };
 pub(crate) use user_passkeys::{

@@ -13,8 +13,9 @@ use crate::{
     },
     features::auth::{
         repositories::{
-            RefreshRotation, list_refresh_sessions, revoke_refresh_token_by_hash,
-            revoke_refresh_token_by_id_for_user, rotate_refresh_token,
+            RefreshRotation, list_refresh_sessions, revoke_refresh_session,
+            revoke_refresh_token_by_hash, revoke_refresh_token_by_id_for_user,
+            rotate_refresh_token,
         },
         transport::{
             RefreshTransport, clear_csrf_cookie, clear_refresh_cookie,
@@ -23,8 +24,11 @@ use crate::{
             set_refresh_cookie, validate_cookie_csrf, validate_cookie_request_origin,
         },
     },
-    features::common::{ApiError, MsgPack, bad_request, internal_error, unauthenticated},
-    platform::state::AppState,
+    features::common::{
+        ApiError, MsgPack, authorize_principal_with_device_policy, bad_request, internal_error,
+        unauthenticated,
+    },
+    platform::{security::auth::bearer_from_headers, state::AppState},
 };
 
 pub(crate) async fn refresh(
@@ -146,16 +150,32 @@ pub(crate) async fn logout(
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| bad_request("refresh_token is required"))?,
-        RefreshTransport::Cookie => read_refresh_cookie(&state.config, headers).unwrap_or_default(),
+            .map(ToOwned::to_owned),
+        RefreshTransport::Cookie => {
+            read_refresh_cookie(&state.config, headers).filter(|value| !value.is_empty())
+        }
     };
 
-    let revoked = if refresh_token.is_empty() {
-        false
-    } else {
+    let revoked = if let Some(refresh_token) = refresh_token {
         let token_hash = hash_refresh_token(&refresh_token)?;
         revoke_refresh_token_by_hash(&state.pool, &token_hash).await?
+    } else if bearer_from_headers(headers).is_some() {
+        // No refresh token: the access token names its own session. A body
+        // client with a token the server refuses hears it (401); a browser
+        // still gets its cookies cleared.
+        match authorize_principal_with_device_policy(state, headers, false).await {
+            Ok(principal) => {
+                revoke_refresh_session(&state.pool, principal.user_id, principal.session_id).await?
+            }
+            Err(error) if matches!(refresh_transport, RefreshTransport::Body) => {
+                return Err(error);
+            }
+            Err(_) => false,
+        }
+    } else if matches!(refresh_transport, RefreshTransport::Body) {
+        return Err(bad_request("refresh_token is required"));
+    } else {
+        false
     };
 
     let mut response = MsgPack(LogoutResponse { revoked }).into_response();

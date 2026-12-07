@@ -27,7 +27,7 @@ pub struct Principal {
     pub device_id: Option<Uuid>,
 }
 
-async fn authorize_principal_with_device_policy(
+pub(crate) async fn authorize_principal_with_device_policy(
     state: &AppState,
     headers: &HeaderMap,
     require_bound_device: bool,

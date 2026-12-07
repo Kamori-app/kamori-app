@@ -653,6 +653,192 @@ async fn cookie_signin_refresh_logout_sets_and_clears_refresh_and_csrf_cookies()
     app.shutdown().await;
 }
 
+fn bearer(access_token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {access_token}")).expect("authorization header"),
+    );
+    headers
+}
+
+async fn list_sessions_status(app: &TestApp, access_token: &str) -> StatusCode {
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri("/auth/sessions")
+        .header(header::ACCEPT, MSGPACK_CONTENT_TYPE);
+    for (name, value) in &bearer(access_token) {
+        builder = builder.header(name, value.clone());
+    }
+    let request = builder.body(Body::empty()).expect("build HTTP request");
+    app.app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router response")
+        .status()
+}
+
+async fn refresh_status(app: &TestApp, refresh_token: &str) -> StatusCode {
+    post_msgpack(
+        &app.app,
+        "/auth/refresh",
+        &RefreshRequest {
+            refresh_token: Some(refresh_token.to_owned()),
+            rotation_request_id: Uuid::new_v4(),
+        },
+        &HeaderMap::new(),
+    )
+    .await
+    .status()
+}
+
+#[tokio::test]
+async fn logout_with_only_an_access_token_revokes_its_session() {
+    let app = setup_test_app().await;
+    let username = format!("it-logout-token-{}", Uuid::new_v4());
+    register_user(&app, &username, "P@ssword123!").await;
+    let signin = signin_user(&app, &username, "P@ssword123!", SigninTransport::Body).await;
+    let refresh_token = signin.refresh_token.clone().expect("refresh token");
+    enroll_signin(&app, &signin).await;
+    assert_eq!(
+        list_sessions_status(&app, &signin.access_token).await,
+        StatusCode::OK
+    );
+
+    let response = post_msgpack(
+        &app.app,
+        "/auth/logout",
+        &LogoutRequest {
+            refresh_token: None,
+        },
+        &bearer(&signin.access_token),
+    )
+    .await;
+    let (status, _, body) = split_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(decode_msgpack::<LogoutResponse>(&body).revoked);
+
+    assert_eq!(
+        list_sessions_status(&app, &signin.access_token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh_status(&app, &refresh_token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn logout_with_an_access_token_revokes_only_its_own_session() {
+    let app = setup_test_app().await;
+    let username = format!("it-logout-own-{}", Uuid::new_v4());
+    register_user(&app, &username, "P@ssword123!").await;
+    let first = signin_user(&app, &username, "P@ssword123!", SigninTransport::Body).await;
+    let second = signin_user(&app, &username, "P@ssword123!", SigninTransport::Body).await;
+
+    let response = post_msgpack(
+        &app.app,
+        "/auth/logout",
+        &LogoutRequest {
+            refresh_token: None,
+        },
+        &bearer(&first.access_token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let again = post_msgpack(
+        &app.app,
+        "/auth/logout",
+        &LogoutRequest {
+            refresh_token: None,
+        },
+        &bearer(&first.access_token),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id WHERE u.username = $1 AND rt.revoked_at IS NOT NULL",
+    )
+    .bind(&username)
+    .fetch_one(&app.state.pool)
+    .await
+    .expect("count revoked sessions");
+    assert_eq!(revoked, 1);
+    let refreshed = post_msgpack(
+        &app.app,
+        "/auth/refresh",
+        &RefreshRequest {
+            refresh_token: second.refresh_token.clone(),
+            rotation_request_id: Uuid::new_v4(),
+        },
+        &HeaderMap::new(),
+    )
+    .await;
+    let (status, _, body) = split_response(refreshed).await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed: RefreshResponse = decode_msgpack(&body);
+    let second_logout = post_msgpack(
+        &app.app,
+        "/auth/logout",
+        &LogoutRequest {
+            refresh_token: None,
+        },
+        &bearer(&refreshed.access_token),
+    )
+    .await;
+    assert_eq!(second_logout.status(), StatusCode::OK);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn logout_with_nothing_is_still_a_bad_request() {
+    let app = setup_test_app().await;
+    let response = post_msgpack(
+        &app.app,
+        "/auth/logout",
+        &LogoutRequest {
+            refresh_token: None,
+        },
+        &HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn cookie_logout_without_a_cookie_still_clears_it() {
+    let app = setup_test_app().await;
+    let mut headers = HeaderMap::new();
+    headers.insert(REFRESH_TRANSPORT_HEADER, HeaderValue::from_static("cookie"));
+    headers.insert(header::ORIGIN, HeaderValue::from_static(ALLOWED_ORIGIN));
+    let response = post_msgpack(
+        &app.app,
+        "/auth/logout",
+        &LogoutRequest {
+            refresh_token: None,
+        },
+        &headers,
+    )
+    .await;
+    let (status, response_headers, body) = split_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!decode_msgpack::<LogoutResponse>(&body).revoked);
+    let cleared = set_cookie_values(&response_headers);
+    assert!(has_cleared_cookie(
+        &cleared,
+        &app.state.config.web_refresh_cookie_name
+    ));
+    assert!(has_cleared_cookie(
+        &cleared,
+        &app.state.config.web_csrf_cookie_name
+    ));
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn cookie_refresh_rejects_csrf_mismatch() {
     let app = setup_test_app().await;

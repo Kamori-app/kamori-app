@@ -74,6 +74,10 @@ pub struct SpaceMemberSummary {
     /// Account-recovery HPKE public bundle published by the member.
     #[serde(with = "serde_bytes")]
     pub public_key_bundle: Vec<u8>,
+    /// The administrator suspended this member's account. Only the space owner
+    /// sees `true`; everyone else reads `false` (C42).
+    #[serde(default)]
+    pub suspended: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -182,4 +186,64 @@ pub struct RotateSpaceKeyResponse {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SpaceLifecycleResponse {
     pub changed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
+        let mut deserializer = rmp_serde::Deserializer::new(bytes).with_human_readable();
+        T::deserialize(&mut deserializer).expect("decode msgpack")
+    }
+
+    fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+        let mut body = Vec::new();
+        value
+            .serialize(
+                &mut rmp_serde::Serializer::new(&mut body)
+                    .with_struct_map()
+                    .with_human_readable(),
+            )
+            .expect("encode msgpack");
+        body
+    }
+
+    #[test]
+    fn suspended_member_summary_round_trips_in_msgpack() {
+        let member = SpaceMemberSummary {
+            user_id: Uuid::new_v4(),
+            username: "carol".to_owned(),
+            role: SpaceRole::Editor,
+            key_epoch: 3,
+            public_key_bundle: vec![7; 40],
+            suspended: true,
+        };
+        let decoded: SpaceMemberSummary = decode(&encode(&member));
+        assert!(decoded.suspended);
+        assert_eq!(decoded.public_key_bundle, vec![7; 40]);
+        assert_eq!(decoded.user_id, member.user_id);
+    }
+
+    #[test]
+    fn a_member_summary_without_the_mark_reads_as_not_suspended() {
+        #[derive(Serialize)]
+        struct Old {
+            user_id: Uuid,
+            username: String,
+            role: SpaceRole,
+            key_epoch: u32,
+            #[serde(with = "serde_bytes")]
+            public_key_bundle: Vec<u8>,
+        }
+        let old = Old {
+            user_id: Uuid::new_v4(),
+            username: "dave".to_owned(),
+            role: SpaceRole::Reader,
+            key_epoch: 1,
+            public_key_bundle: vec![1],
+        };
+        let decoded: SpaceMemberSummary = decode(&encode(&old));
+        assert!(!decoded.suspended);
+    }
 }

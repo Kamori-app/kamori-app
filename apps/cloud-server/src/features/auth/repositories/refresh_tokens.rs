@@ -413,6 +413,29 @@ pub(crate) async fn revoke_refresh_token_by_hash(
     Ok(result.rows_affected() > 0)
 }
 
+/// Revokes the one refresh-token row an access token is bound to, and nothing
+/// else: the account's other sessions keep working.
+pub(crate) async fn revoke_refresh_session(
+    pool: &PgPool,
+    user_id: Uuid,
+    session_id: Uuid,
+) -> Result<bool, ApiError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE refresh_tokens
+        SET revoked_at = COALESCE(revoked_at, $3)
+        WHERE id = $1 AND user_id = $2
+        "#,
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(OffsetDateTime::now_utc())
+    .execute(pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(result.rows_affected() > 0)
+}
+
 pub(crate) async fn revoke_refresh_token_by_id_for_user(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,

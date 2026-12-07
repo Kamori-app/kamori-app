@@ -479,6 +479,9 @@ pub(crate) async fn list_members(
     space_id: Uuid,
 ) -> anyhow::Result<Option<Vec<SpaceMemberSummary>>> {
     let mut tx = begin_read_snapshot(pool).await?;
+    // A suspended member stays listed, because the owner's rotation must cover
+    // them (C42); only the owner is told which members are suspended, and
+    // the owner is read from the space row, never from the request.
     // Every refusal keeps this endpoint's single answer.
     if read_access(&mut tx, actor_id, space_id).await?.is_err() {
         tx.rollback().await?;
@@ -487,15 +490,17 @@ pub(crate) async fn list_members(
     let rows = sqlx::query(
         r#"
         SELECT member.user_id, users.username, users.public_key_bundle,
-               member.role, member.key_epoch
+               member.role, member.key_epoch,
+               (users.suspended_at IS NOT NULL AND space.owner_user_id = $2) AS suspended
         FROM security_space_members member
-        JOIN users ON users.id = member.user_id
-                  AND users.deleted_at IS NULL AND users.suspended_at IS NULL
+        JOIN security_spaces space ON space.id = member.space_id
+        JOIN users ON users.id = member.user_id AND users.deleted_at IS NULL
         WHERE member.space_id = $1 AND member.status = 'active'
         ORDER BY member.created_at ASC
         "#,
     )
     .bind(space_id)
+    .bind(actor_id)
     .fetch_all(&mut *tx)
     .await?;
     let members = rows
@@ -509,6 +514,7 @@ pub(crate) async fn list_members(
                 role: SpaceRole::from_db(&role)?,
                 key_epoch: u32::try_from(epoch)?,
                 public_key_bundle: row.try_get("public_key_bundle")?,
+                suspended: row.try_get("suspended")?,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
