@@ -152,7 +152,7 @@ class AppLocalizations {
       'calendarRemoved.title': 'Kamori calendar',
       'calendarRemoved.deleted': 'The calendar was deleted.',
       'calendarRemoved.kept':
-          'The calendar was kept: it holds an event without Kamori\'s mark, one you added or whose description you changed. Kamori removed the copies of the events it still has and stopped searching at that event, so older copies may remain; to remove everything, delete the calendar in the Calendar app.',
+          'The calendar was kept: it holds an event without Kamori\'s mark, one you added or whose description you changed. Kamori removed the copies of the events it still has and stopped searching at that event, so older copies may remain; to remove everything, delete the calendar in the Calendar app. Settings keep a line to delete it again once your events are gone.',
       'calendarRemoved.missing':
           'The calendar is no longer on this phone; there was nothing to delete.',
       'calendarWaiting':
@@ -429,7 +429,7 @@ class AppLocalizations {
       'calendarRemoved.title': 'Календарь Kamori',
       'calendarRemoved.deleted': 'Календарь удалён.',
       'calendarRemoved.kept':
-          'Календарь оставлен: в нём есть событие без метки Kamori — добавленное вами или с изменённым описанием. Kamori удалил копии событий, которые у него есть, и остановил поиск на этом событии, поэтому старые копии могут остаться; чтобы удалить всё, удалите календарь в приложении «Календарь».',
+          'Календарь оставлен: в нём есть событие без метки Kamori — добавленное вами или с изменённым описанием. Kamori удалил копии событий, которые у него есть, и остановил поиск на этом событии, поэтому старые копии могут остаться; чтобы удалить всё, удалите календарь в приложении «Календарь». В настройках останется строка, чтобы удалить его снова, когда ваших событий в нём не будет.',
       'calendarRemoved.missing':
           'Календаря уже нет на этом телефоне, удалять нечего.',
       'calendarWaiting':

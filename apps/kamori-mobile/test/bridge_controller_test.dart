@@ -776,7 +776,7 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   Future<CalendarRemoval> removeKeptCalendar(
       String calendarId, List<PimItem> items) async {
     removedKeptCalendars.add(calendarId);
-    keptCalendars.removeWhere((kept) => kept.calendarId == calendarId);
+    // An owner event is left, so the calendar stays remembered.
     return const CalendarRemoval(
         calendarFound: true,
         calendarDeleted: false,
@@ -2589,7 +2589,8 @@ void main() {
       expect(kept?.eventsRemoved, 3);
       expect(projection.removedKeptCalendars, ['moved']);
       state = container.read(bridgeControllerProvider);
-      expect(state.keptCalendars, isEmpty);
+      // The owner's event kept it in iCloud: the delete line stays.
+      expect(state.keptCalendars, hasLength(1));
     });
 
     group('system integration screen', () {
@@ -2828,7 +2829,8 @@ void main() {
           await tester
               .tap(find.text(locale.languageCode == 'ru' ? 'ОК' : 'OK'));
           await tester.pumpAndSettle();
-          expect(find.text(line), findsNothing);
+          // It still holds the owner's event, so the line stays.
+          expect(find.text(line), findsOneWidget);
         });
       }
 
