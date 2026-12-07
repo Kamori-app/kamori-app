@@ -380,3 +380,48 @@ test('the image build takes the engine and a prebuilt image from the environment
   assert.deepEqual(calls.map(call => [call.name, call.args[0]]), [['docker', 'run']]);
   assert.ok(calls[0].args.includes('kamori-wasm-builder:ci'));
 });
+
+// Every download in the builder image is checked against a SHA-256 pinned in the
+// Containerfile; nothing is fetched by name or version alone (rustup, a cargo
+// install from the registry, wget, git, ADD of a URL).
+function unpinnedFetches(containerfile) {
+  const instructions = containerfile.replace(/\\\n/g, ' ').split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  const problems = [];
+  for (const instruction of instructions) {
+    if (/^ADD\s+\S*:\/\//i.test(instruction)) problems.push(`ADD of a URL: ${instruction}`);
+    if (!/^RUN\s/i.test(instruction)) continue;
+    const commands = instruction.slice(4).split(/;|&&|\|\|/).map(command => command.trim());
+    commands.forEach((command, index) => {
+      // The command word, after any VAR=value assignments.
+      const words = command.split(/\s+/).filter((word, at, all) => !all.slice(0, at + 1).every(prefix => /^[A-Za-z_][A-Za-z0-9_]*=/.test(prefix)));
+      const [program, subcommand] = words;
+      if (program === 'wget' || program === 'git') problems.push(`unchecked fetch: ${command}`);
+      if (program === 'rustup' && /^(target|component|toolchain|update|install)$/.test(subcommand ?? '')) problems.push(`rustup download without a checksum: ${command}`);
+      if (program === 'cargo' && subcommand === 'install' && !(words.includes('--path') && words.includes('--locked'))) problems.push(`cargo install from the registry: ${command}`);
+      if (program === 'curl') {
+        const option = words.findIndex(word => word === '--output' || /^-[A-Za-z]*o$/.test(word));
+        const file = option >= 0 ? words[option + 1] : undefined;
+        const checked = file && commands.slice(index + 1).some(later =>
+          new RegExp(String.raw`^echo '[0-9a-f]{64}  ${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}' \| sha256sum -c -$`).test(later));
+        if (!checked) problems.push(`download without a pinned SHA-256: ${command}`);
+      }
+    });
+  }
+  return problems;
+}
+
+test('every remote fetch in the builder Containerfile is checked against a pinned SHA-256', () => {
+  const containerfile = readFileSync(new URL('./wasm-builder/Containerfile', import.meta.url), 'utf8');
+  assert.deepEqual(unpinnedFetches(containerfile), []);
+  // The lint itself catches each unpinned form.
+  for (const bad of [
+    'RUN curl -fsSLo a.tar.xz https://example.org/a.tar.xz; tar -xJf a.tar.xz',
+    "RUN curl -fsSLo a.tar.xz https://example.org/a.tar.xz; echo 'abc  a.tar.xz' | sha256sum -c -",
+    "RUN echo '" + '0'.repeat(64) + "  a.tar.xz' | sha256sum -c -; curl -fsSLo a.tar.xz https://example.org/a.tar.xz",
+    'RUN rustup target add wasm32-unknown-unknown',
+    'RUN cargo install wasm-bindgen-cli --version 0.2.130 --locked',
+    'RUN set -eux; \\\n    wget https://example.org/a',
+    'ADD https://example.org/a.tar.xz /tmp/',
+  ]) assert.equal(unpinnedFetches(bad).length, 1, bad);
+  assert.deepEqual(unpinnedFetches("RUN curl -fsSLo a.tar.xz https://example.org/a.tar.xz; \\\n    echo '" + '0'.repeat(64) + "  a.tar.xz' | sha256sum -c -"), []);
+});
