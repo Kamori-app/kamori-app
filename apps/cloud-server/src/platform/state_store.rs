@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::RwLock;
 
 /// Errors produced by the state store.
 #[derive(Debug, thiserror::Error)]
@@ -99,23 +99,38 @@ pub trait StateStore: Send + Sync {
     async fn ping(&self) -> Result<(), StateStoreError>;
 }
 
-/// How long a failed connection attempt is remembered. During this time calls
-/// fail at once instead of waiting for another attempt.
-const CONNECT_FAILURE_MEMORY: Duration = Duration::from_secs(2);
+/// How long a failure is remembered. During this time every call fails at
+/// once instead of waiting for the library to time out again.
+const FAILURE_MEMORY: Duration = Duration::from_secs(2);
 /// Time limit for opening one connection.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
 /// Time limit for one reply.
 const RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Own time limit for one whole call, a little above the reply limit. The
+/// library can also wait for its internal reconnect, which only the connection
+/// limit bounds; this cap keeps a call from ever costing more.
+const OPERATION_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Valkey-backed state store implementation. It keeps one connection that
-/// reconnects by itself and is shared by all calls.
+/// reconnects by itself and is shared by all calls. A failed connection, a
+/// dropped connection or a reply timeout is remembered for two seconds, and the
+/// connection is replaced afterwards, so a dead or frozen Valkey costs one
+/// timeout per outage window instead of one per request.
 pub struct ValkeyStore {
     client: redis::Client,
-    connection: OnceCell<ConnectionManager>,
-    last_connect_failure: Mutex<Option<Instant>>,
+    connection: Mutex<Option<ConnectionManager>>,
+    /// Serializes connecting, so concurrent first calls make one attempt.
+    connecting: tokio::sync::Mutex<()>,
+    last_failure: Mutex<Option<Instant>>,
     connect_attempts: AtomicU64,
     prefix: String,
     default_ttl: Duration,
+}
+
+fn unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl ValkeyStore {
@@ -125,8 +140,9 @@ impl ValkeyStore {
             .map_err(|e| StateStoreError::Backend(e.to_string()))?;
         Ok(Self {
             client,
-            connection: OnceCell::new(),
-            last_connect_failure: Mutex::new(None),
+            connection: Mutex::new(None),
+            connecting: tokio::sync::Mutex::new(()),
+            last_failure: Mutex::new(None),
             connect_attempts: AtomicU64::new(0),
             prefix: config.key_prefix,
             default_ttl: config.default_ttl,
@@ -144,70 +160,98 @@ impl ValkeyStore {
         self.connect_attempts.load(Ordering::Relaxed)
     }
 
-    fn recent_connect_failure(&self) -> bool {
-        self.last_connect_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some_and(|at| at.elapsed() < CONNECT_FAILURE_MEMORY)
+    fn recently_failed(&self) -> bool {
+        unpoisoned(&self.last_failure).is_some_and(|at| at.elapsed() < FAILURE_MEMORY)
     }
 
-    fn remember_connect_failure(&self) {
-        *self
-            .last_connect_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    /// Remembers a failure and drops the connection, so the next call after
+    /// the memory ends opens a fresh one instead of reusing a hung socket.
+    fn mark_down(&self, reason: String) -> StateStoreError {
+        *unpoisoned(&self.last_failure) = Some(Instant::now());
+        *unpoisoned(&self.connection) = None;
+        StateStoreError::Backend(reason)
     }
 
-    /// Returns the shared connection. The first call connects; after a failed
-    /// attempt, calls fail at once for two seconds.
-    pub async fn connection(&self) -> Result<ConnectionManager, StateStoreError> {
-        if let Some(connection) = self.connection.get() {
-            return Ok(connection.clone());
+    fn operation_failed(&self, error: redis::RedisError) -> StateStoreError {
+        if error.is_io_error()
+            || error.is_timeout()
+            || error.is_connection_dropped()
+            || error.is_connection_refusal()
+        {
+            self.mark_down(error.to_string())
+        } else {
+            StateStoreError::Backend(error.to_string())
         }
-        let connection = self
-            .connection
-            .get_or_try_init(|| async {
-                // Callers queued behind a failed attempt fail without another one.
-                if self.recent_connect_failure() {
-                    return Err(StateStoreError::Backend(
-                        "valkey connection failed recently".to_string(),
-                    ));
-                }
-                self.connect_attempts.fetch_add(1, Ordering::Relaxed);
-                let config = ConnectionManagerConfig::new()
-                    .set_connection_timeout(Some(CONNECTION_TIMEOUT))
-                    .set_response_timeout(Some(RESPONSE_TIMEOUT))
-                    .set_number_of_retries(0);
-                ConnectionManager::new_with_config(self.client.clone(), config)
-                    .await
-                    .map_err(|error| {
-                        self.remember_connect_failure();
-                        StateStoreError::Backend(error.to_string())
-                    })
-            })
-            .await?;
-        Ok(connection.clone())
+    }
+
+    /// Returns the shared connection. The first call connects; while a failure
+    /// is remembered, calls fail at once.
+    pub async fn connection(&self) -> Result<ConnectionManager, StateStoreError> {
+        if self.recently_failed() {
+            return Err(StateStoreError::Backend(
+                "valkey failed recently".to_string(),
+            ));
+        }
+        if let Some(connection) = unpoisoned(&self.connection).clone() {
+            return Ok(connection);
+        }
+        let _connecting = self.connecting.lock().await;
+        // Callers queued behind another attempt see its result here.
+        if self.recently_failed() {
+            return Err(StateStoreError::Backend(
+                "valkey failed recently".to_string(),
+            ));
+        }
+        if let Some(connection) = unpoisoned(&self.connection).clone() {
+            return Ok(connection);
+        }
+        self.connect_attempts.fetch_add(1, Ordering::Relaxed);
+        let config = ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(CONNECTION_TIMEOUT))
+            .set_response_timeout(Some(RESPONSE_TIMEOUT))
+            .set_number_of_retries(0);
+        match ConnectionManager::new_with_config(self.client.clone(), config).await {
+            Ok(connection) => {
+                *unpoisoned(&self.connection) = Some(connection.clone());
+                Ok(connection)
+            }
+            Err(error) => Err(self.mark_down(error.to_string())),
+        }
+    }
+
+    /// Runs one command with the call time limit.
+    async fn run<T: redis::FromRedisValue>(
+        &self,
+        command: &redis::Cmd,
+    ) -> Result<T, StateStoreError> {
+        let mut connection = self.connection().await?;
+        match tokio::time::timeout(OPERATION_TIMEOUT, command.query_async(&mut connection)).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(self.operation_failed(error)),
+            Err(_) => Err(self.mark_down("valkey call timed out".to_string())),
+        }
+    }
+
+    fn ttl_seconds(&self, ttl: Duration) -> u64 {
+        let ttl = if ttl.is_zero() { self.default_ttl } else { ttl };
+        ttl.as_secs().max(1)
     }
 }
+
+const COMPARE_AND_SET_SCRIPT: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1 else return 0 end";
+const INCREMENT_SCRIPT: &str = "local existed = redis.call('EXISTS', KEYS[1]); local value = redis.call('INCRBY', KEYS[1], ARGV[2]); if existed == 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; return value";
+const INCREMENT_MANY_SCRIPT: &str = "local out = {}; for i, key in ipairs(KEYS) do local existed = redis.call('EXISTS', key); out[i] = redis.call('INCRBY', key, ARGV[i + 1]); if existed == 0 then redis.call('EXPIRE', key, ARGV[1]); end; end; return out";
 
 #[async_trait::async_trait]
 impl StateStore for ValkeyStore {
     async fn put(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), StateStoreError> {
-        let mut conn = self.connection().await?;
-
-        let ttl = if ttl.is_zero() { self.default_ttl } else { ttl };
-        let ttl_seconds = ttl.as_secs().max(1);
-
-        let _: () = redis::cmd("SET")
+        let mut command = redis::cmd("SET");
+        command
             .arg(self.key(key))
             .arg(value)
             .arg("EX")
-            .arg(ttl_seconds)
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))?;
-
-        Ok(())
+            .arg(self.ttl_seconds(ttl));
+        self.run::<()>(&command).await
     }
 
     async fn put_if_absent(
@@ -216,51 +260,32 @@ impl StateStore for ValkeyStore {
         value: &[u8],
         ttl: Duration,
     ) -> Result<bool, StateStoreError> {
-        let mut conn = self.connection().await?;
-        let ttl = if ttl.is_zero() { self.default_ttl } else { ttl };
-        let result: Option<String> = redis::cmd("SET")
+        let mut command = redis::cmd("SET");
+        command
             .arg(self.key(key))
             .arg(value)
             .arg("NX")
             .arg("EX")
-            .arg(ttl.as_secs().max(1))
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))?;
-        Ok(result.is_some())
+            .arg(self.ttl_seconds(ttl));
+        Ok(self.run::<Option<String>>(&command).await?.is_some())
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StateStoreError> {
-        let mut conn = self.connection().await?;
-
-        let value: Option<Vec<u8>> = redis::cmd("GET")
-            .arg(self.key(key))
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))?;
-
-        Ok(value)
+        let mut command = redis::cmd("GET");
+        command.arg(self.key(key));
+        self.run(&command).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), StateStoreError> {
-        let mut conn = self.connection().await?;
-
-        let _: () = redis::cmd("DEL")
-            .arg(self.key(key))
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))?;
-
-        Ok(())
+        let mut command = redis::cmd("DEL");
+        command.arg(self.key(key));
+        self.run::<()>(&command).await
     }
 
     async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, StateStoreError> {
-        let mut conn = self.connection().await?;
-        redis::cmd("GETDEL")
-            .arg(self.key(key))
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))
+        let mut command = redis::cmd("GETDEL");
+        command.arg(self.key(key));
+        self.run(&command).await
     }
 
     async fn compare_and_set(
@@ -270,20 +295,15 @@ impl StateStore for ValkeyStore {
         value: &[u8],
         ttl: Duration,
     ) -> Result<bool, StateStoreError> {
-        let mut conn = self.connection().await?;
-        let ttl = if ttl.is_zero() { self.default_ttl } else { ttl };
-        let script = redis::Script::new(
-            "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1 else return 0 end",
-        );
-        let changed: i64 = script
-            .key(self.key(key))
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(COMPARE_AND_SET_SCRIPT)
+            .arg(1)
+            .arg(self.key(key))
             .arg(expected)
             .arg(value)
-            .arg(ttl.as_secs().max(1))
-            .invoke_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))?;
-        Ok(changed == 1)
+            .arg(self.ttl_seconds(ttl));
+        Ok(self.run::<i64>(&command).await? == 1)
     }
 
     async fn increment(&self, key: &str, ttl: Duration) -> Result<u64, StateStoreError> {
@@ -296,19 +316,14 @@ impl StateStore for ValkeyStore {
         amount: u64,
         ttl: Duration,
     ) -> Result<u64, StateStoreError> {
-        let mut conn = self.connection().await?;
-        let ttl = if ttl.is_zero() { self.default_ttl } else { ttl };
-        let ttl_seconds = ttl.as_secs().max(1);
-        let script = redis::Script::new(
-            "local existed = redis.call('EXISTS', KEYS[1]); local value = redis.call('INCRBY', KEYS[1], ARGV[2]); if existed == 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; return value",
-        );
-        script
-            .key(self.key(key))
-            .arg(ttl_seconds)
-            .arg(amount)
-            .invoke_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(INCREMENT_SCRIPT)
+            .arg(1)
+            .arg(self.key(key))
+            .arg(self.ttl_seconds(ttl))
+            .arg(amount);
+        self.run(&command).await
     }
 
     async fn increment_many(
@@ -319,35 +334,21 @@ impl StateStore for ValkeyStore {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = self.connection().await?;
-        let ttl = if ttl.is_zero() { self.default_ttl } else { ttl };
         // A plain EVAL, so a call is one command with no EVALSHA fallback.
         let mut command = redis::cmd("EVAL");
-        command
-            .arg(
-                "local out = {}; for i, key in ipairs(KEYS) do local existed = redis.call('EXISTS', key); out[i] = redis.call('INCRBY', key, ARGV[i + 1]); if existed == 0 then redis.call('EXPIRE', key, ARGV[1]); end; end; return out",
-            )
-            .arg(keys.len());
+        command.arg(INCREMENT_MANY_SCRIPT).arg(keys.len());
         for (key, _) in keys {
             command.arg(self.key(key));
         }
-        command.arg(ttl.as_secs().max(1));
+        command.arg(self.ttl_seconds(ttl));
         for (_, amount) in keys {
             command.arg(*amount);
         }
-        command
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))
+        self.run(&command).await
     }
 
     async fn ping(&self) -> Result<(), StateStoreError> {
-        let mut conn = self.connection().await?;
-        let _: String = redis::cmd("PING")
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| StateStoreError::Backend(e.to_string()))?;
-        Ok(())
+        self.run::<String>(&redis::cmd("PING")).await.map(|_| ())
     }
 }
 
@@ -800,5 +801,95 @@ mod tests {
             .await
             .expect("increment_many again");
         assert_eq!(counts, vec![3, 2]);
+    }
+
+    /// A TCP proxy to the test Valkey whose sockets stay open when it is
+    /// frozen: nothing is forwarded in either direction, nothing is closed.
+    async fn freezable_proxy() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = redis::Client::open(crate::platform::test_support::required_test_valkey_url())
+            .expect("test valkey url")
+            .get_connection_info()
+            .addr()
+            .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = frozen.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                    continue;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let up = flag.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    while let Ok(n) = client_read.read(&mut buffer).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !up.load(Ordering::Relaxed) {
+                            let _ = server_write.write_all(&buffer[..n]).await;
+                        }
+                    }
+                });
+                let down = flag.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    while let Ok(n) = server_read.read(&mut buffer).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !down.load(Ordering::Relaxed) {
+                            let _ = client_write.write_all(&buffer[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, frozen)
+    }
+
+    #[tokio::test]
+    async fn a_frozen_valkey_fails_fast_after_the_first_timeout() {
+        let (port, frozen) = freezable_proxy().await;
+        let store = ValkeyStore::new(ValkeyConfig::new(
+            format!("valkey://127.0.0.1:{port}/0"),
+            format!("kamori:test:{}:", uuid::Uuid::new_v4()),
+            Duration::from_secs(300),
+        ))
+        .expect("store");
+        store
+            .put("k", b"v", Duration::from_secs(5))
+            .await
+            .expect("a call through the live proxy");
+
+        frozen.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        assert!(store.get("k").await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the first call on a frozen Valkey took {:?}",
+            started.elapsed()
+        );
+
+        let attempts = store.connection_attempts();
+        let window = Instant::now();
+        let mut calls = 0;
+        while window.elapsed() < Duration::from_millis(1500) {
+            let call = Instant::now();
+            assert!(store.get("k").await.is_err());
+            assert!(
+                call.elapsed() < Duration::from_millis(100),
+                "call {calls} took {:?} while the failure was remembered",
+                call.elapsed()
+            );
+            calls += 1;
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(calls >= 10);
+        assert!(store.connection_attempts() - attempts <= 1);
     }
 }

@@ -125,6 +125,17 @@ async fn a_hanging_valkey_does_not_stall_requests() {
     let store = valkey_store(&format!("valkey://127.0.0.1:{port}/0"));
     let (app, _) = app(pool().await, store);
 
+    // Readiness is the first call, so it would pay for the first connection
+    // attempt if it went through the Valkey request guard.
+    let started = Instant::now();
+    let (status, _) = get(&app, "/health/ready", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "GET /health/ready took {:?} with a silent Valkey",
+        started.elapsed()
+    );
+
     let started = Instant::now();
     let (status, _) = get(&app, "/operations", None).await;
     let elapsed = started.elapsed();

@@ -169,7 +169,9 @@ pub async fn enforce(State(state): State<AppState>, mut request: Request, next: 
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    if request.uri().path() == "/health/live" {
+    // Probes never wait on Valkey: liveness checks nothing, readiness checks
+    // PostgreSQL only.
+    if matches!(request.uri().path(), "/health/live" | "/health/ready") {
         return next.run(request).await;
     }
     let client_ip = resolve_client_ip(&request, &state.config.trusted_proxy_cidrs);
