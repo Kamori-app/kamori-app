@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:device_calendar_plus/device_calendar_plus.dart' hide Event;
+import 'package:device_calendar_plus/device_calendar_plus.dart' as calendar
+    show Event;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -49,6 +51,8 @@ class SystemProjectionSettings {
     required this.calendarCollectionIds,
     required this.pausedContactsCollectionIds,
     this.pausedCalendarSource,
+    this.keptCalendars = const [],
+    this.calendarWaitingForLocalSource = false,
   });
 
   final Set<String> calendarCollectionIds;
@@ -59,6 +63,24 @@ class SystemProjectionSettings {
   /// Where the Kamori calendar was found outside the device (for example
   /// "iCloud"); null while calendar projection is not paused.
   final String? pausedCalendarSource;
+
+  /// Cloud calendars the owner chose to keep. Kamori no longer writes to
+  /// them, but remembers them so the owner can delete them at any time.
+  final List<KeptCalendar> keptCalendars;
+
+  /// The phone has no on-device calendar source right now. Projection waits
+  /// quietly and resumes by itself once one exists again.
+  final bool calendarWaitingForLocalSource;
+}
+
+/// A Kamori calendar outside the device that the owner chose to keep.
+class KeptCalendar {
+  const KeptCalendar({required this.calendarId, required this.source});
+
+  final String calendarId;
+
+  /// The account that holds it, for example "iCloud".
+  final String source;
 }
 
 /// What happened to paused contact copies when the owner asked to remove them.
@@ -83,16 +105,20 @@ class ContactCopyRemoval {
 /// What happened when the owner asked to delete the paused Kamori calendar.
 class CalendarRemoval {
   const CalendarRemoval({
+    required this.calendarFound,
     required this.calendarDeleted,
     required this.eventsRemoved,
-    required this.eventsKept,
+    required this.ownerEventsLeft,
   });
 
+  /// False when the calendar was already gone from the phone.
+  final bool calendarFound;
   final bool calendarDeleted;
   final int eventsRemoved;
 
-  /// Events left in the calendar because Kamori cannot prove it wrote them.
-  final int eventsKept;
+  /// The calendar holds an event Kamori did not write or the owner changed.
+  /// The search stops there, so later Kamori copies may remain too.
+  final bool ownerEventsLeft;
 }
 
 abstract class SystemProjectionService {
@@ -119,12 +145,16 @@ abstract class SystemProjectionService {
   /// Deletes only cards that consist of one verified Kamori copy.
   Future<ContactCopyRemoval> removePausedContactCopies(List<PimItem> items);
 
-  /// Ends the calendar pause; the calendar and its events stay where they are.
+  /// Ends the calendar pause and stops writing; the calendar and its events
+  /// stay where they are and the calendar is remembered as kept.
   Future<void> keepPausedCalendar();
 
   /// Deletes Kamori's events from the paused calendar, and the calendar itself
   /// once nothing else is left in it.
   Future<CalendarRemoval> removePausedCalendar();
+
+  /// The same for a calendar kept earlier; it is forgotten afterwards.
+  Future<CalendarRemoval> removeKeptCalendar(String calendarId);
 
   Future<void> projectEnabled(List<PimItem> items);
 }
@@ -155,6 +185,8 @@ class NativeSystemProjectionService implements SystemProjectionService {
       'kamori.projection.contacts.collections.v2';
   static const _calendarIdKey = 'kamori.projection.calendar.id';
   static const _calendarPauseKey = 'kamori.projection.calendar.paused';
+  static const _calendarKeptKey = 'kamori.projection.calendar.kept';
+  static const _calendarWaitingKey = 'kamori.projection.calendar.waiting';
   static const _eventMapKey = 'kamori.projection.calendar.events';
   static const _contactMapKey = 'kamori.projection.contacts.items';
   static const _descriptionPrefix = 'Kamori encrypted projection';
@@ -186,6 +218,11 @@ class NativeSystemProjectionService implements SystemProjectionService {
       calendarCollectionIds: await _readSet(_calendarCollectionsKey),
       pausedContactsCollectionIds: await _readSet(_contactsCollectionsKey),
       pausedCalendarSource: (await _readCalendarPause())?.source,
+      keptCalendars: [
+        for (final kept in await _readKeptCalendars())
+          KeptCalendar(calendarId: kept.calendarId, source: kept.source),
+      ],
+      calendarWaitingForLocalSource: await _read(_calendarWaitingKey) != null,
     );
   }
 
@@ -274,6 +311,7 @@ class NativeSystemProjectionService implements SystemProjectionService {
     final enabled = await _readSet(_calendarCollectionsKey);
     enabled.remove(collectionId);
     await _writeSet(_calendarCollectionsKey, enabled);
+    if (enabled.isEmpty) await _delete(_calendarWaitingKey);
   }
 
   @override
@@ -526,57 +564,142 @@ class NativeSystemProjectionService implements SystemProjectionService {
   }
 
   @override
-  Future<void> keepPausedCalendar() => _clearCalendarState();
+  Future<void> keepPausedCalendar() async {
+    final pause = await _readCalendarPause();
+    if (pause != null) {
+      // Remembered first: an interrupted call leaves the notice, never a
+      // forgotten cloud calendar.
+      final kept = await _readKeptCalendars();
+      if (!kept.any((entry) => entry.calendarId == pause.calendarId)) {
+        kept.add(pause);
+        await _writeKeptCalendars(kept);
+      }
+    }
+    await _clearCalendarState();
+  }
 
   @override
   Future<CalendarRemoval> removePausedCalendar() async {
     final pause = await _readCalendarPause();
     final calendarId = pause?.calendarId ?? await _read(_calendarIdKey);
+    final report = calendarId == null
+        ? const CalendarRemoval(
+            calendarFound: false,
+            calendarDeleted: false,
+            eventsRemoved: 0,
+            ownerEventsLeft: false)
+        : await _removeCalendar(calendarId, await _readMap(_eventMapKey));
+    await _clearCalendarState();
+    return report;
+  }
+
+  @override
+  Future<CalendarRemoval> removeKeptCalendar(String calendarId) async {
+    final report = await _removeCalendar(calendarId, const {});
+    final kept = await _readKeptCalendars()
+      ..removeWhere((entry) => entry.calendarId == calendarId);
+    await _writeKeptCalendars(kept);
+    return report;
+  }
+
+  /// Deletes every event with the Kamori mark from [calendarId], then the
+  /// calendar if nothing else is in it.
+  Future<CalendarRemoval> _removeCalendar(
+    String calendarId,
+    Map<String, String> mapping,
+  ) async {
+    final calendars = await _calendar.listCalendars();
+    if (!calendars.any((entry) => entry.id == calendarId)) {
+      return const CalendarRemoval(
+          calendarFound: false,
+          calendarDeleted: false,
+          eventsRemoved: 0,
+          ownerEventsLeft: false);
+    }
+    bool isKamori(calendar.Event event) =>
+        event.calendarId == calendarId &&
+        event.description?.startsWith(_descriptionPrefix) == true;
     var removed = 0;
-    var kept = 0;
-    var deleted = false;
-    if (calendarId != null) {
-      final calendars = await _calendar.listCalendars();
-      if (calendars.any((entry) => entry.id == calendarId)) {
-        final mapping = await _readMap(_eventMapKey);
-        for (final entry in mapping.entries.toList(growable: false)) {
-          final event = await _calendar.getEvent(entry.value);
-          // Events the owner edited lose the Kamori mark and are kept.
-          if (event != null &&
-              event.calendarId == calendarId &&
-              event.description?.startsWith(_descriptionPrefix) == true) {
-            await _calendar.deleteEvent(eventId: entry.value);
-            removed += 1;
-          }
-          mapping.remove(entry.key);
-          await _writeMap(_eventMapKey, mapping);
-        }
-        final remaining = await _calendar.listEvents(
-          DateTime.utc(1900),
-          DateTime.utc(2200),
-          calendarIds: [calendarId],
-        );
-        kept = remaining.map((event) => event.eventId).toSet().length;
-        if (kept == 0) {
-          await _calendar.deleteCalendar(calendarId);
-          deleted = true;
+    // Fast path: the identifiers Kamori stored, while they still hold.
+    for (final eventId in mapping.values.toSet()) {
+      final event = await _calendar.getEvent(eventId);
+      // Events the owner edited lose the Kamori mark and are kept.
+      if (event != null && isKamori(event)) {
+        await _calendar.deleteEvent(eventId: event.eventId);
+        removed += 1;
+      }
+    }
+    // A move to a cloud may give events new identifiers, so the calendar is
+    // also read year by year and every event with the Kamori mark deleted.
+    // Deleting a series by its event id removes all its occurrences, so a
+    // Kamori series is expanded once. The search stops at the first event
+    // that is not Kamori's: the calendar stays anyway, and reading on would
+    // expand that event's repeats across the remaining years.
+    var ownerEventsLeft = false;
+    for (var year = _scanFirstYear;
+        year < _scanEndYear && !ownerEventsLeft;
+        year++) {
+      final events = await _calendar.listEvents(
+        DateTime.utc(year),
+        DateTime.utc(year + 1),
+        calendarIds: [calendarId],
+      );
+      final seen = <String>{};
+      for (final event in events) {
+        if (!seen.add(event.eventId)) continue;
+        if (isKamori(event)) {
+          await _calendar.deleteEvent(eventId: event.eventId);
+          removed += 1;
+        } else {
+          ownerEventsLeft = true;
         }
       }
     }
-    await _clearCalendarState();
+    if (!ownerEventsLeft) await _calendar.deleteCalendar(calendarId);
     return CalendarRemoval(
-      calendarDeleted: deleted,
+      calendarFound: true,
+      calendarDeleted: !ownerEventsLeft,
       eventsRemoved: removed,
-      eventsKept: kept,
+      ownerEventsLeft: ownerEventsLeft,
     );
   }
+
+  static const _scanFirstYear = 1900;
+  static const _scanEndYear = 2200;
 
   // The pause is cleared last: an interrupted call leaves the notice showing.
   Future<void> _clearCalendarState() async {
     await _writeSet(_calendarCollectionsKey, <String>{});
     await _writeMap(_eventMapKey, <String, String>{});
     await _delete(_calendarIdKey);
+    await _delete(_calendarWaitingKey);
     await _delete(_calendarPauseKey);
+  }
+
+  Future<List<({String calendarId, String source})>>
+      _readKeptCalendars() async {
+    final raw = await _read(_calendarKeptKey);
+    if (raw == null) return [];
+    return [
+      for (final entry in jsonDecode(raw) as List)
+        (
+          calendarId: (entry as Map)['calendarId'] as String,
+          source: entry['source'] as String,
+        ),
+    ];
+  }
+
+  Future<void> _writeKeptCalendars(
+    List<({String calendarId, String source})> kept,
+  ) async {
+    if (kept.isEmpty) return _delete(_calendarKeptKey);
+    await _write(
+      _calendarKeptKey,
+      jsonEncode([
+        for (final entry in kept)
+          {'calendarId': entry.calendarId, 'source': entry.source},
+      ]),
+    );
   }
 
   @override
@@ -589,10 +712,19 @@ class NativeSystemProjectionService implements SystemProjectionService {
           if (await _readCalendarPause() != null) return;
           try {
             await _projectCalendar(items, {collectionId});
+            await _delete(_calendarWaitingKey);
           } on SystemProjectionRefusal catch (refusal) {
-            // The pause is stored and shown by the app; it is not a failure.
-            if (refusal.code != SystemProjectionRefusalCode.calendarNotLocal) {
-              rethrow;
+            switch (refusal.code) {
+              // The pause is stored and shown by the app; it is not a failure.
+              case SystemProjectionRefusalCode.calendarNotLocal:
+                break;
+              // No on-device source, for example after iCloud Calendar was
+              // turned on. Kamori never falls back to a cloud: it waits, shows
+              // one calm note, and tries again on the next run.
+              case SystemProjectionRefusalCode.noLocalCalendarSource:
+                await _write(_calendarWaitingKey, '1');
+              default:
+                rethrow;
             }
           }
         },

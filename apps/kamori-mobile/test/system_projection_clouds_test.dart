@@ -75,15 +75,16 @@ class _CalendarProvider {
       };
 
   static Map<String, dynamic> event(String id, String calendarId,
-          {String description = 'Kamori encrypted projection'}) =>
+          {String description = 'Kamori encrypted projection',
+          int year = 2026}) =>
       {
         'eventId': id,
         'instanceId': id,
         'calendarId': calendarId,
         'title': 'Copy',
         'description': description,
-        'startDate': DateTime.utc(2026, 10, 23, 12).millisecondsSinceEpoch,
-        'endDate': DateTime.utc(2026, 10, 23, 13).millisecondsSinceEpoch,
+        'startDate': DateTime.utc(year, 10, 23, 12).millisecondsSinceEpoch,
+        'endDate': DateTime.utc(year, 10, 23, 13).millisecondsSinceEpoch,
         'isAllDay': false,
         'availability': 'busy',
         'status': 'confirmed',
@@ -127,9 +128,13 @@ class _CalendarProvider {
           return events[args['eventId']];
         case 'listEvents':
           final ids = (args['calendarIds'] as List?)?.cast<String>();
+          final start = args['startDate'] as int;
+          final end = args['endDate'] as int;
           return events.values
-              .where(
-                  (event) => ids == null || ids.contains(event['calendarId']))
+              .where((event) =>
+                  (ids == null || ids.contains(event['calendarId'])) &&
+                  (event['startDate'] as int) < end &&
+                  (event['endDate'] as int) > start)
               .toList();
         case 'createEvent':
           final id = 'event-${events.length}';
@@ -626,11 +631,13 @@ void main() {
             accountType: 'caldav', accountName: 'iCloud'));
       await _storage.write(key: _calendarSetKey, value: '["work"]');
 
-      await expectLater(
-          service(ProjectionPlatform.ios).projectEnabled([_event()]),
-          throwsA(isA<SystemProjectionRefusal>().having((error) => error.code,
-              'code', SystemProjectionRefusalCode.noLocalCalendarSource)));
+      // No local source: the run waits quietly instead of writing to iCloud.
+      await service(ProjectionPlatform.ios).projectEnabled([_event()]);
 
+      expect(
+          (await service(ProjectionPlatform.ios).readSettings())
+              .calendarWaitingForLocalSource,
+          isTrue);
       expect(provider.methods, isNot(contains('createEvent')));
       expect(provider.methods, isNot(contains('updateEvent')));
       expect(provider.methods, isNot(contains('createCalendar')));
@@ -743,8 +750,9 @@ void main() {
       expect(report.eventsRemoved, 1);
     });
 
-    test('keep ends the pause and forgets the cloud calendar', () async {
+    test('keep stops writing but remembers the cloud calendar', () async {
       provider
+        ..sources.add(local)
         ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
             accountType: 'caldav', accountName: 'iCloud'))
         ..events['copy'] = _CalendarProvider.event('copy', 'moved');
@@ -760,11 +768,140 @@ void main() {
 
       expect(provider.calls, isEmpty);
       expect(provider.events, contains('copy'));
-      final settings = await projection.readSettings();
+      var settings = await projection.readSettings();
       expect(settings.pausedCalendarSource, isNull);
       expect(settings.calendarCollectionIds, isEmpty);
+      expect(
+          settings.keptCalendars.map((kept) => (kept.calendarId, kept.source)),
+          [('moved', 'iCloud')]);
       expect(await _storage.read(key: _calendarIdKey), isNull);
-      expect(await _readJson(_eventMapKey), isEmpty);
+
+      // Turning a space on again makes a new calendar on the device; the
+      // remembered one does not pause it again.
+      await projection.enableCalendar('work', [_event()]);
+      settings = await projection.readSettings();
+      expect(settings.pausedCalendarSource, isNull);
+      expect(settings.keptCalendars, hasLength(1));
+      expect(provider.calendars, hasLength(2));
+      final deviceId = await _storage.read(key: _calendarIdKey);
+      expect(deviceId, isNot('moved'));
+
+      // The settings line deletes it at any time, and leaves the new one.
+      final report = await projection.removeKeptCalendar('moved');
+      expect(report.calendarDeleted, isTrue);
+      expect(report.eventsRemoved, 1);
+      expect(provider.calendars.map((entry) => entry['id']), [deviceId]);
+      settings = await projection.readSettings();
+      expect(settings.keptCalendars, isEmpty);
+      expect(settings.calendarCollectionIds, {'work'});
+      expect(await _storage.read(key: _calendarIdKey), deviceId);
+    });
+
+    test('delete finds Kamori events by their mark when ids changed', () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['new-a'] = _CalendarProvider.event('new-a', 'moved')
+        ..events['new-b'] =
+            _CalendarProvider.event('new-b', 'moved', year: 1999);
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      // The move to iCloud gave every event a new identifier.
+      await _storage.write(
+          key: _eventMapKey,
+          value: '{"work/meeting.ics":"old-a","work/old.ics":"old-b"}');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+
+      final report = await projection.removePausedCalendar();
+
+      expect(report.eventsRemoved, 2);
+      expect(report.calendarDeleted, isTrue);
+      expect(provider.events, isEmpty);
+      expect(provider.calendars, isEmpty);
+    });
+
+    test('delete stops looking at the first event that is not Kamori\'s',
+        () async {
+      provider
+        ..calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+            accountType: 'caldav', accountName: 'iCloud'))
+        ..events['early'] =
+            _CalendarProvider.event('early', 'moved', year: 1950)
+        ..events['owner'] = _CalendarProvider.event('owner', 'moved',
+            description: 'dentist', year: 1950)
+        ..events['late'] = _CalendarProvider.event('late', 'moved', year: 2100);
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+      provider.calls.clear();
+
+      final report = await projection.removePausedCalendar();
+
+      expect(report.calendarDeleted, isFalse);
+      expect(report.ownerEventsLeft, isTrue);
+      expect(report.eventsRemoved, 1);
+      expect(provider.events.keys, unorderedEquals(['owner', 'late']));
+      final windows = provider.calls
+          .where((call) => call.method == 'listEvents')
+          .map((call) => DateTime.fromMillisecondsSinceEpoch(
+                  (call.arguments as Map)['endDate'] as int,
+                  isUtc: true)
+              .year)
+          .toList();
+      // No window after the owner's event is read, so nothing is expanded
+      // across the remaining centuries.
+      expect(windows.last, lessThanOrEqualTo(1951));
+      expect(provider.methods, isNot(contains('deleteCalendar')));
+    });
+
+    test('delete reports a calendar the owner already removed', () async {
+      provider.calendars.add(_CalendarProvider.calendar('moved', _calendarName,
+          accountType: 'caldav', accountName: 'iCloud'));
+      await _storage.write(key: _calendarIdKey, value: 'moved');
+      await _storage.write(key: _calendarSetKey, value: '["work"]');
+      final projection = service(ProjectionPlatform.ios);
+      await projection.projectEnabled([_event()]);
+      provider.calendars.clear();
+
+      final report = await projection.removePausedCalendar();
+
+      expect(report.calendarFound, isFalse);
+      expect(report.calendarDeleted, isFalse);
+      expect((await projection.readSettings()).pausedCalendarSource, isNull);
+    });
+
+    test('local source gone: a sync waits quietly and resumes by itself',
+        () async {
+      provider.sources.add(local);
+      final projection = service(ProjectionPlatform.ios);
+      await projection.enableCalendar('work', [_event()]);
+      // The owner turns on iCloud Calendar without merging: the local
+      // calendar and the local source disappear.
+      provider
+        ..calendars.clear()
+        ..events.clear()
+        ..sources.replaceRange(0, provider.sources.length, [icloud]);
+
+      await projection.projectEnabled([_event()]);
+      await projection.projectEnabled([_event()]);
+
+      var settings = await projection.readSettings();
+      expect(settings.calendarWaitingForLocalSource, isTrue);
+      expect(settings.calendarCollectionIds, {'work'});
+      expect(settings.pausedCalendarSource, isNull);
+      expect(provider.calendars, isEmpty);
+      expect(provider.events, isEmpty);
+
+      provider.sources.add(local);
+      await projection.projectEnabled([_event()]);
+
+      settings = await projection.readSettings();
+      expect(settings.calendarWaitingForLocalSource, isFalse);
+      expect(provider.calendars.single['accountType'], 'local');
+      expect(provider.events.values.single['calendarId'],
+          provider.calendars.single['id']);
     });
 
     test('delete removes Kamori copies and the calendar once it is empty',
@@ -784,7 +921,7 @@ void main() {
 
       expect(report.calendarDeleted, isTrue);
       expect(report.eventsRemoved, 1);
-      expect(report.eventsKept, 0);
+      expect(report.ownerEventsLeft, isFalse);
       expect(provider.calendars, isEmpty);
       final settings = await projection.readSettings();
       expect(settings.pausedCalendarSource, isNull);
@@ -813,7 +950,7 @@ void main() {
 
       expect(report.calendarDeleted, isFalse);
       expect(report.eventsRemoved, 1);
-      expect(report.eventsKept, 2);
+      expect(report.ownerEventsLeft, isTrue);
       expect(provider.calendars, hasLength(1));
       expect(provider.events.keys, unorderedEquals(['edited', 'owner']));
       expect(provider.methods, isNot(contains('deleteCalendar')));

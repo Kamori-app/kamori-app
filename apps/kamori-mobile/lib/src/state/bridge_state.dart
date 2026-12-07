@@ -1,4 +1,6 @@
 import 'package:kamori_mobile/src/models/bridge_models.dart';
+import 'package:kamori_mobile/src/services/system_projection_service.dart'
+    show KeptCalendar;
 
 const String kDefaultMobileSqlitePath = '.kamori/mobile-cache.sqlite3';
 const String kDefaultMobileCloudBaseUrl = String.fromEnvironment(
@@ -26,6 +28,8 @@ class BridgeState {
     this.calendarProjectionCollectionIds = const <String>{},
     this.pausedContactsCollectionIds = const <String>{},
     this.pausedCalendarSource,
+    this.keptCalendars = const <KeptCalendar>[],
+    this.calendarWaitingForLocalSource = false,
   });
 
   factory BridgeState.initial() {
@@ -70,6 +74,12 @@ class BridgeState {
   /// calendar projection is paused; null otherwise.
   final String? pausedCalendarSource;
 
+  /// Cloud calendars the owner kept; settings offer to delete them.
+  final List<KeptCalendar> keptCalendars;
+
+  /// Calendar projection waits for an on-device calendar source.
+  final bool calendarWaitingForLocalSource;
+
   BridgeState copyWith({
     bool? isBusy,
     bool? isAuthenticated,
@@ -94,6 +104,8 @@ class BridgeState {
     Set<String>? pausedContactsCollectionIds,
     String? pausedCalendarSource,
     bool clearPausedCalendarSource = false,
+    List<KeptCalendar>? keptCalendars,
+    bool? calendarWaitingForLocalSource,
   }) {
     return BridgeState(
       isBusy: isBusy ?? this.isBusy,
@@ -121,6 +133,9 @@ class BridgeState {
       pausedCalendarSource: clearPausedCalendarSource
           ? null
           : (pausedCalendarSource ?? this.pausedCalendarSource),
+      keptCalendars: List.unmodifiable(keptCalendars ?? this.keptCalendars),
+      calendarWaitingForLocalSource:
+          calendarWaitingForLocalSource ?? this.calendarWaitingForLocalSource,
     );
   }
 }

@@ -81,8 +81,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 keepLabel: context.strings.text('keepCalendar'),
                 removeLabel: context.strings.text('deleteCalendar'),
                 onKeep: state.isBusy ? null : controller.keepPausedCalendar,
-                onRemove:
-                    state.isBusy ? null : () => _removePausedCalendar(source),
+                onRemove: state.isBusy
+                    ? null
+                    : () => _deleteCalendar(
+                        source, controller.removePausedCalendar),
               ),
               const SizedBox(height: 12),
             ],
@@ -148,6 +150,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               collections: state.collections,
               calendarCollectionIds: state.calendarProjectionCollectionIds,
               isIos: ref.watch(mobilePlatformProvider) == 'ios',
+              waitingForLocalSource: state.calendarWaitingForLocalSource,
+              keptCalendars: state.keptCalendars,
+              onDeleteKept: state.isBusy
+                  ? null
+                  : (kept) => _deleteCalendar(kept.source,
+                      () => controller.removeKeptCalendar(kept.calendarId)),
               // While the Kamori calendar is paused, the notice decides first.
               onCalendarChanged:
                   state.isBusy || state.pausedCalendarSource != null
@@ -223,24 +231,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  Future<void> _removePausedCalendar(String source) async {
+  Future<void> _deleteCalendar(
+    String source,
+    Future<CalendarRemoval?> Function() remove,
+  ) async {
     final confirmed = await _confirm(
       title: context.strings.text('calendarDelete.title'),
       body: context.strings.format('calendarDelete.body', {'source': source}),
       action: context.strings.text('deleteCalendar'),
     );
     if (!confirmed || !mounted) return;
-    final CalendarRemoval? report = await ref
-        .read(bridgeControllerProvider.notifier)
-        .removePausedCalendar();
+    final report = await remove();
     if (report == null || !mounted) return;
     final strings = context.strings;
     await _showReport(
       title: strings.text('calendarRemoved.title'),
       lines: [
-        report.calendarDeleted
-            ? strings.text('calendarRemoved.deleted')
-            : strings.format('calendarRemoved.kept', {'n': report.eventsKept}),
+        if (!report.calendarFound)
+          strings.text('calendarRemoved.missing')
+        else if (report.calendarDeleted)
+          strings.text('calendarRemoved.deleted')
+        else
+          strings.text('calendarRemoved.kept'),
       ],
     );
   }
@@ -731,12 +743,18 @@ class _SystemIntegrationCard extends StatelessWidget {
     required this.calendarCollectionIds,
     required this.isIos,
     required this.onCalendarChanged,
+    this.waitingForLocalSource = false,
+    this.keptCalendars = const [],
+    this.onDeleteKept,
   });
 
   final List<CollectionEntry> collections;
   final Set<String> calendarCollectionIds;
   final bool isIos;
   final Future<void> Function(CollectionEntry, bool)? onCalendarChanged;
+  final bool waitingForLocalSource;
+  final List<KeptCalendar> keptCalendars;
+  final void Function(KeptCalendar)? onDeleteKept;
 
   @override
   Widget build(BuildContext context) {
@@ -756,6 +774,24 @@ class _SystemIntegrationCard extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(context.strings.text('systemIntegrationBody')),
+            // One calm note; syncs keep retrying without showing errors.
+            if (waitingForLocalSource) ...[
+              const SizedBox(height: 8),
+              Text(context.strings.text('calendarWaiting')),
+            ],
+            for (final kept in keptCalendars)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(context.strings
+                    .format('keptCalendar.title', {'source': kept.source})),
+                subtitle: Text(context.strings
+                    .format('keptCalendar.body', {'source': kept.source})),
+                trailing: TextButton(
+                  onPressed:
+                      onDeleteKept == null ? null : () => onDeleteKept!(kept),
+                  child: Text(context.strings.text('keptCalendar.delete')),
+                ),
+              ),
             if (collections.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),

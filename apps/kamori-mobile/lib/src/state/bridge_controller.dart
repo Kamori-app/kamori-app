@@ -437,6 +437,8 @@ class BridgeController extends Notifier<BridgeState> {
         calendarProjectionCollectionIds: const <String>{},
         pausedContactsCollectionIds: const <String>{},
         clearPausedCalendarSource: true,
+        keptCalendars: const <KeptCalendar>[],
+        calendarWaitingForLocalSource: false,
         error: serverWarning,
       );
     } catch (error) {
@@ -985,7 +987,8 @@ class BridgeController extends Notifier<BridgeState> {
         }
       });
 
-  /// Ends the calendar pause; the calendar stays where the system put it.
+  /// Ends the calendar pause; the calendar stays where the system put it and
+  /// is remembered so the owner can delete it later.
   Future<void> keepPausedCalendar() => _withSession(() async {
         state = state.copyWith(isBusy: true, clearError: true);
         try {
@@ -1007,6 +1010,27 @@ class BridgeController extends Notifier<BridgeState> {
         state = state.copyWith(isBusy: true, clearError: true);
         try {
           final report = await _systemProjectionService.removePausedCalendar();
+          await _reloadProjectionSettings();
+          state = state.copyWith(isBusy: false);
+          return report;
+        } catch (error) {
+          await _reloadProjectionSettings();
+          state = state.copyWith(
+            isBusy: false,
+            error: _projectionError(
+                error, 'Failed to delete the Kamori calendar: $error'),
+          );
+          return null;
+        }
+      });
+
+  /// Deletes a calendar the owner kept earlier, the same way as a paused one.
+  Future<CalendarRemoval?> removeKeptCalendar(String calendarId) =>
+      _withSession(() async {
+        state = state.copyWith(isBusy: true, clearError: true);
+        try {
+          final report =
+              await _systemProjectionService.removeKeptCalendar(calendarId);
           await _reloadProjectionSettings();
           state = state.copyWith(isBusy: false);
           return report;
@@ -1281,6 +1305,8 @@ class BridgeController extends Notifier<BridgeState> {
         pausedContactsCollectionIds: settings.pausedContactsCollectionIds,
         pausedCalendarSource: settings.pausedCalendarSource,
         clearPausedCalendarSource: settings.pausedCalendarSource == null,
+        keptCalendars: settings.keptCalendars,
+        calendarWaitingForLocalSource: settings.calendarWaitingForLocalSource,
       );
 
   // The settings of the configured account; a failed read keeps what is shown.

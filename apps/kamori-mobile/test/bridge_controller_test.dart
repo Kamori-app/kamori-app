@@ -681,6 +681,9 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   final Set<String> calendarCollectionIds = <String>{};
   final Set<String> pausedContactsCollectionIds = <String>{};
   String? pausedCalendarSource;
+  final List<KeptCalendar> keptCalendars = [];
+  bool calendarWaiting = false;
+  final List<String> removedKeptCalendars = [];
   int projectCalls = 0;
   int keepContactCalls = 0;
   int removeContactCalls = 0;
@@ -706,6 +709,8 @@ class _FakeSystemProjectionService implements SystemProjectionService {
       pausedContactsCollectionIds:
           Set.unmodifiable(pausedContactsCollectionIds),
       pausedCalendarSource: pausedCalendarSource,
+      keptCalendars: List.unmodifiable(keptCalendars),
+      calendarWaitingForLocalSource: calendarWaiting,
     );
   }
 
@@ -748,6 +753,9 @@ class _FakeSystemProjectionService implements SystemProjectionService {
   @override
   Future<void> keepPausedCalendar() async {
     keepCalendarCalls += 1;
+    if (pausedCalendarSource case final source?) {
+      keptCalendars.add(KeptCalendar(calendarId: 'moved', source: source));
+    }
     pausedCalendarSource = null;
     calendarCollectionIds.clear();
   }
@@ -758,7 +766,21 @@ class _FakeSystemProjectionService implements SystemProjectionService {
     pausedCalendarSource = null;
     calendarCollectionIds.clear();
     return const CalendarRemoval(
-        calendarDeleted: true, eventsRemoved: 2, eventsKept: 0);
+        calendarFound: true,
+        calendarDeleted: true,
+        eventsRemoved: 2,
+        ownerEventsLeft: false);
+  }
+
+  @override
+  Future<CalendarRemoval> removeKeptCalendar(String calendarId) async {
+    removedKeptCalendars.add(calendarId);
+    keptCalendars.removeWhere((kept) => kept.calendarId == calendarId);
+    return const CalendarRemoval(
+        calendarFound: true,
+        calendarDeleted: false,
+        eventsRemoved: 3,
+        ownerEventsLeft: true);
   }
 
   @override
@@ -2548,7 +2570,7 @@ void main() {
           'iCloud');
       final report = await controller.removePausedCalendar();
       expect(report?.calendarDeleted, isTrue);
-      final state = container.read(bridgeControllerProvider);
+      var state = container.read(bridgeControllerProvider);
       expect(state.pausedCalendarSource, isNull);
       expect(state.calendarProjectionCollectionIds, isEmpty);
 
@@ -2557,8 +2579,16 @@ void main() {
       await controller.syncNow();
       await controller.keepPausedCalendar();
       expect(projection.keepCalendarCalls, 1);
-      expect(container.read(bridgeControllerProvider).pausedCalendarSource,
-          isNull);
+      state = container.read(bridgeControllerProvider);
+      expect(state.pausedCalendarSource, isNull);
+      // Kept, not forgotten: settings offer to delete it later.
+      expect(state.keptCalendars.map((kept) => kept.source), ['iCloud']);
+
+      final kept = await controller.removeKeptCalendar('moved');
+      expect(kept?.eventsRemoved, 3);
+      expect(projection.removedKeptCalendars, ['moved']);
+      state = container.read(bridgeControllerProvider);
+      expect(state.keptCalendars, isEmpty);
     });
 
     group('system integration screen', () {
@@ -2758,6 +2788,74 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Kamori calendar is no longer updated'), findsNothing);
       });
+
+      for (final (locale, line, stays, delete, confirm, report) in [
+        (
+          const Locale('en'),
+          'Kamori calendar in iCloud',
+          'stay in iCloud until you delete',
+          'Delete',
+          'Delete calendar',
+          'did not write',
+        ),
+        (
+          const Locale('ru'),
+          'Календарь Kamori в iCloud',
+          'остаются в iCloud, пока вы его не удалите',
+          'Удалить',
+          'Удалить календарь',
+          'не записывал',
+        ),
+      ]) {
+        testWidgets(
+            '${locale.languageCode}: a kept calendar can be deleted later',
+            (tester) async {
+          final (_, projection) = await openDashboard(tester,
+              locale: locale,
+              setUp: (projection) => projection.keptCalendars.add(
+                  const KeptCalendar(calendarId: 'moved', source: 'iCloud')));
+          expect(find.text(line), findsOneWidget);
+          expect(find.textContaining(stays), findsOneWidget);
+          await tester.tap(find.widgetWithText(TextButton, delete));
+          await tester.pumpAndSettle();
+          expect(projection.removedKeptCalendars, isEmpty);
+          await tester.tap(find.descendant(
+              of: find.byType(AlertDialog), matching: find.text(confirm)));
+          await tester.pumpAndSettle();
+          expect(projection.removedKeptCalendars, ['moved']);
+          expect(find.textContaining(report), findsOneWidget);
+          await tester
+              .tap(find.text(locale.languageCode == 'ru' ? 'ОК' : 'OK'));
+          await tester.pumpAndSettle();
+          expect(find.text(line), findsNothing);
+        });
+      }
+
+      for (final (locale, phrase) in [
+        (const Locale('en'), 'Calendar copies are waiting'),
+        (const Locale('ru'), 'Копии в Календаре ждут'),
+      ]) {
+        testWidgets(
+            '${locale.languageCode}: a missing local source is one calm note',
+            (tester) async {
+          final (container, projection) = await openDashboard(tester,
+              locale: locale,
+              setUp: (projection) => projection.calendarWaiting = true);
+          final controller = container.read(bridgeControllerProvider.notifier);
+          await controller.setCalendarProjectionEnabled(
+              container.read(bridgeControllerProvider).collections.single.id,
+              true);
+          await controller.syncNow();
+          await controller.syncNow();
+          await tester.pumpAndSettle();
+          expect(find.textContaining(phrase), findsOneWidget);
+          expect(container.read(bridgeControllerProvider).error, isNull);
+          projection.calendarWaiting = false;
+          await controller.syncNow();
+          await tester.pumpAndSettle();
+          expect(find.textContaining(phrase), findsNothing);
+        });
+      }
     });
 
     test('reader spaces reject organizer writes before calling the bridge',
