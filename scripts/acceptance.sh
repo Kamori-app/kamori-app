@@ -150,9 +150,10 @@ case "${1:-}" in
   reset) reset ;;
   smoke) run_suite smoke ;;
   full) run_suite full ;;
+  web) run_suite web ;;
   logs) run_compose_without_required_runtime logs --no-color "${@:2}" ;;
   *)
-    printf '%s\n' "Usage: scripts/acceptance.sh {up|down|reset|smoke|full|logs [service...]}" >&2
+    printf '%s\n' "Usage: scripts/acceptance.sh {up|down|reset|smoke|full|web|logs [service...]}" >&2
     exit 2
     ;;
 esac

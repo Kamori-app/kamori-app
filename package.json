@@ -33,6 +33,7 @@
     "acceptance:smoke": "bash scripts/acceptance.sh smoke",
     "acceptance:full": "bash scripts/acceptance.sh full",
     "wasm:build": "bun scripts/web-crypto-wasm.mjs build",
+    "wasm:build:native": "bun scripts/web-crypto-wasm.mjs build:native",
     "wasm:check": "bun scripts/web-crypto-wasm.mjs check"
   },
   "devDependencies": {

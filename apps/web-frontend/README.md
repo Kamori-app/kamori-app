@@ -267,23 +267,30 @@ Default dev URL:
 
 The web app uses generated bindings from `packages/crypto-core-lib` with `feature = "wasm"`.
 
-Use the Rust version in `rust-toolchain.toml` and the exact `wasm-bindgen`
-version in `Cargo.lock` (currently 1.100.0 and 0.2.130):
+The canonical bytes come from the pinned builder image
+`scripts/wasm-builder/Containerfile` on linux/amd64. From the repository root,
+with podman or docker:
+
+```bash
+bun run wasm:build
+bun run wasm:check
+```
+
+For an intermediate commit on a machine without linux/amd64 containers, build
+on the host instead (`builder.platform: "native"` in the manifests; the CI
+`wasm` job then supplies the image's bytes, see `AGENTS.md`). Use the Rust
+version in `rust-toolchain.toml` and the exact `wasm-bindgen` version in
+`Cargo.lock` (currently 1.100.0 and 0.2.130):
 
 ```bash
 rustup target add wasm32-unknown-unknown --toolchain 1.100.0
 cargo +1.100.0 install wasm-bindgen-cli --version 0.2.130 --locked
-```
-
-From the repository root, with the selected toolchain first in `PATH`:
-
-```bash
 export PATH="$(rustup which --toolchain 1.100.0 rustc | xargs dirname):$PATH"
-CARGO_TARGET_DIR=/tmp/kamori-wasm-target bun run wasm:build
+CARGO_TARGET_DIR=/tmp/kamori-wasm-target bun run wasm:build:native
 bun run wasm:check
 ```
 
-The canonical build verifies the actual Rust/Cargo and wasm-bindgen versions,
+Either build verifies the actual Rust/Cargo and wasm-bindgen versions,
 uses the locked release WASM feature build, stages generated outputs, then writes
 `src/lib/wasm/crypto-core-lib/manifest.json`. It resolves `CARGO_TARGET_DIR`
 (relative to the repository root) or defaults to the repository `target`, passes

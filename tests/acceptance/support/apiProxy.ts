@@ -234,7 +234,7 @@ export class ApiProxy {
               response.destroy();
             } else {
               entry.outcome = answer.statusCode ?? 502;
-              let answered = Buffer.concat(chunks);
+              let answered: Buffer = Buffer.concat(chunks);
               const headers = { ...answer.headers };
               if (this.#drops.length && entry.method === "GET" && entry.path.startsWith("/operations?") && answer.statusCode === 200) {
                 answered = this.#withoutDropped(answered, entry);

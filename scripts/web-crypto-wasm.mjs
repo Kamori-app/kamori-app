@@ -21,11 +21,19 @@ export const artifacts = {
 };
 export const artifactDirectory = artifacts.crypto.directory;
 export const outputs = artifacts.crypto.outputs;
-const guidance = 'Run bun run wasm:build from the repository root, then commit all generated files and manifest.';
+// The canonical bytes come from this image on linux/amd64 (the CI runner). A
+// build on any other machine is recorded as native: the check accepts it for
+// intermediate commits, and the CI wasm job replaces it with the image's bytes.
+const containerfile = 'scripts/wasm-builder/Containerfile';
+const imagePlatform = 'linux/amd64';
+const builderPlatforms = [imagePlatform, 'native'];
+const guidance = 'Run bun run wasm:build from the repository root (or bun run wasm:build:native for an intermediate commit), ' +
+  'then commit all generated files and manifest.';
 const llvmGuidance = 'The engine build needs LLVM clang with the wasm32 target; Apple clang has none. Install LLVM ' +
   `${engineClang} (macOS: brew install llvm) and set CC_wasm32_unknown_unknown and AR_wasm32_unknown_unknown to its clang ` +
   'and llvm-ar, for example /opt/homebrew/opt/llvm/bin/clang and /opt/homebrew/opt/llvm/bin/llvm-ar.';
 const read = (root, path) => readFileSync(join(root, path), 'utf8');
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 // Compilers write source paths into the modules (panic locations, C file
 // names). Both builds map the machine's directories to fixed prefixes, so the
 // published modules hold no home directory and do not depend on the machine.
@@ -59,7 +67,12 @@ function walk(root, path) {
   });
 }
 
-export function recipe(root, artifact = artifacts.crypto) {
+/** The platform a build records: linux/amd64 only inside the builder image on x64 Linux. */
+export function buildPlatform(env = process.env, platform = process.platform, arch = process.arch) {
+  return env.KAMORI_WASM_BUILDER === imagePlatform && platform === 'linux' && arch === 'x64' ? imagePlatform : 'native';
+}
+
+export function recipe(root, artifact = artifacts.crypto, platform = imagePlatform) {
   const toolchain = read(root, 'rust-toolchain.toml').match(/^channel\s*=\s*"([^"]+)"/m)?.[1];
   const bindgen = read(root, 'Cargo.lock').split('[[package]]').find(section => /^name = "wasm-bindgen"$/m.test(section))?.match(/^version = "([^"]+)"/m)?.[1];
   if (!toolchain || !bindgen) throw new Error('Cannot resolve Rust toolchain or wasm-bindgen version');
@@ -67,7 +80,8 @@ export function recipe(root, artifact = artifacts.crypto) {
     cargoArgs: [...artifact.buildArgs, '--target-dir', '<target-directory>'],
     targetDirectory: { environment: 'CARGO_TARGET_DIR', fallback: 'target', relativeTo: 'repository-root' },
     rustflags: rustflags(pathPrefixes), cflags: cflags(pathPrefixes),
-    bindgenArgs: artifact.bindgenArgs };
+    bindgenArgs: artifact.bindgenArgs,
+    builder: { containerfile: sha256(readFileSync(join(root, containerfile))), platform } };
 }
 
 export function inventory(root, kind, artifact = artifacts.crypto) {
@@ -91,14 +105,18 @@ export function inventory(root, kind, artifact = artifacts.crypto) {
     paths = readdirSync(join(root, directory)).filter(name => name.startsWith(artifact.name)).map(name => `${directory}/${name}`);
     for (const name of artifact.outputs) if (!paths.includes(`${directory}/${name}`)) throw new Error(`Missing generated output: ${name}`);
   }
-  return Object.fromEntries([...new Set(paths)].sort().map(path => [path, createHash('sha256').update(readFileSync(join(root, path))).digest('hex')]));
+  return Object.fromEntries([...new Set(paths)].sort().map(path => [path, sha256(readFileSync(join(root, path)))]));
 }
 
 function checkArtifact(root, artifact) {
   try {
     const manifest = JSON.parse(read(root, `${artifact.directory}/manifest.json`));
     if (manifest.schema !== 1) throw new Error('Unsupported manifest schema');
-    if (JSON.stringify(manifest.recipe) !== JSON.stringify(recipe(root, artifact))) throw new Error('Build recipe changed');
+    const platform = manifest.recipe?.builder?.platform;
+    if (!builderPlatforms.includes(platform)) throw new Error(`Unknown builder platform ${platform}`);
+    const expected = recipe(root, artifact, platform);
+    if (manifest.recipe.builder.containerfile !== expected.builder.containerfile) throw new Error(`Builder ${containerfile.split('/').pop()} changed`);
+    if (JSON.stringify(manifest.recipe) !== JSON.stringify(expected)) throw new Error('Build recipe changed');
     for (const kind of ['inputs', 'outputs']) {
       const actual = inventory(root, kind, artifact);
       const recorded = manifest[kind];
@@ -170,7 +188,8 @@ function pathMapping(root) {
 }
 
 export function build(root) {
-  const expected = recipe(root);
+  const platform = buildPlatform();
+  const expected = recipe(root, artifacts.crypto, platform);
   const target = resolve(root, process.env.CARGO_TARGET_DIR || 'target');
   for (const [command, version] of [['rustc', expected.rust], ['cargo', expected.rust], ['wasm-bindgen', expected.wasmBindgen]]) {
     const actual = execFileSync(command, ['--version'], { cwd: root, encoding: 'utf8' }).trim();
@@ -204,7 +223,7 @@ export function build(root) {
       const destination = join(root, artifact.directory);
       mkdirSync(destination, { recursive: true });
       for (const name of artifact.outputs) copyFileSync(join(staging, artifact.name, name), join(destination, name));
-      const manifest = { schema: 1, recipe: recipe(root, artifact), inputs, outputs: inventory(root, 'outputs', artifact) };
+      const manifest = { schema: 1, recipe: recipe(root, artifact, platform), inputs, outputs: inventory(root, 'outputs', artifact) };
       const temporary = join(destination, 'manifest.json.tmp');
       writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`);
       renameSync(temporary, join(destination, 'manifest.json'));
@@ -215,12 +234,42 @@ export function build(root) {
   }
 }
 
+// podman, else docker; KAMORI_CONTAINER_ENGINE picks one (CI loads the image into docker).
+function containerEngine() {
+  const engine = process.env.KAMORI_CONTAINER_ENGINE ? findCommand(process.env.KAMORI_CONTAINER_ENGINE) : findCommand('podman') ?? findCommand('docker');
+  if (!engine) throw new Error('The image build needs podman or docker. Without either, run bun run wasm:build:native for an intermediate commit.');
+  return engine;
+}
+
+// Builds the image from the Containerfile (or takes KAMORI_WASM_BUILDER_IMAGE,
+// built from it by CI) and runs the native build inside it on linux/amd64. The
+// repository is mounted at /kamori; Cargo's target directory and home are
+// volumes of their own, so the host's target/ is never shared.
+export function buildInImage(root) {
+  const engine = containerEngine();
+  let image = process.env.KAMORI_WASM_BUILDER_IMAGE;
+  if (!image) {
+    image = `kamori-wasm-builder:${sha256(readFileSync(join(root, containerfile))).slice(0, 12)}`;
+    execFileSync(engine, ['build', '--platform', imagePlatform, '--tag', image, '--file', join(root, containerfile), join(root, dirname(containerfile))],
+      { cwd: root, stdio: 'inherit' });
+  }
+  execFileSync(engine, ['run', '--rm', '--platform', imagePlatform, '--volume', `${root}:/kamori`, '--volume', 'kamori-wasm-target:/kamori/target',
+    '--volume', 'kamori-wasm-cargo:/cargo', '--workdir', '/kamori', '--env', 'CARGO_HOME=/cargo', '--env', 'CARGO_TARGET_DIR=/kamori/target',
+    image, 'bun', 'scripts/web-crypto-wasm.mjs', 'build:native'], { cwd: root, stdio: 'inherit' });
+  check(root);
+  for (const artifact of Object.values(artifacts)) {
+    const recorded = JSON.parse(read(root, `${artifact.directory}/manifest.json`)).recipe.builder.platform;
+    if (recorded !== imagePlatform) throw new Error(`The image build recorded ${recorded}, not ${imagePlatform}: the image did not run on ${imagePlatform}`);
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-    if (process.argv[2] === 'build') build(root);
+    if (process.argv[2] === 'build') buildInImage(root);
+    else if (process.argv[2] === 'build:native') build(root);
     else if (process.argv[2] === 'check') check(root);
-    else throw new Error('Usage: node scripts/web-crypto-wasm.mjs <check|build>');
+    else throw new Error('Usage: node scripts/web-crypto-wasm.mjs <check|build|build:native>');
     console.log(`Web crypto and engine WASM ${process.argv[2]} passed`);
   } catch (error) {
     console.error(error.message);
