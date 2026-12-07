@@ -144,15 +144,16 @@ until you decide:
 
 - **Keep copies.** Nothing changes in Contacts; Kamori no longer updates them.
 - **Remove copies.** On Android, Kamori deletes only a card that consists of
-  its single copy and still holds what Kamori wrote. A card merged with your
-  own contact, or changed since, is left alone and you get its name to delete
-  it yourself. On iPhone, Kamori cannot see whether a copy was linked with
+  a single contact whose content is exactly what Kamori wrote: the same name,
+  phones, emails, addresses, company, website, birthday and note, no photo and
+  nothing else. Deleting such a card loses nothing that is not in Kamori. A
+  card in which anything was added or changed, or which is linked with another
+  contact, is left alone and you get its name to delete it yourself. On iPhone, Kamori cannot see whether a copy was linked with
   your own contact, so it deletes nothing itself and lists the cards instead.
 
 Removal from a cloud is not guaranteed. A deletion on the phone reaches a
 synced account only on its next sync, Google keeps deleted contacts in its
 trash for 30 days, and what other apps or backups already copied stays there.
-Changes you made to a copy in the Contacts app are lost when it is deleted.
 
 ## Editing and deletion in the MVP
 

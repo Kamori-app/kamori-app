@@ -355,6 +355,122 @@ void main() {
       expect(getAll['properties'], contains('identifiers'));
     });
 
+    group('android removal compares everything Kamori wrote', () {
+      const rich = PimItem(
+        spaceId: 'people',
+        resourceId: 'rich',
+        projectionId: 'rich.vcf',
+        headOperationId: 'head',
+        kind: PimItemKind.contact,
+        title: 'Rich Person',
+        completed: false,
+        givenName: 'Rich',
+        familyName: 'Person',
+        phones: [PimLabeledValue(label: 'work', value: '+1 555 0199')],
+        emails: [PimLabeledValue(label: 'home', value: 'rich@example.invalid')],
+        addresses: [
+          PimPostalAddress(
+              label: 'home',
+              street: '1 Main St',
+              locality: 'Town',
+              postalCode: '12345',
+              country: 'Nowhere'),
+        ],
+        organization: 'Acme',
+        jobTitle: 'Engineer',
+        url: 'https://rich.example.invalid',
+        birthday: '1990-05-17',
+      );
+      Map<String, dynamic> address(String street) => {
+            'street': street,
+            'city': 'Town',
+            'postalCode': '12345',
+            'country': 'Nowhere',
+            'label': {'label': 'home'},
+          };
+      void richCard({
+        bool photo = false,
+        bool note = false,
+        bool extraAddress = false,
+      }) {
+        contacts.card('card-rich', 'Rich');
+        contacts.cards['card-rich']!.addAll({
+          'displayName': 'Rich Person',
+          'name': {'first': 'Rich', 'last': 'Person'},
+          'phones': [
+            {
+              'number': '+1 555 0199',
+              // Derived by the system, not something the owner added.
+              'normalizedNumber': '+15550199',
+              'label': {'label': 'work'}
+            }
+          ],
+          'emails': [
+            {
+              'address': 'rich@example.invalid',
+              'label': {'label': 'home'}
+            }
+          ],
+          'addresses': [
+            address('1 Main St'),
+            if (extraAddress) address('2 Owner Rd'),
+          ],
+          'organizations': [
+            {'name': 'Acme', 'jobTitle': 'Engineer'}
+          ],
+          'websites': [
+            {
+              'url': 'https://rich.example.invalid',
+              'label': {'label': 'homepage'}
+            }
+          ],
+          'events': [
+            {
+              'year': 1990,
+              'month': 5,
+              'day': 17,
+              'label': {'label': 'birthday'}
+            }
+          ],
+          if (note)
+            'notes': [
+              {'note': 'Owner note'}
+            ],
+          if (photo) 'photo': {'thumbnail': 'AQID'},
+        });
+      }
+
+      Future<ContactCopyRemoval> remove() async {
+        await _storage.write(key: _contactSetKey, value: '["people"]');
+        await _storage.write(
+            key: _contactMapKey, value: '{"people/rich.vcf":"card-rich"}');
+        return service(ProjectionPlatform.android)
+            .removePausedContactCopies([rich]);
+      }
+
+      test('an exact copy is removed', () async {
+        richCard();
+        final report = await remove();
+        expect(report.removed, 1);
+        expect(contacts.cards, isEmpty);
+      });
+
+      for (final (name, extra) in [
+        ('the owner\'s photo', () => richCard(photo: true)),
+        ('a note', () => richCard(note: true)),
+        ('an extra address', () => richCard(extraAddress: true)),
+      ]) {
+        test('a card that also has $name is kept', () async {
+          extra();
+          final report = await remove();
+          expect(report.removed, 0);
+          expect(report.keptNames, ['Rich Person']);
+          expect(contacts.cards, contains('card-rich'));
+          expect(contacts.methods, isNot(contains('crud.delete')));
+        });
+      }
+    });
+
     test('android removal ends the pause once nothing is left', () async {
       await _storage.write(key: _contactSetKey, value: '["people"]');
       await _storage.write(

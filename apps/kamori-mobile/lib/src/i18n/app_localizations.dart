@@ -130,7 +130,7 @@ class AppLocalizations {
           'Kamori stopped writing to the phone\'s Contacts. The copies it made earlier are still in the phone\'s default contacts account and may have reached Google or iCloud. Your data in Kamori is not affected. Keep the copies or remove them?',
       'contactsRemove.title': 'Remove contact copies?',
       'contactsRemove.android':
-          'Kamori will ask the phone to delete only cards that hold nothing but its own copy. Cards merged with your own contacts or changed since are left alone, and you will get their names. The deletion reaches a synced account on its next sync, and removal from the cloud is not guaranteed: Google, for example, keeps deleted contacts in its trash for 30 days. Changes you made to these copies in Contacts will be lost.',
+          'Kamori will ask the phone to delete only cards that are exactly its own copy: the same name, phones, emails, addresses, company, website, birthday and note that Kamori wrote, no photo and nothing else. A card in which anything was added or changed, or which is linked with another contact, is left alone, and you will get its name. The deletion reaches a synced account on its next sync, and removal from the cloud is not guaranteed: Google, for example, keeps deleted contacts in its trash for 30 days.',
       'contactsRemove.ios':
           'On iPhone, Kamori cannot tell whether a copy was linked with one of your own contacts, so it deletes nothing itself. You will get the names of the cards to delete in Contacts. With iCloud Contacts on, that deletion reaches iCloud too, but removal from the cloud is not guaranteed.',
       'contactsRemoved.title': 'Contact copies',
@@ -396,7 +396,7 @@ class AppLocalizations {
           'Kamori больше не записывает данные в Контакты телефона. Созданные раньше копии остались в аккаунте контактов по умолчанию и могли попасть в Google или iCloud. Ваши данные в Kamori не затронуты. Сохранить копии или удалить их?',
       'contactsRemove.title': 'Удалить копии контактов?',
       'contactsRemove.android':
-          'Kamori попросит телефон удалить только карточки, в которых нет ничего, кроме его копии. Карточки, объединённые с вашими контактами или изменённые после копирования, останутся, и вы получите их список. Удаление дойдёт до синхронизируемого аккаунта при следующей синхронизации, но удаление из облака не гарантировано: например, Google хранит удалённые контакты в корзине 30 дней. Изменения, которые вы вносили в эти копии в Контактах, пропадут.',
+          'Kamori попросит телефон удалить только карточки, которые в точности совпадают с его копией: то же имя, телефоны, почта, адреса, организация, сайт, день рождения и заметка, что записал Kamori, без фото и без чего-либо ещё. Карточка, в которую что-то добавили или в которой что-то изменили, а также связанная с другим контактом, останется, и вы получите её имя. Удаление дойдёт до синхронизируемого аккаунта при следующей синхронизации, но удаление из облака не гарантировано: например, Google хранит удалённые контакты в корзине 30 дней.',
       'contactsRemove.ios':
           'На iPhone Kamori не может определить, связана ли копия с вашим собственным контактом, поэтому сам ничего не удаляет. Вы получите список карточек, которые нужно удалить в Контактах. Если включены контакты iCloud, удаление дойдёт и до iCloud, но удаление из облака не гарантировано.',
       'contactsRemoved.title': 'Копии контактов',

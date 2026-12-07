@@ -310,11 +310,11 @@ class NativeSystemProjectionService implements SystemProjectionService {
         final contactId = mapping[key]!;
         final card = await _findContact(
           contactId,
+          // Every property, the photo included: a card is deleted only when
+          // it holds nothing beyond what Kamori wrote.
           properties: const {
-            ContactProperty.name,
-            ContactProperty.phone,
-            ContactProperty.email,
-            ContactProperty.identifiers,
+            ...ContactProperties.allProperties,
+            ContactProperty.photoThumbnail,
           },
         );
         if (card == null) {
@@ -345,8 +345,8 @@ class NativeSystemProjectionService implements SystemProjectionService {
     );
   }
 
-  /// Whether deleting [card] removes exactly one raw contact that holds what
-  /// Kamori wrote for [item], and nothing of the owner's.
+  /// Whether deleting [card] removes exactly one raw contact whose content is
+  /// exactly what Kamori wrote for [item]: nothing added, nothing changed.
   bool _isSoleKamoriCopy(Contact card, PimItem? item) {
     // iOS links cards without saying which contacts a card is made of, so a
     // delete could take the owner's own contact with it. Only Android lists
@@ -354,27 +354,165 @@ class NativeSystemProjectionService implements SystemProjectionService {
     if (_platform != ProjectionPlatform.android || item == null) return false;
     final rawContacts = card.android?.identifiers?.rawContacts;
     if (rawContacts == null || rawContacts.length != 1) return false;
-    // Copies carry no owner mark. The name and contact methods Kamori wrote
-    // are the evidence that the single raw contact is still the Kamori copy,
-    // not the owner's card that took over its identifier.
-    String text(String? value) => (value ?? '').trim();
-    Set<String> values(Iterable<String> entries) => entries
-        .map((value) => value.trim())
-        .where((value) => value.isNotEmpty)
-        .toSet();
-    const equality = SetEquality<String>();
-    final first = item.givenName.isEmpty ? item.title : item.givenName;
-    return text(card.name?.first) == text(first) &&
-        text(card.name?.last) == text(item.familyName) &&
-        equality.equals(
-          values(card.phones.map((phone) => phone.number)),
-          values(item.phones.map((phone) => phone.value)),
-        ) &&
-        equality.equals(
-          values(card.emails.map((email) => email.address)),
-          values(item.emails.map((email) => email.value)),
-        );
+    // Copies carry no owner mark, and the owner may have merged a Google
+    // contact into the copy. A card whose content equals the Kamori copy in
+    // every property loses nothing when deleted, whoever's raw contact it is.
+    final photo = card.photo;
+    if (photo != null && (photo.thumbnail != null || photo.fullSize != null)) {
+      return false;
+    }
+    final android = card.android;
+    if (android?.isFavorite == true ||
+        android?.sendToVoicemail == true ||
+        (android?.customRingtone?.isNotEmpty ?? false)) {
+      return false;
+    }
+    final expected = _kamoriContact(item);
+    const lists = ListEquality<String>();
+    return _canonical(card.name?.toJson()) ==
+            _canonical(expected.name?.toJson()) &&
+        lists.equals(_canonicalAll(card.phones.map((e) => e.toJson())),
+            _canonicalAll(expected.phones.map((e) => e.toJson()))) &&
+        lists.equals(_canonicalAll(card.emails.map((e) => e.toJson())),
+            _canonicalAll(expected.emails.map((e) => e.toJson()))) &&
+        lists.equals(_canonicalAll(card.addresses.map((e) => e.toJson())),
+            _canonicalAll(expected.addresses.map((e) => e.toJson()))) &&
+        lists.equals(_canonicalAll(card.organizations.map((e) => e.toJson())),
+            _canonicalAll(expected.organizations.map((e) => e.toJson()))) &&
+        lists.equals(_canonicalAll(card.websites.map((e) => e.toJson())),
+            _canonicalAll(expected.websites.map((e) => e.toJson()))) &&
+        lists.equals(_canonicalAll(card.events.map((e) => e.toJson())),
+            _canonicalAll(expected.events.map((e) => e.toJson()))) &&
+        lists.equals(_canonicalAll(card.notes.map((e) => e.toJson())),
+            _canonicalAll(expected.notes.map((e) => e.toJson()))) &&
+        card.socialMedias.isEmpty &&
+        card.relations.isEmpty;
   }
+
+  /// The contact an earlier build wrote for [item] on Android.
+  Contact _kamoriContact(PimItem item) {
+    String? optional(String? value) =>
+        value == null || value.trim().isEmpty ? null : value;
+    final birthday = DateTime.tryParse(item.birthday ?? '');
+    return Contact(
+      name: Name(
+        first: item.givenName.isEmpty ? item.title : item.givenName,
+        middle: optional(item.middleName),
+        last: optional(item.familyName),
+        prefix: optional(item.namePrefix),
+        suffix: optional(item.nameSuffix),
+      ),
+      phones: [
+        for (final phone in item.phones)
+          if (phone.value.trim().isNotEmpty)
+            Phone(number: phone.value.trim(), label: _phoneLabel(phone.label)),
+      ],
+      emails: [
+        for (final email in item.emails)
+          if (email.value.trim().isNotEmpty)
+            Email(address: email.value.trim(), label: _emailLabel(email.label)),
+      ],
+      addresses: [
+        for (final address in item.addresses)
+          Address(
+            street: address.street,
+            city: address.locality,
+            state: address.region,
+            postalCode: address.postalCode,
+            country: address.country,
+            label: _addressLabel(address.label),
+          ),
+      ],
+      organizations: [
+        if (item.organization?.trim().isNotEmpty == true ||
+            item.jobTitle?.trim().isNotEmpty == true)
+          Organization(name: item.organization, jobTitle: item.jobTitle),
+      ],
+      websites: [
+        if (item.url?.trim().isNotEmpty == true) Website(url: item.url!.trim()),
+      ],
+      events: [
+        if (birthday != null)
+          Event(
+            year: birthday.year,
+            month: birthday.month,
+            day: birthday.day,
+            label: const Label(EventLabel.birthday),
+          ),
+      ],
+      notes: [
+        if (item.notes?.trim().isNotEmpty == true)
+          Note(note: item.notes!.trim()),
+      ],
+    );
+  }
+
+  // Values the system derives or attaches by itself; the owner adds none.
+  static const _derivedKeys = {
+    'metadata',
+    'normalizedNumber',
+    'isPrimary',
+    'formatted',
+  };
+
+  /// A stable text for one property: derived and empty values dropped,
+  /// keys sorted, text trimmed.
+  String _canonical(Map<String, dynamic>? json) {
+    if (json == null) return '';
+    Object? clean(Object? value) {
+      if (value is Map) {
+        final keys = value.keys.map((key) => '$key').toList()..sort();
+        final result = <String, Object?>{};
+        for (final key in keys) {
+          if (_derivedKeys.contains(key)) continue;
+          final cleaned = clean(value[key]);
+          if (cleaned == null) continue;
+          result[key] = cleaned;
+        }
+        return result.isEmpty ? null : result;
+      }
+      if (value is String) {
+        final trimmed = value.trim();
+        return trimmed.isEmpty ? null : trimmed;
+      }
+      if (value is List) {
+        final items = value.map(clean).whereType<Object>().toList();
+        return items.isEmpty ? null : items;
+      }
+      return value;
+    }
+
+    return jsonEncode(clean(json));
+  }
+
+  List<String> _canonicalAll(Iterable<Map<String, dynamic>> entries) =>
+      entries.map(_canonical).toList()..sort();
+
+  Label<EmailLabel> _emailLabel(String value) => switch (value.toLowerCase()) {
+        'home' => const Label(EmailLabel.home),
+        'work' => const Label(EmailLabel.work),
+        'mobile' => const Label(EmailLabel.mobile),
+        'school' => const Label(EmailLabel.school),
+        'other' || '' => const Label(EmailLabel.other),
+        _ => Label(EmailLabel.custom, value),
+      };
+
+  Label<PhoneLabel> _phoneLabel(String value) => switch (value.toLowerCase()) {
+        'home' => const Label(PhoneLabel.home),
+        'work' => const Label(PhoneLabel.work),
+        'mobile' || 'cell' => const Label(PhoneLabel.mobile),
+        'fax' => const Label(PhoneLabel.workFax),
+        'other' || '' => const Label(PhoneLabel.other),
+        _ => Label(PhoneLabel.custom, value),
+      };
+
+  Label<AddressLabel> _addressLabel(String value) =>
+      switch (value.toLowerCase()) {
+        'home' => const Label(AddressLabel.home),
+        'work' => const Label(AddressLabel.work),
+        'other' || '' => const Label(AddressLabel.other),
+        _ => Label(AddressLabel.custom, value),
+      };
 
   String _cardName(Contact card) {
     final display = card.displayName?.trim();
