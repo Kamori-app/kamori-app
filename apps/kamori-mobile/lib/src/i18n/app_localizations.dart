@@ -328,7 +328,7 @@ class AppLocalizations {
       'stopReason.read_too_slow':
           'The connection is too slow for an entry of this space; Kamori tries again later',
       'logoutNotConfirmed':
-          'Signed out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.',
+          'Signed out on this device, but the server did not confirm it. Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.',
       'heldEditsTitle': 'Edits not sent',
       'heldEditsEmpty': 'No edits are held',
       'heldEditChange': 'Change',
@@ -629,7 +629,7 @@ class AppLocalizations {
       'stopReason.read_too_slow':
           'Соединение слишком медленное для записи этого пространства; Kamori повторит попытку позже',
       'logoutNotConfirmed':
-          'Выход выполнен на этом устройстве, но сервер его не подтвердил. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.',
+          'Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.',
       'heldEditsTitle': 'Неотправленные правки',
       'heldEditsEmpty': 'Задержанных правок нет',
       'heldEditChange': 'Изменение',

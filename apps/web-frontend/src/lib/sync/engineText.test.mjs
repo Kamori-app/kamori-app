@@ -218,6 +218,9 @@ describe("what a log out says", () => {
     // The expiry of a session slides with every use: it is never said to end by itself.
     expect(logoutText(false, "none", "en")).toContain("If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.");
     expect(logoutText(false, "none", "ru")).toContain("Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.");
+    // The page sends the logout again (pendingLogout.ts), and says so first.
+    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device, but the server did not confirm it. Kamori ends the session on the server when it answers. If nobody uses");
+    expect(logoutText(false, "none", "ru")).toStartWith("Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере, когда тот ответит. Если сеансом");
     expect(logoutText(false, "none", "en")).not.toContain("closes by itself");
     expect(logoutText(false, "none", "ru")).not.toContain("закроется сам");
     expect(logoutText(false, "none", "en")).not.toContain("Logged out.");

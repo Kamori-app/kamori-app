@@ -794,7 +794,7 @@ test("a sign-out with an ended engine client still signs out the account's other
   expect(await second.evaluate(() => (window as any).durability.vault.activeWebVaultScope())).toBe("");
 });
 
-const LOGOUT_PENDING_SAYS = "Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.";
+const LOGOUT_PENDING_SAYS = "Logged out on this device, but the server did not confirm it. Kamori ends the session on the server when it answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.";
 const NEXT_SIGN_IN_SAYS = "This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.";
 const UNSENT_SAYS = "Edits not sent yet stay on this device and are sent after your next sign-in in this browser.";
 

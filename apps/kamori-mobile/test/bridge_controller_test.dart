@@ -3170,6 +3170,15 @@ void main() {
         startsWith(
             'Выход выполнен на этом устройстве, но сервер его не подтвердил.'),
       );
+      // The queued revocation is sent at the next start, and the notice says so.
+      expect(
+        const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
+        contains('Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses'),
+      );
+      expect(
+        const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
+        contains('Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом'),
+      );
       // The expiry of a session slides with every use: it is never said to end by
       // itself, and the list of sessions on the web is named.
       expect(

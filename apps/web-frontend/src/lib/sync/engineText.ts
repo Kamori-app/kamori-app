@@ -148,8 +148,8 @@ export type UnsentAtLogout = "none" | "some" | "unknown";
 export const LOGOUT_TEXT: Record<"confirmed" | "pending" | "nextSignIn" | "unsent" | "maybeUnsent", Phrase> = {
   confirmed: { en: "Logged out.", ru: "Вы вышли из аккаунта." },
   pending: {
-    en: "Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.",
-    ru: "Выход выполнен на этом устройстве, но сервер его не подтвердил. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.",
+    en: "Logged out on this device, but the server did not confirm it. Kamori ends the session on the server when it answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.",
+    ru: "Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере, когда тот ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.",
   },
   nextSignIn: {
     en: "This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.",
