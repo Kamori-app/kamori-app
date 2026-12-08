@@ -784,6 +784,16 @@ class BridgeController extends Notifier<BridgeState> {
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       await _hydrateRefreshTokenIntoRuntime();
+      // The core may hold a newer key than this list: another device rotated it, and
+      // a rebuild took it. Provisioning brings the list to the core's key first.
+      await _ensureProvisioningSecrets();
+      collection = state.collections
+          .where((item) => item.id == collectionId)
+          .firstOrNull;
+      if (collection == null) {
+        state = state.copyWith(isBusy: false, error: 'Collection not found.');
+        return null;
+      }
       final issued = await _rustBridge.createInviteCode(
         collectionId: collection.id,
         collectionKey: collection.cmk,

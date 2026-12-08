@@ -438,9 +438,13 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required List<int> collectionKey,
     required int ttlMinutes,
   }) async {
+    inviteKeys.add((collectionKey, provisionCalls));
     if (inviteError case final error?) throw error;
     return issuedInviteCode;
   }
+
+  /// The key each invite was asked with, and how many provisionings preceded it.
+  final List<(List<int>, int)> inviteKeys = [];
 
   /// Thrown by the next invites and space creations, as the core's error text.
   Object? inviteError;
@@ -3167,6 +3171,49 @@ void main() {
       expect(rotated.historyStartSeq, 0);
       expect(rotated.currentStateStartSeq, 4);
       expect(rotated.cmk, everyElement(2));
+    });
+
+    test('an invite provisions first and uses the key the core holds',
+        () async {
+      // Another device of the owner rotated the key; the core took the new epoch's
+      // key during a rebuild that then failed. Dart still has the old one.
+      final bridge = _FakeRustBridgeApi()
+        ..provisionedCollections = [
+          CollectionEntry(
+              id: 'space-1', name: 'Family', cmk: List.filled(32, 1)),
+        ]
+        ..issuedInviteCode = IssuedInviteCode(
+          code: 'ABCD-EFGH-JKLM-NPQR',
+          ttlMinutes: 60,
+          keyEpoch: 3,
+          currentStateStartSeq: 9,
+          collectionKey: List.filled(32, 3),
+        );
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      bridge.provisionedCollections = [
+        CollectionEntry(
+            id: 'space-1',
+            name: 'Family',
+            cmk: List.filled(32, 2),
+            keyEpoch: 2),
+      ];
+      final before = bridge.provisionCalls;
+
+      final issued = await controller.createInviteCode(
+          collectionId: 'space-1', ttlMinutes: 30);
+
+      expect(container.read(bridgeControllerProvider).error, isNull);
+      expect(issued, isNotNull);
+      final (key, provisioned) = bridge.inviteKeys.single;
+      expect(provisioned, greaterThan(before));
+      expect(key, List.filled(32, 2));
+      final collection =
+          container.read(bridgeControllerProvider).collections.single;
+      expect(collection.keyEpoch, 3);
+      expect(collection.cmk, List.filled(32, 3));
     });
 
     test('invite quota phrase', () async {
