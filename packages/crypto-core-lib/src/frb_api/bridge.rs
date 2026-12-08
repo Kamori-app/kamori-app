@@ -264,6 +264,7 @@ pub(super) fn sync_result(
                     SyncStopReason::Offline
                         | SyncStopReason::RateLimited
                         | SyncStopReason::Unavailable
+                        | SyncStopReason::ReadTooSlow
                 );
             }
             None => {}

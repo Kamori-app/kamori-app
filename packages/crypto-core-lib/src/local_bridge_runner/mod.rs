@@ -11,6 +11,7 @@ mod durability_tests;
 #[cfg(feature = "local-bridge")]
 mod listener;
 mod outbox;
+pub(crate) mod reads;
 pub(crate) mod rt;
 pub(crate) mod sqlite;
 mod sync;
@@ -266,6 +267,7 @@ impl LocalBridgeRunner {
                 device_identity: RwLock::new(device_identity),
                 outbox_flush_lock: Mutex::new(()),
                 sync_cycle_lock: Mutex::new(()),
+                page_limit: std::sync::atomic::AtomicU32::new(reads::PAGE_LIMIT),
                 passes: Arc::new(RwLock::new(())),
                 #[cfg(feature = "local-bridge")]
                 background: std::sync::Mutex::default(),
@@ -1080,6 +1082,9 @@ pub(crate) struct LocalBridgeState {
     device_identity: RwLock<Option<LocalDeviceIdentity>>,
     outbox_flush_lock: Mutex<()>,
     sync_cycle_lock: Mutex<()>,
+    /// How many operations a page of the log is asked for: smaller after a cut read,
+    /// growing back after each page that came through. Kept for the runner's life.
+    page_limit: std::sync::atomic::AtomicU32,
     /// Held for reading by everything that sends, and for writing to wait for its end.
     passes: Arc<RwLock<()>>,
     #[cfg(feature = "local-bridge")]

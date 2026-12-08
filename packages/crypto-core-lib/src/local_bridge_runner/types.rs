@@ -521,10 +521,13 @@ pub enum SyncStopReason {
     InvalidHistory,
     /// The local cache could not be read or written.
     Storage,
+    /// One entry of the log could not be received within the server's time: the link
+    /// is too slow for it. Tried again like any temporary stop; nothing is lost.
+    ReadTooSlow,
 }
 
 impl SyncStopReason {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Offline,
         Self::RateLimited,
         Self::Unavailable,
@@ -535,6 +538,7 @@ impl SyncStopReason {
         Self::MissingKey,
         Self::InvalidHistory,
         Self::Storage,
+        Self::ReadTooSlow,
     ];
 
     /// The stable code the app shows and stores.
@@ -555,6 +559,7 @@ impl SyncStopReason {
             Self::MissingKey => "missing_key",
             Self::InvalidHistory => "invalid_history",
             Self::Storage => "storage",
+            Self::ReadTooSlow => "read_too_slow",
         }
     }
 

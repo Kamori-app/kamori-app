@@ -70,6 +70,17 @@ struct CloudState {
     seen: Vec<(String, Option<String>)>,
     /// What the answers of `/operations` say about the log of a space.
     storage: HashMap<Uuid, serde_json::Value>,
+    /// The `limit` of every read of the log, in order.
+    limits: Vec<u64>,
+    /// So many reads of the log are cut in the middle of their body.
+    cut_reads: usize,
+    /// Every request to `/operations` takes a while, so that overlapping ones are seen.
+    slow_operations: bool,
+    /// Reads and uploads of the log being answered now, and the most there were at once.
+    reading: usize,
+    most_reading: usize,
+    appending: usize,
+    most_appending: usize,
 }
 
 struct Cloud {
@@ -233,6 +244,25 @@ fn answer(state: &StdMutex<CloudState>, request: &Request) -> Reply {
     }) {
         return Reply::kamori_error(401, "unauthenticated");
     }
+    if request.path.starts_with("/operations") && state.lock().unwrap().slow_operations {
+        let write = request.path == "/operations";
+        {
+            let mut state = state.lock().unwrap();
+            let state = &mut *state;
+            let (now, most) = match write {
+                true => (&mut state.appending, &mut state.most_appending),
+                false => (&mut state.reading, &mut state.most_reading),
+            };
+            *now += 1;
+            *most = (*most).max(*now);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let mut state = state.lock().unwrap();
+        match write {
+            true => state.appending -= 1,
+            false => state.reading -= 1,
+        }
+    }
     if request.path == "/operations" {
         let silent = state.lock().unwrap().silent_write.clone();
         if let Some((operation_id, answer)) = silent
@@ -287,15 +317,23 @@ fn answer_read(state: &mut CloudState, path: &str) -> Reply {
     let query = url.query_pairs().collect::<HashMap<_, _>>();
     let space_id = query["space_id"].parse().unwrap();
     let since = query["since"].parse().unwrap();
+    let limit: u64 = query["limit"].parse().unwrap();
     state.requests.push(("GET", space_id));
+    state.limits.push(limit);
     let log = state.log.get(&space_id).cloned().unwrap_or_default();
     let newer = log.into_iter().filter(|stored| stored.space_seq > since);
-    let operations = newer.take(2).collect::<Vec<_>>();
-    ok(&Page {
+    let operations = newer.take(limit.min(2) as usize).collect::<Vec<_>>();
+    let page = ok(&Page {
         next_cursor: operations.last().map_or(since, |last| last.space_seq),
         operations,
         storage: state.storage.get(&space_id).cloned(),
-    })
+    });
+    if state.cut_reads > 0 {
+        state.cut_reads -= 1;
+        let half = page.body.len() / 2;
+        return page.cut_at(half);
+    }
+    page
 }
 
 fn uploaded_edit(body: &[u8]) -> OperationEnvelopeV1 {
@@ -3156,4 +3194,151 @@ async fn a_device_offline_through_it_keeps_its_local_items() {
     );
     online.remove();
     offline.remove();
+}
+
+/// Remote edits in a space, one stream each.
+fn remote_edits(cloud: &Cloud, space_id: Uuid, count: u128) -> Vec<Uuid> {
+    (0..count)
+        .map(|n| cloud.remote_edit(space_id, 1, Uuid::from_u128(0x500 + n), None, "Remote"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_core_asks_for_the_servers_page_limit() {
+    let cloud = Cloud::start();
+    remote_edits(&cloud, FIRST, 5);
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let limits = cloud.state().limits.clone();
+    assert!(limits.len() > 1, "{limits:?}");
+    assert!(limits.iter().all(|limit| *limit == 200), "{limits:?}");
+    device.remove();
+}
+
+#[tokio::test]
+async fn a_cut_read_is_retried_with_half_the_limit() {
+    let cloud = Cloud::start();
+    remote_edits(&cloud, FIRST, 2);
+    cloud.state().cut_reads = 3;
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    let reports = device.sync(NOW).await;
+    assert!(reports[&FIRST].stopped.is_none(), "{reports:?}");
+    assert_eq!(reports[&FIRST].applied, 2);
+    assert_eq!(cloud.state().limits[..4], [200, 100, 50, 25]);
+
+    // Three times in a pass: the fourth cut ends it, and the next pass goes on halving.
+    remote_edits(&cloud, FIRST, 1);
+    cloud.state().limits.clear();
+    cloud.state().cut_reads = 4;
+    let reports = device.sync(NOW).await;
+    let stop = reports[&FIRST].stopped.clone().expect("the pass stopped");
+    assert_eq!(stop.reason, SyncStopReason::Unavailable);
+    // The first pass ended at 25 and grew back twice, to 100.
+    assert_eq!(cloud.state().limits, [100, 50, 25, 12]);
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.state().limits[4], 6);
+    device.remove();
+}
+
+#[tokio::test]
+async fn the_page_limit_grows_back_after_a_full_page() {
+    let cloud = Cloud::start();
+    remote_edits(&cloud, FIRST, 8);
+    cloud.state().cut_reads = 3;
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    assert_eq!(
+        cloud.state().limits,
+        [200, 100, 50, 25, 50, 100, 200, 200],
+        "one bad minute does not leave the run at small pages"
+    );
+    device.remove();
+}
+
+#[tokio::test]
+async fn a_cut_single_row_stops_with_read_too_slow_and_keeps_edits() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.sync_fully(NOW).await;
+    let remote = remote_edits(&cloud, FIRST, 2);
+    let mine = device.edit(FIRST, ITEM, "Mine").await;
+    cloud.state().limits.clear();
+    cloud.state().cut_reads = usize::MAX;
+
+    let first = device.sync(NOW).await[&FIRST].stopped.clone().unwrap();
+    assert_eq!(first.reason, SyncStopReason::Unavailable);
+    let second = device.sync(NOW).await[&FIRST].stopped.clone().unwrap();
+    assert_eq!(second.reason, SyncStopReason::ReadTooSlow, "{second:?}");
+    assert_eq!(second.reason.code(), "read_too_slow");
+    assert_eq!(cloud.state().limits, [200, 100, 50, 25, 12, 6, 3, 1]);
+    // Stored like any stop, and nothing local is gone: the edit still waits.
+    let status = device.status(FIRST).await;
+    assert_eq!(status.stopped, Some(SyncStopReason::ReadTooSlow));
+    assert_eq!(status.pending, 1);
+    assert_eq!(device.queued(), [mine]);
+    assert!(cloud.take_uploads().is_empty());
+
+    // On a better link the same pass goes on from where it was.
+    cloud.state().cut_reads = 0;
+    let reports = device.sync(NOW).await;
+    assert!(reports[&FIRST].stopped.is_none(), "{reports:?}");
+    // Both remote edits, which the cut reads had not moved past, and the own one back.
+    assert_eq!(reports[&FIRST].applied, remote.len() as u64 + 1);
+    assert_eq!(cloud.take_uploads(), [mine]);
+    assert_eq!(device.status(FIRST).await.stopped, None);
+    device.remove();
+}
+
+/// Overlapping sync, sending and a sync of one space.
+async fn busy_device(cloud: &Cloud) -> Device {
+    for space_id in [FIRST, SECOND, THIRD] {
+        remote_edits(cloud, space_id, 4);
+    }
+    let device = cloud.device();
+    for space_id in [FIRST, SECOND, THIRD] {
+        device.register(space_id, 1).await;
+    }
+    device.sync_fully(NOW).await;
+    for space_id in [FIRST, SECOND, THIRD] {
+        device.edit(space_id, ITEM, "Mine").await;
+        device.edit(space_id, OTHER_ITEM, "Mine too").await;
+    }
+    remote_edits(cloud, SECOND, 3);
+    cloud.state().slow_operations = true;
+    let runner = &device.runner;
+    let (all, _, one) = tokio::join!(
+        runner.sync_spaces(),
+        runner.send_pending(),
+        runner.sync_space(SECOND)
+    );
+    assert!(
+        all.values().all(|report| report.stopped.is_none()),
+        "{all:?}"
+    );
+    assert!(one.stopped.is_none(), "{one:?}");
+    device
+}
+
+/// The server keeps at most four budgeted reads of a session; the engine needs one.
+#[tokio::test]
+async fn the_engine_reads_one_page_at_a_time() {
+    let cloud = Cloud::start();
+    let device = busy_device(&cloud).await;
+    assert!(cloud.state().limits.len() > 3);
+    assert_eq!(cloud.state().most_reading, 1);
+    device.remove();
+}
+
+/// The server takes two large uploads of a session at once, and a rotation needs one.
+#[tokio::test]
+async fn the_engine_appends_one_edit_at_a_time() {
+    let cloud = Cloud::start();
+    let device = busy_device(&cloud).await;
+    assert_eq!(cloud.take_uploads().len(), 6);
+    assert_eq!(cloud.state().most_appending, 1);
+    device.remove();
 }

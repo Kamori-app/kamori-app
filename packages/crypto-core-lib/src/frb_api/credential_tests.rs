@@ -3271,7 +3271,8 @@ mod sync_result_tests {
             assert!(!result.retry_later, "{reason:?}");
             assert_eq!(result.applied, 4);
         }
-        for reason in [Offline, RateLimited, Unavailable] {
+        // A link too slow for one entry is tried again with the normal pause.
+        for reason in [Offline, RateLimited, Unavailable, ReadTooSlow] {
             let result = sync_result(reports(&[None, Some(reason)])).unwrap();
             assert!(result.retry_later, "{reason:?}");
         }

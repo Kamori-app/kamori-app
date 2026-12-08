@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, MaybeSend, SpaceStatus,
-    SpaceSyncReport, SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox,
+    SpaceSyncReport, SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox, reads,
     sync_scope,
 };
 use crate::operation_envelope::OperationEnvelopeV1;
@@ -451,9 +451,11 @@ impl LocalBridgeState {
         let directory = std::sync::Arc::new(directory);
         let cursor = self.load_last_seq(&sync_scope(space_id)).await;
         let mut cursor = cursor.map_err(stop)?;
+        let mut cuts = 0;
         loop {
-            let page = self.cloud.fetch_operations(space_id, cursor).await;
-            let page = page.map_err(stop)?;
+            let Some(page) = self.fetch_page(space_id, cursor, &mut cuts).await? else {
+                continue;
+            };
             let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
             let (directory, now_ms) = (directory.clone(), self.clock.now_ms());
             let outcome = self
@@ -479,6 +481,45 @@ impl LocalBridgeState {
             }
             cursor = outcome.cursor;
             keys = self.space_keys(space_id).await?;
+        }
+    }
+
+    /// One page of the log, or none when a cut read is to be tried again with a smaller
+    /// page. A cut halves the page for the rest of the run, at most
+    /// [`reads::CUT_RETRIES_PER_PASS`] times in a pass; then the pass stops as after any
+    /// temporary failure. A page that came through doubles it again, up to
+    /// [`reads::PAGE_LIMIT`]. A cut page of one operation cannot be made smaller: it is
+    /// [`SyncStopReason::ReadTooSlow`]. Nothing is written for a cut read.
+    async fn fetch_page(
+        &self,
+        space_id: Uuid,
+        cursor: u64,
+        cuts: &mut u32,
+    ) -> Result<Option<cloud::CloudOperationsPage>, SyncStop> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let limit = self.page_limit.load(Relaxed).clamp(1, reads::PAGE_LIMIT);
+        match self.cloud.fetch_operations(space_id, cursor, limit).await {
+            Ok(page) => {
+                let grown = limit.saturating_mul(2).min(reads::PAGE_LIMIT);
+                self.page_limit.store(grown, Relaxed);
+                Ok(Some(page))
+            }
+            Err(error) if error.downcast_ref::<reads::ReadCut>().is_some() => {
+                if limit <= 1 {
+                    return Err(SyncStop {
+                        reason: SyncStopReason::ReadTooSlow,
+                        message: format!("one operation of the log did not come through: {error}"),
+                    });
+                }
+                self.page_limit.store((limit / 2).max(1), Relaxed);
+                *cuts += 1;
+                if *cuts > reads::CUT_RETRIES_PER_PASS {
+                    return Err(stop(error));
+                }
+                warn!(%space_id, limit, "a page of the log was cut; asking for a smaller one");
+                Ok(None)
+            }
+            Err(error) => Err(stop(error)),
         }
     }
 

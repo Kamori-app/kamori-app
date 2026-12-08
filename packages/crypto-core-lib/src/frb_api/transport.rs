@@ -3,9 +3,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
 use crate::local_bridge_runner::cloud::{
-    CloudError, check_response, decode_msgpack as decode_msgpack_typed, refresh_failure, request_failure,
-    with_operation,
+    CloudError, check_answer, check_response, decode_msgpack as decode_msgpack_typed,
+    decode_msgpack_bytes, refresh_failure, request_failure, with_operation,
 };
+use crate::local_bridge_runner::reads::{self, BUSY_ATTEMPTS, ReadTiming};
 
 use super::types::{MobileRefreshRequest, MobileRefreshResponse};
 
@@ -50,13 +51,34 @@ pub(super) async fn decode_msgpack<T: DeserializeOwned>(
 
 type Rotated = Option<(String, String)>;
 
-/// Turns a non-success response into the shared typed error, keeping the status
-/// in the text. Callers find the type with `downcast_ref::<CloudError>()`.
-async fn checked(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
-    let status = response.status();
-    check_response(response)
-        .await
-        .map_err(|error| with_operation(error, &status.to_string()))
+/// Sends a request and turns a non-success response into the shared typed error,
+/// keeping the status in the text. Callers find the type with
+/// `downcast_ref::<CloudError>()`. A read (`read` given) has the deadlines of
+/// [`reads`] and waits out `server_busy`, at most [`BUSY_ATTEMPTS`] sends.
+async fn send_checked(
+    request: impl Fn() -> reqwest::RequestBuilder,
+    read: Option<&ReadTiming>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut attempt = 1;
+    loop {
+        let response = match read {
+            Some(timing) => reads::send_read(request(), timing, "request").await?,
+            None => request()
+                .send()
+                .await
+                .map_err(|error| request_failure(error, "request"))?,
+        };
+        let status = response.status();
+        match (check_answer(response).await, read) {
+            (Ok(response), _) => return Ok(response),
+            (Err((_, Some(busy))), Some(timing)) if attempt < BUSY_ATTEMPTS => {
+                let pause = timing.busy_pause(busy.retry_after);
+                crate::local_bridge_runner::rt::sleep(pause).await;
+                attempt += 1;
+            }
+            (Err((error, _)), _) => return Err(with_operation(error, &status.to_string())),
+        }
+    }
 }
 
 fn session_ended(error: &anyhow::Error) -> bool {
@@ -125,13 +147,10 @@ async fn send_with_auth_refresh(
     access_token: &str,
     refresh_token: Option<&str>,
     build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
+    read: Option<&ReadTiming>,
 ) -> anyhow::Result<(reqwest::Response, Rotated)> {
     let http = mobile_http_client().map_err(anyhow::Error::msg)?;
-    let first = build(&http, access_token)
-        .send()
-        .await
-        .map_err(|error| request_failure(error, "request"))?;
-    match checked(first).await {
+    match send_checked(|| build(&http, access_token), read).await {
         Ok(response) => Ok((response, None)),
         Err(error) if session_ended(&error) => {
             let Some(refresh_token) = refresh_token else {
@@ -139,14 +158,8 @@ async fn send_with_auth_refresh(
             };
             let (new_access_token, new_refresh_token) =
                 rotate_tokens(&http, cloud_base_url, refresh_token).await?;
-            let retried = build(&http, &new_access_token)
-                .send()
-                .await
-                .map_err(|error| request_failure(error, "request"))?;
-            Ok((
-                checked(retried).await?,
-                Some((new_access_token, new_refresh_token)),
-            ))
+            let retried = send_checked(|| build(&http, &new_access_token), read).await?;
+            Ok((retried, Some((new_access_token, new_refresh_token))))
         }
         Err(error) => Err(error),
     }
@@ -162,18 +175,20 @@ pub(super) async fn post_msgpack_with_auth_refresh<T>(
 where
     T: DeserializeOwned,
 {
+    let build = |http: &Client, token: &str| {
+        http.post(endpoint(cloud_base_url, path))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+            .body(body.clone())
+    };
     let (response, rotated) =
-        send_with_auth_refresh(cloud_base_url, access_token, refresh_token, |http, token| {
-            http.post(endpoint(cloud_base_url, path))
-                .bearer_auth(token)
-                .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-                .body(body.clone())
-        })
-        .await?;
+        send_with_auth_refresh(cloud_base_url, access_token, refresh_token, build, None).await?;
     Ok((decode_msgpack_typed(response).await?, rotated))
 }
 
+/// A `GET` under the rules of every read ([`reads`]): `server_busy` waited out, and
+/// the body given the server's deadline.
 pub(super) async fn get_msgpack_with_auth_refresh<T>(
     cloud_base_url: &str,
     path: &str,
@@ -183,14 +198,36 @@ pub(super) async fn get_msgpack_with_auth_refresh<T>(
 where
     T: DeserializeOwned,
 {
+    get_msgpack_with_auth_refresh_timed(
+        cloud_base_url,
+        path,
+        access_token,
+        refresh_token,
+        ReadTiming::REAL,
+    )
+    .await
+}
+
+pub(super) async fn get_msgpack_with_auth_refresh_timed<T>(
+    cloud_base_url: &str,
+    path: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    timing: ReadTiming,
+) -> anyhow::Result<(T, Rotated)>
+where
+    T: DeserializeOwned,
+{
+    let build = |http: &Client, token: &str| {
+        http.get(endpoint(cloud_base_url, path))
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+    };
     let (response, rotated) =
-        send_with_auth_refresh(cloud_base_url, access_token, refresh_token, |http, token| {
-            http.get(endpoint(cloud_base_url, path))
-                .bearer_auth(token)
-                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        })
-        .await?;
-    Ok((decode_msgpack_typed(response).await?, rotated))
+        send_with_auth_refresh(cloud_base_url, access_token, refresh_token, build, Some(&timing))
+            .await?;
+    let body = reads::read_body(response, &timing).await?;
+    Ok((decode_msgpack_bytes(&body)?, rotated))
 }
 
 pub(super) async fn delete_msgpack_with_auth_refresh<T>(
@@ -202,13 +239,13 @@ pub(super) async fn delete_msgpack_with_auth_refresh<T>(
 where
     T: DeserializeOwned,
 {
+    let build = |http: &Client, token: &str| {
+        http.delete(endpoint(cloud_base_url, path))
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+    };
     let (response, rotated) =
-        send_with_auth_refresh(cloud_base_url, access_token, refresh_token, |http, token| {
-            http.delete(endpoint(cloud_base_url, path))
-                .bearer_auth(token)
-                .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-        })
-        .await?;
+        send_with_auth_refresh(cloud_base_url, access_token, refresh_token, build, None).await?;
     Ok((decode_msgpack_typed(response).await?, rotated))
 }
 
@@ -648,14 +685,7 @@ mod rotation_tests {
             if replies.len() > 1 {
                 replies.pop_front().unwrap()
             } else {
-                let last = replies.front().unwrap();
-                Reply {
-                    status: last.status,
-                    content_type: last.content_type,
-                    body: last.body.clone(),
-                    delay: last.delay,
-                    headers: last.headers.clone(),
-                }
+                replies.front().unwrap().clone()
             }
         });
         (server, bodies)
@@ -800,5 +830,108 @@ mod rotation_tests {
         ));
         assert!(started.elapsed() < UNIT * 60);
         assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+}
+
+/// The phone's own reads follow the sync's rules (`local_bridge_runner::reads`).
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod read_tests {
+    use super::*;
+    use crate::local_bridge_runner::{
+        cloud::test_server::{Reply, Server},
+        reads::{ReadCut, ReadTiming},
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    type Answer = std::collections::BTreeMap<String, serde_json::Value>;
+
+    const UNIT: Duration = Duration::from_millis(10);
+
+    fn timing() -> ReadTiming {
+        ReadTiming {
+            second: UNIT,
+            jitter: || 0.0,
+        }
+    }
+
+    fn scripted(replies: Vec<Reply>) -> (Server, Arc<Mutex<Vec<Instant>>>) {
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let seen = arrivals.clone();
+        let replies = Mutex::new(std::collections::VecDeque::from(replies));
+        let server = Server::start(move |_| {
+            seen.lock().unwrap().push(Instant::now());
+            let mut replies = replies.lock().unwrap();
+            if replies.len() > 1 {
+                replies.pop_front().unwrap()
+            } else {
+                replies.front().unwrap().clone()
+            }
+        });
+        (server, arrivals)
+    }
+
+    async fn get(server: &Server) -> anyhow::Result<Answer> {
+        get_msgpack_with_auth_refresh_timed::<Answer>(
+            &server.endpoint,
+            "/spaces",
+            "A0",
+            None,
+            timing(),
+        )
+        .await
+        .map(|(answer, _)| answer)
+    }
+
+    fn busy() -> Reply {
+        Reply::kamori_error(503, "server_busy").header("Retry-After", "1")
+    }
+
+    fn spaces() -> Reply {
+        Reply::msgpack(200, &serde_json::json!({"spaces": []}))
+    }
+
+    fn large() -> Reply {
+        let filler = serde_bytes::ByteBuf::from(vec![7; 40_000]);
+        Reply::new(
+            200,
+            "application/msgpack",
+            rmp_serde::to_vec_named(&serde_json::json!({"spaces": [], "filler": filler})).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_transport_waits_out_a_busy_read() {
+        let (server, arrivals) = scripted(vec![busy(), spaces()]);
+        get(&server).await.unwrap();
+        let arrivals = arrivals.lock().unwrap().clone();
+        assert_eq!(arrivals.len(), 2);
+        assert!(arrivals[1] - arrivals[0] >= UNIT * 5);
+
+        let (server, arrivals) = scripted(vec![busy()]);
+        let error = get(&server).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CloudError>(),
+            Some(CloudError::Unavailable)
+        ));
+        assert_eq!(arrivals.lock().unwrap().len(), 3);
+
+        let proxy = Reply::new(503, "text/html", b"<html>busy</html>".to_vec());
+        let (server, arrivals) = scripted(vec![proxy]);
+        get(&server).await.unwrap_err();
+        assert_eq!(arrivals.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_transport_gives_a_read_the_servers_deadline() {
+        let (server, _) = scripted(vec![large().paced(4_000, UNIT * 3)]);
+        let started = Instant::now();
+        get(&server).await.unwrap();
+        assert!(started.elapsed() >= UNIT * 25);
+
+        let (server, _) = scripted(vec![large().paced(21_000, UNIT * 80)]);
+        let error = get(&server).await.unwrap_err();
+        assert!(error.downcast_ref::<ReadCut>().is_some(), "{error:?}");
     }
 }
