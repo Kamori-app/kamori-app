@@ -433,8 +433,9 @@ class BridgeController extends Notifier<BridgeState> {
             cloudBaseUrl: state.cloudBaseUrl,
             refreshToken: current ?? refreshToken,
           );
-          serverWarning =
-              'Signed out locally. Server session revocation will retry when online.';
+          // No answer or a failure of the server's own (Kamori's 401 is a
+          // confirmed logout): the session may still be live on the server.
+          serverWarning = 'logoutNotConfirmed';
         }
       }
       await _clearRefreshTokenState();

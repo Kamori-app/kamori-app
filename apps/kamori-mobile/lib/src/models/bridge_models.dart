@@ -119,7 +119,10 @@ enum SyncStopReason {
   spaceTrashed('space_trashed'),
   missingKey('missing_key'),
   invalidHistory('invalid_history'),
-  storage('storage');
+  storage('storage'),
+
+  /// One entry of the log did not come through in the server's time, even alone.
+  readTooSlow('read_too_slow');
 
   const SyncStopReason(this.wireName);
 

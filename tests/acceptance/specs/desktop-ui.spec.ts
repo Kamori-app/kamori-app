@@ -468,6 +468,7 @@ test("every stop reason has its own words in both languages", async ({ page }) =
     access_lost: ["Access to the space was removed", "Доступ к пространству закрыт"], space_trashed: ["The space is in the trash", "Пространство в корзине"],
     missing_key: ["The key of the space is missing", "Нет ключа пространства"], invalid_history: ["The history of the space cannot be verified", "Историю пространства не удаётся проверить"],
     storage: ["Local data could not be read or written", "Не удалось прочитать или записать локальные данные"],
+    read_too_slow: ["The connection is too slow for an entry of this space", "Соединение слишком медленное для записи этого пространства"],
   };
   const ipc = await desktop(page, true, true);
   ipc.setStates(Object.keys(reasons).map(code => space({ space_id: code, name: `Space ${code}`, stopped: code })));

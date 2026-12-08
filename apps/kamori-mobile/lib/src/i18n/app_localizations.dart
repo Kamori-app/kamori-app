@@ -325,6 +325,10 @@ class AppLocalizations {
       'stopReason.invalid_history':
           'The history of the space cannot be verified',
       'stopReason.storage': 'Local data could not be read or written',
+      'stopReason.read_too_slow':
+          'The connection is too slow for an entry of this space; Kamori tries again later',
+      'logoutNotConfirmed':
+          'Signed out on this device, but the server did not confirm it. Kamori ends the session on the server the next time the app starts and the server answers; otherwise the session closes by itself when it expires.',
       'heldEditsTitle': 'Edits not sent',
       'heldEditsEmpty': 'No edits are held',
       'heldEditChange': 'Change',
@@ -622,6 +626,10 @@ class AppLocalizations {
       'stopReason.invalid_history': 'Историю пространства не удаётся проверить',
       'stopReason.storage':
           'Не удалось прочитать или записать локальные данные',
+      'stopReason.read_too_slow':
+          'Соединение слишком медленное для записи этого пространства; Kamori повторит попытку позже',
+      'logoutNotConfirmed':
+          'Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит; иначе сеанс закроется сам, когда истечёт его срок.',
       'heldEditsTitle': 'Неотправленные правки',
       'heldEditsEmpty': 'Задержанных правок нет',
       'heldEditChange': 'Изменение',

@@ -3146,6 +3146,57 @@ void main() {
       expect(state.collections, isEmpty);
     });
 
+    // A logout the server did not confirm (no connection, a 5xx) still signs out
+    // here, keeps the revocation to send again, and says so in both languages.
+    test('a failed logout says the server did not confirm it', () async {
+      final bridge = _FakeRustBridgeApi()..failRevocation = true;
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.logout();
+
+      final state = container.read(bridgeControllerProvider);
+      expect(state.isAuthenticated, isFalse);
+      expect(state.error, 'logoutNotConfirmed');
+      expect(
+        const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
+        startsWith(
+            'Signed out on this device, but the server did not confirm it.'),
+      );
+      expect(
+        const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
+        startsWith(
+            'Выход выполнен на этом устройстве, но сервер его не подтвердил.'),
+      );
+    });
+
+    test('a confirmed logout says nothing', () async {
+      final bridge = _FakeRustBridgeApi();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.logout();
+
+      expect(container.read(bridgeControllerProvider).error, isNull);
+    });
+
+    test('every stop reason has its own words in both languages', () {
+      expect(
+        SyncStopReason.fromWireName('read_too_slow'),
+        SyncStopReason.readTooSlow,
+      );
+      for (final reason in SyncStopReason.values) {
+        for (final language in ['en', 'ru']) {
+          final key = 'stopReason.${reason.wireName}';
+          expect(AppLocalizations(Locale(language)).text(key), isNot(key));
+        }
+      }
+    });
+
     test('createInviteCode returns code', () async {
       final bridge = _FakeRustBridgeApi();
       final container = createContainer(bridge: bridge);
