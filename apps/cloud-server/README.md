@@ -305,7 +305,9 @@ Important settings:
   past its hard limit gets 429 `quota_exceeded` and writes nothing if its
   snapshots are charged more than twice the space's log plus 64 KiB, and
   any removal that would take the space or the account past twice its hard
-  limit gets the same answer.
+  limit gets the same answer. Lowering a storage limit lowers that ceiling
+  too: lowering it below half of a space's current usage blocks member
+  removal in that space until the limit is raised again.
   The operation size limit may not exceed the page limit
   (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
 - `KAMORI_MAX_SPACES_PER_ACCOUNT` (default `500`, from `1` to `100000`): the
