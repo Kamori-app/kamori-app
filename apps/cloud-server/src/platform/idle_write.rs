@@ -42,6 +42,12 @@ impl Listener for IdleWriteListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (stream, addr) = Listener::accept(&mut self.inner).await;
+        // A streamed body's frames come from a task, so hyper often flushes
+        // the headers alone; with Nagle on, the first frame would then wait
+        // for the client's delayed ACK of them (40 ms or more on Linux).
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, "cannot set TCP_NODELAY on a connection");
+        }
         (IdleWriteStream::new(stream, self.idle), addr)
     }
 
@@ -176,5 +182,18 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(waited >= idle, "failed after {waited:?}");
         assert!(waited < idle * 5, "failed after {waited:?}");
+    }
+
+    /// An accepted connection sends small writes at once: a streamed body's
+    /// first frame follows its headers without waiting for the client's
+    /// delayed ACK (about 40 ms on Linux).
+    #[tokio::test]
+    async fn accepted_connections_send_without_nagle_delay() {
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = inner.local_addr().unwrap();
+        let mut listener = IdleWriteListener::new(inner, Duration::from_secs(5));
+        let _client = TcpStream::connect(address).await.unwrap();
+        let (stream, _) = listener.accept().await;
+        assert!(stream.inner.nodelay().unwrap());
     }
 }
