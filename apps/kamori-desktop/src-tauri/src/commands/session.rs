@@ -11,8 +11,8 @@ use crate::{
 use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
     cache_files_exist, clear_refresh_token_secure, clear_session_username_secure,
-    keep_cache_key_aside, load_refresh_token_secure, revoke_refresh_session, stored_cache_key,
-    to_ui_error,
+    keep_cache_key_aside, load_refresh_token_secure, revoke_access_session, revoke_refresh_session,
+    stored_cache_key, to_ui_error,
 };
 use crypto_core_lib::local_bridge_runner::{
     LocalBridgeConfig, LocalBridgeRunner, reset_unreadable_cache,
@@ -137,9 +137,24 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         Some(runner) => runner.current_refresh_token().await,
         None => state.refresh_token().await,
     };
-    // A restore that was given up may not have got as far as the state.
-    let refresh_token =
-        refresh_token.or_else(|| load_refresh_token_secure(&cloud_base_url).ok().flatten());
+    // A restore that was given up may not have got as far as the state. A keychain
+    // that cannot be read is no session that never had a refresh token.
+    let (refresh_token, refresh_token_unread) = match refresh_token {
+        Some(token) => (Some(token), false),
+        None => match load_refresh_token_secure(&cloud_base_url) {
+            Ok(token) => (token, false),
+            Err(error) => {
+                warn!(%error, "the refresh token to revoke could not be read");
+                (None, true)
+            }
+        },
+    };
+    // Names the session at the server when its refresh token is not in hand.
+    let access_token = match &retired {
+        Some(runner) => Some(runner.current_access_token().await),
+        None => state.access_token.read().await.clone(),
+    }
+    .filter(|token| !token.trim().is_empty());
     forget_tokens(state).await;
     drop(bridge);
     // Before the request, which may take 20 s: Kamori quit meanwhile must find neither
@@ -156,11 +171,27 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
             Err(warning) => local_warnings.push(warning),
         },
     }
-    let server_result = match refresh_token.as_deref() {
-        Some(refresh_token) => {
+    let server_result = match (refresh_token.as_deref(), access_token.as_deref()) {
+        (Some(refresh_token), _) => {
             revoke_refresh_session(state.http(), &cloud_base_url, refresh_token).await
         }
-        None => Ok(false),
+        (None, Some(access_token)) => {
+            let revoked = revoke_access_session(state.http(), &cloud_base_url, access_token).await;
+            match revoked {
+                // The access token was refused (expired, say): that says nothing of the
+                // session the unread refresh token may still hold.
+                Err(error) if refresh_token_unread && error.code == "session_ended" => {
+                    Err(UiError::new("unavailable", error.message))
+                }
+                other => other,
+            }
+        }
+        (None, None) if refresh_token_unread => Err(UiError::new(
+            "keychain_unavailable",
+            "the refresh token to revoke could not be read",
+        )),
+        // No session at all: nothing to end at the server.
+        (None, None) => Ok(false),
     };
     state.forget_session_in_memory().await;
     if let Some(mut pending) = state.pending_totp_login.lock().await.take() {

@@ -5533,4 +5533,73 @@ mod tests {
             "no connection: the cache stays"
         );
     }
+
+    // --- A logout whose refresh token is not in hand. ---
+
+    #[tokio::test]
+    async fn a_logout_whose_refresh_token_cannot_be_read_is_not_confirmed() {
+        use super::super::common::fail_next_refresh_token_call;
+
+        // A window whose restore was given up: the session is only in the keychain,
+        // and the keychain cannot be read. Nothing names the session at the server.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        fail_next_refresh_token_call(&server.base);
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(result.server_not_confirmed);
+        server.revokes_exactly(&[]).await;
+        server.assert_signed_out(&state).await;
+        assert!(state.cache_path().exists(), "the cache stays");
+
+        // The access token in memory ends the session in its place.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        *state.access_token.write().await = Some("A0".into());
+        fail_next_refresh_token_call(&server.base);
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        server.revokes_exactly(&["Bearer A0"]).await;
+        server.assert_signed_out(&state).await;
+
+        // An access token the server refuses: its 401 says nothing about the session
+        // that the unread refresh token may still hold.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        *state.access_token.write().await = Some("A9".into());
+        server.expire("A9");
+        fail_next_refresh_token_call(&server.base);
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(result.server_not_confirmed);
+        server.assert_signed_out(&state).await;
+    }
+
+    #[tokio::test]
+    async fn a_logout_without_a_refresh_token_is_revoked_with_the_access_token() {
+        // A session that never had a refresh token: its access token names it.
+        let server = SessionServer::start();
+        let state = server.state();
+        *state.access_token.write().await = Some("A0".into());
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        server.revokes_exactly(&["Bearer A0"]).await;
+
+        // Kamori's 401: the session is over already.
+        let server = SessionServer::start();
+        let state = server.state();
+        *state.access_token.write().await = Some("A9".into());
+        server.expire("A9");
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        server.revokes_exactly(&[]).await;
+    }
 }

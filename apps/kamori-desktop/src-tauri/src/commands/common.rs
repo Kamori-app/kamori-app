@@ -374,6 +374,17 @@ pub(super) fn fail_next_account_master_key_call(cloud_base_url: &str, username: 
     )));
 }
 
+/// The next call for the refresh token of `cloud_base_url` fails as a locked keychain
+/// does.
+#[cfg(test)]
+pub(super) fn fail_next_refresh_token_call(cloud_base_url: &str) {
+    let entry = refresh_token_entry(cloud_base_url).unwrap();
+    let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+    cred.set_error(KeyringError::NoStorageAccess(Box::new(
+        std::io::Error::other("synthetic locked keychain"),
+    )));
+}
+
 /// Removes the account key of `username` from the keychain, as a keychain that lost it
 /// would.
 #[cfg(test)]
