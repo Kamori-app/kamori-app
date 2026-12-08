@@ -412,13 +412,20 @@ test("browser sign-in keeps waiting through 429, 503 and a dropped connection", 
 });
 
 test("browser sign-in says it keeps waiting in Russian as well", async ({ page }) => {
+  await page.clock.install();
   await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
   const ipc = await desktop(page);
-  ipc.setPolls([{ status: "retry", retry_after_seconds: null }]);
+  ipc.setPolls([{ status: "retry", retry_after_seconds: 5 }]);
+  const polls = () => ipc.calls.filter(c => c.command === "browser_login_poll").length;
   await page.getByRole("button", { name: "Продолжить в браузере", exact: true }).click();
+  await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(1);
   await expect(page.getByText("Нет связи с сервером, продолжаем ждать подтверждения.", { exact: false })).toBeVisible();
   await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
   // The next poll that the server answers shows the code alone again.
+  await page.clock.runFor(5_000);
+  await expect.poll(polls).toBe(2);
   await expect(page.getByText("Нет связи с сервером", { exact: false })).toHaveCount(0);
   await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
 });
