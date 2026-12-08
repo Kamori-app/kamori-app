@@ -117,6 +117,15 @@ const askToReload = () => {
 /** A vault failure as the caller sees it: once a newer Kamori took the vault, it is that. */
 const vaultFailure = (error: unknown): unknown => (reloadAsked ? new VaultSupersededError({ cause: error }) : error);
 
+/**
+ * One request to the vault's database, whose failure is {@link vaultFailure}. Only the
+ * database's own failures: a lock or account change (`requireCurrent`) stays what it is.
+ */
+const vaultRequest = <T>(request: Promise<T>): Promise<T> =>
+  request.catch((error: unknown) => {
+    throw vaultFailure(error);
+  });
+
 const openDatabase = (): Promise<IDBDatabase> => {
   if (!browser || !window.indexedDB) {
     return Promise.reject(new Error("Encrypted browser storage is unavailable."));
@@ -177,15 +186,13 @@ const readValue = async <T>(storeName: string, key: string, requireCurrent = () 
   const database = await openDatabase();
   try {
     requireCurrent();
-    const value = await new Promise<T | undefined>((resolve, reject) => {
+    const value = await vaultRequest(new Promise<T | undefined>((resolve, reject) => {
       const request = database.transaction(storeName, "readonly").objectStore(storeName).get(key);
       request.onsuccess = () => resolve(request.result as T | undefined);
       request.onerror = () => reject(request.error ?? new Error("Encrypted storage read failed."));
-    });
+    }));
     requireCurrent();
     return value;
-  } catch (error) {
-    throw vaultFailure(error);
   } finally {
     database.close();
   }
@@ -195,16 +202,14 @@ const writeValue = async (storeName: string, key: string, value: unknown, requir
   const database = await openDatabase();
   try {
     requireCurrent();
-    await new Promise<void>((resolve, reject) => {
+    await vaultRequest(new Promise<void>((resolve, reject) => {
       const transaction = database.transaction(storeName, "readwrite");
       transaction.objectStore(storeName).put(value, key);
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error ?? new Error("Encrypted storage write failed."));
       transaction.onabort = () => reject(transaction.error ?? new Error("Encrypted storage write aborted."));
-    });
+    }));
     requireCurrent();
-  } catch (error) {
-    throw vaultFailure(error);
   } finally {
     database.close();
   }
@@ -214,16 +219,14 @@ const deleteValue = async (storeName: string, key: string, requireCurrent = () =
   const database = await openDatabase();
   try {
     requireCurrent();
-    await new Promise<void>((resolve, reject) => {
+    await vaultRequest(new Promise<void>((resolve, reject) => {
       const transaction = database.transaction(storeName, "readwrite");
       transaction.objectStore(storeName).delete(key);
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error ?? new Error("Encrypted storage delete failed."));
       transaction.onabort = () => reject(transaction.error ?? new Error("Encrypted storage delete aborted."));
-    });
+    }));
     requireCurrent();
-  } catch (error) {
-    throw vaultFailure(error);
   } finally {
     database.close();
   }
