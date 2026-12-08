@@ -47,7 +47,7 @@
     ],
     "builder": {
       "containerfile": "2c91ca4464a69f0065aaea71a4069fb4399057f1feeec4667b8385bdae2b9eb0",
-      "platform": "native"
+      "platform": "linux/amd64"
     }
   },
   "inputs": {
@@ -97,9 +97,9 @@
     "scripts/web-crypto-wasm.mjs": "a4d3938154e1975f351e546f8c4ab1b191c73cbb6cdb6cf05c96be1f8255c0f4"
   },
   "outputs": {
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "a01c4d7f81011fa73309a8c21a98115eee2aeeb16859dc29fd26a3e86d4be3ff",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "79ded3a588879d03b0724557cb4c64fdb77e531870e7a9b3642c89aa38e01d1f",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "fb3fc786882dfe2e05699325cbc7394bac61735f7e22d7a1eba2ba06bb03e601",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "2a52f48be0648b0421ce049bcd3e8fa18a38d8b788deafa50b7edce5e79cf22f"
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "68571f369d4e92fa258369edf03d77bba43f4ff3c88da1134195a35afb7c4fc4",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "35b42b926e76fecd0dacff087ff5375ebc26a964ea3536378424cd29e0bb7880",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "8784ede7b5ca42ac3e6db2f974b1221bd84de2f7da159fe3f8d77e7ac0f6e365",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "4f2362e911b0d1e1fe65f76c0840e6fd13020399fb213e76981e6590f3a187fb"
   }
 }

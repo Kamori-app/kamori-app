@@ -43,7 +43,7 @@
     ],
     "builder": {
       "containerfile": "2c91ca4464a69f0065aaea71a4069fb4399057f1feeec4667b8385bdae2b9eb0",
-      "platform": "native"
+      "platform": "linux/amd64"
     }
   },
   "inputs": {
@@ -95,7 +95,7 @@
   "outputs": {
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "f09ad90382bb0e1f01acf6fd20c88d22fe53a99eb45093837f80e63bd4daafc8",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "f667b4032e0e6b31ea92a5543545c5392621a1a675a45d468fac37f5c191909c",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "9b80d8f80df5df6e802307e5fd23f0e667c89efe46ea43697ed04b9c49ea5ca4",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "c1f41307fb560a1ca0e85a521dd706e8ef4c9adea1a9038426034026b8a65b39",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "48ac4bad56f10fe7adc01fd5ebfed107343cad32ce68ede113f7e60a0314bb04"
   }
 }
