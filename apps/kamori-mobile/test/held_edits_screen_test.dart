@@ -511,8 +511,10 @@ void main() {
     });
 
     for (final language in ['en', 'ru']) {
-      testWidgets('discard asks again when the chain changed ($language)',
-          (tester) async {
+      testWidgets(
+          language == 'en'
+              ? 'discard asks again when the chain changed'
+              : 'the repeated question is in Russian', (tester) async {
         final en = language == 'en';
         final controller = await _pump(
           tester,
