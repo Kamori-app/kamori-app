@@ -1,8 +1,8 @@
 // A reverse proxy in front of the acceptance stack's API. The web engine runs in
 // a dedicated worker, whose requests `page.route` does not see, so the specs put
 // this proxy between the browser and the API instead. It logs every request,
-// and can hold chosen requests, refuse them, lose their answers, or leave
-// operations out of the log's pages.
+// and can hold chosen requests, refuse them, lose their answers, leave
+// operations out of the log's pages, or report another usage of a space's log.
 import { decode, encode } from "@msgpack/msgpack";
 import { createServer, request as forward, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -76,6 +76,7 @@ export class ApiProxy {
   readonly #target: URL;
   #rules: Rule[] = [];
   #drops: ((operation: LoggedOperation) => boolean)[] = [];
+  #storage = new Map<string, Record<string, unknown>>();
 
   private constructor(server: Server, target: URL) {
     this.#server = server;
@@ -126,6 +127,15 @@ export class ApiProxy {
   dropOperations(drop: (operation: LoggedOperation) => boolean): { allow(): void } {
     this.#drops.push(drop);
     return { allow: () => (this.#drops = this.#drops.filter((other) => other !== drop)) };
+  }
+
+  /**
+   * Puts `storage` in place of the usage that the API's answers to reading and
+   * appending to the space's log report (`StorageUsage`), as if the log were that full.
+   */
+  reportStorage(spaceId: string, storage: Record<string, unknown>): { allow(): void } {
+    this.#storage.set(spaceId, storage);
+    return { allow: () => void this.#storage.delete(spaceId) };
   }
 
   /** Sends the next `times` requests `match` takes to the API, and drops the answer. */
@@ -241,6 +251,12 @@ export class ApiProxy {
                 delete headers["transfer-encoding"];
                 headers["content-length"] = String(answered.length);
               }
+              const storage = this.#storageFor(entry);
+              if (storage && answer.statusCode === 200) {
+                answered = Buffer.from(encode({ ...(decode(answered) as Record<string, unknown>), storage }));
+                delete headers["transfer-encoding"];
+                headers["content-length"] = String(answered.length);
+              }
               response.writeHead(answer.statusCode ?? 502, headers);
               response.end(answered);
             }
@@ -256,6 +272,18 @@ export class ApiProxy {
       });
       upstream.end(body);
     });
+  }
+
+  /** The usage a `reportStorage` rule puts in the answer to this request, if any. */
+  #storageFor(entry: ProxiedRequest): Record<string, unknown> | undefined {
+    if (entry.method === "GET" && entry.path.startsWith("/operations?")) {
+      const spaceId = new URLSearchParams(entry.path.slice("/operations?".length)).get("space_id");
+      return spaceId ? this.#storage.get(spaceId) : undefined;
+    }
+    if (entry.method === "POST" && entry.path === "/operations" && entry.envelope) {
+      return this.#storage.get(entry.envelope.spaceId);
+    }
+    return undefined;
   }
 
   /** The page without the operations a `dropOperations` rule takes, in the API's encoding. */

@@ -458,6 +458,9 @@ impl LocalBridgeState {
             let (directory, now_ms) = (directory.clone(), self.clock.now_ms());
             let outcome = self
                 .write_cache(move |tx| {
+                    if let Some(usage) = &page.storage {
+                        cache::store_space_storage(tx, space_id, usage, now_ms)?;
+                    }
                     let outcome = apply::apply_page(tx, space_id, &keys, &directory, &page)?;
                     if last_page && outcome.stopped.is_none() {
                         let newest = keys.last_key_value().context("space has no keys")?;
@@ -557,9 +560,13 @@ impl LocalBridgeState {
     ) -> Result<bool> {
         let (space_id, operation_id) = (edit.space_id, edit.client_op_id);
         let error = match self.cloud.append_operation(&edit).await {
-            Ok(space_seq) => {
+            Ok(appended) => {
+                let now_ms = self.clock.now_ms();
                 self.write_cache(move |tx| {
-                    outbox::confirm(tx, space_id, operation_id, space_seq)?;
+                    if let Some(usage) = &appended.storage {
+                        cache::store_space_storage(tx, space_id, usage, now_ms)?;
+                    }
+                    outbox::confirm(tx, space_id, operation_id, appended.space_seq)?;
                     match retried {
                         Some(reason) => outbox::release_reason(tx, space_id, reason),
                         None => Ok(()),

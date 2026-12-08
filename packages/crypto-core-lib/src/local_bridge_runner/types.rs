@@ -156,6 +156,42 @@ pub struct NotApproved;
 #[error("the deleted item's contents are not on this device and cannot be restored")]
 pub struct NothingToRestore;
 
+/// A save is refused before anything is written: the space's log is at its soft limit
+/// (counting what waits to be sent), or the owner's account is. Deletions are still
+/// accepted. The text starts with the code, because the phone reads only the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SpaceFull {
+    #[error(
+        "space_full: the space is almost out of room: items cannot be created or changed, only deleted"
+    )]
+    Space,
+    #[error(
+        "owner_storage_full: the space owner's account is almost out of room: items cannot be created or changed, only deleted"
+    )]
+    OwnerAccount,
+}
+
+impl SpaceFull {
+    /// The code of the engine protocol.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Space => "space_full",
+            Self::OwnerAccount => "owner_storage_full",
+        }
+    }
+}
+
+/// What the server last said about a space's log, in an answer of `/operations`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceStorage {
+    pub space_used: u64,
+    pub space_soft: u64,
+    /// The owner's account: `ok`, `soft` or `hard`.
+    pub account_state: String,
+    /// When the answer arrived.
+    pub updated_at_ms: i64,
+}
+
 /// What a first-party client is told about an error of the runner: the code of the
 /// engine protocol, and for [`EditChanged`] its counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +222,8 @@ pub fn error_code(error: &anyhow::Error) -> Option<ErrorCode> {
         plain("not_approved")
     } else if find::<NothingToRestore>(error).is_some() {
         plain("not_restorable")
+    } else if let Some(full) = find::<SpaceFull>(error) {
+        plain(full.code())
     } else if let Some(changed) = find::<EditChanged>(error) {
         Some(ErrorCode {
             code: "edit_changed".to_owned(),

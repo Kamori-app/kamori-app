@@ -42,15 +42,19 @@ impl AccountStorageState {
 }
 
 /// Usage of one space's log and the state of its owner's account. The
-/// account's numbers are present only when the viewer is the owner.
+/// account's numbers are present only when the viewer is the owner; for anyone
+/// else they are left out of the answer, not sent as nil.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StorageUsage {
     pub space_used_bytes: u64,
     pub space_soft_limit_bytes: u64,
     pub space_hard_limit_bytes: u64,
     pub account_state: AccountStorageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_soft_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_hard_limit_bytes: Option<u64>,
 }
 
@@ -226,5 +230,39 @@ mod tests {
         // The state travels as its name.
         let value: serde_json::Value = serde_json::to_value(owner).unwrap();
         assert_eq!(value["account_state"], "soft");
+    }
+
+    #[test]
+    fn member_usage_leaves_the_account_numbers_out_on_the_wire() {
+        const ACCOUNT_FIELDS: [&str; 3] = [
+            "account_used_bytes",
+            "account_soft_limit_bytes",
+            "account_hard_limit_bytes",
+        ];
+        let encode = |usage: &StorageUsage| crate::features::common::encode_msgpack(usage).unwrap();
+        let wire = |usage: &StorageUsage| -> serde_json::Map<String, serde_json::Value> {
+            rmp_serde::from_slice(&encode(usage)).unwrap()
+        };
+        let member = StorageUsage::new(10, 100, 950, 1000, false);
+        let fields = wire(&member);
+        for name in ACCOUNT_FIELDS {
+            // Absent, not nil: a member is not told the account's numbers.
+            assert!(!fields.contains_key(name), "{name} is on the wire");
+        }
+        assert_eq!(fields["account_state"], "soft");
+        assert_eq!(
+            rmp_serde::from_slice::<StorageUsage>(&encode(&member)).unwrap(),
+            member
+        );
+
+        let owner = StorageUsage::new(10, 100, 950, 1000, true);
+        let fields = wire(&owner);
+        for name in ACCOUNT_FIELDS {
+            assert!(fields[name].is_u64(), "{name} is missing");
+        }
+        assert_eq!(
+            rmp_serde::from_slice::<StorageUsage>(&encode(&owner)).unwrap(),
+            owner
+        );
     }
 }

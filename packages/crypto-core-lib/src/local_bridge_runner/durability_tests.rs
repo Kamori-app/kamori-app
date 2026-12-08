@@ -976,6 +976,7 @@ fn page(operations: Vec<CloudStoredOperation>) -> CloudOperationsPage {
     CloudOperationsPage {
         next_cursor: operations.last().map_or(0, |last| last.space_seq),
         operations,
+        storage: None,
     }
 }
 

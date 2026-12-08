@@ -260,6 +260,27 @@ pub(crate) struct CloudSpaceDevice {
 pub(crate) struct CloudOperationsPage {
     pub(crate) operations: Vec<CloudStoredOperation>,
     pub(crate) next_cursor: u64,
+    pub(crate) storage: Option<CloudStorageUsage>,
+}
+
+/// What an answer of `/operations` says about the space's log: its usage, its soft
+/// limit and the state of its owner's account. Only the owner is told the account's
+/// numbers; the client reads none of them, so their absence and nil read alike. An
+/// answer without any usage (an older server) says nothing about it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct CloudStorageUsage {
+    pub(crate) space_used_bytes: u64,
+    pub(crate) space_soft_limit_bytes: u64,
+    /// `ok`, `soft` or `hard`. Text, so that a state a newer server adds is no reason
+    /// to refuse the whole answer: anything but `ok` stops new edits.
+    pub(crate) account_state: String,
+}
+
+/// The server has an edit at `space_seq`, and says this about the log now.
+#[derive(Debug, Clone)]
+pub(crate) struct CloudAppended {
+    pub(crate) space_seq: u64,
+    pub(crate) storage: Option<CloudStorageUsage>,
 }
 
 #[derive(Clone)]
@@ -435,6 +456,7 @@ impl CloudSyncClient {
         Ok(CloudOperationsPage {
             operations: response.operations,
             next_cursor: response.next_cursor,
+            storage: response.storage,
         })
     }
 
@@ -459,7 +481,10 @@ impl CloudSyncClient {
         Ok(response.devices)
     }
 
-    pub(crate) async fn append_operation(&self, envelope: &OperationEnvelopeV1) -> Result<u64> {
+    pub(crate) async fn append_operation(
+        &self,
+        envelope: &OperationEnvelopeV1,
+    ) -> Result<CloudAppended> {
         let url = self.endpoint("/operations");
         let body = Bytes::from(encode_msgpack(&CloudAppendOperationRequest { envelope })?);
         let response = self
@@ -482,7 +507,10 @@ impl CloudSyncClient {
             return Err(anyhow::Error::from(CloudError::Unavailable)
                 .context("cloud operation append: the answer confirms nothing"));
         }
-        Ok(payload.space_seq)
+        Ok(CloudAppended {
+            space_seq: payload.space_seq,
+            storage: payload.storage,
+        })
     }
 
     pub(crate) async fn current_refresh_token(&self) -> Option<String> {
@@ -750,12 +778,16 @@ struct CloudAppendOperationResponse {
     #[allow(dead_code)]
     duplicate: bool,
     space_seq: u64,
+    #[serde(default)]
+    storage: Option<CloudStorageUsage>,
 }
 
 #[derive(Deserialize)]
 struct CloudListOperationsResponse {
     operations: Vec<CloudStoredOperation>,
     next_cursor: u64,
+    #[serde(default)]
+    storage: Option<CloudStorageUsage>,
 }
 
 #[derive(Deserialize)]
@@ -1470,6 +1502,72 @@ mod error_tests {
                 .contains("unauthorized and refresh failed")
         );
         assert_eq!(server.count("/auth/refresh"), 1);
+    }
+
+    /// A member's answer leaves the account's numbers out; an older server sent them as
+    /// nil, and the owner's answer has them. The client reads all three alike.
+    #[tokio::test]
+    async fn storage_reads_alike_with_absent_nil_or_given_account_numbers() {
+        let storage = |account: &serde_json::Value| {
+            let mut storage = serde_json::json!({
+                "space_used_bytes": 10,
+                "space_soft_limit_bytes": 90,
+                "space_hard_limit_bytes": 100,
+                "account_state": "soft",
+            });
+            if !account.is_string() {
+                for name in [
+                    "account_used_bytes",
+                    "account_soft_limit_bytes",
+                    "account_hard_limit_bytes",
+                ] {
+                    storage[name] = account.clone();
+                }
+            }
+            storage
+        };
+        let expected = CloudStorageUsage {
+            space_used_bytes: 10,
+            space_soft_limit_bytes: 90,
+            account_state: "soft".into(),
+        };
+        let forms = [
+            serde_json::json!("absent"),
+            serde_json::Value::Null,
+            900.into(),
+        ];
+        for account in forms {
+            let usage = storage(&account);
+            let server = Server::start(move |request| match request.path.as_str() {
+                "/operations" => Reply::msgpack(
+                    200,
+                    &serde_json::json!({
+                        "accepted": true, "duplicate": false, "space_seq": 1, "storage": usage,
+                    }),
+                ),
+                _ => Reply::msgpack(
+                    200,
+                    &serde_json::json!({"operations": [], "next_cursor": 0, "storage": usage}),
+                ),
+            });
+            let client = plain_client(&server.endpoint);
+            let page = client.fetch_operations(Uuid::from_u128(5), 0).await;
+            assert_eq!(page.unwrap().storage, Some(expected.clone()), "{account}");
+            let appended = client.append_operation(&envelope()).await.unwrap();
+            assert_eq!(appended.storage, Some(expected.clone()), "{account}");
+        }
+        // An answer without any usage says nothing about it.
+        let server = Server::start(|_: &Request| {
+            Reply::msgpack(
+                200,
+                &serde_json::json!({"operations": [], "next_cursor": 0}),
+            )
+        });
+        let page = plain_client(&server.endpoint)
+            .fetch_operations(Uuid::from_u128(5), 0)
+            .await
+            .unwrap();
+        assert_eq!(page.storage, None);
     }
 
     #[tokio::test]

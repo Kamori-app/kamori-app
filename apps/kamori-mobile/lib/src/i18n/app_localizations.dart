@@ -287,6 +287,10 @@ class AppLocalizations {
       'validEventRange': 'Choose a start and an end later than the start.',
       'saveFailed':
           'The item could not be saved. Review the error above and try again.',
+      'spaceFull':
+          'This space is almost out of room: items cannot be created or changed, only deleted. Deleting does not free any room. The owner of the server can make room by raising the limit; new items can be created in a new space.',
+      'ownerStorageFull':
+          'The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.',
       'emptyTasks':
           'No open tasks. Create one with a due time, priority, or DAV reminder metadata.',
       'emptyEvents': 'No events on this date. Tap New item to schedule one.',
@@ -568,6 +572,10 @@ class AppLocalizations {
       'validEventRange': 'Выберите начало и окончание позже начала.',
       'saveFailed':
           'Не удалось сохранить элемент. Проверьте ошибку выше и повторите.',
+      'spaceFull':
+          'В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. Удаление место не освобождает. Место освободит владелец сервера, подняв предел; новые элементы можно создавать в новом пространстве.',
+      'ownerStorageFull':
+          'У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.',
       'emptyTasks':
           'Открытых задач нет. Создайте задачу со сроком, приоритетом или напоминанием для DAV.',
       'emptyEvents':

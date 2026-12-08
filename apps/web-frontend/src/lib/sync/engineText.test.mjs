@@ -23,7 +23,7 @@ const ENGINE_CODES = [
   "access_lost", "space_trashed", "missing_key", "invalid_history", "storage",
   "cache_unreadable", "storage_unavailable", "account_changed", "protocol_mismatch",
   "not_approved", "branch_changed", "edit_changed", "not_restorable", "engine_restarted",
-  "handover_failed", "api_origin_refused", "internal",
+  "handover_failed", "api_origin_refused", "internal", "space_full", "owner_storage_full",
 ];
 const STOP_REASONS = [
   "offline", "rate_limited", "unavailable", "session_ended", "access_refused",
@@ -67,6 +67,28 @@ describe("the phrases of the engine's codes", () => {
       .toBe("Kamori's data is busy in another tab. Try again in a moment.");
     expect(engineErrorText({ code: "storage_unavailable", message: "x" }, "ru"))
       .toBe("Данные Kamori заняты другой вкладкой. Повторите попытку через минуту.");
+  });
+
+  test("space_full_has_a_phrase", () => {
+    expect(engineErrorText({ code: "space_full", message: "x" }, "ru")).toBe(
+      "В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. " +
+        "Удаление место не освобождает. Место освободит владелец сервера, подняв предел; " +
+        "новые элементы можно создавать в новом пространстве.",
+    );
+    expect(engineErrorText({ code: "space_full", message: "x" }, "en")).toBe(
+      "This space is almost out of room: items cannot be created or changed, only deleted. " +
+        "Deleting does not free any room. The owner of the server can make room by raising the limit; " +
+        "new items can be created in a new space.",
+    );
+  });
+
+  test("owner_storage_full_has_a_phrase", () => {
+    expect(engineErrorText({ code: "owner_storage_full", message: "x" }, "ru")).toBe(
+      "У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.",
+    );
+    expect(engineErrorText({ code: "owner_storage_full", message: "x" }, "en")).toBe(
+      "The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.",
+    );
   });
 
   test("every_stop_reason_has_its_own_phrase", () => {

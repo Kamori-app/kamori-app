@@ -359,6 +359,16 @@ struct SpaceStatus {
     waiting_for_keys: u32,
 }
 
+/// What the server last said about a space's log. Every number is a decimal string.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceStorage {
+    space_used: String,
+    space_soft: String,
+    account_state: String,
+    updated_at_ms: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RotationInputs {
@@ -870,6 +880,21 @@ impl WebEngine {
             )
             .await
             .map_err(engine_error)
+    }
+
+    /// What the server last said about the space's log, or `null` before any answer
+    /// said it. New and changed items are refused at its soft limit.
+    #[wasm_bindgen(js_name = spaceStorage)]
+    pub async fn space_storage(&self, space_id: String) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let storage = runner.space_storage(space_id).await.map_err(engine_error)?;
+        to_js(&storage.map(|storage| SpaceStorage {
+            space_used: storage.space_used.to_string(),
+            space_soft: storage.space_soft.to_string(),
+            account_state: storage.account_state,
+            updated_at_ms: storage.updated_at_ms.to_string(),
+        }))
     }
 
     /// How far the space's log has been received.

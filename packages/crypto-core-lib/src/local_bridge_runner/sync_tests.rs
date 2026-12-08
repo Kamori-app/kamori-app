@@ -68,6 +68,8 @@ struct CloudState {
     during_next_read: Option<Hook>,
     /// Every request in order, with the token it carried.
     seen: Vec<(String, Option<String>)>,
+    /// What the answers of `/operations` say about the log of a space.
+    storage: HashMap<Uuid, serde_json::Value>,
 }
 
 struct Cloud {
@@ -278,6 +280,8 @@ fn answer_read(state: &mut CloudState, path: &str) -> Reply {
     struct Page {
         operations: Vec<CloudStoredOperation>,
         next_cursor: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage: Option<serde_json::Value>,
     }
     let url = Url::parse(&format!("http://cloud{path}")).unwrap();
     let query = url.query_pairs().collect::<HashMap<_, _>>();
@@ -290,6 +294,7 @@ fn answer_read(state: &mut CloudState, path: &str) -> Reply {
     ok(&Page {
         next_cursor: operations.last().map_or(since, |last| last.space_seq),
         operations,
+        storage: state.storage.get(&space_id).cloned(),
     })
 }
 
@@ -308,6 +313,8 @@ fn answer_upload(state: &mut CloudState, body: &[u8]) -> Reply {
         accepted: bool,
         duplicate: bool,
         space_seq: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage: Option<serde_json::Value>,
     }
     let envelope = uploaded_edit(body);
     let operation_id = envelope.client_op_id;
@@ -324,10 +331,13 @@ fn answer_upload(state: &mut CloudState, body: &[u8]) -> Reply {
         .iter()
         .find(|stored| stored.envelope.client_op_id == operation_id)
         .map(|stored| stored.space_seq);
+    let space_id = envelope.space_id;
+    let space_seq = known.unwrap_or_else(|| append(log, envelope));
     ok(&Appended {
         accepted: true,
         duplicate: known.is_some(),
-        space_seq: known.unwrap_or_else(|| append(log, envelope)),
+        space_seq,
+        storage: state.storage.get(&space_id).cloned(),
     })
 }
 
@@ -2765,4 +2775,307 @@ fn codes_are_stable() {
     for (error, code) in errors {
         assert_eq!(error.code(), code);
     }
+}
+
+// --- The soft limit of a space's log ------------------------------------------------
+
+/// What a member is told about a space's log: its numbers and the state of the owner's
+/// account, without the account's numbers.
+fn usage(used: u64, soft: u64, account_state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "space_used_bytes": used,
+        "space_soft_limit_bytes": soft,
+        "space_hard_limit_bytes": soft.saturating_add(soft / 9),
+        "account_state": account_state,
+    })
+}
+
+/// What the owner is told: the account's numbers as well.
+fn owner_usage(used: u64, soft: u64, account_state: &str) -> serde_json::Value {
+    let mut usage = usage(used, soft, account_state);
+    usage["account_used_bytes"] = 1_800.into();
+    usage["account_soft_limit_bytes"] = 1_800.into();
+    usage["account_hard_limit_bytes"] = 2_000.into();
+    usage
+}
+
+impl Cloud {
+    /// From now on the answers of `/operations` say this of the space's log.
+    fn report(&self, space_id: Uuid, usage: serde_json::Value) {
+        self.state().storage.insert(space_id, usage);
+    }
+}
+
+impl Device {
+    async fn try_edit(&self, space_id: Uuid, item: Uuid, title: &str) -> Result<Uuid> {
+        let fields = BTreeMap::from([("title".into(), PimValue::Text(title.into()))]);
+        self.runner
+            .upsert_pim_item(space_id, item, PimResourceKind::Task, fields)
+            .await
+    }
+}
+
+fn code(error: &anyhow::Error) -> String {
+    error_code(error).expect("the refusal has a code").code
+}
+
+fn titled(title: &str) -> BTreeMap<String, PimValue> {
+    BTreeMap::from([("title".into(), PimValue::Text(title.into()))])
+}
+
+#[tokio::test]
+async fn a_create_over_the_soft_limit_is_refused() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    for space_id in [FIRST, SECOND, THIRD] {
+        device.register(space_id, 1).await;
+    }
+    cloud.report(FIRST, usage(900, 900, "ok"));
+    cloud.report(SECOND, usage(899, 900, "ok"));
+    device.sync_fully(NOW).await;
+
+    let refused = device.try_edit(FIRST, ITEM, "Over").await.unwrap_err();
+    assert_eq!(code(&refused), "space_full");
+    // The phone reads only the outermost layer of an error.
+    assert!(refused.to_string().starts_with("space_full:"), "{refused}");
+    // Below the limit, and without any answer about the space, a save goes on.
+    device.try_edit(SECOND, ITEM, "Below").await.unwrap();
+    device.try_edit(THIRD, ITEM, "Unknown").await.unwrap();
+    assert_eq!(device.titles(FIRST).await, Vec::<String>::new());
+    device.remove();
+}
+
+#[tokio::test]
+async fn an_edit_over_the_soft_limit_is_refused() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    cloud.report(FIRST, usage(0, 900, "ok"));
+    let saved = device
+        .runner
+        .upsert_pim_branch_as(
+            FIRST,
+            ITEM,
+            None,
+            None,
+            PimResourceKind::Task,
+            titled("Before"),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    device.sync_fully(NOW).await;
+    cloud.report(FIRST, usage(900, 900, "ok"));
+    device.sync_fully(NOW).await;
+
+    let edit = |title: &str, client_op_id| {
+        device.runner.upsert_pim_branch_as(
+            FIRST,
+            ITEM,
+            Some(saved.projection_id.clone()),
+            Some(saved.operation_id),
+            PimResourceKind::Task,
+            titled(title),
+            client_op_id,
+        )
+    };
+    let refused = edit("After", Uuid::new_v4()).await.unwrap_err();
+    assert_eq!(code(&refused), "space_full");
+    assert_eq!(device.titles(FIRST).await, ["Before"]);
+    // A repeat of the save made before the limit is answered as the first time.
+    let repeated = device
+        .runner
+        .upsert_pim_branch_as(
+            FIRST,
+            ITEM,
+            None,
+            None,
+            PimResourceKind::Task,
+            titled("Before"),
+            saved.operation_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated, saved);
+    assert!(device.queued().is_empty());
+    device.remove();
+}
+
+#[tokio::test]
+async fn a_deletion_over_the_soft_limit_is_accepted() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.edit(FIRST, ITEM, "Doomed").await;
+    device.sync_fully(NOW).await;
+    cloud.report(FIRST, usage(900, 900, "ok"));
+    device.sync_fully(NOW).await;
+
+    let deletion = device.delete(FIRST, ITEM).await;
+    assert_eq!(device.queued(), [deletion]);
+    device.sync_fully(NOW).await;
+    assert_eq!(cloud.log(FIRST).last(), Some(&deletion));
+    assert!(device.queued().is_empty());
+    // Bringing it back creates it again.
+    let deleted = device.runner.list_deleted_pim_items(FIRST).await.unwrap();
+    assert!(deleted[0].restorable);
+    let refused = device
+        .runner
+        .restore_pim_item_as(FIRST, deleted[0].tombstone_operation_id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "space_full");
+    assert!(device.queued().is_empty());
+    device.remove();
+}
+
+#[tokio::test]
+async fn an_owner_account_over_the_soft_limit_refuses_writes() {
+    for (account_state, usage) in [
+        ("soft", owner_usage(0, 900, "soft")),
+        ("hard", usage(0, 900, "hard")),
+        // The space is full as well, but a new space would not help.
+        ("both", usage(900, 900, "soft")),
+    ] {
+        let cloud = Cloud::start();
+        let device = cloud.device();
+        device.register(FIRST, 1).await;
+        device.edit(FIRST, ITEM, "Kept").await;
+        device.sync_fully(NOW).await;
+        cloud.report(FIRST, usage);
+        device.sync_fully(NOW).await;
+
+        let refused = device.try_edit(FIRST, OTHER_ITEM, "New").await.unwrap_err();
+        assert_eq!(code(&refused), "owner_storage_full", "{account_state}");
+        assert!(
+            refused.to_string().starts_with("owner_storage_full:"),
+            "{refused}"
+        );
+        let refused = device.try_edit(FIRST, ITEM, "Changed").await.unwrap_err();
+        assert_eq!(code(&refused), "owner_storage_full", "{account_state}");
+        let deletion = device.delete(FIRST, ITEM).await;
+        assert_eq!(device.queued(), [deletion], "{account_state}");
+        device.remove();
+    }
+}
+
+#[tokio::test]
+async fn the_soft_limit_follows_the_latest_answer() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    cloud.report(FIRST, usage(900, 900, "ok"));
+    device.sync_fully(NOW).await;
+    assert_eq!(
+        code(&device.try_edit(FIRST, ITEM, "Refused").await.unwrap_err()),
+        "space_full"
+    );
+
+    // The owner of the server raised the limit: the next read says so.
+    cloud.report(FIRST, usage(900, 1_800, "ok"));
+    device.sync_fully(NOW).await;
+    device.try_edit(FIRST, ITEM, "Allowed").await.unwrap();
+
+    // The answer to an upload says it as well.
+    cloud.report(FIRST, usage(1_800, 1_800, "ok"));
+    device.runner.send_pending().await;
+    assert!(device.queued().is_empty());
+    assert_eq!(
+        code(&device.try_edit(FIRST, ITEM, "Refused").await.unwrap_err()),
+        "space_full"
+    );
+
+    let storage = device.runner.space_storage(FIRST).await.unwrap().unwrap();
+    assert_eq!((storage.space_used, storage.space_soft), (1_800, 1_800));
+    assert_eq!(storage.account_state, "ok");
+    assert_eq!(storage.updated_at_ms, NOW);
+    assert_eq!(device.runner.space_storage(SECOND).await.unwrap(), None);
+
+    // The newest answer counts even if the device's clock was set back meanwhile.
+    cloud.report(FIRST, usage(1_800, 3_600, "ok"));
+    device.sync_fully(NOW - 86_400_000).await;
+    device.try_edit(FIRST, ITEM, "Allowed again").await.unwrap();
+    let storage = device.runner.space_storage(FIRST).await.unwrap().unwrap();
+    assert_eq!(storage.space_soft, 3_600);
+    assert_eq!(storage.updated_at_ms, NOW - 86_400_000);
+    device.remove();
+}
+
+#[tokio::test]
+async fn a_soft_limit_beyond_what_sqlite_holds_is_kept() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    // A server without a practical limit.
+    cloud.report(FIRST, usage(1_000, u64::MAX, "ok"));
+    device.sync_fully(NOW).await;
+    device.try_edit(FIRST, ITEM, "Allowed").await.unwrap();
+    device.sync_fully(NOW).await;
+    let storage = device.runner.space_storage(FIRST).await.unwrap().unwrap();
+    assert_eq!(storage.space_used, 1_000);
+    assert_eq!(storage.space_soft, i64::MAX as u64);
+    device.remove();
+}
+
+#[tokio::test]
+async fn a_refused_create_writes_nothing() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    device.edit(FIRST, ITEM, "Before").await;
+    device.sync_fully(NOW).await;
+    cloud.report(FIRST, usage(900, 900, "ok"));
+    device.sync_fully(NOW).await;
+    let revision = device
+        .runner
+        .state
+        .latest_dav_revision(DavResourceKind::Calendar, FIRST.to_string())
+        .await
+        .unwrap();
+
+    device
+        .try_edit(FIRST, OTHER_ITEM, "Refused")
+        .await
+        .unwrap_err();
+    assert!(device.queued().is_empty());
+    assert_eq!(device.counts(FIRST).await, (0, 0, 0));
+    assert_eq!(device.titles(FIRST).await, ["Before"]);
+    let branches = device
+        .runner
+        .list_materialized_pim_branches(FIRST)
+        .await
+        .unwrap();
+    assert_eq!(branches.len(), 1);
+    let after = device
+        .runner
+        .state
+        .latest_dav_revision(DavResourceKind::Calendar, FIRST.to_string())
+        .await
+        .unwrap();
+    assert_eq!(after, revision);
+    device.remove();
+}
+
+#[tokio::test]
+async fn unsent_edits_count_toward_the_soft_limit() {
+    let cloud = Cloud::start();
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    cloud.report(FIRST, usage(899, 900, "ok"));
+    // Nothing reaches the server from now on.
+    cloud.state().every_write = Some(foreign(503));
+    device.sync_fully(NOW).await;
+
+    // The log has room for one more byte, and nothing waits.
+    let waiting = device.try_edit(FIRST, ITEM, "Waits").await.unwrap();
+    device.sync(NOW).await;
+    assert_eq!(device.queued(), [waiting]);
+    // The edit that waits takes that room.
+    let refused = device
+        .try_edit(FIRST, OTHER_ITEM, "Too many")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "space_full");
+    assert_eq!(device.queued(), [waiting]);
+    device.remove();
 }

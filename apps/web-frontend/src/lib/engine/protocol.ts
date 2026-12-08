@@ -32,6 +32,11 @@ export type EngineErrorCode =
   | "handover_failed"
   // The page asked the engine to open for another API than its build's (`apiOrigin.ts`).
   | "api_origin_refused"
+  // A new or changed item was refused before anything was written: the space's log
+  // is at its soft limit, counting the edits that wait to be sent. Deletions go on.
+  | "space_full"
+  // The same, because the owner's account is at its soft limit.
+  | "owner_storage_full"
   | "internal";
 
 export interface EngineError {
@@ -214,6 +219,17 @@ export interface SpaceStatus {
   waitingForKeys: number;
 }
 
+/**
+ * What the server last said about a space's log (`spaceStorage`). `accountState` is
+ * the owner's account: `ok`, `soft` or `hard`.
+ */
+export interface SpaceStorage {
+  spaceUsed: string;
+  spaceSoft: string;
+  accountState: string;
+  updatedAtMs: string;
+}
+
 /** A space the cache remembers, as the page may see it: no key. */
 export interface CachedSpace {
   spaceId: string;
@@ -289,6 +305,11 @@ export interface EngineMethods {
   };
   /** How far the space's log has been received. */
   spaceCursor: { args: [spaceId: string]; result: string };
+  /**
+   * What the server last said about the space's log, or `null` before any answer said
+   * it. New and changed items are refused at its soft limit (`space_full`).
+   */
+  spaceStorage: { args: [spaceId: string]; result: SpaceStorage | null };
   /**
    * What a key rotation sends, from one read of the cache: how far the log has been
    * received (`base`), a signed snapshot under the new key for each item known in
@@ -422,6 +443,7 @@ export const FORWARDED_METHODS = [
   "releaseBlockedEdits",
   "discardBlockedEdit",
   "spaceCursor",
+  "spaceStorage",
 ] as const satisfies readonly EngineMethod[];
 
 export type ForwardedMethod = (typeof FORWARDED_METHODS)[number];

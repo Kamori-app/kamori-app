@@ -1678,3 +1678,96 @@ async fn stop_closes_a_put_whose_body_never_ends() {
     assert_eq!(queued_operations(&bridge), before);
     bridge.stop().await;
 }
+
+/// A bridge with one item, whose space the server last reported at its soft limit.
+async fn full_bridge(route: &str, kind: PimResourceKind) -> (TestBridge, String, String) {
+    let (bridge, path, etag) = reader_bridge(route, kind).await;
+    // An editor again: only the limit is in the way.
+    bridge
+        .runner
+        .remember_space(space(bridge.space_id, false))
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&bridge.database_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO space_storage (space_id, space_used, space_soft, account_state, updated_at_ms)
+             VALUES (?1, 900, 900, 'ok', 1)",
+            [bridge.space_id.to_string()],
+        )
+        .unwrap();
+    (bridge, path, etag)
+}
+
+#[tokio::test]
+async fn dav_put_over_the_soft_limit_is_507() {
+    for (route, kind) in KINDS {
+        let (bridge, path, etag) = full_bridge(route, kind).await;
+        let before = queued_operations(&bridge);
+        let projection = bridge.send("GET", &path).await.text().await.unwrap();
+        let update = bridge
+            .request("PUT", &path)
+            .header(IF_MATCH, &etag)
+            .body(projection.replace("Original", "Edited"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            update.status(),
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{route} update"
+        );
+        let create_path = path.replace(
+            path.rsplit('/').next().unwrap(),
+            &format!("new-{}", path.rsplit('/').next().unwrap()),
+        );
+        let create_body = if route == "caldav" {
+            CALENDAR_V1
+        } else {
+            CONTACT
+        };
+        let create = bridge
+            .request("PUT", &create_path)
+            .header(IF_NONE_MATCH, "*")
+            .body(create_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            create.status(),
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{route} create"
+        );
+        assert_eq!(queued_operations(&bridge), before);
+        assert_eq!(
+            bridge.send("GET", &path).await.text().await.unwrap(),
+            projection
+        );
+        assert_eq!(
+            bridge.send("GET", &create_path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        bridge.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn dav_delete_over_the_soft_limit_is_accepted() {
+    for (route, kind) in KINDS {
+        let (bridge, path, etag) = full_bridge(route, kind).await;
+        let before = queued_operations(&bridge).len();
+        let deleted = bridge
+            .request("DELETE", &path)
+            .header(IF_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT, "{route} delete");
+        assert_eq!(queued_operations(&bridge).len(), before + 1);
+        assert_eq!(
+            bridge.send("GET", &path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        bridge.stop().await;
+    }
+}

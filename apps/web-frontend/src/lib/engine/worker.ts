@@ -98,6 +98,7 @@ const handlers: Handlers = {
   discardBlockedEdit: (spaceId, operationId, expectedDependents, clientOpId) =>
     opened().discardBlockedEdit(spaceId, operationId, expectedDependents, clientOpId),
   spaceCursor: (spaceId) => opened().spaceCursor(spaceId),
+  spaceStorage: (spaceId) => opened().spaceStorage(spaceId),
   rotationInputs: (spaceId, newEpoch, newKey) => opened().rotationInputs(spaceId, newEpoch, newKey),
   close: () => shut((closing) => closing.close()),
   signOut: () => shut((closing) => closing.signOut()),

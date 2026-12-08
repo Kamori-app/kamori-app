@@ -34,8 +34,8 @@ pub use types::{
     BranchChanged, CacheKey, CacheOpenError, DavResourceKind, DeletedPimItem, EditChanged,
     ErrorCode, HeldEdit, ItemCount, KeyNotRegistered, LocalBridgeConfig, LocalDeviceIdentity,
     LocalResource, MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem,
-    RotationInputs, SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
-    UpsertOutcome, error_code,
+    RotationInputs, SavedEdit, SpaceFull, SpaceRecord, SpaceStatus, SpaceStorage, SpaceSyncReport,
+    SyncStop, SyncStopReason, UpsertOutcome, error_code,
 };
 
 use rt::now_unix_ms;
@@ -718,6 +718,14 @@ impl LocalBridgeRunner {
             .await
     }
 
+    /// What the server last said about the space's log, or `None` before any answer
+    /// said it. New and changed items are refused at its soft limit ([`SpaceFull`]).
+    pub async fn space_storage(&self, space_id: Uuid) -> Result<Option<SpaceStorage>> {
+        self.state
+            .read_cache(move |conn| cache::load_space_storage(conn, space_id))
+            .await
+    }
+
     /// The items and the deleted branches of every space in [`Self::space_statuses`].
     pub async fn item_counts(&self) -> Result<Vec<ItemCount>> {
         let spaces: Vec<Uuid> = self
@@ -1218,6 +1226,7 @@ impl LocalBridgeState {
             {
                 return Ok(saved);
             }
+            cache::ensure_room(tx, space_id)?;
             let current_head =
                 cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
             if let Some(expected_head) = expected_head_operation_id
@@ -1551,6 +1560,7 @@ impl LocalBridgeState {
                     }
                     None => {}
                 }
+                cache::ensure_room(tx, space_id)?;
                 let (head, head_kind) =
                     validated_dav_head(tx, &collection_id, &resource_id, kind)?.unzip();
                 let head_kind = head_kind.flatten();

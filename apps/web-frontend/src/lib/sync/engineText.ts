@@ -232,6 +232,20 @@ export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
     en: "Kamori could not finish this because of an internal error.",
     ru: "Kamori не удалось выполнить это действие из-за внутренней ошибки.",
   },
+  space_full: {
+    en:
+      "This space is almost out of room: items cannot be created or changed, only deleted. " +
+      "Deleting does not free any room. The owner of the server can make room by raising the limit; " +
+      "new items can be created in a new space.",
+    ru:
+      "В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. " +
+      "Удаление место не освобождает. Место освободит владелец сервера, подняв предел; " +
+      "новые элементы можно создавать в новом пространстве.",
+  },
+  owner_storage_full: {
+    en: "The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.",
+    ru: "У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.",
+  },
 };
 
 /** The server's reasons for refusing an edit, as a held edit says them. */

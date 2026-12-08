@@ -116,6 +116,11 @@ export class WebEngine {
     spaceCursor(space_id: string): Promise<string>;
     spaceStatuses(): Promise<any>;
     /**
+     * What the server last said about the space's log, or `null` before any answer
+     * said it. New and changed items are refused at its soft limit.
+     */
+    spaceStorage(space_id: string): Promise<any>;
+    /**
      * Receives and sends one space. A space that stops says why in its report.
      */
     syncSpace(space_id: string): Promise<any>;
@@ -238,6 +243,7 @@ export interface InitOutput {
     readonly webengine_signOut: (a: number) => any;
     readonly webengine_spaceCursor: (a: number, b: number, c: number) => any;
     readonly webengine_spaceStatuses: (a: number) => any;
+    readonly webengine_spaceStorage: (a: number, b: number, c: number) => any;
     readonly webengine_syncSpace: (a: number, b: number, c: number) => any;
     readonly webengine_syncSpaces: (a: number) => any;
     readonly webengine_unregisterSpaceKey: (a: number, b: number, c: number) => any;
@@ -258,9 +264,9 @@ export interface InitOutput {
     readonly rust_sqlite_wasm_realloc: (a: number, b: number) => number;
     readonly sqlite3_os_end: () => number;
     readonly sqlite3_os_init: () => number;
-    readonly wasm_bindgen_846ad86bc64749bf___convert__closures_____invoke___js_sys_8ffa38cbd7582563___Function_fn_wasm_bindgen_846ad86bc64749bf___JsValue_____wasm_bindgen_846ad86bc64749bf___sys__Undefined___js_sys_8ffa38cbd7582563___Function_fn_wasm_bindgen_846ad86bc64749bf___JsValue_____wasm_bindgen_846ad86bc64749bf___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_846ad86bc64749bf___convert__closures_____invoke___wasm_bindgen_846ad86bc64749bf___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_846ad86bc64749bf___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_846ad86bc64749bf___convert__closures_____invoke_______true_: (a: number, b: number) => void;
+    readonly wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___js_sys_42789337d83ad10b___Function_fn_wasm_bindgen_ba9f48feb691d29d___JsValue_____wasm_bindgen_ba9f48feb691d29d___sys__Undefined___js_sys_42789337d83ad10b___Function_fn_wasm_bindgen_ba9f48feb691d29d___JsValue_____wasm_bindgen_ba9f48feb691d29d___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke___wasm_bindgen_ba9f48feb691d29d___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_ba9f48feb691d29d___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_ba9f48feb691d29d___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

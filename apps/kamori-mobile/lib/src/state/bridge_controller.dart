@@ -63,6 +63,12 @@ enum PimSaveResult {
   /// The event got a new start, but its stored end cannot be read and the draft has
   /// none. Nothing was written.
   eventEndRequired,
+
+  /// The space's log is at its soft limit: nothing was written. Deletions go on.
+  spaceFull,
+
+  /// The account of the space's owner is at its soft limit: nothing was written.
+  ownerStorageFull,
 }
 
 /// Root state provider for bridge UI/state actions.
@@ -589,10 +595,18 @@ class BridgeController extends Notifier<BridgeState> {
       await _projectSystemCopies(items);
       return PimSaveResult.saved;
     } catch (error) {
-      // The editor has its own message for this one.
-      if ('$error'.contains('event_end_required:')) {
+      // The editor has its own message for these, and keeps what was typed.
+      final refusal = switch ('$error') {
+        final text when text.contains('event_end_required:') =>
+          PimSaveResult.eventEndRequired,
+        final text when text.contains('owner_storage_full:') =>
+          PimSaveResult.ownerStorageFull,
+        final text when text.contains('space_full:') => PimSaveResult.spaceFull,
+        _ => null,
+      };
+      if (refusal != null) {
         state = state.copyWith(isBusy: false);
-        return PimSaveResult.eventEndRequired;
+        return refusal;
       }
       state =
           state.copyWith(isBusy: false, error: 'Failed to save item: $error');

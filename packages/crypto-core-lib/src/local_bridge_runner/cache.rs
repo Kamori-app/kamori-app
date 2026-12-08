@@ -1,9 +1,10 @@
 #[cfg(test)]
 use super::UpsertOutcome;
+use super::cloud::CloudStorageUsage;
 use super::sqlite::{CacheInner, open_caches, open_connection, registry_path};
 #[cfg(feature = "local-bridge")]
 use super::types::DavChange;
-use super::types::{CacheKey, CacheOpenError, ItemCount, SpaceRecord};
+use super::types::{CacheKey, CacheOpenError, ItemCount, SpaceFull, SpaceRecord, SpaceStorage};
 use super::{DavResourceKind, HoldState, LocalResource, SpaceStatus, SyncStopReason, sync_scope};
 use anyhow::{Context, Result};
 use rusqlite::{
@@ -369,6 +370,17 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             account TEXT NOT NULL,
             dav_enabled INTEGER NOT NULL CHECK (dav_enabled IN (0, 1)),
             PRIMARY KEY (server, account)
+        );
+
+        -- What the server last said about the log of each space: its usage, its soft
+        -- limit and the state of its owner's account. New and changed items are
+        -- refused at the soft limit.
+        CREATE TABLE IF NOT EXISTS space_storage (
+            space_id TEXT PRIMARY KEY,
+            space_used INTEGER NOT NULL,
+            space_soft INTEGER NOT NULL,
+            account_state TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS refresh_rotation_attempt (
@@ -1378,6 +1390,94 @@ pub(super) fn store_stopped(
         "#,
         params![space_id.to_string(), reason.as_str()],
     )?;
+    Ok(())
+}
+
+/// What the server charges a row of the log beside the row's nonce, ciphertext and
+/// signature (`OPERATION_STORAGE_OVERHEAD_BYTES` of the server).
+const OPERATION_STORAGE_OVERHEAD_BYTES: i64 = 192;
+
+/// Stores what an answer that arrived at `received_at_ms` says about a space's log, in
+/// place of what an earlier one said. Not compared by time: a clock set back would keep
+/// a stale answer for as long. SQLite holds no number above `i64::MAX`, and no log comes
+/// near it: a larger one is kept as that.
+pub(super) fn store_space_storage(
+    conn: &Connection,
+    space_id: Uuid,
+    usage: &CloudStorageUsage,
+    received_at_ms: i64,
+) -> Result<()> {
+    let clamped = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    conn.execute(
+        r#"
+        INSERT INTO space_storage (space_id, space_used, space_soft, account_state, updated_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(space_id) DO UPDATE SET
+            space_used = excluded.space_used,
+            space_soft = excluded.space_soft,
+            account_state = excluded.account_state,
+            updated_at_ms = excluded.updated_at_ms
+        "#,
+        params![
+            space_id.to_string(),
+            clamped(usage.space_used_bytes),
+            clamped(usage.space_soft_limit_bytes),
+            usage.account_state,
+            received_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn load_space_storage(
+    conn: &Connection,
+    space_id: Uuid,
+) -> Result<Option<SpaceStorage>> {
+    let storage = conn
+        .query_row(
+            "SELECT space_used, space_soft, account_state, updated_at_ms FROM space_storage WHERE space_id = ?1",
+            [space_id.to_string()],
+            |row| {
+                Ok(SpaceStorage {
+                    space_used: row.get::<_, i64>(0)?.max(0) as u64,
+                    space_soft: row.get::<_, i64>(1)?.max(0) as u64,
+                    account_state: row.get(2)?,
+                    updated_at_ms: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(storage)
+}
+
+/// At least what the server will charge for the space's edits that wait to be sent,
+/// whoever signed them: the whole stored envelope of each, which holds its nonce,
+/// ciphertext and signature, and the server's overhead per row. Nothing is decoded.
+pub(super) fn unsent_charge(conn: &Connection, space_id: Uuid) -> Result<u64> {
+    let charge: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(length(envelope) + ?2), 0) FROM operation_outbox WHERE space_id = ?1",
+        params![space_id.to_string(), OPERATION_STORAGE_OVERHEAD_BYTES],
+        |row| row.get(0),
+    )?;
+    Ok(charge.max(0) as u64)
+}
+
+/// Refuses a new or changed item before anything is written when the owner's account
+/// is over its soft limit, or when the space's log would be with the edits that wait to
+/// be sent: a device without a network must not queue more than the room that is left.
+/// Without any answer about the space, it is allowed.
+pub(super) fn ensure_room(conn: &Connection, space_id: Uuid) -> Result<()> {
+    let Some(storage) = load_space_storage(conn, space_id)? else {
+        return Ok(());
+    };
+    // A new space would not escape the account's limit, so this is said first.
+    if storage.account_state != "ok" {
+        return Err(SpaceFull::OwnerAccount.into());
+    }
+    let unsent = unsent_charge(conn, space_id)?;
+    if storage.space_used.saturating_add(unsent) >= storage.space_soft {
+        return Err(SpaceFull::Space.into());
+    }
     Ok(())
 }
 

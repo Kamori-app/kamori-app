@@ -147,6 +147,42 @@ test("trash_lists_and_restores_an_item", async ({ browser }) => {
   await expectEngineRequests(page, proxy, true);
 });
 
+test("a_refused_save_keeps_the_form_and_its_text", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("spacefull"));
+  const spaceId = await createCollection(page, "Full space");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Saved before the limit");
+  // The server reports the space's log at its soft limit; the engine learns it on the next read.
+  proxy.reportStorage(spaceId, {
+    space_used_bytes: 900_000,
+    space_soft_limit_bytes: 900_000,
+    space_hard_limit_bytes: 1_000_000,
+    account_state: "ok",
+  });
+  await syncNow(page);
+  const appended = proxy.seen(appends(spaceId)).length;
+
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Typed over the limit");
+  await editor.getByRole("textbox", { name: "Notes" }).fill("Every word of it");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  // The refusal is shown in the form, which keeps everything that was typed.
+  await expect(editor.getByRole("alert")).toContainText("This space is almost out of room");
+  await expect(editor).toBeVisible();
+  await expect(editor.getByRole("textbox", { name: "Title" })).toHaveValue("Typed over the limit");
+  await expect(editor.getByRole("textbox", { name: "Notes" })).toHaveValue("Every word of it");
+  await expect(page.getByRole("heading", { name: "Typed over the limit", exact: true })).toHaveCount(0);
+  expect(await pendingCount(page)).toBe(0);
+  expect(proxy.seen(appends(spaceId)).length).toBe(appended);
+
+  // Deleting is still possible.
+  await editor.getByRole("button", { name: "Cancel" }).click();
+  await deleteTask(page, "Saved before the limit");
+  await expect.poll(() => proxy.seen(appends(spaceId)).length).toBe(appended + 1);
+});
+
 test("a_reader_cannot_save", async ({ browser }) => {
   const owner = await device(browser);
   const reader = await device(browser);

@@ -1165,6 +1165,20 @@ void main() {
       expect(bridge.sendCalls, 2);
     });
 
+    test('a save over the soft limit is refused with its own result', () async {
+      // FRB delivers the Rust error as text, possibly with words before it.
+      bridge.upsertError = StateError('rust: space_full: the space is full');
+      expect(await save('Edit'), PimSaveResult.spaceFull);
+      bridge.upsertError =
+          StateError('rust: owner_storage_full: the account is full');
+      expect(await save('Edit'), PimSaveResult.ownerStorageFull);
+      await settle();
+      expect(bridge.sendCalls, 0);
+      // The editor says it; no raw error over the screen.
+      expect(container.read(bridgeControllerProvider).error, isNull);
+      expect(container.read(bridgeControllerProvider).isBusy, isFalse);
+    });
+
     test('a failed save sends nothing', () async {
       bridge.upsertError = StateError('refused');
       expect(await save('Edit'), PimSaveResult.failed);
@@ -2343,6 +2357,104 @@ void main() {
       await controller.deletePimItem(state.pimItems.single);
       state = container.read(bridgeControllerProvider);
       expect(state.pimItems, isEmpty);
+    });
+
+    for (final (code, phrase) in [
+      (
+        'space_full',
+        'This space is almost out of room: items cannot be created or '
+            'changed, only deleted. Deleting does not free any room. The '
+            'owner of the server can make room by raising the limit; new '
+            'items can be created in a new space.',
+      ),
+      (
+        'owner_storage_full',
+        'The owner of this space is running out of room: items cannot be '
+            'created or changed, only deleted. Let the owner know.',
+      ),
+    ]) {
+      testWidgets('a refused save keeps the editor and its text ($code)',
+          (tester) async {
+        tester.view.physicalSize = const Size(900, 1600);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final bridge = _WidgetTestBridge();
+        final container = createContainer(bridge: bridge);
+        addTearDown(container.dispose);
+        final controller = container.read(bridgeControllerProvider.notifier);
+        await controller.loginWithPassword(
+            username: 'alice', password: 'secret');
+        await controller.createCollection('Personal');
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+              localizationsDelegates: [AppLocalizations.delegate],
+              home: PimScreen(initialKind: PimItemKind.task)),
+        ));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('New item'));
+        await tester.pumpAndSettle();
+        final title = find.widgetWithText(TextField, 'Title');
+        final notes = find.widgetWithText(TextField, 'Notes');
+        await tester.enterText(title, 'Typed over the limit');
+        await tester.enterText(notes, 'Every word of it');
+
+        bridge.upsertError = StateError('rust: $code: refused before writing');
+        final save = find.text('Save');
+        await tester.ensureVisible(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+
+        // The editor is still open, with what was typed, and says why.
+        expect(save, findsOneWidget);
+        expect(find.text(phrase), findsOneWidget);
+        expect(find.textContaining(code), findsNothing);
+        expect(tester.widget<TextField>(title).controller!.text,
+            'Typed over the limit');
+        expect(tester.widget<TextField>(notes).controller!.text,
+            'Every word of it');
+        expect(container.read(bridgeControllerProvider).pimItems, isEmpty);
+      });
+    }
+
+    testWidgets('a refused completion of a task says why', (tester) async {
+      tester.view.physicalSize = const Size(900, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = _WidgetTestBridge();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      bridge.materializedItems = [
+        PimItem(
+          spaceId:
+              container.read(bridgeControllerProvider).collections.first.id,
+          resourceId: 'task',
+          projectionId: 'task.ics',
+          headOperationId: 'head',
+          kind: PimItemKind.task,
+          title: 'Water the plants',
+          completed: false,
+        ),
+      ];
+      await controller.loadPimItems();
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+            localizationsDelegates: [AppLocalizations.delegate],
+            home: PimScreen(initialKind: PimItemKind.task)),
+      ));
+      await tester.pumpAndSettle();
+      bridge.upsertError = StateError('rust: space_full: refused');
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('This space is almost out of room'),
+          findsOneWidget);
+      expect(find.textContaining('space_full'), findsNothing);
     });
 
     testWidgets('the editor asks for an end that the core could not read',
