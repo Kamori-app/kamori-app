@@ -99,11 +99,15 @@ export const runWithAccessRefreshRetry = async ({
  * proxy's page, no token in memory) is not a confirmed logout: the session may
  * still be live on the server.
  *
- * A 401 to the logout itself is not taken as the end of the session: the server
- * answers Kamori's 401 for a missing or stale CSRF token or a foreign origin
- * (`validate_cookie_csrf`, `validate_cookie_request_origin`) without revoking the
- * cookie's session. The refresh renews those, and its own Kamori 401 is the one
- * that says the session is over.
+ * A 401 to the logout itself is not taken as the end of the session. The page's
+ * logout revokes the session of its refresh cookie, whatever its access token:
+ * the server's handler does not answer it with 401 (a refused access token only
+ * changes which session it revokes), so a 401 here is not the server saying the
+ * session is over, and only the refresh, which reads that cookie, can say it. In
+ * the other direction this never reports a live session as ended. A missing or
+ * stale CSRF token or a foreign origin is a 403 `forbidden`
+ * (`validate_cookie_csrf`, `validate_cookie_request_origin`), which revokes
+ * nothing: it is not confirmed, and the pending logout is sent again later.
  */
 export const bestEffortLogoutWithRefresh = async ({
   accessToken,

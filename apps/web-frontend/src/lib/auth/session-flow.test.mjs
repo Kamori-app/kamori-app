@@ -277,9 +277,10 @@ test("bestEffortLogoutWithRefresh_says_whether_the_server_ended_the_session", as
   assert.equal(await bestEffortLogoutWithRefresh({ accessToken: null, logout: logout([]), refresh: refresh({}) }), false);
 });
 
-// A 401 means logged out once the refresh says it: the session is over. A 401 to
-// the logout alone can be a stale CSRF token, which leaves the session live, so the
-// refresh is asked and the logout sent again with what it gives.
+// A 401 means logged out once the refresh, which reads the session's cookie, says
+// it: its Kamori 401 is the end of the session. A 401 to the logout alone (the
+// server's handler does not send one for a cookie logout) is not taken for it: the
+// refresh is asked, and the logout is sent again with the token it gives.
 test("logout_401_counts_as_logged_out", async () => {
   const sent = [];
   const over = await bestEffortLogoutWithRefresh({
@@ -296,17 +297,36 @@ test("logout_401_counts_as_logged_out", async () => {
   assert.deepEqual(sent, ["a"]);
 
   sent.length = 0;
-  const csrf = { status: 401, code: "unauthenticated", message: "csrf token mismatch", request_id: "r" };
   const retried = await bestEffortLogoutWithRefresh({
     accessToken: "a",
     logout: async (token) => {
       sent.push(token);
-      if (token === "a") throw csrf;
+      if (token === "a") throw kamori401;
     },
     refresh: async () => ({ access_token: "b" }),
   });
   assert.equal(retried, true);
   assert.deepEqual(sent, ["a", "b"]);
+});
+
+// The server refuses a stale CSRF token or a foreign origin with 403 `forbidden`
+// (`validate_cookie_csrf`, `validate_cookie_request_origin`) and revokes nothing.
+test("a_csrf_or_origin_refusal_is_not_a_confirmed_logout", async () => {
+  for (const message of ["csrf token mismatch", "csrf token is required", "origin mismatch"]) {
+    let refreshes = 0;
+    const confirmed = await bestEffortLogoutWithRefresh({
+      accessToken: "a",
+      logout: async () => {
+        throw { status: 403, code: "forbidden", message, request_id: "r" };
+      },
+      refresh: async () => {
+        refreshes += 1;
+        return { access_token: "b" };
+      },
+    });
+    assert.equal(confirmed, false);
+    assert.equal(refreshes, 0);
+  }
 });
 
 // No answer, a 5xx or a proxy's page leaves the session possibly live on the server.
