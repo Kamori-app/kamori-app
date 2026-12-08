@@ -1,4 +1,4 @@
-import { deleteMsgpack, getMsgpack, postMsgpack, postMsgpackBytes } from "./msgpack";
+import { deleteMsgpack, getMsgpack, postMsgpack, postMsgpackBytes, type MsgpackRequestOptions } from "./msgpack";
 import {
   CSRF_HEADER,
   REFRESH_TRANSPORT_HEADER,
@@ -847,11 +847,11 @@ export const cloudApi = {
       accessToken,
     ),
 
-  listSpaces: (baseUrl: string, accessToken: string) =>
-    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces", accessToken),
+  listSpaces: (baseUrl: string, accessToken: string, options?: MsgpackRequestOptions) =>
+    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces", accessToken, options),
 
-  listTrashedSpaces: (baseUrl: string, accessToken: string) =>
-    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces/trash", accessToken),
+  listTrashedSpaces: (baseUrl: string, accessToken: string, options?: MsgpackRequestOptions) =>
+    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces/trash", accessToken, options),
 
   moveSpaceToTrash: (baseUrl: string, spaceId: string, accessToken: string) =>
     deleteMsgpack<{ changed: boolean }>(
@@ -860,11 +860,12 @@ export const cloudApi = {
       accessToken,
     ),
 
-  listRecoveryKeyPackages: (baseUrl: string, accessToken: string) =>
+  listRecoveryKeyPackages: (baseUrl: string, accessToken: string, options?: MsgpackRequestOptions) =>
     getMsgpack<{ packages: RecoverySpaceKeyPackage[] }>(
       baseUrl,
       "/spaces/recovery-key-packages",
       accessToken,
+      options,
     ),
 
   restoreSpace: (baseUrl: string, spaceId: string, accessToken: string) =>

@@ -305,7 +305,7 @@ test("a_logout_the_server_does_not_confirm_blocks_the_restore_until_the_next_sig
   const refusal = proxy.refuse(logout, 503);
   await page.getByRole("button", { name: "Log out" }).click();
   await expect(page.getByRole("region", { name: "Sign in" })).toBeVisible();
-  await expect(page.getByText(/^Logged out on this device\. The server could not be reached/)).toBeVisible();
+  await expect(page.getByText(/^Logged out on this device, but the server did not confirm it\./)).toBeVisible();
   await expect(page.getByText(/the next sign-in here needs your password or your Data Recovery Kit/)).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem("kamori-web-engine:logout-pending"))).not.toBeNull();
 

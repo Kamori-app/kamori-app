@@ -16,12 +16,62 @@ const browserTimers: RequestTimers = {
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+/**
+ * The time rules of a `GET`, as the core's (`local_bridge_runner/reads.rs`): a
+ * `server_busy` is waited out, and the body gets the server's own deadline instead of
+ * the request's 20 s, so that the page never gives up before the server does. Every
+ * length is counted in `secondMs`, which tests shorten; `jitter` gives a number from
+ * 0 to 1 for the random part of a pause.
+ */
+export interface ReadTiming {
+  secondMs: number;
+  jitter: () => number;
+}
+
+export const READ_TIMING: ReadTiming = { secondMs: 1000, jitter: Math.random };
+
+/** No headers in this long is a server that does not answer. */
+const HEADERS_SECONDS = REQUEST_TIMEOUT_MS / 1000;
+/** The longest pause in a body, as the server's idle write time. */
+const IDLE_SECONDS = 30;
+/** A body is given 90 s and its time at 40 000 B/s, at most 660 s. */
+const BODY_BASE_SECONDS = 90;
+const BODY_BYTES_PER_SECOND = 40_000;
+const BODY_MAX_SECONDS = 660;
+/** A `server_busy` is waited out for `Retry-After`, at least 5 s and at most 30 s... */
+const BUSY_MIN_PAUSE_SECONDS = 5;
+const BUSY_MAX_PAUSE_SECONDS = 30;
+/** ...and up to 2 s more, so that tabs refused together do not come back together. */
+const BUSY_MAX_JITTER_SECONDS = 2;
+/** A read is sent at most this often while the server is busy. */
+const BUSY_ATTEMPTS = 3;
+
+/** How long the body of a read of `contentLength` bytes may take: the server's own deadline. */
+export const readBodyDeadlineMs = (contentLength: number | null, timing: ReadTiming = READ_TIMING): number => {
+  if (contentLength === null || !Number.isFinite(contentLength) || contentLength < 0) {
+    return timing.secondMs * BODY_MAX_SECONDS;
+  }
+  return timing.secondMs * Math.min(BODY_BASE_SECONDS + contentLength / BODY_BYTES_PER_SECOND, BODY_MAX_SECONDS);
+};
+
+/** The pause before a read the server was too busy for is sent again. */
+export const busyPauseMs = (retryAfter: number | undefined, timing: ReadTiming = READ_TIMING): number => {
+  const asked = Math.min(Math.max(retryAfter ?? BUSY_MIN_PAUSE_SECONDS, BUSY_MIN_PAUSE_SECONDS), BUSY_MAX_PAUSE_SECONDS);
+  const jitter = Math.min(Math.max(timing.jitter(), 0), 1) * BUSY_MAX_JITTER_SECONDS;
+  return timing.secondMs * (asked + jitter);
+};
+
 export interface MsgpackRequestOptions {
   headers?: Record<string, string>;
   credentials?: RequestCredentials;
   timers?: RequestTimers;
-  /** How long this request may take, its body included: {@link REQUEST_TIMEOUT_MS} by default. */
+  /**
+   * How long a write may take, its body included: {@link REQUEST_TIMEOUT_MS} by
+   * default. A `GET` follows {@link ReadTiming} instead.
+   */
   timeoutMs?: number;
+  /** The rules of a `GET`: {@link READ_TIMING} by default. */
+  readTiming?: ReadTiming;
 }
 
 /**
@@ -99,9 +149,124 @@ const statusError = async (response: Response): Promise<HttpStatusError> => {
   }
 };
 
-/** Sends one request and decodes its MessagePack answer, within its time ({@link REQUEST_TIMEOUT_MS}). */
+/** Kamori's own 503 `server_busy`: its response budget is full for now. */
+const isServerBusy = (error: unknown): error is HttpStatusError =>
+  error instanceof HttpStatusError && error.status === 503 && error.code === "server_busy";
+
+const pauseFor = (timers: RequestTimers, ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    timers.setTimeout(resolve, ms);
+  });
+
+/**
+ * Sends a `GET` and decodes its answer under the rules of {@link ReadTiming}: its
+ * headers within 20 s, then its body within the server's deadline and never 30 s
+ * without a byte; a `server_busy` is waited out, three sends in all.
+ */
+const read = async <TResponse>(
+  baseUrl: string,
+  path: string,
+  accessToken: string | null | undefined,
+  options: MsgpackRequestOptions | undefined,
+): Promise<TResponse> => {
+  const timers = options?.timers ?? browserTimers;
+  const timing = options?.readTiming ?? READ_TIMING;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readOnce<TResponse>(baseUrl, path, accessToken, options, timers, timing);
+    } catch (error) {
+      if (attempt >= BUSY_ATTEMPTS || !isServerBusy(error)) throw error;
+      await pauseFor(timers, busyPauseMs(error.retryAfter, timing));
+    }
+  }
+};
+
+const readOnce = async <TResponse>(
+  baseUrl: string,
+  path: string,
+  accessToken: string | null | undefined,
+  options: MsgpackRequestOptions | undefined,
+  timers: RequestTimers,
+  timing: ReadTiming,
+): Promise<TResponse> => {
+  const headers: Record<string, string> = {
+    Accept: MSGPACK_CONTENT_TYPE,
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+    ...(options?.headers ?? {}),
+  };
+  const controller = new AbortController();
+  // The deadline that ended the read, if one did.
+  const ended: { by: RequestTimeoutError | null } = { by: null };
+  const live = new Set<unknown>();
+  const deadline = (ms: number, onEnd?: () => void) => {
+    const handle = timers.setTimeout(() => {
+      live.delete(handle);
+      ended.by ??= new RequestTimeoutError(ms);
+      controller.abort(ended.by);
+      onEnd?.();
+    }, ms);
+    live.add(handle);
+    return handle;
+  };
+  const clear = (handle: unknown) => {
+    live.delete(handle);
+    timers.clearTimeout(handle);
+  };
+  const headersTimer = deadline(timing.secondMs * HEADERS_SECONDS);
+  try {
+    const response = await fetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
+      method: "GET",
+      headers,
+      ...(options?.credentials ? { credentials: options.credentials } : {}),
+      signal: controller.signal,
+    });
+    clear(headersTimer);
+    const length = response.headers.get("content-length");
+    const reader = response.ok ? response.body?.getReader() : undefined;
+    const stop = () => void reader?.cancel(ended.by).catch(() => {});
+    deadline(readBodyDeadlineMs(length === null ? null : Number(length), timing), stop);
+    const idleMs = timing.secondMs * IDLE_SECONDS;
+    let idle = deadline(idleMs, stop);
+    if (!response.ok) {
+      const error = await statusError(response);
+      error.retryAfter = retryAfterOf(response);
+      if (ended.by) throw ended.by;
+      throw error;
+    }
+    if (!reader) {
+      // An answer without a stream (a test's, for one) is read as a whole.
+      return decode(new Uint8Array(await response.arrayBuffer())) as TResponse;
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (ended.by) throw ended.by;
+      if (done) break;
+      chunks.push(value);
+      size += value.length;
+      clear(idle);
+      idle = deadline(idleMs, stop);
+    }
+    const body = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, at);
+      at += chunk.length;
+    }
+    return decode(body) as TResponse;
+  } catch (error) {
+    // Whatever the abort broke, the cause is the deadline.
+    if (ended.by) throw ended.by;
+    throw error;
+  } finally {
+    for (const handle of [...live]) clear(handle);
+  }
+};
+
+/** Sends one write and decodes its MessagePack answer, within its time ({@link REQUEST_TIMEOUT_MS}). */
 const request = async <TResponse>(
-  method: "GET" | "POST" | "DELETE",
+  method: "POST" | "DELETE",
   baseUrl: string,
   path: string,
   accessToken: string | null | undefined,
@@ -165,13 +330,16 @@ export const postMsgpackBytes = <TResponse>(
   options?: MsgpackRequestOptions,
 ): Promise<TResponse> => request("POST", baseUrl, path, accessToken, options, body);
 
-/** Sends a `GET` and decodes its MessagePack response. */
+/**
+ * Sends a `GET` and decodes its MessagePack response, under the rules of every read
+ * ({@link ReadTiming}).
+ */
 export const getMsgpack = <TResponse>(
   baseUrl: string,
   path: string,
   accessToken?: string | null,
   options?: MsgpackRequestOptions,
-): Promise<TResponse> => request("GET", baseUrl, path, accessToken, options);
+): Promise<TResponse> => read(baseUrl, path, accessToken, options);
 
 /** Sends an authenticated `DELETE` and decodes its MessagePack response. */
 export const deleteMsgpack = <TResponse>(

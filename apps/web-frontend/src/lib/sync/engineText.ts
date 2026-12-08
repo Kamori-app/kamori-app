@@ -26,7 +26,8 @@ export type StopReasonCode =
   | "space_trashed"
   | "missing_key"
   | "invalid_history"
-  | "storage";
+  | "storage"
+  | "read_too_slow";
 
 /** The reason a space stopped, as its state says it. */
 export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
@@ -40,6 +41,10 @@ export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
   missing_key: { en: "The key of the space is missing", ru: "Нет ключа пространства" },
   invalid_history: { en: "The history of the space cannot be verified", ru: "Историю пространства не удаётся проверить" },
   storage: { en: "Local data could not be read or written", ru: "Не удалось прочитать или записать локальные данные" },
+  read_too_slow: {
+    en: "The connection is too slow for an entry of this space; Kamori tries again later",
+    ru: "Соединение слишком медленное для записи этого пространства; Kamori повторит попытку позже",
+  },
 };
 
 /** Why the page's catalog could not describe one space; the engine's stops are above. */
@@ -135,12 +140,14 @@ export type UnsentAtLogout = "none" | "some" | "unknown";
  * What a log out says, in parts: whether the server confirmed it (without that, the
  * page has signed out on this device and logs out on the server when it answers),
  * that this browser no longer unlocks the data by itself, and what stays unsent.
+ * Without the confirmation the session may still be live on the server (no
+ * connection, or a failure of the server's own): a privacy fact the user is told.
  */
 export const LOGOUT_TEXT: Record<"confirmed" | "pending" | "nextSignIn" | "unsent" | "maybeUnsent", Phrase> = {
   confirmed: { en: "Logged out.", ru: "Вы вышли из аккаунта." },
   pending: {
-    en: "Logged out on this device. The server could not be reached: Kamori ends the session there when this device is online again.",
-    ru: "Вы вышли из аккаунта на этом устройстве. Сервер недоступен: Kamori завершит на нём сеанс, когда устройство снова будет в сети.",
+    en: "Logged out on this device, but the server did not confirm it. Kamori ends the session on the server when it answers; otherwise the session closes by itself when it expires.",
+    ru: "Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере, когда тот ответит; иначе сеанс закроется сам, когда истечёт его срок.",
   },
   nextSignIn: {
     en: "This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.",
@@ -185,6 +192,10 @@ export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
   storage: {
     en: "Kamori could not read or write the data on this device.",
     ru: "Kamori не удалось прочитать или записать данные на этом устройстве.",
+  },
+  read_too_slow: {
+    en: "The connection is too slow to receive an entry of this space. Nothing was lost; try again on a faster connection.",
+    ru: "Соединение слишком медленное, чтобы получить запись этого пространства. Ничего не потеряно; повторите попытку при более быстром соединении.",
   },
   cache_unreadable: {
     en: "The local copy of your data could not be read. Reload the page: Kamori sets it aside and loads the data from the server again.",

@@ -43,6 +43,70 @@ export interface EngineCatalog {
 
 export { isEngineError };
 
+/** The three lists a catalog is made of. */
+export interface CatalogLists<S, R, T> {
+  spaces(): Promise<S>;
+  recoveryPackages(): Promise<R>;
+  trash(): Promise<T>;
+}
+
+/**
+ * Fetches the lists of a catalog one after the other. The server keeps at most four
+ * budgeted reads (`/operations`, `/spaces`, `/spaces/trash`) of a session, which every
+ * tab of the browser and the engine share: the catalog takes one at a time, and the
+ * page's only other list (a rotation's check) one more. Each list waits out a busy
+ * server by itself (`getMsgpack`).
+ */
+export async function fetchCatalogLists<S, R, T>(
+  lists: CatalogLists<S, R, T>,
+): Promise<{ spaces: S; recoveryPackages: R; trash: T }> {
+  const spaces = await lists.spaces();
+  const recoveryPackages = await lists.recoveryPackages();
+  const trash = await lists.trash();
+  return { spaces, recoveryPackages, trash };
+}
+
+/** The steps of a sync pass that begins with the catalog. */
+export interface CatalogPass<C, E extends { readonly isLeader: boolean }> {
+  fetchCatalog(): Promise<C | null>;
+  /** Whether a failed catalog ends the pass: the workspace or the session is over. */
+  endsThePass(error: unknown): boolean;
+  /** The engine client as it is after the catalog came, if there is one. */
+  engine(): E | null;
+  /** Gives the catalog to the engine; answers whether the engine syncs with it. */
+  applyCatalog(engine: E, catalog: C): Promise<boolean>;
+  syncSpaces(): Promise<Record<string, SpaceSyncReport>>;
+  /** Also sync in a tab that does not own the engine (the owner runs it). */
+  evenAsFollower?: boolean;
+}
+
+/**
+ * Fetches the catalog and syncs. A catalog that cannot be fetched (the server busy
+ * with the account's other reads, a lost connection) stops no space: the owner tab's
+ * engine still syncs the spaces it knows, and the failure is said after the pass.
+ */
+export async function syncWithCatalog<C, E extends { readonly isLeader: boolean }>(
+  pass: CatalogPass<C, E>,
+): Promise<{ reports: Record<string, SpaceSyncReport>; catalogFailed: boolean; error?: unknown }> {
+  let catalog: C | null = null;
+  let failure: { error: unknown } | null = null;
+  try {
+    catalog = await pass.fetchCatalog();
+  } catch (error) {
+    if (pass.endsThePass(error)) throw error;
+    failure = { error };
+  }
+  const engine = pass.engine();
+  // A catalog fetched while this tab changed its spaces is not given to the engine:
+  // it may lack a space just registered. The pass that change queued fetches a newer one.
+  const applied = engine && catalog ? await pass.applyCatalog(engine, catalog) : false;
+  let reports: Record<string, SpaceSyncReport> = {};
+  if (engine && (applied || pass.evenAsFollower || (failure && engine.isLeader))) {
+    reports = await pass.syncSpaces();
+  }
+  return failure ? { reports, catalogFailed: true, error: failure.error } : { reports, catalogFailed: false };
+}
+
 /** How many times a call is made in all while the engine restarts under it. */
 export const RESTART_ATTEMPTS = 3;
 

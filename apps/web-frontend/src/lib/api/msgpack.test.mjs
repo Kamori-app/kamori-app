@@ -2,11 +2,13 @@ import { afterEach, expect, test } from "bun:test";
 import { encode } from "@msgpack/msgpack";
 
 import {
+  busyPauseMs,
   deleteMsgpack,
   getMsgpack,
   HttpStatusError,
   isKamoriError,
   postMsgpack,
+  readBodyDeadlineMs,
   REQUEST_TIMEOUT_MS,
 } from "./msgpack.ts";
 
@@ -89,25 +91,163 @@ test("a_request_that_is_answered_clears_its_timer", async () => {
   expect(timers.pending.size).toBe(0);
 });
 
-test("the_timer_covers_the_body_too", async () => {
-  // Headers arrive, the body never does.
-  globalThis.fetch = (_url, init) =>
-    Promise.resolve(
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            init.signal.addEventListener("abort", () => controller.error(init.signal.reason));
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/msgpack" } },
-      ),
-    );
-  const timers = manualTimers();
-  const answer = getMsgpack("https://cloud.example", "/spaces", "token", { timers });
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  expect(timers.pending.size).toBe(1);
-  timers.fire();
-  await expect(answer).rejects.toMatchObject({ name: "RequestTimeoutError" });
+/** Headers at once, then a body that never comes; aborting the request ends it. */
+const silentBody = (headers = {}) => (_url, init) =>
+  Promise.resolve(
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          init.signal.addEventListener("abort", () => controller.error(init.signal.reason));
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/msgpack", ...headers } },
+    ),
+  );
+
+test("the_timer_of_a_write_covers_the_body_too", async () => {
+  for (const send of [
+    (timers) => postMsgpack("https://cloud.example", "/spaces", {}, "token", { timers }),
+    (timers) => deleteMsgpack("https://cloud.example", "/spaces/1", "token", { timers }),
+  ]) {
+    globalThis.fetch = silentBody();
+    const timers = manualTimers();
+    const answer = send(timers);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect([...timers.pending.values()].map((timer) => timer.ms)).toEqual([20_000]);
+    timers.fire();
+    await expect(answer).rejects.toMatchObject({ name: "RequestTimeoutError" });
+  }
+});
+
+/** A read's body has the server's own deadline instead of the request's 20 s. */
+test("a_read_past_the_servers_deadline_is_cut", async () => {
+  const cases = [
+    // 90 s and 4 000 000 bytes at 40 000 B/s; at most 30 s without a byte.
+    [{ "content-length": "4000000" }, [30_000, 190_000]],
+    [{ "content-length": "100000000" }, [30_000, 660_000]],
+    [{}, [30_000, 660_000]],
+  ];
+  for (const [headers, deadlines] of cases) {
+    globalThis.fetch = silentBody(headers);
+    const timers = manualTimers();
+    const answer = getMsgpack("https://cloud.example", "/spaces", "token", { timers });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect([...timers.pending.values()].map((timer) => timer.ms).sort((a, b) => a - b)).toEqual(deadlines);
+    timers.fire();
+    await expect(answer).rejects.toMatchObject({ name: "RequestTimeoutError" });
+    expect(timers.pending.size).toBe(0);
+  }
+  expect(readBodyDeadlineMs(8 * 1024 * 1024)).toBeCloseTo(90_000 + (8 * 1024 * 1024) / 40, 3);
+});
+
+const fast = (jitter = () => 0) => ({ secondMs: 2, jitter });
+
+/** A server that answers the n-th request with `replies[n]` and the last one after that. */
+function scripted(replies) {
+  const arrivals = [];
+  globalThis.fetch = async (url) => {
+    arrivals.push({ at: performance.now(), url: String(url) });
+    const reply = replies[Math.min(arrivals.length, replies.length) - 1];
+    return reply();
+  };
+  return arrivals;
+}
+
+const busy = (retryAfter) => () =>
+  new Response(encode({ code: "server_busy", message: "busy", request_id: "r" }), {
+    status: 503,
+    headers: { "content-type": "application/msgpack", ...(retryAfter ? { "retry-after": retryAfter } : {}) },
+  });
+const spaces = () => msgpack({ spaces: [] });
+const pause = (arrivals) => arrivals[1].at - arrivals[0].at;
+
+test("a_busy_read_waits_at_least_five_seconds", async () => {
+  for (const retryAfter of ["1", "0", undefined]) {
+    const arrivals = scripted([busy(retryAfter), spaces]);
+    expect(await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: fast() })).toEqual({ spaces: [] });
+    expect(arrivals).toHaveLength(2);
+    expect(pause(arrivals)).toBeGreaterThanOrEqual(5 * 2 - 1);
+  }
+  expect(busyPauseMs(undefined, { secondMs: 1000, jitter: () => 0 })).toBe(5_000);
+  expect(busyPauseMs(1, { secondMs: 1000, jitter: () => 0 })).toBe(5_000);
+});
+
+test("a_busy_read_honours_retry_after", async () => {
+  const arrivals = scripted([busy("20"), spaces]);
+  await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: fast() });
+  expect(pause(arrivals)).toBeGreaterThanOrEqual(20 * 2 - 1);
+  // At most 30 s, and up to 2 s of jitter on top.
+  expect(busyPauseMs(600, { secondMs: 1000, jitter: () => 0 })).toBe(30_000);
+  expect(busyPauseMs(600, { secondMs: 1000, jitter: () => 1 })).toBe(32_000);
+  expect(busyPauseMs(12, { secondMs: 1000, jitter: () => 0.5 })).toBe(13_000);
+});
+
+test("a_busy_read_gives_up_after_three_attempts", async () => {
+  const arrivals = scripted([busy("5")]);
+  const error = await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: fast() }).catch((e) => e);
+  expect(error).toBeInstanceOf(HttpStatusError);
+  expect(error.status).toBe(503);
+  expect(error.code).toBe("server_busy");
+  expect(arrivals).toHaveLength(3);
+});
+
+test("a_proxy_503_is_not_retried_as_busy", async () => {
+  const others = [
+    () => new Response("<html>busy</html>", { status: 503, headers: { "content-type": "text/html", "retry-after": "5" } }),
+    () => msgpack({ code: "auth_guard_unavailable", message: "m", request_id: "r" }, 503),
+    () => msgpack({ code: "server_busy", message: "m", request_id: "r" }, 500),
+  ];
+  for (const reply of others) {
+    const arrivals = scripted([reply]);
+    await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: fast() }).catch(() => {});
+    expect(arrivals).toHaveLength(1);
+  }
+  // A write is never sent again for it.
+  const arrivals = scripted([busy("5")]);
+  await postMsgpack("https://cloud.example", "/spaces", {}, "token", { readTiming: fast() }).catch(() => {});
+  expect(arrivals).toHaveLength(1);
+});
+
+/** A body that comes in `pieces`, `everyMs` apart, with its whole length announced. */
+const paced = (body, pieces, everyMs) => () => {
+  const bytes = encode(body);
+  const size = Math.ceil(bytes.length / pieces);
+  let sent = 0;
+  return new Response(
+    new ReadableStream({
+      async pull(controller) {
+        if (sent > 0) await new Promise((resolve) => setTimeout(resolve, everyMs));
+        controller.enqueue(bytes.slice(sent, sent + size));
+        sent += size;
+        if (sent >= bytes.length) controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "application/msgpack", "content-length": String(bytes.length) } },
+  );
+};
+
+test("a_large_read_is_given_the_servers_deadline", async () => {
+  // 20 "seconds" for the headers are 100 ms here; the body takes about 160 ms.
+  const body = { spaces: [], filler: new Uint8Array(4_000).fill(7) };
+  scripted([paced(body, 5, 40)]);
+  const started = performance.now();
+  const answer = await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: { secondMs: 5, jitter: () => 0 } });
+  expect(answer.filler).toHaveLength(4_000);
+  expect(performance.now() - started).toBeGreaterThanOrEqual(5 * 20);
+});
+
+test("a_stalled_read_is_cut_after_the_idle_time", async () => {
+  // 30 "seconds" without a byte are 150 ms here; the second half comes after 1 s.
+  const body = { spaces: [], filler: new Uint8Array(4_000).fill(7) };
+  scripted([paced(body, 2, 1_000)]);
+  const started = performance.now();
+  const error = await getMsgpack("https://cloud.example", "/spaces", "token", {
+    readTiming: { secondMs: 5, jitter: () => 0 },
+  }).catch((e) => e);
+  const elapsed = performance.now() - started;
+  expect(error?.name).toBe("RequestTimeoutError");
+  expect(elapsed).toBeGreaterThanOrEqual(140);
+  expect(elapsed).toBeLessThan(700);
 });
 
 test("errors_keep_their_code", async () => {

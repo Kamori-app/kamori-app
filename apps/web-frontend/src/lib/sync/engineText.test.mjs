@@ -24,10 +24,12 @@ const ENGINE_CODES = [
   "cache_unreadable", "storage_unavailable", "account_changed", "protocol_mismatch",
   "not_approved", "branch_changed", "edit_changed", "not_restorable", "engine_restarted",
   "handover_failed", "api_origin_refused", "internal", "space_full", "owner_storage_full",
+  "read_too_slow",
 ];
 const STOP_REASONS = [
   "offline", "rate_limited", "unavailable", "session_ended", "access_refused",
   "access_lost", "space_trashed", "missing_key", "invalid_history", "storage",
+  "read_too_slow",
 ];
 
 describe("the phrases of the engine's codes", () => {
@@ -210,8 +212,10 @@ describe("what a log out says", () => {
   });
 
   test("a_log_out_the_server_did_not_confirm_says_so", () => {
-    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device. The server could not be reached");
-    expect(logoutText(false, "none", "ru")).toStartWith("Вы вышли из аккаунта на этом устройстве. Сервер недоступен");
+    // Offline or a failure of the server's own: never said to be confirmed.
+    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device, but the server did not confirm it.");
+    expect(logoutText(false, "none", "ru")).toStartWith("Выход выполнен на этом устройстве, но сервер его не подтвердил.");
+    expect(logoutText(false, "none", "en")).toContain("the session closes by itself when it expires");
     expect(logoutText(false, "none", "en")).not.toContain("Logged out.");
   });
 

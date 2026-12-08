@@ -17,6 +17,8 @@ export type EngineErrorCode =
   | "missing_key"
   | "invalid_history"
   | "storage"
+  // One entry of the log did not come through in the server's time, even alone.
+  | "read_too_slow"
   // The engine's own.
   | "cache_unreadable"
   | "storage_unavailable"

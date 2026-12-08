@@ -52,7 +52,9 @@
         type TrashEntry,
         editCutOffByEnd,
         editNotSavedText,
+        fetchCatalogLists,
         isEngineError,
+        syncWithCatalog,
     } from "#lib/sync/engineSync.ts";
     import {
         bothLanguages,
@@ -1150,27 +1152,34 @@
      */
     const refreshCatalog = async (): Promise<EngineCatalog | null> => {
         const version = spacesVersion;
-        const response = await inWorkspace(withAccessRetry((accessToken) =>
-            cloudApi.listSpaces($appState.cloudBaseUrl, accessToken),
-        ));
-        const recoveryResponse = await inWorkspace(withAccessRetry((accessToken) =>
-            cloudApi.listRecoveryKeyPackages(
-                $appState.cloudBaseUrl,
-                accessToken,
-            ),
-        ));
+        // One list at a time, each waiting out a busy server (`fetchCatalogLists`).
+        const {
+            spaces: response,
+            recoveryPackages: recoveryResponse,
+            trash: trashResponse,
+        } = await fetchCatalogLists({
+            spaces: () => inWorkspace(withAccessRetry((accessToken) =>
+                cloudApi.listSpaces($appState.cloudBaseUrl, accessToken),
+            )),
+            recoveryPackages: () => inWorkspace(withAccessRetry((accessToken) =>
+                cloudApi.listRecoveryKeyPackages(
+                    $appState.cloudBaseUrl,
+                    accessToken,
+                ),
+            )),
+            trash: () => inWorkspace(withAccessRetry((accessToken) =>
+                cloudApi.listTrashedSpaces(
+                    $appState.cloudBaseUrl,
+                    accessToken,
+                ),
+            )),
+        });
         const recoveryPackages = new Map(
             recoveryResponse.packages.map((item) => [
                 `${item.space_id}:${item.key_epoch}`,
                 item.encrypted_key_package,
             ]),
         );
-        const trashResponse = await inWorkspace(withAccessRetry((accessToken) =>
-            cloudApi.listTrashedSpaces(
-                $appState.cloudBaseUrl,
-                accessToken,
-            ),
-        ));
         const device = getActiveWebDevice();
         const collections: SpaceEntry[] = [];
         const remembered: RememberedSpace[] = [];
@@ -1379,30 +1388,21 @@
         if (options.showLoading) setLoading("sync-now");
         markSyncing();
         try {
-            // A catalog that cannot be fetched at all stops no space: the engine still
-            // syncs the spaces it has registered. The end of the workspace or session
-            // is no such failure.
-            let catalog: EngineCatalog | null = null;
-            let catalogFailed: unknown = null;
-            try {
-                catalog = await refreshCatalog();
-            } catch (error) {
-                if (!isWorkspaceCurrent() || !tokenStore.getAccessToken()) throw error;
-                catalogFailed = error;
-            }
-            const client = engine;
-            let reports: Record<string, SpaceSyncReport> = {};
-            // A catalog fetched while this tab changed its spaces is not given to the
-            // engine: it may lack a space just registered. The pass that change queued
-            // fetches a newer one.
-            const applied = client && catalog
-                ? await inWorkspace(applyCatalog(client, engineKeys, catalog, catalogIsCurrent))
-                : false;
-            if (client && (applied || options.evenAsFollower || (catalogFailed && client.isLeader))) {
-                reports = await engineCall("syncSpaces", []);
-            }
+            // A catalog that cannot be fetched at all (a busy server, a lost connection)
+            // stops no space: the engine still syncs the spaces it has registered. The
+            // end of the workspace or session is no such failure.
+            const pass = await syncWithCatalog({
+                fetchCatalog: refreshCatalog,
+                endsThePass: () => !isWorkspaceCurrent() || !tokenStore.getAccessToken(),
+                engine: () => engine,
+                applyCatalog: (client, catalog) =>
+                    inWorkspace(applyCatalog(client, engineKeys, catalog, catalogIsCurrent)),
+                syncSpaces: () => engineCall("syncSpaces", []),
+                evenAsFollower: options.evenAsFollower,
+            });
+            const reports = pass.reports;
             const synced = await finishPass(reports);
-            if (catalogFailed) throw catalogFailed;
+            if (pass.catalogFailed) throw pass.error;
             if (options.announce) {
                 const stopped = stoppedText(reports, $locale);
                 notify(
