@@ -59,7 +59,13 @@ enum Rotate {
     /// Another device of the owner rotated to the same epoch with its own key, and
     /// this body gets no answer in time.
     OtherRotationSilently,
+    /// Another device of the owner rotated first, with `OTHER_KEY`: the epoch moved, so
+    /// this body is refused with 409. With `true` the phone gets a package of that key.
+    RotatedMeanwhile(bool),
 }
+
+/// The key another device of the owner rotated to.
+const OTHER_KEY: [u8; 32] = [66; 32];
 
 struct CloudState {
     key_epoch: u32,
@@ -76,6 +82,10 @@ struct CloudState {
     refreshes: usize,
     /// Recovery packages of the account, by epoch.
     recovery: Vec<(u32, Vec<u8>)>,
+    /// The phone's device packages, by epoch, as `GET /spaces` lists them.
+    phone_packages: Vec<(u32, Vec<u8>)>,
+    /// The key of `key_epoch`.
+    key: [u8; 32],
     phone: MobileDeviceSecrets,
 }
 
@@ -97,6 +107,8 @@ impl Cloud {
             seen: Vec::new(),
             refreshes: 0,
             recovery: Vec::new(),
+            phone_packages: Vec::new(),
+            key: KEY,
             phone: phone.clone(),
         }));
         let shared = state.clone();
@@ -112,8 +124,11 @@ impl Cloud {
 
     /// Another device of the owner wrote an item to the log.
     fn remote_edit(&self, stream_id: Uuid, title: &str) {
-        let key_epoch = self.state().key_epoch;
-        let envelope = remote_envelope(stream_id, title, key_epoch, &KEY);
+        let (key_epoch, key) = {
+            let state = self.state();
+            (state.key_epoch, state.key)
+        };
+        let envelope = remote_envelope(stream_id, title, key_epoch, &key);
         let mut state = self.state();
         append(&mut state.log, envelope);
     }
@@ -257,13 +272,24 @@ fn answer(shared: &Mutex<CloudState>, request: &Request) -> Reply {
                 .unwrap(),
             )
         }
-        ("GET", "/spaces") => ok(serde_json::json!({"spaces": [{
-            "space_id": SPACE, "workspace_id": Uuid::from_u128(0x3), "role": "owner",
-            "key_epoch": state.key_epoch, "history_start_seq": 0,
-            "current_state_start_seq": state.current_state_start_seq,
-            "encrypted_metadata": state.metadata, "device_key_packages": [],
-            "created_at_unix_ms": 0,
-        }]})),
+        ("GET", "/spaces") => {
+            let device_id = Uuid::parse_str(&state.phone.device_id).unwrap();
+            let packages: Vec<_> = state
+                .phone_packages
+                .iter()
+                .filter(|(key_epoch, _)| *key_epoch == state.key_epoch)
+                .map(|(key_epoch, package)| {
+                    serde_json::json!({"device_id": device_id, "key_epoch": key_epoch, "encrypted_key_package": package})
+                })
+                .collect();
+            ok(serde_json::json!({"spaces": [{
+                "space_id": SPACE, "workspace_id": Uuid::from_u128(0x3), "role": "owner",
+                "key_epoch": state.key_epoch, "history_start_seq": 0,
+                "current_state_start_seq": state.current_state_start_seq,
+                "encrypted_metadata": state.metadata, "device_key_packages": packages,
+                "created_at_unix_ms": 0,
+            }]}))
+        }
         ("GET", "/spaces/recovery-key-packages") => {
             let packages: Vec<_> = state
                 .recovery
@@ -317,6 +343,24 @@ fn rotate(state: &mut CloudState, path: &str, body: &MobileRotateSpaceKeyRequest
         Rotate::WrittenMeanwhile => {
             let envelope = remote_envelope(Uuid::from_u128(0x77), "Meanwhile", state.key_epoch, &KEY);
             append(&mut state.log, envelope);
+            Reply::kamori_error(409, "conflict")
+        }
+        Rotate::RotatedMeanwhile(with_package) => {
+            // The other device's rotation, as the server keeps it: the new epoch, its
+            // metadata and checkpoint, and every item of the log as a snapshot.
+            state.key_epoch += 1;
+            state.key = OTHER_KEY;
+            state.metadata = secret_vault::encrypt(&OTHER_KEY, &named("Home")).unwrap();
+            state.current_state_start_seq = state.log.len() as u64;
+            if with_package {
+                let encrypted =
+                    crate::CryptoEngine::encrypt_group_key_for_peer(&OTHER_KEY, &state.phone.hpke_public_key)
+                        .unwrap();
+                let epoch = state.key_epoch;
+                state
+                    .phone_packages
+                    .push((epoch, rmp_serde::to_vec_named(&encrypted).unwrap()));
+            }
             Reply::kamori_error(409, "conflict")
         }
         Rotate::OtherRotationSilently => {
@@ -544,6 +588,54 @@ async fn a_conflict_resyncs_and_rebuilds_once() {
     .await;
     assert_eq!(phone.invite().await.unwrap_err(), ROTATION_CONFLICT);
     assert_eq!(phone.cloud.rotations().len(), 2);
+    assert_eq!(phone.registered_epoch().await, 1);
+    phone.finish().await;
+}
+
+/// Another device of the owner changed the key first: the 409 is answered like any
+/// conflict, with one sync and one build on the epoch the server now has, under a new
+/// rotation id. A second conflict, or no key of the new epoch for this phone, is said
+/// in words.
+#[tokio::test]
+async fn a_conflict_from_a_moved_epoch_resyncs_and_rebuilds_once() {
+    let phone = Phone::start(|cloud| {
+        cloud.remote_edit(Uuid::from_u128(0x11), "First");
+        cloud.then([Rotate::RotatedMeanwhile(true), Rotate::Commit]);
+    })
+    .await;
+    let issued = phone.invite().await.unwrap();
+    let rotations = phone.cloud.rotations();
+    let [(_, first), (_, second)] = rotations.as_slice() else {
+        panic!("two rotations expected: {}", rotations.len());
+    };
+    assert_ne!(first.rotation_id, second.rotation_id);
+    assert_eq!((first.expected_key_epoch, first.new_key_epoch), (1, 2));
+    assert_eq!((second.expected_key_epoch, second.new_key_epoch), (2, 3));
+    assert_eq!(issued.key_epoch, 3);
+    assert_eq!(phone.registered_epoch().await, 3);
+    // The metadata, opened with the other device's key, went on unchanged.
+    let sealed = phone.cloud.state().metadata.clone();
+    let metadata = secret_vault::decrypt(&issued.collection_key, &sealed).unwrap();
+    assert_eq!(metadata, named("Home"));
+    assert_eq!(phone.titles().await, ["First"]);
+    phone.finish().await;
+
+    // The epoch moves twice: the conflict phrase, no English from the check.
+    let phone = Phone::start(|cloud| {
+        cloud.then([Rotate::RotatedMeanwhile(true), Rotate::RotatedMeanwhile(true)]);
+    })
+    .await;
+    assert_eq!(phone.invite().await.unwrap_err(), ROTATION_CONFLICT);
+    assert_eq!(phone.cloud.rotations().len(), 2);
+    phone.finish().await;
+
+    // No package of the new key for this phone yet: nothing more is sent.
+    let phone = Phone::start(|cloud| {
+        cloud.then([Rotate::RotatedMeanwhile(false)]);
+    })
+    .await;
+    assert_eq!(phone.invite().await.unwrap_err(), ROTATION_CONFLICT);
+    assert_eq!(phone.cloud.rotations().len(), 1);
     assert_eq!(phone.registered_epoch().await, 1);
     phone.finish().await;
 }

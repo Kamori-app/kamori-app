@@ -302,12 +302,30 @@ impl Prepared {
     }
 }
 
+/// This phone's key of the space's current epoch, from its own device package, if
+/// the server lists one that opens.
+async fn this_device_key(space: &super::types::MobileSpaceSummary) -> Option<[u8; 32]> {
+    let device = MOBILE_DEVICE_SECRETS.lock().await.clone()?;
+    let device_id = Uuid::parse_str(&device.device_id).ok()?;
+    let package = space
+        .device_key_packages
+        .iter()
+        .find(|package| package.device_id == device_id && package.key_epoch == space.key_epoch)?;
+    let encrypted: crate::EncryptedGroupKey =
+        rmp_serde::from_slice(&package.encrypted_key_package).ok()?;
+    CryptoEngine::decrypt_group_key_from_peer(&encrypted, &device.hpke_private_key).ok()
+}
+
 /// Syncs the space and builds a rotation from what this device then knows.
+///
+/// `known` is the epoch and key the rotation starts from. When another device of the
+/// owner changed the key meanwhile, this phone takes the new epoch's key from its own
+/// device package, syncs once more and builds on it; without such a package the space
+/// changed in a way it cannot follow yet, which is a conflict.
 async fn prepare_rotation(
     runner: &crate::local_bridge_runner::LocalBridgeRunner,
     space_id: Uuid,
-    expected_key_epoch: u32,
-    collection_key: [u8; 32],
+    known: &mut (u32, [u8; 32]),
     change: MembershipChange,
 ) -> Result<Prepared, String> {
     let report = runner.sync_space(space_id).await;
@@ -335,9 +353,28 @@ async fn prepare_rotation(
     if space.role != "owner" {
         return Err("only the space owner can change its members".to_string());
     }
-    if space.key_epoch != expected_key_epoch {
-        return Err("security-space key epoch changed; provision keys again".to_string());
+    if space.key_epoch != known.0 {
+        if space.key_epoch < known.0 {
+            return Err(ROTATION_CONFLICT.to_string());
+        }
+        let key = this_device_key(&space)
+            .await
+            .ok_or_else(|| ROTATION_CONFLICT.to_string())?;
+        super::bridge::install_collection_key(
+            space_id.to_string(),
+            space.key_epoch,
+            space.history_start_seq.max(space.current_state_start_seq),
+            key,
+        )
+        .await?;
+        *known = (space.key_epoch, key);
+        let report = runner.sync_space(space_id).await;
+        super::bridge::persist_runner_refresh_token().await?;
+        if let Some(stop) = report.stopped {
+            return Err(stop.message);
+        }
     }
+    let (expected_key_epoch, collection_key) = *known;
     if change == MembershipChange::Invite {
         // Nothing is built for an invite the server would refuse anyway.
         ensure_invite_room(runner, space_id, &[]).await?;
@@ -454,8 +491,9 @@ async fn prepare_rotation(
 /// Rotates a space's key for a new or a leaving member.
 ///
 /// The body is sent by [`post_rotation`] with a fresh access token. A conflict (another
-/// device wrote, or the space's members, devices or streams moved while it was built)
-/// is answered by one sync and one new build under a new rotation id. A removal the
+/// device wrote or changed the key, or the space's members, devices or streams moved
+/// while it was built) is answered by one sync and one new build under a new rotation
+/// id, on the epoch the server then has. A removal the
 /// server has no room for is repeated without snapshots, also under a new rotation id.
 /// When no answer said whether the change was made, the space's epoch is read once:
 /// the new key counts only when it opens the metadata the server now holds.
@@ -486,15 +524,9 @@ async fn rotate_for_membership_change(
     };
     let mut access_token: Option<String> = None;
     let mut rebuilt = false;
+    let mut known = (expected_key_epoch, collection_key);
     loop {
-        let mut prepared = prepare_rotation(
-            &runner,
-            space_id,
-            expected_key_epoch,
-            collection_key,
-            change,
-        )
-        .await?;
+        let mut prepared = prepare_rotation(&runner, space_id, &mut known, change).await?;
         let mut repeated_without_snapshots = false;
         let outcome = loop {
             let token = match access_token.as_mut() {
