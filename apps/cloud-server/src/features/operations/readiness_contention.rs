@@ -189,7 +189,7 @@ async fn readiness_sixteen_workers_preserve_exact_usage_and_sequences() {
                         let now=Instant::now();
                         let offer=match create_offer(&pool,old,OwnershipResourceKind::SecuritySpace,envelope.space_id,recipient).await.unwrap() {CreateOfferResult::Created(offer)=>offer,_=>panic!("ownership offer")};samples.push(now.elapsed().as_micros());
                         let now=Instant::now();
-                        assert!(matches!(accept_offer(&pool,recipient,offer.transfer_id,1_000_000_000,1_000_000_000).await.unwrap(),AcceptOfferResult::Accepted));samples.push(now.elapsed().as_micros());
+                        assert!(matches!(accept_offer(&pool,recipient,offer.transfer_id,1_000_000_000,1_000_000_000, u64::MAX).await.unwrap(),AcceptOfferResult::Accepted));samples.push(now.elapsed().as_micros());
                     },
                     _=>{
                         for _ in 0..8 {let now=Instant::now();admit_workspace(&pool,disposable,false).await.unwrap();samples.push(now.elapsed().as_micros());}

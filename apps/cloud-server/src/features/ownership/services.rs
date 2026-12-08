@@ -7,7 +7,7 @@ use crate::{
     features::{
         common::{
             ApiError, authorize_principal, bad_request, conflict, internal_error, not_found,
-            quota_exceeded, unauthorized, with_retry_after,
+            quota_exceeded, space_limit_reached, unauthorized, with_retry_after,
         },
         operations::repositories::begin_read_snapshot,
         ownership::{
@@ -141,6 +141,7 @@ pub(crate) async fn accept(
         transfer_id,
         limit("account_storage_bytes")?,
         limit("account_operation_storage_bytes")?,
+        state.config.max_spaces_per_account,
     )
     .await
     .map_err(internal_error)?
@@ -153,6 +154,9 @@ pub(crate) async fn accept(
         )),
         AcceptOfferResult::OperationStorageQuotaExceeded => Err(quota_exceeded(
             "accepting this space would exceed the target account operation-log quota",
+        )),
+        AcceptOfferResult::SpaceLimitReached => Err(space_limit_reached(
+            "this account owns its limit of spaces, those in the trash included",
         )),
     }
 }

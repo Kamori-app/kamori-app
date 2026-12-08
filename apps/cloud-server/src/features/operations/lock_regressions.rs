@@ -270,7 +270,7 @@ async fn final_blob_reservation_and_ownership_accept_serialize() {
             recipient,
             offer.transfer_id,
             1_000_000,
-            1_000_000,
+            1_000_000, u64::MAX,
         )
         .await
     });
@@ -877,7 +877,7 @@ async fn final_workspace_offer_and_account_deletion_share_admission() {
                 recipient,
                 offer.transfer_id,
                 1_000_000,
-                1_000_000,
+                1_000_000, u64::MAX,
             )
             .await
         };
@@ -1047,7 +1047,7 @@ async fn final_admitted_invite_space_ownership_cannot_escape_account_deletion() 
                 recipient,
                 offer.transfer_id,
                 1_000_000,
-                1_000_000,
+                1_000_000, u64::MAX,
             )
             .await
         });

@@ -298,6 +298,7 @@ async fn append_is_signed_authorized_and_idempotent() {
             transfer_id,
             transferred_blob_bytes - 1,
             i64::MAX,
+            u64::MAX,
         )
         .await
         .expect("reject blob over-quota ownership transfer"),
@@ -310,15 +311,23 @@ async fn append_is_signed_authorized_and_idempotent() {
             transfer_id,
             i64::MAX,
             current_space_bytes - 1,
+            u64::MAX,
         )
         .await
         .expect("reject over-quota ownership transfer"),
         AcceptOfferResult::OperationStorageQuotaExceeded
     ));
     assert!(matches!(
-        accept_offer(&pool, recipient_id, transfer_id, i64::MAX, i64::MAX)
-            .await
-            .expect("accept ownership transfer"),
+        accept_offer(
+            &pool,
+            recipient_id,
+            transfer_id,
+            i64::MAX,
+            i64::MAX,
+            u64::MAX
+        )
+        .await
+        .expect("accept ownership transfer"),
         AcceptOfferResult::Accepted
     ));
     let transferred_owner: Uuid =

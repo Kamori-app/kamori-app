@@ -649,3 +649,69 @@ async fn restoring_from_the_trash_is_not_counted_again() {
     assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
     assert_eq!(owned_spaces(&pool, owner).await, 2);
 }
+
+/// Ownership transfer is the other way to own a space: a recipient at the
+/// limit (the trash included) is refused, and the offer stays pending, so it
+/// can still be accepted once there is room.
+#[tokio::test]
+async fn an_ownership_transfer_to_an_account_at_the_space_limit_is_refused() {
+    use crate::features::ownership::{
+        dto::OwnershipResourceKind,
+        repositories::{CreateOfferResult, create_offer},
+    };
+
+    let api = spaces_http(2).await;
+    let pool = api.state.pool.clone();
+    let sender = Uuid::new_v4();
+    let (_, offered) = operation_fixture(&pool, sender).await;
+    let recipient = Uuid::new_v4();
+    let (_, own) = operation_fixture(&pool, recipient).await;
+    assert_eq!(
+        create_space_over_http(&api, recipient, own.author_device_id).await.0,
+        StatusCode::OK
+    );
+    // One of the recipient's two spaces is in the trash: it still counts.
+    let (status, body) = raw(&api, recipient, "DELETE", format!("/spaces/{}", own.space_id), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    sqlx::query(
+        "INSERT INTO security_space_members (id, space_id, user_id, role, key_epoch) VALUES ($1, $2, $3, 'editor', 1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(offered.space_id)
+    .bind(recipient)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let transfer_id = match create_offer(
+        &pool,
+        sender,
+        OwnershipResourceKind::SecuritySpace,
+        offered.space_id,
+        recipient,
+    )
+    .await
+    .unwrap()
+    {
+        CreateOfferResult::Created(offer) => offer.transfer_id,
+        _ => panic!("the offer must be created"),
+    };
+    let accept = format!("/ownership-transfers/{transfer_id}/accept");
+
+    let (status, body) = raw(&api, recipient, "POST", accept.clone(), Vec::new()).await;
+    assert_eq!((status, error_code(&body).as_str()), SPACE_LIMIT);
+    assert_eq!(owned_spaces(&pool, recipient).await, 2);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT accepted_at IS NULL AND cancelled_at IS NULL FROM ownership_transfer_offers WHERE id = $1",
+    )
+    .bind(transfer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(pending, "the refused offer stays pending");
+
+    // With room for one more, the same offer is accepted.
+    let roomier = spaces_http(3).await;
+    let (status, body) = raw(&roomier, recipient, "POST", accept, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    assert_eq!(owned_spaces(&pool, recipient).await, 3);
+}

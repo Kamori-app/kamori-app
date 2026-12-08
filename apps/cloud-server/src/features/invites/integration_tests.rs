@@ -641,9 +641,16 @@ async fn redemption_retry_preserves_entitlement_after_recipient_becomes_owner() 
         panic!("offer must be created");
     };
     assert!(matches!(
-        accept_offer(&pool, actor, offer.transfer_id, i64::MAX, i64::MAX)
-            .await
-            .unwrap(),
+        accept_offer(
+            &pool,
+            actor,
+            offer.transfer_id,
+            i64::MAX,
+            i64::MAX,
+            u64::MAX
+        )
+        .await
+        .unwrap(),
         AcceptOfferResult::Accepted
     ));
     let retry = redeemed(redeem_invite_code_tx(&pool, &hash, actor).await.unwrap());

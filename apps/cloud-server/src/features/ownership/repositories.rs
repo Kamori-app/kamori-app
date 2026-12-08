@@ -22,6 +22,9 @@ pub(crate) enum AcceptOfferResult {
     NoLongerValid,
     BlobStorageQuotaExceeded,
     OperationStorageQuotaExceeded,
+    /// The recipient already owns its limit of spaces, the trash included;
+    /// the offer stays pending.
+    SpaceLimitReached,
 }
 
 async fn lock_quota(tx: &mut Transaction<'_, Postgres>, owner_id: Uuid) -> anyhow::Result<()> {
@@ -283,6 +286,7 @@ pub(crate) async fn accept_offer(
     transfer_id: Uuid,
     account_storage_limit: i64,
     account_operation_storage_limit: i64,
+    max_spaces: u64,
 ) -> anyhow::Result<AcceptOfferResult> {
     let mut tx = pool.begin().await?;
     // Ownership is admission into the recipient's deletion set, including a
@@ -431,6 +435,18 @@ pub(crate) async fn accept_offer(
                 if !eligible {
                     tx.rollback().await?;
                     return Ok(AcceptOfferResult::NoLongerValid);
+                }
+                // The same count as space creation, under the recipient's
+                // row lock: every owned space, the trash included.
+                let owned: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM security_spaces WHERE owner_user_id = $1",
+                )
+                .bind(actor_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if u64::try_from(owned).unwrap_or(u64::MAX) >= max_spaces {
+                    tx.rollback().await?;
+                    return Ok(AcceptOfferResult::SpaceLimitReached);
                 }
                 let target_bytes: i64 =
                     sqlx::query_scalar("SELECT blob_storage_bytes FROM users WHERE id = $1")
