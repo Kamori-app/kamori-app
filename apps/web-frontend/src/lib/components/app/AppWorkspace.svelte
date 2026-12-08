@@ -1388,8 +1388,11 @@
             const message = engineErrorText(error, $locale);
             markSyncFailure(bothLanguages((language) => engineErrorText(error, language)), !navigator.onLine);
             withoutCatalog();
-            // A vault a newer tab took has its own notice, which stays until dismissed.
-            if (options.announce && !(error instanceof VaultSupersededError)) {
+            if (options.announce && error instanceof VaultSupersededError) {
+                // The vault's own notice again, should the user have dismissed it: the
+                // same persistent notice replaces the older copy, so it shows once.
+                notify(RELOAD_TEXT[$locale], { kind: "error", source: "Kamori", persistent: true });
+            } else if (options.announce) {
                 notify(`${localized("Sync failed", "Ошибка синхронизации")}: ${message}`, {
                     kind: "error",
                     source: localized("Sync", "Синхронизация"),
