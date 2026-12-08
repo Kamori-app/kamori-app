@@ -5,7 +5,10 @@ use crate::features::{
     common::storage::{AccountStorageState, StorageUsage},
     spaces::dto::{CreateSpaceRequest, CreateSpaceResponse, ListSpacesResponse},
 };
-use super::rotation_bench::{error_code, rotation_request_body, send_rotation, snapshot_of, space_state};
+use super::rotation_bench::{
+    error_code, rotation_request_body, rotation_request_body_quarantined, send_rotation, snapshot_of,
+    space_state,
+};
 
 use crate::features::operations::dto::{AppendOperationResponse, ListOperationsResponse};
 
@@ -383,6 +386,9 @@ async fn the_hard_limit_refuses_any_append() {
 
 // --- Removal growth over the hard limit (S3-SEC-4) --------------------------
 
+/// A removal whose snapshots do not fit; the client repeats it without.
+const REMOVAL_TOO_LARGE: (StatusCode, &str) = (StatusCode::TOO_MANY_REQUESTS, "removal_too_large");
+
 /// What a removal snapshot of `ciphertext` bytes is charged.
 fn snapshot_charge(ciphertext: usize) -> u64 {
     24 + ciphertext as u64 + 64 + 192
@@ -450,7 +456,7 @@ async fn a_removal_over_the_hard_limit_with_a_larger_snapshot_is_refused() {
         removal_at(200_000, 200_000, 100_000, 100_000, ciphertext).await;
     assert_eq!(
         (status, code.as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        REMOVAL_TOO_LARGE
     );
     assert_eq!(after, before, "nothing is written");
 }
@@ -461,7 +467,7 @@ async fn a_25_mib_removal_from_a_one_byte_space_over_the_hard_limit_is_refused()
         removal_at(10_000, 10_000, 1, 1, 25 * 1024 * 1024).await;
     assert_eq!(
         (status, code.as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        REMOVAL_TOO_LARGE
     );
     assert_eq!(after, before, "nothing is written");
 }
@@ -474,7 +480,7 @@ async fn a_removal_over_the_accounts_hard_limit_is_bounded_by_the_space_log() {
         removal_at(100_000_000, 200_000, 1, 200_100, 70_000).await;
     assert_eq!(
         (status, code.as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        REMOVAL_TOO_LARGE
     );
     assert_eq!(after, before, "nothing is written");
 }
@@ -513,7 +519,7 @@ async fn a_removal_past_twice_the_spaces_hard_limit_is_refused() {
         removal_at(10_000, 100_000_000, 10_100, 10_100, ciphertext_for(9_901)).await;
     assert_eq!(
         (status, code.as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        REMOVAL_TOO_LARGE
     );
     assert_eq!(after, before, "nothing is written");
 }
@@ -526,9 +532,122 @@ async fn a_removal_past_twice_the_accounts_hard_limit_is_refused() {
         removal_at(100_000_000, 10_000, 5_000, 15_000, ciphertext_for(5_001)).await;
     assert_eq!(
         (status, code.as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        REMOVAL_TOO_LARGE
     );
     assert_eq!(after, before, "nothing is written");
+}
+
+// --- Eviction never fails for storage (owner decision, 8 December 2026) ---
+
+/// A space whose log holds one stream, an owner and an active editor with a
+/// device, under the given hard limits and usage. Returns the API, the base
+/// envelope, the owner and the member.
+async fn space_with_member(
+    space_hard: u64,
+    account_hard: u64,
+    space_bytes: u64,
+    account_bytes: u64,
+) -> (Http, OperationEnvelopeV1, Uuid, Uuid) {
+    let pool = test_pool().await;
+    let api = limited_http(&pool, space_hard, account_hard).await;
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    append_operation(&pool, owner, &base, 1_000_000, 1_000_000)
+        .await
+        .unwrap();
+    let (member, _, _) = other_user(&pool, [23; 32]).await;
+    join(&pool, base.space_id, member, "editor", "active").await;
+    set_usage(&pool, base.space_id, owner, space_bytes, account_bytes).await;
+    (api, base, owner, member)
+}
+
+async fn remove(api: &Http, base: &OperationEnvelopeV1, owner: Uuid, member: Uuid, body: Vec<u8>) -> (StatusCode, String) {
+    let (status, response) = raw(
+        api,
+        owner,
+        "POST",
+        format!("/spaces/{}/members/{member}/revoke", base.space_id),
+        body,
+    )
+    .await;
+    (status, error_code(&response))
+}
+
+/// The removal of `member` with no snapshots, every stream of the log named
+/// as quarantined.
+fn removal_without_snapshots(base: &OperationEnvelopeV1, owner: Uuid) -> Vec<u8> {
+    rotation_request_body_quarantined(base, owner, Uuid::new_v4(), 1, Vec::new(), vec![base.stream_id])
+}
+
+async fn assert_evicted(api: &Http, base: &OperationEnvelopeV1, member: Uuid) {
+    let pool = &api.state.pool;
+    let (status, body) = raw(
+        api,
+        member,
+        "GET",
+        format!("/operations?space_id={}", base.space_id),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        (status, error_code(&body).as_str()),
+        (StatusCode::FORBIDDEN, "space_membership_ended"),
+        "the removed member can no longer read"
+    );
+    let state: String = sqlx::query_scalar(
+        "SELECT status FROM security_space_members WHERE space_id = $1 AND user_id = $2",
+    )
+    .bind(base.space_id)
+    .bind(member)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "revoked");
+    let new_epoch_keys: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_space_device_keys k JOIN devices d ON d.id = k.device_id WHERE k.space_id = $1 AND d.user_id = $2 AND k.key_epoch = 2",
+    )
+    .bind(base.space_id)
+    .bind(member)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(new_epoch_keys, 0, "the removed member gets no key of the new epoch");
+    assert_eq!(space_state(pool, base.space_id).await.0, 2);
+}
+
+#[tokio::test]
+async fn a_removal_too_large_for_the_ceiling_succeeds_without_snapshots() {
+    // 10 100 of a 10 000 hard limit: a 9 901-byte snapshot would pass 20 000.
+    let (api, base, owner, member) = space_with_member(10_000, 100_000_000, 10_100, 10_100).await;
+    let (status, body) = raw(
+        &api,
+        member,
+        "GET",
+        format!("/operations?space_id={}", base.space_id),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the member reads before: {}", error_code(&body));
+
+    let snapshot = snapshot_of(&base, base.stream_id, vec![3; ciphertext_for(9_901)]);
+    let with_snapshots = rotation_request_body(&base, owner, Uuid::new_v4(), 1, vec![snapshot]);
+    let (status, code) = remove(&api, &base, owner, member, with_snapshots).await;
+    assert_eq!((status, code.as_str()), REMOVAL_TOO_LARGE);
+    assert_eq!(space_state(&api.state.pool, base.space_id).await.0, 1, "nothing is written");
+
+    let (status, code) = remove(&api, &base, owner, member, removal_without_snapshots(&base, owner)).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
+    assert_evicted(&api, &base, member).await;
+}
+
+/// An operator lowered the limits: the log is already past twice them, and
+/// an eviction that adds nothing still passes.
+#[tokio::test]
+async fn a_removal_without_snapshots_passes_above_the_ceiling() {
+    let (api, base, owner, member) = space_with_member(10_000, 10_000, 25_000, 25_000).await;
+    let (status, code) = remove(&api, &base, owner, member, removal_without_snapshots(&base, owner)).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
+    assert_evicted(&api, &base, member).await;
 }
 
 // --- Spaces per account -----------------------------------------------------

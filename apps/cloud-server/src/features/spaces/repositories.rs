@@ -835,7 +835,8 @@ pub(crate) enum RevokeMemberResult {
     QuotaExceeded,
     /// A removal whose snapshots would take the log over a hard limit and
     /// are larger than `removal_growth_bound`, or would take it over twice a
-    /// hard limit; nothing was written.
+    /// hard limit; nothing was written. A removal without snapshots is never
+    /// refused this way.
     RemovalTooLarge,
 }
 
@@ -1222,9 +1223,16 @@ pub(crate) async fn revoke_member_and_rotate(
         let over = |used: u64, hard: u64| used.saturating_add(snapshot_bytes) > hard;
         let past_ceiling = over(space_used, removal_ceiling(limits.space_hard))
             || over(account_used, removal_ceiling(limits.account_hard));
-        if past_ceiling
-            || ((over(space_used, limits.space_hard) || over(account_used, limits.account_hard))
-                && snapshot_bytes > removal_growth_bound(space_used))
+        // An eviction that adds no snapshot bytes is never refused for
+        // storage, even above the ceiling after a lowered limit: removing a
+        // member must always work. A refused removal is repeated by the
+        // client without snapshots, every stream quarantined (owner decision,
+        // 8 December 2026).
+        if snapshot_bytes > 0
+            && (past_ceiling
+                || ((over(space_used, limits.space_hard)
+                    || over(account_used, limits.account_hard))
+                    && snapshot_bytes > removal_growth_bound(space_used)))
         {
             tx.rollback().await?;
             return Ok(RevokeMemberResult::RemovalTooLarge);

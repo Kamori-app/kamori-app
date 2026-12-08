@@ -92,6 +92,19 @@ pub(super) fn rotation_request_body(
     base_space_seq: u64,
     snapshots: Vec<OperationEnvelopeV1>,
 ) -> Vec<u8> {
+    rotation_request_body_quarantined(base, owner, rotation_id, base_space_seq, snapshots, Vec::new())
+}
+
+/// As [`rotation_request_body`], naming `quarantined_streams` instead of
+/// snapshotting them.
+pub(super) fn rotation_request_body_quarantined(
+    base: &OperationEnvelopeV1,
+    owner: Uuid,
+    rotation_id: Uuid,
+    base_space_seq: u64,
+    snapshots: Vec<OperationEnvelopeV1>,
+    quarantined_streams: Vec<Uuid>,
+) -> Vec<u8> {
     let mut body = Vec::new();
     RotateSpaceKeyRequest {
         rotation_id,
@@ -110,7 +123,7 @@ pub(super) fn rotation_request_body(
             encrypted_key_package: vec![2; 49],
         }],
         snapshots,
-        quarantined_streams: Vec::new(),
+        quarantined_streams,
     }
     .serialize(
         &mut rmp_serde::Serializer::new(&mut body)

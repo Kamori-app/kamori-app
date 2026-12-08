@@ -14,7 +14,8 @@ use crate::{
         common::{
             AdmittedSession, ApiError, authorize_admitted, authorize_principal, authorize_session,
             bad_request, conflict, database_error, internal_error, quota_exceeded,
-            space_limit_reached, storage::StorageLimits, unauthorized, with_retry_after,
+            removal_too_large, space_limit_reached, storage::StorageLimits, unauthorized,
+            with_retry_after,
         },
         operations::repositories::{begin_read_snapshot, read_access},
         workspaces::repositories::ensure_personal_workspace_for_user,
@@ -502,9 +503,9 @@ async fn rotate_space_key(
         RevokeMemberResult::QuotaExceeded => Err(quota_exceeded(
             "the encrypted log would pass its soft storage limit; free space before inviting",
         )),
-        RevokeMemberResult::RemovalTooLarge => Err(quota_exceeded(
-            "over the hard storage limit, a removal's snapshots may be at most twice the space's log, \
-             and no removal may take the space or the account past twice its hard limit",
+        RevokeMemberResult::RemovalTooLarge => Err(removal_too_large(
+            "the removal's snapshots do not fit the storage limits; repeat it without snapshots, \
+             naming every stream as quarantined",
         )),
         RevokeMemberResult::PackageCoverageMismatch => Err(bad_request(
             "new epoch must cover every remaining device, recovery identity, and active stream",

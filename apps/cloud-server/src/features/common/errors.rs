@@ -88,6 +88,16 @@ pub(crate) fn space_limit_reached(message: &str) -> ApiError {
     )
 }
 
+/// Builds a 429 response for a member removal whose snapshots do not fit the
+/// storage limits. The client repeats the removal without snapshots, naming
+/// every stream as quarantined, which is never refused for storage.
+pub(crate) fn removal_too_large(message: &str) -> ApiError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        MsgPack(ErrorResponse::new("removal_too_large", message)),
+    )
+}
+
 /// Builds a 408 response for a request body that did not arrive in time.
 pub(crate) fn request_timeout() -> ApiError {
     (

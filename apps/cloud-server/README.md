@@ -302,12 +302,15 @@ Important settings:
   removed) that would take the log past either soft limit gets 429
   `quota_exceeded` and writes nothing. Removing a member is not limited
   below the hard limits; a removal that would take the space or the account
-  past its hard limit gets 429 `quota_exceeded` and writes nothing if its
+  past its hard limit gets 429 `removal_too_large` and writes nothing if its
   snapshots are charged more than twice the space's log plus 64 KiB, and
-  any removal that would take the space or the account past twice its hard
-  limit gets the same answer. Lowering a storage limit lowers that ceiling
-  too: lowering it below half of a space's current usage blocks member
-  removal in that space until the limit is raised again.
+  a removal whose snapshots would take the space or the account past twice
+  its hard limit gets the same answer. A removal without snapshots, every
+  stream of the log named in `quarantined_streams`, is never refused for
+  storage, so a member can always be removed; the client repeats a
+  `removal_too_large` removal that way. Lowering a storage limit lowers the
+  ceiling too: lowering it below half of a space's current usage means
+  removals there carry no snapshots until the limit is raised again.
   The operation size limit may not exceed the page limit
   (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
 - `KAMORI_MAX_SPACES_PER_ACCOUNT` (default `500`, from `1` to `100000`): the
