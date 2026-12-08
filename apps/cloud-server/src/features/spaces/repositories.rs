@@ -349,7 +349,7 @@ const TRASHED_SPACE_ROWS: &str = r#"
 "#;
 
 // The sizes of the same spaces as the rows above, and of the user's key
-// packages in them, without their bytes.
+// packages in them at each space's current epoch, without their bytes.
 const ACTIVE_SPACE_SIZES: &str = r#"
     WITH listed AS (
         SELECT s.id, octet_length(s.encrypted_metadata) AS metadata_bytes
@@ -361,6 +361,7 @@ const ACTIVE_SPACE_SIZES: &str = r#"
     ), packages AS (
         SELECT octet_length(k.encrypted_key_package) AS package_bytes
         FROM security_space_device_keys k
+        JOIN security_spaces s ON s.id = k.space_id AND s.current_key_epoch = k.key_epoch
         WHERE k.user_id = $1 AND k.space_id IN (SELECT id FROM listed)
     )
     SELECT (SELECT count(*) FROM listed)::bigint AS spaces,
@@ -382,6 +383,7 @@ const TRASHED_SPACE_SIZES: &str = r#"
     ), packages AS (
         SELECT octet_length(k.encrypted_key_package) AS package_bytes
         FROM security_space_device_keys k
+        JOIN security_spaces s ON s.id = k.space_id AND s.current_key_epoch = k.key_epoch
         WHERE k.user_id = $1 AND k.space_id IN (SELECT id FROM listed)
     )
     SELECT (SELECT count(*) FROM listed)::bigint AS spaces,
@@ -550,10 +552,11 @@ async fn list_device_key_packages_for_spaces(
     }
     let rows = sqlx::query(
         r#"
-        SELECT space_id, device_id, key_epoch, encrypted_key_package
-        FROM security_space_device_keys
-        WHERE user_id = $1 AND space_id = ANY($2)
-        ORDER BY space_id, key_epoch DESC, created_at ASC
+        SELECT k.space_id, k.device_id, k.key_epoch, k.encrypted_key_package
+        FROM security_space_device_keys k
+        JOIN security_spaces s ON s.id = k.space_id AND s.current_key_epoch = k.key_epoch
+        WHERE k.user_id = $1 AND k.space_id = ANY($2)
+        ORDER BY k.space_id, k.created_at ASC
         "#,
     )
     .bind(user_id)

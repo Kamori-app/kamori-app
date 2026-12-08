@@ -39,6 +39,11 @@ use super::{
 };
 
 pub(crate) const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
+/// The largest device key package accepted anywhere. A real package (an
+/// `EncryptedGroupKey`) is about 135 bytes; 8 KiB leaves room for the stage 4
+/// hybrid while keeping a hostile owner's packages small (S3-SEC-15).
+pub(crate) const DEVICE_KEY_PACKAGE_MAX_BYTES: usize = 8 * 1024;
+const DEVICE_KEY_PACKAGE_TOO_LARGE: &str = "device key package is larger than 8 KiB";
 const ROTATION_SNAPSHOT_MAX_COUNT: usize = 10_000;
 const MAX_DATABASE_KEY_EPOCH: u32 = i32::MAX as u32;
 
@@ -55,6 +60,13 @@ pub(crate) async fn create(
     }
     if request.encrypted_metadata.is_empty() || request.encrypted_metadata.len() > 64 * 1024 {
         return Err(bad_request("encrypted space metadata has invalid size"));
+    }
+    if request
+        .device_key_packages
+        .iter()
+        .any(|package| package.encrypted_key_package.len() > DEVICE_KEY_PACKAGE_MAX_BYTES)
+    {
+        return Err(bad_request(DEVICE_KEY_PACKAGE_TOO_LARGE));
     }
     if request.device_key_packages.is_empty()
         || request.device_key_packages.iter().any(|package| {
@@ -184,6 +196,9 @@ pub(crate) async fn put_device_key_package(
     request: PutDeviceKeyPackageRequest,
 ) -> Result<PutDeviceKeyPackageResponse, ApiError> {
     let user_id = authorize_session(state, headers).await?;
+    if request.package.encrypted_key_package.len() > DEVICE_KEY_PACKAGE_MAX_BYTES {
+        return Err(bad_request(DEVICE_KEY_PACKAGE_TOO_LARGE));
+    }
     if space_id.is_nil()
         || request.package.device_id.is_nil()
         || request.package.key_epoch == 0
@@ -347,6 +362,13 @@ async fn rotate_space_key(
     if request.new_encrypted_metadata.is_empty() || request.new_encrypted_metadata.len() > 64 * 1024
     {
         return Err(bad_request("new encrypted space metadata has invalid size"));
+    }
+    if request
+        .remaining_device_packages
+        .iter()
+        .any(|package| package.encrypted_key_package.len() > DEVICE_KEY_PACKAGE_MAX_BYTES)
+    {
+        return Err(bad_request(DEVICE_KEY_PACKAGE_TOO_LARGE));
     }
     if request.remaining_device_packages.iter().any(|package| {
         package.device_id.is_nil()

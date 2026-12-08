@@ -87,14 +87,17 @@ Core routes:
 - `GET /users/me/consents`
 - `POST /users/me/consents`
 - `POST /spaces`
-- `GET /spaces`
-- `GET /spaces/trash`
+- `GET /spaces` and `GET /spaces/trash` (each space carries the caller's
+  device key packages of its current key epoch only; older epochs stay in
+  the database until stage 4 pruning)
 - `DELETE /spaces/{space_id}`
 - `POST /spaces/{space_id}/restore`
 - `GET /spaces/{space_id}/members`
 - `GET /spaces/{space_id}/devices`
 - `GET /spaces/recovery-key-packages`
-- `POST /spaces/{space_id}/device-key-packages`
+- `POST /spaces/{space_id}/device-key-packages` (a device key package is at
+  most 8 KiB here, in `POST /spaces`, in rotations and in invites; larger is
+  400 `invalid_request`)
 - `POST /spaces/{space_id}/recovery-key-package`
 - `POST /spaces/{space_id}/rotate-key`
 - `POST /spaces/{space_id}/members/{user_id}/revoke`

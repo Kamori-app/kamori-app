@@ -880,3 +880,229 @@ async fn an_ownership_transfer_to_an_account_at_the_space_limit_is_refused() {
     assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
     assert_eq!(owned_spaces(&pool, recipient).await, 3);
 }
+
+// --- Key packages: current epoch only, at most 8 KiB (S3-SEC-15) -----------
+
+/// Stores a package of `bytes` for each device at each epoch of `epochs` and
+/// moves the space to the last one, as that many rotations would (written
+/// directly: what is under test is the list, not the rotation).
+async fn packages_through_epochs(
+    pool: &PgPool,
+    space: Uuid,
+    devices: &[(Uuid, Uuid)],
+    epochs: std::ops::RangeInclusive<i32>,
+    bytes: usize,
+) {
+    let last = *epochs.end();
+    for epoch in epochs {
+        for (user, device) in devices {
+            sqlx::query(
+                "INSERT INTO security_space_device_keys (space_id, user_id, device_id, key_epoch, encrypted_key_package) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            )
+            .bind(space)
+            .bind(user)
+            .bind(device)
+            .bind(epoch)
+            .bind(vec![7_u8; bytes])
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::query("UPDATE security_spaces SET current_key_epoch = $2 WHERE id = $1")
+        .bind(space)
+        .bind(last)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn spaces_of(api: &Http, user: Uuid, path: &str) -> (ListSpacesResponse, usize) {
+    let (status, body) = raw(api, user, "GET", path.to_owned(), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    (decode(&body), body.len())
+}
+
+/// A member with two devices in a space rotated 12 times.
+async fn member_after_rotations(
+    epochs: i32,
+) -> (Http, OperationEnvelopeV1, Uuid, Uuid, [Uuid; 2]) {
+    let pool = test_pool().await;
+    let api = limited_http(&pool, 100_000_000, 100_000_000).await;
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    let (member, first, _) = other_user(&pool, [24; 32]).await;
+    let second = Uuid::new_v4();
+    sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform) VALUES ($1, $2, $3, $4, $5, 'web')")
+        .bind(second).bind(member).bind(vec![9_u8; 32]).bind(vec![5_u8; 32]).bind(vec![6_u8])
+        .execute(&pool).await.unwrap();
+    join(&pool, base.space_id, member, "editor", "active").await;
+    let devices = [
+        (owner, base.author_device_id),
+        (member, first),
+        (member, second),
+    ];
+    packages_through_epochs(&pool, base.space_id, &devices, 1..=epochs, 135).await;
+    (api, base, owner, member, [first, second])
+}
+
+#[tokio::test]
+async fn a_members_space_list_carries_one_package_per_device_after_rotations() {
+    let (api, base, _, member, devices) = member_after_rotations(12).await;
+    let (list, _) = spaces_of(&api, member, "/spaces").await;
+    let space = list
+        .spaces
+        .iter()
+        .find(|space| space.space_id == base.space_id)
+        .expect("the member lists the space");
+    assert_eq!(space.key_epoch, 12);
+    let mut listed: Vec<(Uuid, u32)> = space
+        .device_key_packages
+        .iter()
+        .map(|package| (package.device_id, package.key_epoch))
+        .collect();
+    listed.sort_unstable();
+    let mut expected = vec![(devices[0], 12), (devices[1], 12)];
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "one package per device, at the current epoch");
+}
+
+#[tokio::test]
+async fn the_trash_list_carries_only_current_epoch_packages() {
+    let (api, base, owner, _, _) = member_after_rotations(12).await;
+    let (status, body) = raw(&api, owner, "DELETE", format!("/spaces/{}", base.space_id), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    let (list, _) = spaces_of(&api, owner, "/spaces/trash").await;
+    let space = list
+        .spaces
+        .iter()
+        .find(|space| space.space_id == base.space_id)
+        .expect("the owner lists the trashed space");
+    let epochs: Vec<u32> = space.device_key_packages.iter().map(|p| p.key_epoch).collect();
+    assert_eq!(epochs, vec![12], "the owner's one device, at the current epoch");
+}
+
+#[tokio::test]
+async fn the_space_list_does_not_grow_with_rotations() {
+    let (api, base, _, member, devices) = member_after_rotations(2).await;
+    let (_, two) = spaces_of(&api, member, "/spaces").await;
+    let member_devices = [(member, devices[0]), (member, devices[1])];
+    packages_through_epochs(&api.state.pool, base.space_id, &member_devices, 3..=40, 135).await;
+    let (_, forty) = spaces_of(&api, member, "/spaces").await;
+    assert_eq!(forty, two, "the response size is the same after 38 more rotations");
+    // The size read before the budget is reserved counts the same packages.
+    let mut read = crate::features::spaces::repositories::open_space_list(
+        &api.state.pool,
+        member,
+        crate::features::spaces::repositories::SpaceList::Active,
+    )
+    .await
+    .unwrap();
+    let size = read.size().await.unwrap();
+    let limits = crate::features::common::storage::StorageLimits {
+        space_hard: 100_000_000,
+        account_hard: 100_000_000,
+    };
+    let spaces = read.fetch(&limits).await.unwrap();
+    let packages: usize = spaces.iter().map(|space| space.device_key_packages.len()).sum();
+    let payload: usize = spaces
+        .iter()
+        .map(|space| {
+            space.encrypted_metadata.len()
+                + space
+                    .device_key_packages
+                    .iter()
+                    .map(|package| package.encrypted_key_package.len())
+                    .sum::<usize>()
+        })
+        .sum();
+    assert_eq!(
+        (size.packages, size.payload_bytes),
+        (packages as u64, payload as u64),
+        "the size query counts exactly what the list returns"
+    );
+}
+
+const PACKAGE_LIMIT: usize = 8 * 1024;
+
+/// The code and message of a refusal.
+fn refusal(body: &[u8]) -> (String, String) {
+    rmp_serde::from_slice::<crate::features::common::ErrorResponse>(body)
+        .map(|error| (error.code, error.message))
+        .unwrap_or_default()
+}
+
+fn assert_package_refused(status: StatusCode, body: &[u8], entry: &str) {
+    let (code, message) = refusal(body);
+    assert_eq!((status, code.as_str()), (StatusCode::BAD_REQUEST, "invalid_request"), "{entry}: {message}");
+    assert!(message.contains("8 KiB"), "{entry}: refused for its size, not for {message:?}");
+}
+
+fn create_body(device: Uuid, package_bytes: usize) -> Vec<u8> {
+    encode(&CreateSpaceRequest {
+        workspace_id: None,
+        space_id: Uuid::new_v4(),
+        encrypted_metadata: vec![1],
+        device_key_packages: vec![crate::features::spaces::dto::DeviceKeyPackage {
+            device_id: device,
+            key_epoch: 1,
+            encrypted_key_package: vec![1; package_bytes],
+        }],
+        encrypted_recovery_key_package: vec![2; 49],
+    })
+}
+
+#[tokio::test]
+async fn a_device_key_package_over_8_kib_is_refused_at_every_entry() {
+    let pool = test_pool().await;
+    let api = limited_http(&pool, 100_000_000, 100_000_000).await;
+    let owner = Uuid::new_v4();
+    let (_, base) = operation_fixture(&pool, owner).await;
+    let device = base.author_device_id;
+
+    // Space creation: 8 KiB passes, one byte more is refused.
+    let (status, body) = raw(&api, owner, "POST", "/spaces".into(), create_body(device, PACKAGE_LIMIT)).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    let (status, body) = raw(&api, owner, "POST", "/spaces".into(), create_body(device, PACKAGE_LIMIT + 1)).await;
+    assert_package_refused(status, &body, "space creation");
+
+    // A device's own package for the current epoch.
+    let put = |bytes: usize| {
+        encode(&crate::features::spaces::dto::PutDeviceKeyPackageRequest {
+            package: crate::features::spaces::dto::DeviceKeyPackage {
+                device_id: device,
+                key_epoch: 1,
+                encrypted_key_package: vec![1; bytes],
+            },
+        })
+    };
+    let path = format!("/spaces/{}/device-key-packages", base.space_id);
+    let (status, body) = raw(&api, owner, "POST", path.clone(), put(PACKAGE_LIMIT)).await;
+    assert_eq!(status, StatusCode::OK, "{}", error_code(&body));
+    let (status, body) = raw(&api, owner, "POST", path, put(PACKAGE_LIMIT + 1)).await;
+    assert_package_refused(status, &body, "device key package");
+
+    // A rotation's packages for the remaining devices.
+    let encoded = rotation_request_body(&base, owner, Uuid::new_v4(), 0, Vec::new());
+    let mut rotation: crate::features::spaces::dto::RotateSpaceKeyRequest =
+        serde::Deserialize::deserialize(
+            &mut rmp_serde::Deserializer::new(encoded.as_slice()).with_human_readable(),
+        )
+        .unwrap();
+    rotation.remaining_device_packages[0].encrypted_key_package = vec![1; PACKAGE_LIMIT + 1];
+    let (status, _, body) = send_rotation(&api, owner, base.space_id, encode(&rotation)).await;
+    assert_package_refused(status, &body, "rotation");
+
+    // An invite's package, which the redeeming member receives.
+    let invite = encode(&crate::features::invites::dto::CreateInviteCodeRequest {
+        space_id: base.space_id,
+        rotation_id: Uuid::new_v4(),
+        role: crate::features::spaces::dto::SpaceRole::Editor,
+        invite_code_hash: vec![3; 32],
+        encrypted_key_package: vec![1; PACKAGE_LIMIT + 1],
+        encrypted_note: None,
+        ttl_minutes: 60,
+    });
+    let (status, body) = raw(&api, owner, "POST", "/invite-codes".into(), invite).await;
+    assert_package_refused(status, &body, "invite");
+}

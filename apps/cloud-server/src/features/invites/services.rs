@@ -50,7 +50,12 @@ pub(crate) async fn create_invite_code(
     if payload.role == crate::features::spaces::dto::SpaceRole::Owner {
         return Err(bad_request("owner role cannot be granted by invite"));
     }
-    if payload.encrypted_key_package.is_empty() || payload.encrypted_key_package.len() > 64 * 1024 {
+    if payload.encrypted_key_package.len()
+        > crate::features::spaces::services::DEVICE_KEY_PACKAGE_MAX_BYTES
+    {
+        return Err(bad_request("the invite's key package is larger than 8 KiB"));
+    }
+    if payload.encrypted_key_package.is_empty() {
         return Err(bad_request("encrypted_key_package has invalid size"));
     }
     if payload
