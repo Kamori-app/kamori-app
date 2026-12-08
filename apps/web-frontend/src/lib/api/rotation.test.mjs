@@ -110,6 +110,27 @@ describe("one rotation body", () => {
     expect(decode(bodies[1]).rotation_id).toBe("r-1");
   });
 
+  test("a_connection_lost_after_the_upload_sends_the_same_bytes_again", async () => {
+    // As the browser says it: `fetch` rejects with a TypeError, through the real request.
+    const bodies = [];
+    globalThis.fetch = async (_url, init) => {
+      bodies.push(new Uint8Array(init.body));
+      if (bodies.length === 1) throw new TypeError("Failed to fetch");
+      return new Response(encode({ rotated: true, key_epoch: 2 }), { status: 200 });
+    };
+    const body = encode({ rotation_id: "r-1", snapshots: [] });
+    const clock = fakeClock();
+    const answer = await sendRotationBody(
+      (timeoutMs) => cloudApi.rotateSpaceKey("https://cloud.example", "s", body, "t", timeoutMs),
+      body.length,
+      clock,
+    );
+    expect(answer).toEqual({ rotated: true, key_epoch: 2 });
+    expect(bodies.length).toBe(2);
+    expect(bodies[1]).toEqual(bodies[0]);
+    expect(clock.pauses).toEqual([5]);
+  });
+
   test("a_rotation_is_sent_again_after_server_busy_at_least_five_seconds_later", async () => {
     const clock = fakeClock();
     const { send } = scripted([refusal(503, "server_busy", 1), { key_epoch: 2 }]);
