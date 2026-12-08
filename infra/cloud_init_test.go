@@ -422,10 +422,25 @@ func TestCaddyHidesMetricsFromTheAPIHost(t *testing.T) {
 	if proxy < 0 || proxy < metrics {
 		t.Fatalf("handle @api must still proxy the API after the /metrics refusal: %q", api)
 	}
-	// Prometheus scrapes over the private network without the API host name.
-	hostless := caddyBlock(t, caddyfile, "handle /metrics")
-	if len(hostless) != 1 || hostless[0] != "reverse_proxy cloud:8080" {
-		t.Fatalf("the host-less /metrics handler must proxy to the cloud server: %q", hostless)
+	// Prometheus scrapes over the private network without the API host name,
+	// and only its own address may: a public request with another Host
+	// reaches the same listener through the load balancer (10.42.0.5).
+	if strings.Contains(caddyfile, "handle /metrics {") {
+		t.Fatal("a /metrics handler without a peer gate serves any Host from the internet")
+	}
+	matcher := caddyBlock(t, caddyfile, "@prometheus")
+	want := []string{"path /metrics", "remote_ip " + valkeyPrivateIP + "/32"}
+	if strings.Join(matcher, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("@prometheus must match /metrics from the ops host %s only: %q", valkeyPrivateIP, matcher)
+	}
+	scrape := caddyBlock(t, caddyfile, "handle @prometheus")
+	if len(scrape) != 1 || scrape[0] != "reverse_proxy cloud:8080" {
+		t.Fatalf("handle @prometheus must proxy to the cloud server: %q", scrape)
+	}
+	// Everything else falls through to the site's final 404.
+	site := caddyBlock(t, caddyfile, ":8080")
+	if site[len(site)-1] != "respond 404" {
+		t.Fatalf("the site must end with respond 404: %q", site[len(site)-3:])
 	}
 }
 

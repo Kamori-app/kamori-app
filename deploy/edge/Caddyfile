@@ -31,8 +31,8 @@
 
 	@api host api.kamori.app
 	handle @api {
-		# /metrics is for Prometheus on the private network (the host-less
-		# handler below); from the internet it does not exist.
+		# /metrics is only for Prometheus on the ops host (@prometheus
+		# below); on the public API host it does not exist.
 		respond /metrics 404
 		reverse_proxy cloud:8080
 	}
@@ -64,9 +64,16 @@
 		reverse_proxy cloud:8080
 	}
 
-	# Prometheus reaches app nodes over the private network and authenticates at
-	# the application metrics endpoint with its bearer token.
-	handle /metrics {
+	# Prometheus on the ops host (10.42.0.31, valkeyPrivateIP in infra)
+	# scrapes this listener directly over the private network and
+	# authenticates with its bearer token. The gate is the TCP peer, not a
+	# header: public requests reach the same listener from the load balancer
+	# (10.42.0.5), so /metrics with any other Host or peer gets the 404 below.
+	@prometheus {
+		path /metrics
+		remote_ip 10.42.0.31/32
+	}
+	handle @prometheus {
 		reverse_proxy cloud:8080
 	}
 
