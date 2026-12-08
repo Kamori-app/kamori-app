@@ -1494,8 +1494,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MobileCollection dco_decode_mobile_collection(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return MobileCollection(
       collectionId: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
@@ -1504,6 +1504,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       historyStartSeq: dco_decode_u_64(arr[4]),
       currentStateStartSeq: dco_decode_u_64(arr[5]),
       collectionKey: dco_decode_u_8_array_32(arr[6]),
+      unsnapshotted: dco_decode_bool(arr[7]),
     );
   }
 
@@ -2137,6 +2138,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_historyStartSeq = sse_decode_u_64(deserializer);
     var var_currentStateStartSeq = sse_decode_u_64(deserializer);
     var var_collectionKey = sse_decode_u_8_array_32(deserializer);
+    var var_unsnapshotted = sse_decode_bool(deserializer);
     return MobileCollection(
         collectionId: var_collectionId,
         name: var_name,
@@ -2144,7 +2146,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         keyEpoch: var_keyEpoch,
         historyStartSeq: var_historyStartSeq,
         currentStateStartSeq: var_currentStateStartSeq,
-        collectionKey: var_collectionKey);
+        collectionKey: var_collectionKey,
+        unsnapshotted: var_unsnapshotted);
   }
 
   @protected
@@ -2867,6 +2870,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.historyStartSeq, serializer);
     sse_encode_u_64(self.currentStateStartSeq, serializer);
     sse_encode_u_8_array_32(self.collectionKey, serializer);
+    sse_encode_bool(self.unsnapshotted, serializer);
   }
 
   @protected

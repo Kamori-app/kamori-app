@@ -375,6 +375,8 @@ struct RotationInputs {
     base: String,
     snapshots: Vec<crate::operation_envelope::OperationEnvelopeV1>,
     quarantined_streams: Vec<Uuid>,
+    /// What the server adds to the log for the snapshots, as a decimal string.
+    snapshot_charge: String,
 }
 
 #[derive(Serialize)]
@@ -926,6 +928,7 @@ impl WebEngine {
             .map_err(engine_error)?;
         to_js(&RotationInputs {
             base: inputs.base.to_string(),
+            snapshot_charge: inputs.snapshot_charge().to_string(),
             snapshots: inputs.snapshots,
             quarantined_streams: inputs.quarantined_streams,
         })

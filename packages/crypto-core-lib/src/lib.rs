@@ -11,6 +11,7 @@ pub mod operation_envelope;
 pub mod pim;
 pub mod recovery;
 pub mod secret_vault;
+pub mod space_metadata;
 
 pub use crypto::{
     CipherAlgorithm, CryptoEngine, CryptoError, EncryptedDeviceBootstrap, EncryptedGroupKey,

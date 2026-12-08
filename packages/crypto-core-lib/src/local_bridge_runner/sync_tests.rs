@@ -3079,3 +3079,81 @@ async fn unsent_edits_count_toward_the_soft_limit() {
     assert_eq!(device.queued(), [waiting]);
     device.remove();
 }
+
+/// A removal the server had no room for: the epoch changes, no snapshot enters the
+/// log, and the new epoch's state starts at the end of the old log. Every device that
+/// takes the new key registers it from there, as the rotating one and provisioning do.
+async fn take_the_key_of_a_removal_without_snapshots(device: &Device, base: u64) {
+    device
+        .runner
+        .register_collection_key_epoch_from(FIRST.to_string(), 2, space_key(2), base)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn devices_online_through_it_keep_every_item_readable_and_editable() {
+    let cloud = Cloud::start();
+    let (rotating, other) = (cloud.device(), cloud.device());
+    for device in [&rotating, &other] {
+        device.register(FIRST, 1).await;
+    }
+    rotating.edit(FIRST, ITEM, "Mine").await;
+    rotating.sync_fully(NOW).await;
+    cloud.remote_edit(FIRST, 1, REMOTE_ITEM, None, "Theirs");
+    for device in [&rotating, &other] {
+        device.sync_fully(NOW).await;
+    }
+
+    let base = cloud.log(FIRST).len() as u64;
+    for device in [&rotating, &other] {
+        take_the_key_of_a_removal_without_snapshots(device, base).await;
+        device.sync_fully(NOW).await;
+        assert_eq!(device.titles(FIRST).await, ["Mine", "Theirs"]);
+    }
+
+    // An item from before the removal is changed under the new key and read elsewhere.
+    other.edit(FIRST, ITEM, "Mine edited").await;
+    other.sync_fully(NOW).await;
+    rotating.sync_fully(NOW).await;
+    assert_eq!(rotating.titles(FIRST).await, ["Mine edited", "Theirs"]);
+    let state = cloud.state();
+    let last = state.log[&FIRST].last().unwrap();
+    assert_eq!(last.envelope.key_epoch, 2);
+    drop(state);
+    rotating.remove();
+    other.remove();
+}
+
+#[tokio::test]
+async fn a_device_offline_through_it_keeps_its_local_items() {
+    let cloud = Cloud::start();
+    let (online, offline) = (cloud.device(), cloud.device());
+    for device in [&online, &offline] {
+        device.register(FIRST, 1).await;
+    }
+    cloud.remote_edit(FIRST, 1, REMOTE_ITEM, None, "Before");
+    for device in [&online, &offline] {
+        device.sync_fully(NOW).await;
+    }
+    // Made without a network, so not sent when the removal happens.
+    let unsent = offline.edit(FIRST, ITEM, "Offline").await;
+
+    let base = cloud.log(FIRST).len() as u64;
+    take_the_key_of_a_removal_without_snapshots(&online, base).await;
+    online.edit(FIRST, OTHER_ITEM, "After").await;
+    online.sync_fully(NOW).await;
+
+    // Back online, the device gets the new key from the rotation on, as provisioning
+    // gives it: what it had stays, and its own edit is still there.
+    take_the_key_of_a_removal_without_snapshots(&offline, base).await;
+    offline.sync(NOW).await;
+    assert_eq!(offline.titles(FIRST).await, ["After", "Before", "Offline"]);
+    let log = cloud.log(FIRST);
+    assert!(
+        offline.queued().contains(&unsent) || log.contains(&unsent),
+        "the offline edit is neither queued nor sent"
+    );
+    online.remove();
+    offline.remove();
+}

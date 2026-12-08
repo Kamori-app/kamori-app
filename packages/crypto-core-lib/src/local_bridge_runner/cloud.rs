@@ -1102,6 +1102,9 @@ pub(crate) mod test_server {
     };
 
     pub(crate) struct Request {
+        // Read by the rotation tests of the FRB surface.
+        #[cfg_attr(not(feature = "frb"), allow(dead_code))]
+        pub(crate) method: String,
         pub(crate) path: String,
         pub(crate) bearer: Option<String>,
         pub(crate) body: Vec<u8>,
@@ -1112,6 +1115,7 @@ pub(crate) mod test_server {
         pub(crate) content_type: &'static str,
         pub(crate) body: Vec<u8>,
         pub(crate) delay: Duration,
+        pub(crate) headers: Vec<(&'static str, String)>,
     }
 
     impl Reply {
@@ -1121,7 +1125,14 @@ pub(crate) mod test_server {
                 content_type,
                 body,
                 delay: Duration::ZERO,
+                headers: Vec::new(),
             }
+        }
+
+        #[cfg_attr(not(feature = "frb"), allow(dead_code))]
+        pub(crate) fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+            self.headers.push((name, value.into()));
+            self
         }
 
         pub(crate) fn msgpack(status: u16, value: &serde_json::Value) -> Self {
@@ -1263,6 +1274,7 @@ pub(crate) mod test_server {
                 }
             }
             let request = Request {
+                method: method.to_owned(),
                 path: path.to_owned(),
                 bearer: header("authorization")
                     .and_then(|value| value.strip_prefix("Bearer ").map(str::to_owned)),
@@ -1273,8 +1285,13 @@ pub(crate) mod test_server {
             recorded.lock().unwrap().push((method.to_owned(), route));
             let reply = handler(&request);
             std::thread::sleep(reply.delay);
+            let extra: String = reply
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect();
             let head = format!(
-                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}\r\n",
                 reply.status,
                 reply.content_type,
                 reply.body.len()

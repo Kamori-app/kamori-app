@@ -7,8 +7,8 @@ import '../frb_generated.dart';
 import '../lib.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `MobileCreateInviteCodeRequest`, `MobileCreateInviteCodeResponse`, `MobileCreateSpaceRequest`, `MobileCreateSpaceResponse`, `MobileDeviceKeyPackage`, `MobileDeviceSummary`, `MobileListRecoveryKeyPackagesResponse`, `MobileListSpaceDevicesResponse`, `MobileListSpaceMembersResponse`, `MobileListSpacesResponse`, `MobileLogoutRequest`, `MobileLogoutResponse`, `MobileMemberRecoveryKeyPackage`, `MobilePutDeviceKeyPackageRequest`, `MobilePutRecoveryKeyPackageRequest`, `MobileRecoverySpaceKeyPackage`, `MobileRedeemInviteCodeRequest`, `MobileRedeemInviteCodeResponse`, `MobileRefreshRequest`, `MobileRefreshResponse`, `MobileRegisterDeviceRequest`, `MobileRegisterDeviceResponse`, `MobileRotateSpaceKeyRequest`, `MobileRotateSpaceKeyResponse`, `MobileSigninFinishRequest`, `MobileSigninFinishResponse`, `MobileSigninStartRequest`, `MobileSigninStartResponse`, `MobileSigninTotpRequest`, `MobileSpaceDeviceSummary`, `MobileSpaceLifecycleResponse`, `MobileSpaceMemberSummary`, `MobileSpaceSummary`, `MobileStoredResponse`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `MobileCreateInviteCodeRequest`, `MobileCreateInviteCodeResponse`, `MobileCreateSpaceRequest`, `MobileCreateSpaceResponse`, `MobileDeviceKeyPackage`, `MobileDeviceSummary`, `MobileListRecoveryKeyPackagesResponse`, `MobileListSpaceDevicesResponse`, `MobileListSpaceMembersResponse`, `MobileListSpacesResponse`, `MobileLogoutRequest`, `MobileLogoutResponse`, `MobileMemberRecoveryKeyPackage`, `MobilePutDeviceKeyPackageRequest`, `MobilePutRecoveryKeyPackageRequest`, `MobileRecoverySpaceKeyPackage`, `MobileRedeemInviteCodeRequest`, `MobileRedeemInviteCodeResponse`, `MobileRefreshRequest`, `MobileRefreshResponse`, `MobileRegisterDeviceRequest`, `MobileRegisterDeviceResponse`, `MobileRotateSpaceKeyRequest`, `MobileSigninFinishRequest`, `MobileSigninFinishResponse`, `MobileSigninStartRequest`, `MobileSigninStartResponse`, `MobileSigninTotpRequest`, `MobileSpaceDeviceSummary`, `MobileSpaceLifecycleResponse`, `MobileSpaceMemberSummary`, `MobileSpaceSummary`, `MobileStoredResponse`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class MobileCollection {
   final String collectionId;
@@ -19,6 +19,10 @@ class MobileCollection {
   final BigInt currentStateStartSeq;
   final U8Array32 collectionKey;
 
+  /// A member was removed without copies of the items: devices that connect later
+  /// do not see the older ones yet. Read from the space's metadata.
+  final bool unsnapshotted;
+
   const MobileCollection({
     required this.collectionId,
     required this.name,
@@ -27,6 +31,7 @@ class MobileCollection {
     required this.historyStartSeq,
     required this.currentStateStartSeq,
     required this.collectionKey,
+    required this.unsnapshotted,
   });
 
   @override
@@ -37,7 +42,8 @@ class MobileCollection {
       keyEpoch.hashCode ^
       historyStartSeq.hashCode ^
       currentStateStartSeq.hashCode ^
-      collectionKey.hashCode;
+      collectionKey.hashCode ^
+      unsnapshotted.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -50,7 +56,8 @@ class MobileCollection {
           keyEpoch == other.keyEpoch &&
           historyStartSeq == other.historyStartSeq &&
           currentStateStartSeq == other.currentStateStartSeq &&
-          collectionKey == other.collectionKey;
+          collectionKey == other.collectionKey &&
+          unsnapshotted == other.unsnapshotted;
 }
 
 class MobileDeviceSecrets {

@@ -146,6 +146,9 @@ pub struct MobileCollection {
     pub history_start_seq: u64,
     pub current_state_start_seq: u64,
     pub collection_key: [u8; 32],
+    /// A member was removed without copies of the items: devices that connect later
+    /// do not see the older ones yet. Read from the space's metadata.
+    pub unsnapshotted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -378,12 +381,6 @@ pub(super) struct MobileRotateSpaceKeyRequest {
     pub(super) remaining_recovery_packages: Vec<MobileMemberRecoveryKeyPackage>,
     pub(super) snapshots: Vec<OperationEnvelopeV1>,
     pub(super) quarantined_streams: Vec<Uuid>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct MobileRotateSpaceKeyResponse {
-    pub(super) rotated: bool,
-    pub(super) key_epoch: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -2556,3 +2556,24 @@ async fn applies_ten_thousand_operations() {
     assert!(total < std::time::Duration::from_secs(60), "{total:?}");
     remove_cache(runner, path);
 }
+
+/// The charge an invite is checked against before upload is the server's: each
+/// snapshot's nonce, ciphertext and signature, and 192 bytes per row.
+#[tokio::test]
+async fn rotation_inputs_charge_what_the_server_charges() {
+    let (runner, path) = offline_runner().await;
+    receive(
+        &runner,
+        vec![remote_edit(1, 1, H, None, Some("Old")), edit(2, A, None)],
+    );
+    let inputs = runner.rotation_inputs(SPACE, 2, [9; 32]).await.unwrap();
+    let expected: u64 = inputs
+        .snapshots
+        .iter()
+        .map(|s| (s.nonce.len() + s.ciphertext.len() + s.signature.len() + 192) as u64)
+        .sum();
+    assert_eq!(inputs.snapshots.len(), 2);
+    assert_eq!(inputs.snapshot_charge(), expected);
+    assert_eq!(snapshot_charge(&[]), 0);
+    remove_cache(runner, path);
+}

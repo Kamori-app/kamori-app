@@ -532,3 +532,9 @@ mod session_lease_tests {
 mod credential_tests {
     include!("frb_api/credential_tests.rs");
 }
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod rotation_flow_tests {
+    include!("frb_api/rotation_flow_tests.rs");
+}

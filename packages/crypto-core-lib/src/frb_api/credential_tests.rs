@@ -95,7 +95,7 @@ impl Server {
                 let headers = String::from_utf8_lossy(&bytes[..end]);
                 let line = headers.lines().next().unwrap().to_string();
                 let body = if length == 0 { serde_json::Value::Null } else { parse_body(&bytes[end..end+length]) };
-                captured.lock().unwrap().push((line.clone(), body));
+                captured.lock().unwrap().push((line.clone(), body.clone()));
                 if let Some(token) = headers.lines().find_map(|s| s.to_ascii_lowercase().strip_prefix("authorization: bearer ").map(str::to_string)) {
                     captured_bearers.lock().unwrap().push((line.clone(), token));
                 }
@@ -103,6 +103,8 @@ impl Server {
                 let authorized = (refresh && !fail_refresh) || line.contains("/auth/signin/") || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
                 // The real server answers a 401 with a Kamori error body.
                 let payload = if !authorized { serde_json::json!({"code":"unauthenticated", "message":"m", "request_id":"r"}) }
+                    // A real server never hands out the same pair twice: T1 is followed by T2.
+                    else if refresh && body.get("refresh_token").and_then(|token| token.as_str()) == Some("T1") { serde_json::json!({"access_token":"A2", "refresh_token":"T2"}) }
                     else if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
                     else if let Some((_, payload)) = responses.iter().find(|(part, _)| line.contains(part)) { payload.clone() }
                     else if line.contains("/devices") { serde_json::json!({"devices":[]}) }
@@ -1377,7 +1379,8 @@ async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
         .await
         .unwrap();
     assert_eq!(issued.key_epoch, 2);
-    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    // The sync replaced T0, and the rotation took a fresh token before its upload.
+    assert_exported_credentials(&lease, &server, &path, "T2").await;
     mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "After the invite"))
         .await
         .unwrap();

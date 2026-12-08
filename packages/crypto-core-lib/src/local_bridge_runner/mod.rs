@@ -35,7 +35,7 @@ pub use types::{
     ErrorCode, HeldEdit, ItemCount, KeyNotRegistered, LocalBridgeConfig, LocalDeviceIdentity,
     LocalResource, MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem,
     RotationInputs, SavedEdit, SpaceFull, SpaceRecord, SpaceStatus, SpaceStorage, SpaceSyncReport,
-    SyncStop, SyncStopReason, UpsertOutcome, error_code,
+    SyncStop, SyncStopReason, UpsertOutcome, error_code, snapshot_charge,
 };
 
 use rt::now_unix_ms;

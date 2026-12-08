@@ -280,6 +280,27 @@ pub struct RotationInputs {
     pub quarantined_streams: Vec<Uuid>,
 }
 
+impl RotationInputs {
+    /// What the server adds to the space's log for the snapshots: [`snapshot_charge`].
+    pub fn snapshot_charge(&self) -> u64 {
+        snapshot_charge(&self.snapshots)
+    }
+}
+
+/// What the server charges for snapshots, as it counts them: each envelope's nonce,
+/// ciphertext and signature, and its overhead per row. An invite whose snapshots would
+/// take the log past its soft limit is refused.
+pub fn snapshot_charge(snapshots: &[crate::operation_envelope::OperationEnvelopeV1]) -> u64 {
+    let overhead = super::cache::OPERATION_STORAGE_OVERHEAD_BYTES as u64;
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            (snapshot.nonce.len() + snapshot.ciphertext.len() + snapshot.signature.len()) as u64
+                + overhead
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// How many items a space has, and how many deleted branches its trash shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemCount {

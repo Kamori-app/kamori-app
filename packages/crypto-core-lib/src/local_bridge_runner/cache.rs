@@ -1395,7 +1395,7 @@ pub(super) fn store_stopped(
 
 /// What the server charges a row of the log beside the row's nonce, ciphertext and
 /// signature (`OPERATION_STORAGE_OVERHEAD_BYTES` of the server).
-const OPERATION_STORAGE_OVERHEAD_BYTES: i64 = 192;
+pub(super) const OPERATION_STORAGE_OVERHEAD_BYTES: i64 = 192;
 
 /// Stores what an answer that arrived at `received_at_ms` says about a space's log, in
 /// place of what an earlier one said. Not compared by time: a clock set back would keep

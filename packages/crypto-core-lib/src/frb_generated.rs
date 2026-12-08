@@ -1668,6 +1668,7 @@ impl SseDecode for crate::frb_api::types::MobileCollection {
         let mut var_historyStartSeq = <u64>::sse_decode(deserializer);
         let mut var_currentStateStartSeq = <u64>::sse_decode(deserializer);
         let mut var_collectionKey = <[u8; 32]>::sse_decode(deserializer);
+        let mut var_unsnapshotted = <bool>::sse_decode(deserializer);
         return crate::frb_api::types::MobileCollection {
             collection_id: var_collectionId,
             name: var_name,
@@ -1676,6 +1677,7 @@ impl SseDecode for crate::frb_api::types::MobileCollection {
             history_start_seq: var_historyStartSeq,
             current_state_start_seq: var_currentStateStartSeq,
             collection_key: var_collectionKey,
+            unsnapshotted: var_unsnapshotted,
         };
     }
 }
@@ -2455,6 +2457,7 @@ impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileCollection {
             self.history_start_seq.into_into_dart().into_dart(),
             self.current_state_start_seq.into_into_dart().into_dart(),
             self.collection_key.into_into_dart().into_dart(),
+            self.unsnapshotted.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3096,6 +3099,7 @@ impl SseEncode for crate::frb_api::types::MobileCollection {
         <u64>::sse_encode(self.history_start_seq, serializer);
         <u64>::sse_encode(self.current_state_start_seq, serializer);
         <[u8; 32]>::sse_encode(self.collection_key, serializer);
+        <bool>::sse_encode(self.unsnapshotted, serializer);
     }
 }
 

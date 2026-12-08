@@ -52,6 +52,8 @@ let cloud: {
   devices: { device_id: string; signing_public_key: Uint8Array }[];
   operations: StoredOperation[];
   accepted: string;
+  // What every answer of `GET /operations` says about the space's log.
+  storage?: Record<string, unknown>;
   answer?: (request: IncomingMessage, response: ServerResponse, url: URL) => boolean;
 };
 // Every request the stand got, with what it carried.
@@ -101,7 +103,10 @@ async function serveCloud(request: IncomingMessage, response: ServerResponse, ur
     const space = url.searchParams.get("space_id");
     const since = Number(url.searchParams.get("since") ?? 0);
     const operations = cloud.operations.filter(stored => stored.envelope.space_id === space && stored.space_seq > since);
-    answer(response, { operations, next_cursor: operations.at(-1)?.space_seq ?? since });
+    answer(response, {
+      operations, next_cursor: operations.at(-1)?.space_seq ?? since,
+      ...(cloud.storage ? { storage: cloud.storage } : {}),
+    });
     return true;
   }
   if (request.method === "POST") {
@@ -1087,10 +1092,32 @@ test("rotation_inputs_are_what_the_server_takes", async ({ page }) => {
       signature: expect.any(Object),
     }],
     quarantinedStreams: [],
+    snapshotCharge: expect.stringMatching(/^\d+$/),
   });
+  // What the server will charge: nonce, ciphertext and signature, and 192 per row.
+  // Bytes arrive as an array-like object, whatever the browser hands over.
+  const [sealed] = inputs.snapshots as Record<string, object>[];
+  const size = (value: object) => Object.keys(value).length;
+  const charged = size(sealed.nonce) + size(sealed.ciphertext) + size(sealed.signature) + 192;
+  expect(inputs.snapshotCharge).toBe(String(charged));
   for (const removed of ["buildRotationSnapshots", "quarantinedStreamIds"]) {
     expect((await refusal(page, removed, home.spaceId)).code).toBe("protocol_mismatch");
   }
+});
+
+test("space_storage_is_what_the_last_answer_said", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  devicesOfTheSpace(owner);
+  // Nothing is known before the server said anything about the space.
+  expect(await call(page, "spaceStorage", home.spaceId)).toBeNull();
+  cloud.storage = { space_used_bytes: 900, space_soft_limit_bytes: 1000, account_state: "soft" };
+
+  expect((await sync(page, home)).stopped).toBeNull();
+
+  expect(await call(page, "spaceStorage", home.spaceId)).toEqual({
+    spaceUsed: "900", spaceSoft: "1000", accountState: "soft", updatedAtMs: expect.stringMatching(/^\d+$/),
+  });
+  expect((await refusal(page, "spaceStorage", "not-a-space")).code).toBe("internal");
 });
 
 test("a_branch_can_be_deleted_alone", async ({ page }) => {
