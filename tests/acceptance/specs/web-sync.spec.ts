@@ -2111,3 +2111,76 @@ test("the_owner_redeeming_their_own_invite_is_told_they_own_the_space", async ({
     page.getByText("Не удалось принять приглашение: Вы владелец этого пространства. Его коды приглашения — для других людей.", { exact: true }),
   ).toBeVisible();
 });
+
+// --- Task 13: key rotation on clients ---
+
+test("a_rotation_whose_answer_is_lost_is_retried_and_succeeds", async ({ browser }) => {
+  test.setTimeout(60_000);
+  const owner = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("lostanswer"));
+  const spaceId = await createCollection(owner.page, "Space whose rotation answer is lost");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task carried by the rotation");
+  await streamsOf(owner.proxy, spaceId, 1);
+
+  // The API takes the rotation, and the browser sees the connection fail.
+  owner.proxy.loseAnswers(rotations(spaceId), 1);
+  await openMembers(owner.page, "Space whose rotation answer is lost");
+  await owner.page.getByRole("button", { name: "Generate Invite Code" }).click();
+  // The same body goes out again at least 5 s later, and the server answers it.
+  await expect(owner.page.getByText("Invite code generated.")).toBeVisible({ timeout: 30_000 });
+  await expect(owner.page.getByText(inviteCodePattern, { exact: true })).toBeVisible();
+  const sent = owner.proxy.seen(rotations(spaceId));
+  expect(sent.map((request) => request.outcome)).toEqual(["lost", 200]);
+  // One rotation: the same epoch, base and items both times.
+  expect(sent[1].rotation).toEqual(sent[0].rotation);
+  expect(sent[0].rotation?.newKeyEpoch).toBe(2);
+});
+
+test("a_removal_without_room_for_snapshots_removes_the_member_and_deletes_nothing", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const owner = await device(browser);
+  const member = await device(browser);
+  const ownerAccount = await signupAndSignIn(owner.page, uniqueAccount("roomlessowner"));
+  const spaceId = await createCollection(owner.page, "Space without room");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task kept by the owner");
+  const [stream] = await streamsOf(owner.proxy, spaceId, 1);
+  const memberAccount = await signupAndSignIn(member.page, uniqueAccount("roomlessmember"));
+  await invite(owner.page, member.page, "Space without room", "editor");
+
+  // The server has no room for the removal's snapshots; without them it takes it.
+  const revokes = (request: ProxiedRequest) => rotations(spaceId)(request) && /\/revoke$/.test(request.path);
+  owner.proxy.refuse((request) => revokes(request) && (request.rotation?.snapshotStreams.length ?? 0) > 0, 429, "removal_too_large");
+  await openMembers(owner.page, "Space without room");
+  await removeMember(owner.page, memberAccount.username);
+  await expect(owner.page.getByText(`${memberAccount.username} was removed and the space key was rotated.`)).toBeVisible({ timeout: 30_000 });
+  const sent = owner.proxy.seen(revokes);
+  expect(sent.map((request) => request.outcome)).toEqual([429, 200]);
+  expect(sent[0].rotation?.snapshotStreams).toEqual([stream]);
+  expect(sent[1].rotation?.snapshotStreams).toEqual([]);
+  expect(sent[1].rotation?.quarantinedStreams).toEqual([stream]);
+  expect(sent[1].rotation?.newKeyEpoch).toBe(sent[0].rotation?.newKeyEpoch);
+  // The member is gone from the list of members.
+  await expect(owner.page.getByRole("button", { name: "Remove access" })).toHaveCount(0);
+
+  // The device that was online through it reads and edits its items, and says why.
+  const notice = (page: Page) => page.locator(`[data-space-id="${spaceId}"]`).getByTestId("space-unsnapshotted");
+  await syncNow(owner.page);
+  await openAppSection(owner.page, "Spaces");
+  await expect(notice(owner.page)).toContainText("nothing was deleted");
+  await openAppSection(owner.page, "Tasks");
+  await editTask(owner.page, "Task kept by the owner", "Task edited after the removal");
+  await syncNow(owner.page);
+  expect(await pendingCount(owner.page)).toBe(0);
+
+  // A device that starts after it shows the notice, and the first device keeps everything.
+  const later = await device(browser);
+  await signIn(later.page, ownerAccount);
+  await syncNow(later.page);
+  await openAppSection(later.page, "Spaces");
+  await expect(notice(later.page)).toContainText("nothing was deleted");
+  await syncNow(owner.page);
+  await openAppSection(owner.page, "Tasks");
+  await expect(heading(owner.page, "Task edited after the removal")).toBeVisible();
+});

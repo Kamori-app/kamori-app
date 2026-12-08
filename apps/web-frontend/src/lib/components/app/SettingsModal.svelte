@@ -43,6 +43,7 @@
     import Modal from "#lib/components/ui/Modal.svelte";
     import LocaleSwitch from "#lib/components/LocaleSwitch.svelte";
     import { locale } from "#lib/i18n.ts";
+    import { engineErrorText } from "#lib/sync/engineText.ts";
     import { notify } from "#lib/stores/notifications.ts";
     import {
         buildDefaultPasskeyLabel,
@@ -1174,7 +1175,8 @@
                     : localized("Ownership transfer declined.", "Передача владения отклонена."),
             );
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            // A refusal is said by its code (`space_limit_reached` among them), never in the server's words.
+            const message = engineErrorText(error, $locale === "ru" ? "ru" : "en");
             setNotice(`${localized("Unable to resolve ownership offer", "Не удалось обработать предложение владения")}: ${message}`);
         } finally {
             clearBusyAction();

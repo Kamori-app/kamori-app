@@ -3,7 +3,14 @@
     import { page as pageState } from "$app/state";
     import { toStore } from "svelte/store";
     const page = toStore(() => ({ url: pageState.url }));
-    import { cloudApi, type SpaceMemberSummary, type SpaceSummary } from "#lib/api/cloud.ts";
+    import { cloudApi, type RotateSpaceKeyRequest, type SpaceMemberSummary, type SpaceSummary } from "#lib/api/cloud.ts";
+    import {
+        ensureInviteRoom,
+        runMembershipRotation,
+        unsnapshottedOf,
+        withMarker,
+        type BuiltRotation,
+    } from "#lib/api/rotation.ts";
     import { decode, encode } from "@msgpack/msgpack";
     import { normalizeByteArray } from "#lib/binary.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
@@ -54,6 +61,7 @@
         inviteRedeemErrorText,
         stopReasonText,
         storageFaultKind,
+        UNSNAPSHOTTED_NOTICE_TEXT,
         type CatalogStopCode,
     } from "#lib/sync/engineText.ts";
     import {
@@ -170,6 +178,8 @@
     let requestedSpaceId = "";
     let pimItems: MaterializedPimItem[] = [];
     let spaceMembers: Record<string, SpaceMemberSummary[]> = {};
+    /** The decrypted metadata of each listed space, as the last catalog read it; a rotation reseals it. */
+    let spaceMetadata: Record<string, Uint8Array | null> = {};
     let trashedCollections: SpaceEntry[] = [];
 
     // The core engine: one tab of the account owns it, the others call it there.
@@ -1167,6 +1177,7 @@
         const kept: string[] = [];
         const stops: Record<string, CatalogStopCode> = {};
         const nextSpaceMembers: Record<string, SpaceMemberSummary[]> = {};
+        const nextSpaceMetadata: Record<string, Uint8Array | null> = {};
         const known = new Map((engineCatalog?.spaces ?? []).map((entry) => [entry.spaceId, entry]));
         const shown = new Map($appState.collections.map((collection) => [collection.id, collection]));
         for (const space of response.spaces) {
@@ -1210,12 +1221,16 @@
                     keyEpoch: before?.keyEpoch ?? collection?.keyEpoch ?? space.key_epoch,
                     role: space.role,
                     syncedItems: 0,
+                    unsnapshotted: collection?.unsnapshotted,
                 });
+                if (space.space_id in spaceMetadata) nextSpaceMetadata[space.space_id] = spaceMetadata[space.space_id];
                 if (before) remembered.push(before);
                 else kept.push(space.space_id);
                 continue;
             }
+            const plain = await plainMetadata(key, space.encrypted_metadata);
             const name = await spaceName(space.space_id, key, space.encrypted_metadata);
+            nextSpaceMetadata[space.space_id] = plain;
             collections.push({
                 id: space.space_id,
                 name,
@@ -1223,6 +1238,7 @@
                 keyEpoch: space.key_epoch,
                 role: space.role,
                 syncedItems: 0,
+                unsnapshotted: unsnapshottedOf(plain) !== null,
             });
             if (key) {
                 remembered.push({
@@ -1255,6 +1271,7 @@
         catalogVersion = version;
         trashedCollections = trash;
         spaceMembers = nextSpaceMembers;
+        spaceMetadata = nextSpaceMetadata;
         const previous = new Map($appState.collections.map((collection) => [collection.id, collection.syncedItems]));
         for (const collection of collections) {
             collection.syncedItems = previous.get(collection.id) ?? 0;
@@ -1269,6 +1286,20 @@
         engineCatalog = catalog;
         catalogFetchedAt = Date.now();
         return catalog;
+    };
+
+    /** Decrypted space metadata, or `null` without a key or when it cannot be opened. */
+    const plainMetadata = async (
+        key: Uint8Array | null,
+        encryptedMetadata: Uint8Array,
+    ): Promise<Uint8Array | null> => {
+        if (!key) return null;
+        try {
+            return await inWorkspace(decryptVaultBytes(key, encryptedMetadata));
+        } catch {
+            requireWorkspaceCurrent();
+            return null;
+        }
     };
 
     const spaceName = async (
@@ -1804,140 +1835,230 @@
         return status?.waitingForKeys ?? 0;
     };
 
+    /** A rotation body as it goes out, with what this tab needs once the server took it. */
+    interface MembershipRotationBody extends BuiltRotation {
+        payload: RotateSpaceKeyRequest;
+        base: string;
+        newKeyEpoch: number;
+        newSpaceKey: Uint8Array;
+        /** The space's decrypted metadata before the rotation, and its name. */
+        metadata: Uint8Array | null;
+        name: string;
+        waitingBefore: number;
+    }
+
+    /**
+     * A fresh access token, through the same checks as after a 401: the upload of a
+     * rotation body must not meet a token about to expire.
+     */
+    const refreshAccessTokenNow = async (): Promise<void> => {
+        let asked = false;
+        await withAccessRetry(async () => {
+            if (asked) return;
+            asked = true;
+            throw Object.assign(new Error("a fresh token before a key rotation"), { status: 401 });
+        });
+    };
+
     const rotateSpaceKeyForMembershipChange = async (
         collection: SpaceEntry,
         target?: SpaceMemberSummary,
     ): Promise<{ keyEpoch: number; rotationId: string; spaceKey: Uint8Array }> => {
-        const fetchedBefore = catalogFetchedAt;
-        await inWorkspace(fullSync());
-        if (catalogFetchedAt === fetchedBefore || catalogStops[collection.id]) {
-            throw syncRequiredForRotation();
-        }
-        const refreshedCollection = $appState.collections.find(
-            (item) => item.id === collection.id,
-        );
-        if (!refreshedCollection || refreshedCollection.role !== "owner") {
-            throw new Error(localized(
-                "Only the current space owner can rotate membership keys.",
-                "Сменить ключи пространства может только его текущий владелец.",
+        const removal = Boolean(target);
+        const seal = async (body: Omit<MembershipRotationBody, "body">): Promise<MembershipRotationBody> => ({
+            ...body,
+            body: encode(body.payload),
+        });
+        const build = async (): Promise<MembershipRotationBody> => {
+            const fetchedBefore = catalogFetchedAt;
+            await inWorkspace(fullSync());
+            if (catalogFetchedAt === fetchedBefore || catalogStops[collection.id]) {
+                throw syncRequiredForRotation();
+            }
+            const refreshedCollection = $appState.collections.find(
+                (item) => item.id === collection.id,
+            );
+            if (!refreshedCollection || refreshedCollection.role !== "owner") {
+                throw new Error(localized(
+                    "Only the current space owner can rotate membership keys.",
+                    "Сменить ключи пространства может только его текущий владелец.",
+                ));
+            }
+            const synced = await engineCall("syncSpace", [collection.id]);
+            // Unsent edits first: a sync that could not send them stops too, and the user
+            // needs to know that it is about the edits.
+            await refuseWhileEditsAreUnsent(collection.id);
+            if (synced.stopped) {
+                throw syncRequiredForRotation();
+            }
+            // Nothing is built for an invite the server would refuse anyway.
+            if (!removal) ensureInviteRoom(await engineCall("spaceStorage", [collection.id]));
+            const [membersResponse, devicesResponse] = await inWorkspace(Promise.all([
+                withAccessRetry((accessToken) =>
+                    cloudApi.listSpaceMembers(
+                        $appState.cloudBaseUrl,
+                        collection.id,
+                        accessToken,
+                    ),
+                ),
+                withAccessRetry((accessToken) =>
+                    cloudApi.listSpaceDevices(
+                        $appState.cloudBaseUrl,
+                        collection.id,
+                        accessToken,
+                    ),
+                ),
+            ]));
+            if (
+                target &&
+                !membersResponse.members.some(
+                    (member) =>
+                        member.user_id === target.user_id && member.role !== "owner",
+                )
+            ) {
+                throw new Error(localized(
+                    "The member is no longer active in this space.",
+                    "Этот участник больше не состоит в пространстве.",
+                ));
+            }
+            const newKeyEpoch = refreshedCollection.keyEpoch + 1;
+            const newSpaceKey = crypto.getRandomValues(new Uint8Array(32));
+            const remainingMembers = membersResponse.members.filter(
+                (member) => !target || member.user_id !== target.user_id,
+            );
+            const remainingDevices = devicesResponse.devices.filter(
+                (device) =>
+                    device.active && (!target || device.user_id !== target.user_id),
+            );
+            const remainingDevicePackages = await inWorkspace(Promise.all(
+                remainingDevices.map(async (device) => ({
+                    device_id: device.device_id,
+                    key_epoch: newKeyEpoch,
+                    encrypted_key_package: encode(
+                        await inWorkspace(wrapSpaceKeyForDevice(
+                            newSpaceKey,
+                            device.hpke_public_key,
+                        )),
+                    ),
+                })),
             ));
-        }
-        const synced = await engineCall("syncSpace", [collection.id]);
-        // Unsent edits first: a sync that could not send them stops too, and the user
-        // needs to know that it is about the edits.
-        await refuseWhileEditsAreUnsent(collection.id);
-        if (synced.stopped) {
-            throw syncRequiredForRotation();
-        }
-        const [membersResponse, devicesResponse] = await inWorkspace(Promise.all([
-            withAccessRetry((accessToken) =>
-                cloudApi.listSpaceMembers(
-                    $appState.cloudBaseUrl,
-                    collection.id,
-                    accessToken,
-                ),
-            ),
-            withAccessRetry((accessToken) =>
-                cloudApi.listSpaceDevices(
-                    $appState.cloudBaseUrl,
-                    collection.id,
-                    accessToken,
-                ),
-            ),
-        ]));
-        if (
-            target &&
-            !membersResponse.members.some(
-                (member) =>
-                    member.user_id === target.user_id && member.role !== "owner",
-            )
-        ) {
-            throw new Error(localized(
-                "The member is no longer active in this space.",
-                "Этот участник больше не состоит в пространстве.",
+            const remainingRecoveryPackages = await inWorkspace(Promise.all(
+                remainingMembers.map(async (member) => ({
+                    user_id: member.user_id,
+                    key_epoch: newKeyEpoch,
+                    encrypted_key_package: encode(
+                        await inWorkspace(wrapSpaceKeyForDevice(
+                            newSpaceKey,
+                            accountRecoveryPublicKey(member),
+                        )),
+                    ),
+                })),
             ));
-        }
-        const newKeyEpoch = refreshedCollection.keyEpoch + 1;
-        const newSpaceKey = crypto.getRandomValues(new Uint8Array(32));
-        const remainingMembers = membersResponse.members.filter(
-            (member) => !target || member.user_id !== target.user_id,
-        );
-        const remainingDevices = devicesResponse.devices.filter(
-            (device) =>
-                device.active && (!target || device.user_id !== target.user_id),
-        );
-        const remainingDevicePackages = await inWorkspace(Promise.all(
-            remainingDevices.map(async (device) => ({
-                device_id: device.device_id,
-                key_epoch: newKeyEpoch,
-                encrypted_key_package: encode(
-                    await inWorkspace(wrapSpaceKeyForDevice(
+            // Again right before the cache is read: another tab may have saved an edit
+            // while the members and devices were fetched and the key was wrapped.
+            const waitingBefore = await refuseWhileEditsAreUnsent(collection.id);
+            // One read of the engine's cache: how far the log was received, a signed
+            // snapshot of each item known in full through it, and the items known in part.
+            // It carries the new key, so it runs in the tab that owns the engine.
+            const inputs = await engineCall("rotationInputs", [collection.id, newKeyEpoch, newSpaceKey]);
+            // As the server counts it: the log with these snapshots must stay below the limit.
+            if (!removal) {
+                ensureInviteRoom(await engineCall("spaceStorage", [collection.id]), inputs.snapshotCharge);
+            }
+            const metadata = spaceMetadata[collection.id] ?? null;
+            const name = refreshedCollection.name;
+            // Every item went out as a snapshot: a space left without them is whole again.
+            const marker = inputs.quarantinedStreams.length === 0 ? "clear" : "keep";
+            return seal({
+                payload: {
+                    rotation_id: crypto.randomUUID(),
+                    expected_key_epoch: refreshedCollection.keyEpoch,
+                    new_key_epoch: newKeyEpoch,
+                    base_space_seq: Number(inputs.base),
+                    new_encrypted_metadata: await inWorkspace(encryptVaultBytes(
                         newSpaceKey,
-                        device.hpke_public_key,
+                        withMarker(metadata, marker, { name }),
                     )),
-                ),
-            })),
-        ));
-        const remainingRecoveryPackages = await inWorkspace(Promise.all(
-            remainingMembers.map(async (member) => ({
-                user_id: member.user_id,
-                key_epoch: newKeyEpoch,
-                encrypted_key_package: encode(
-                    await inWorkspace(wrapSpaceKeyForDevice(
-                        newSpaceKey,
-                        accountRecoveryPublicKey(member),
-                    )),
-                ),
-            })),
-        ));
-        // Again right before the cache is read: another tab may have saved an edit
-        // while the members and devices were fetched and the key was wrapped.
-        const waitingBefore = await refuseWhileEditsAreUnsent(collection.id);
-        // One read of the engine's cache: how far the log was received, a signed
-        // snapshot of each item known in full through it, and the items known in part.
-        // It carries the new key, so it runs in the tab that owns the engine.
-        const inputs = await engineCall("rotationInputs", [collection.id, newKeyEpoch, newSpaceKey]);
-        const baseSpaceSeq = Number(inputs.base);
-        const snapshots = inputs.snapshots;
-        const quarantinedStreams = inputs.quarantinedStreams;
-        const rotationId = crypto.randomUUID();
-        const payload = {
-            rotation_id: rotationId,
-            expected_key_epoch: refreshedCollection.keyEpoch,
-            new_key_epoch: newKeyEpoch,
-            base_space_seq: baseSpaceSeq,
-            new_encrypted_metadata: await inWorkspace(encryptVaultBytes(
+                    remaining_device_packages: remainingDevicePackages,
+                    remaining_recovery_packages: remainingRecoveryPackages,
+                    snapshots: inputs.snapshots,
+                    quarantined_streams: inputs.quarantinedStreams,
+                },
+                base: inputs.base,
+                newKeyEpoch,
                 newSpaceKey,
-                encode({ name: refreshedCollection.name }),
-            )),
-            remaining_device_packages: remainingDevicePackages,
-            remaining_recovery_packages: remainingRecoveryPackages,
-            snapshots,
-            quarantined_streams: quarantinedStreams,
+                metadata,
+                name,
+                waitingBefore,
+            });
         };
-        if (target) {
-            await inWorkspace(withAccessRetry((accessToken) =>
-                cloudApi.revokeSpaceMember(
-                    $appState.cloudBaseUrl,
-                    collection.id,
-                    target.user_id,
-                    payload,
-                    accessToken,
-                ),
-            ));
-        } else {
-            await inWorkspace(withAccessRetry((accessToken) =>
-                cloudApi.rotateSpaceKey(
-                    $appState.cloudBaseUrl,
-                    collection.id,
-                    payload,
-                    accessToken,
-                ),
-            ));
-        }
+        // The server had no room for the removal's snapshots: the same removal without
+        // any, every stream left out, and the metadata says so for every device.
+        const withoutSnapshots = async (built: MembershipRotationBody): Promise<MembershipRotationBody> => {
+            const quarantined = [
+                ...new Set([
+                    ...built.payload.snapshots.map((snapshot) => snapshot.stream_id),
+                    ...built.payload.quarantined_streams,
+                ]),
+            ].sort();
+            return seal({
+                ...built,
+                payload: {
+                    ...built.payload,
+                    rotation_id: crypto.randomUUID(),
+                    snapshots: [],
+                    quarantined_streams: quarantined,
+                    new_encrypted_metadata: await inWorkspace(encryptVaultBytes(
+                        built.newSpaceKey,
+                        withMarker(
+                            built.metadata,
+                            { set: { base_space_seq: built.payload.base_space_seq, key_epoch: built.newKeyEpoch } },
+                            { name: built.name },
+                        ),
+                    )),
+                },
+            });
+        };
+        const accepted = await runMembershipRotation<MembershipRotationBody>({
+            removal,
+            build,
+            withoutSnapshots,
+            freshToken: refreshAccessTokenNow,
+            send: (built, timeoutMs) =>
+                inWorkspace(withAccessRetry<{ key_epoch: number }>((accessToken) =>
+                    target
+                        ? cloudApi.revokeSpaceMember(
+                              $appState.cloudBaseUrl,
+                              collection.id,
+                              target.user_id,
+                              built.body,
+                              accessToken,
+                              timeoutMs,
+                          )
+                        : cloudApi.rotateSpaceKey(
+                              $appState.cloudBaseUrl,
+                              collection.id,
+                              built.body,
+                              accessToken,
+                              timeoutMs,
+                          ),
+                )),
+            // Taken only if the space is at the new epoch and its metadata opens with
+            // this key: another device's rotation to the same epoch has another one.
+            confirm: async (built) => {
+                const listed = await inWorkspace(withAccessRetry((accessToken) =>
+                    cloudApi.listSpaces($appState.cloudBaseUrl, accessToken),
+                ));
+                const space = listed.spaces.find((entry) => entry.space_id === collection.id);
+                if (!space || space.key_epoch !== built.newKeyEpoch) return false;
+                return (await plainMetadata(built.newSpaceKey, space.encrypted_metadata)) !== null;
+            },
+        });
+        const { newKeyEpoch, newSpaceKey, waitingBefore } = accepted;
+        const rotationId = accepted.payload.rotation_id;
         await inWorkspace(storeSpaceKey(collection.id, newKeyEpoch, newSpaceKey));
         // The new key reads the log from the rotation's base on, as on the phone.
-        await engineCall("registerSpaceKey", [collection.id, newKeyEpoch, newSpaceKey, inputs.base]);
+        await engineCall("registerSpaceKey", [collection.id, newKeyEpoch, newSpaceKey, accepted.base]);
         engineKeys.registered(collection.id, newKeyEpoch);
         const fetchedAfterRotation = catalogFetchedAt;
         await inWorkspace(fullSync());
@@ -2427,6 +2548,11 @@
                                 ? `Key epoch ${collection.keyEpoch}`
                                 : t("Approval required on another device")}
                         </p>
+                        {#if collection.unsnapshotted}
+                            <p class="mt-1 text-xs text-coral" role="status" data-testid="space-unsnapshotted">
+                                {UNSNAPSHOTTED_NOTICE_TEXT[$locale === "ru" ? "ru" : "en"]}
+                            </p>
+                        {/if}
                         {#if collection.role === "owner"}
                         <div class="mt-2 flex flex-wrap gap-2">
                             <a

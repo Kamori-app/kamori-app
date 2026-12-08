@@ -398,6 +398,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   @override
   Future<CollectionEntry> createCollection({required String name}) async {
     createCollectionCalls += 1;
+    if (createCollectionError case final error?) throw error;
     final collection = CollectionEntry(
       id: '00000000-0000-4000-8000-${createCollectionCalls.toString().padLeft(12, '0')}',
       name: name,
@@ -437,8 +438,13 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required List<int> collectionKey,
     required int ttlMinutes,
   }) async {
+    if (inviteError case final error?) throw error;
     return issuedInviteCode;
   }
+
+  /// Thrown by the next invites and space creations, as the core's error text.
+  Object? inviteError;
+  Object? createCollectionError;
 
   @override
   Future<RedeemedInvite> redeemInviteCode({required String inviteCode}) async {
@@ -3161,6 +3167,109 @@ void main() {
       expect(rotated.historyStartSeq, 0);
       expect(rotated.currentStateStartSeq, 4);
       expect(rotated.cmk, everyElement(2));
+    });
+
+    test('invite quota phrase', () async {
+      final bridge = _FakeRustBridgeApi();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      final collection =
+          container.read(bridgeControllerProvider).collections.single;
+
+      for (final (core, key) in [
+        (
+          'invite_quota_exceeded: nobody can be invited: this space is almost '
+              'out of room, and every invite writes a copy of all items',
+          'inviteQuotaExceeded'
+        ),
+        (
+          'rotation_conflict: the space changed during the key change. Try '
+              'again later',
+          'rotationConflict'
+        ),
+        (
+          'rotation_unconfirmed: the server did not confirm the key change. '
+              'Sync and try again',
+          'rotationUnconfirmed'
+        ),
+      ]) {
+        bridge.inviteError = StateError(core);
+        final issued = await controller.createInviteCode(
+          collectionId: collection.id,
+          ttlMinutes: 30,
+        );
+        expect(issued, isNull);
+        final state = container.read(bridgeControllerProvider);
+        expect(state.error, key);
+        // Nothing moved: the key and its epoch stay as they were.
+        expect(state.collections.single.keyEpoch, collection.keyEpoch);
+      }
+      expect(
+        const AppLocalizations(Locale('ru')).text('inviteQuotaExceeded'),
+        'Пригласить нельзя: в пространстве почти не осталось места. Каждое '
+        'приглашение записывает копию всех элементов.',
+      );
+      // Any other refusal keeps its text.
+      bridge.inviteError = StateError('conflict: something else');
+      await controller.createInviteCode(
+          collectionId: collection.id, ttlMinutes: 30);
+      expect(container.read(bridgeControllerProvider).error,
+          startsWith('Failed to create invite code'));
+    });
+
+    test('space_limit_reached on a new space has a phrase', () async {
+      final bridge = _FakeRustBridgeApi();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      bridge.createCollectionError = StateError(
+          'cloud request failed (429 space_limit_reached): too many spaces');
+      await controller.createCollection('Personal');
+      final state = container.read(bridgeControllerProvider);
+      expect(state.error, 'spaceLimitReached');
+      expect(state.collections, isEmpty);
+    });
+
+    test('a space removed without snapshots shows a notice that stays',
+        () async {
+      final bridge = _FakeRustBridgeApi()
+        ..provisionedCollections = [
+          CollectionEntry(
+            id: 'space-1',
+            name: 'Family',
+            cmk: List.filled(32, 1),
+            keyEpoch: 3,
+            unsnapshotted: true,
+          ),
+        ];
+      final runtime = _FakeSyncRuntimeStorage();
+      final container =
+          createContainer(bridge: bridge, syncRuntimeStorage: runtime);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      expect(
+          container
+              .read(bridgeControllerProvider)
+              .collections
+              .single
+              .unsnapshotted,
+          isTrue);
+      // It is kept with the space, and read back after a restart.
+      final saved = runtime.snapshot!;
+      final restored = MobileSyncRuntimeSnapshot.fromJson(
+        Map<String, Object?>.from(
+            jsonDecode(jsonEncode(saved.toJson())) as Map),
+      );
+      expect(restored.collections.single.unsnapshotted, isTrue);
+      expect(
+        const AppLocalizations(Locale('ru')).text('unsnapshottedNotice'),
+        contains('ничего не удалено'),
+      );
     });
 
     test('redeemInviteCode adds shared collection', () async {

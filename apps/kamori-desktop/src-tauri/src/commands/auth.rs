@@ -93,9 +93,14 @@ struct ListRecoveryKeyPackagesResponse {
     packages: Vec<RecoverySpaceKeyPackage>,
 }
 
+/// The decrypted metadata of a space: its name, and the `unsnapshotted` marker
+/// (`crypto_core_lib::space_metadata`) that a removal without snapshots sets. Metadata
+/// without the marker is not degraded.
 #[derive(serde::Deserialize)]
 struct SpaceMetadata {
     name: Option<String>,
+    #[serde(default)]
+    unsnapshotted: Option<crypto_core_lib::space_metadata::Unsnapshotted>,
 }
 
 #[derive(serde::Serialize)]
@@ -590,6 +595,9 @@ async fn reconcile_space_records(
         let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
             .ok()
             .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok());
+        let unsnapshotted = metadata
+            .as_ref()
+            .is_some_and(|value| value.unsnapshotted.is_some());
         records.insert(
             space.space_id.to_string(),
             CollectionRecord {
@@ -603,6 +611,7 @@ async fn reconcile_space_records(
                 sync_start_seq: space.history_start_seq.max(space.current_state_start_seq),
                 synced_items: 0,
                 read_only: reads_only(&space.role),
+                unsnapshotted,
             },
         );
     }
@@ -1796,6 +1805,7 @@ mod tests {
             sync_start_seq: start,
             synced_items: 4,
             read_only: false,
+            unsnapshotted: false,
         }
     }
 
@@ -1905,6 +1915,65 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_space_removed_without_snapshots_is_marked_and_old_metadata_is_not() {
+        let f = Fixture::new();
+        let (marked, plain) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut degraded = f.space(
+            marked,
+            3,
+            10,
+            &[21; 32],
+            Some(f.device_package(&[21; 32], 3)),
+        );
+        degraded.encrypted_metadata = secret_vault::encrypt(
+            &[21; 32],
+            &crypto_core_lib::space_metadata::with_marker(
+                &rmp_serde::to_vec_named(&serde_json::json!({"name": "Family"})).unwrap(),
+                crypto_core_lib::space_metadata::MarkerChange::Set(
+                    crypto_core_lib::space_metadata::Unsnapshotted {
+                        base_space_seq: 42,
+                        key_epoch: 3,
+                    },
+                ),
+            ),
+        )
+        .unwrap();
+        let (base, _) = cloud(
+            vec![
+                degraded,
+                // Metadata written before the marker existed: only a name.
+                f.space(
+                    plain,
+                    2,
+                    30,
+                    &[22; 32],
+                    Some(f.device_package(&[22; 32], 2)),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let records = reconcile_space_records(
+            &cloud_http_client().unwrap(),
+            &base,
+            "access",
+            &f.master,
+            &f.secrets,
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .map(|(records, _)| records)
+        .unwrap();
+        let degraded = &records[&marked.to_string()];
+        assert_eq!(
+            (degraded.name.as_str(), degraded.unsnapshotted),
+            ("Family", true)
+        );
+        assert!(!records[&plain.to_string()].unsnapshotted);
     }
 
     #[tokio::test]

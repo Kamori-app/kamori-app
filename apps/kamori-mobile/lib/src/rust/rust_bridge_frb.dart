@@ -139,6 +139,7 @@ class FrbRustBridgeApi implements RustBridgeApi {
               historyStartSeq: collection.historyStartSeq.toInt(),
               currentStateStartSeq: collection.currentStateStartSeq.toInt(),
               role: collection.role,
+              unsnapshotted: collection.unsnapshotted,
             ),
           )
           .toList(growable: false),

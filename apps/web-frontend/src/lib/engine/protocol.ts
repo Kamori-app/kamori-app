@@ -207,6 +207,8 @@ export interface RotationInputs {
   base: string;
   snapshots: OperationEnvelope[];
   quarantinedStreams: string[];
+  /** What the server adds to the log for the snapshots, in bytes, as a decimal string. */
+  snapshotCharge: string;
 }
 
 export interface SpaceStatus {

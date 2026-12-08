@@ -3,6 +3,7 @@
 // server's reasons for refusing an edit. The meaning follows the desktop app's
 // dictionary. An unknown code gets the general phrase with the code.
 import { HttpStatusError, RequestTimeoutError } from "../api/msgpack";
+import { RotationError, type RotationErrorCode } from "../api/rotation";
 import { RELOAD_TEXT, VaultSupersededError } from "../engine/client";
 import type { EngineError, EngineErrorCode } from "../engine/protocol";
 
@@ -283,6 +284,11 @@ export const SERVER_CODE_TEXT: Record<string, Phrase> = {
     ru: "Сервер уже хранит другое изменение с таким же номером.",
   },
   quota_exceeded: { en: "A limit was reached.", ru: "Достигнут лимит." },
+  // Creating a space or taking one over from its owner, never sent again by itself.
+  space_limit_reached: {
+    en: "This account already owns as many spaces as the server allows, counting those in the trash.",
+    ru: "У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине.",
+  },
   not_found: {
     en: "The server could not find this. Sync and try again.",
     ru: "Сервер не нашёл это. Синхронизируйте и повторите попытку.",
@@ -302,6 +308,38 @@ export const SERVER_CODE_TEXT: Record<string, Phrase> = {
     en: "The server could not finish this because of an internal error. Try again later.",
     ru: "Сервер не смог выполнить это из-за внутренней ошибки. Повторите попытку позже.",
   },
+};
+
+/** The refusals and outcomes of a key rotation for an invite or a removal (`RotationError`). */
+export const ROTATION_ERROR_TEXT: Record<RotationErrorCode, Phrase> = {
+  invite_quota_exceeded: {
+    en: "Nobody can be invited: this space is almost out of room. Every invite writes a copy of all items.",
+    ru: "Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов.",
+  },
+  // A removal is refused for storage only when the server cannot count it; never the
+  // invite's words, and nothing for the user to free.
+  removal_quota_exceeded: {
+    en: "The member was not removed: the server could not check this space's storage. Nothing changed; try again later.",
+    ru: "Участник не удалён: сервер не смог проверить место пространства. Ничего не изменилось; повторите позже.",
+  },
+  rotation_conflict: {
+    en: "The space changed during the key change. Try again later.",
+    ru: "Пространство изменилось во время смены ключей. Повторите позже.",
+  },
+  // Neither "it happened" nor "it did not": the server did not say.
+  rotation_unconfirmed: {
+    en: "The server did not confirm the key change. Sync and try again.",
+    ru: "Смена ключей не подтверждена сервером. Синхронизируйте и повторите.",
+  },
+};
+
+/**
+ * A space whose member was removed without copies of its items (the `unsnapshotted`
+ * marker of its metadata). Shown for as long as the marker is there.
+ */
+export const UNSNAPSHOTTED_NOTICE_TEXT: Phrase = {
+  en: "A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.",
+  ru: "Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.",
 };
 
 /** A request of the page that the server did not answer in time (`RequestTimeoutError`). */
@@ -363,6 +401,7 @@ const httpRefusalOf = (error: unknown): { status: number; code: string | null } 
  */
 export function engineErrorText(error: unknown, locale: TextLocale): string {
   if (isEngineError(error)) return engineCodeText(error.code, locale);
+  if (error instanceof RotationError) return ROTATION_ERROR_TEXT[error.code][locale];
   if (error instanceof RequestTimeoutError) return REQUEST_TIMEOUT_TEXT[locale];
   if (error instanceof VaultSupersededError) return RELOAD_TEXT[locale];
   const refusal = httpRefusalOf(error);

@@ -11,6 +11,11 @@ export interface SpaceEntry {
   keyEpoch: number;
   role: "owner" | "editor" | "reader";
   syncedItems: number;
+  /**
+   * A member was removed without copies of the items (the `unsnapshotted` marker of
+   * the space's metadata): devices connected later do not see the older items yet.
+   */
+  unsnapshotted?: boolean;
 }
 
 /**

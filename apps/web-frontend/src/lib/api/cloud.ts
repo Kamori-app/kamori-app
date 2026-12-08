@@ -1,4 +1,4 @@
-import { deleteMsgpack, getMsgpack, postMsgpack } from "./msgpack";
+import { deleteMsgpack, getMsgpack, postMsgpack, postMsgpackBytes } from "./msgpack";
 import {
   CSRF_HEADER,
   REFRESH_TRANSPORT_HEADER,
@@ -889,37 +889,40 @@ export const cloudApi = {
       accessToken,
     ),
 
+  /**
+   * Removes a member and rotates the key. `body` is the encoded
+   * {@link RevokeSpaceMemberRequest}: a rotation sent again carries the same bytes.
+   */
   revokeSpaceMember: (
     baseUrl: string,
     spaceId: string,
     userId: string,
-    payload: RevokeSpaceMemberRequest,
+    body: Uint8Array,
     accessToken: string,
+    timeoutMs: number,
   ) =>
-    postMsgpack<
-      RevokeSpaceMemberRequest,
-      { revoked: boolean; key_epoch: number }
-    >(
+    postMsgpackBytes<{ revoked: boolean; key_epoch: number }>(
       baseUrl,
       `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}/revoke`,
-      payload,
+      body,
       accessToken,
+      { timeoutMs },
     ),
 
+  /** Rotates the key for an invite. `body` is the encoded {@link RotateSpaceKeyRequest}. */
   rotateSpaceKey: (
     baseUrl: string,
     spaceId: string,
-    payload: RotateSpaceKeyRequest,
+    body: Uint8Array,
     accessToken: string,
+    timeoutMs: number,
   ) =>
-    postMsgpack<
-      RotateSpaceKeyRequest,
-      { rotated: boolean; key_epoch: number }
-    >(
+    postMsgpackBytes<{ rotated: boolean; key_epoch: number }>(
       baseUrl,
       `/spaces/${encodeURIComponent(spaceId)}/rotate-key`,
-      payload,
+      body,
       accessToken,
+      { timeoutMs },
     ),
 
   listWorkspaces: (baseUrl: string, accessToken: string) =>

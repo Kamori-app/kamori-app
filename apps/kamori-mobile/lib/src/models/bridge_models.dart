@@ -93,6 +93,7 @@ class CollectionEntry {
     this.historyStartSeq = 0,
     this.currentStateStartSeq = 0,
     this.role = 'owner',
+    this.unsnapshotted = false,
   });
 
   final String id;
@@ -102,6 +103,10 @@ class CollectionEntry {
   final int historyStartSeq;
   final int currentStateStartSeq;
   final String role;
+
+  /// A member was removed without copies of the items: devices connected later do
+  /// not see the older items yet. Read from the space's metadata at each update.
+  final bool unsnapshotted;
 }
 
 /// Why a space could not be synced completely.

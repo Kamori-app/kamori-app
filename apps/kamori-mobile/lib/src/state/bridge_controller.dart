@@ -56,6 +56,17 @@ final cancelPeriodicSyncProvider = Provider<Future<void> Function()>((ref) {
 /// Injectable clock provider to make time-dependent code deterministic in tests.
 final nowProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 
+/// The phrase key of a key-rotation refusal the core names by its code, if any. A
+/// rotation that was not confirmed is never said to have happened or not.
+String? rotationRefusalKey(String error) => switch (error) {
+      final text when text.contains('invite_quota_exceeded:') =>
+        'inviteQuotaExceeded',
+      final text when text.contains('rotation_conflict:') => 'rotationConflict',
+      final text when text.contains('rotation_unconfirmed:') =>
+        'rotationUnconfirmed',
+      _ => null,
+    };
+
 enum PimSaveResult {
   saved,
   failed,
@@ -683,7 +694,9 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
-        error: 'Failed to create encrypted space: $error',
+        error: '$error'.contains('space_limit_reached')
+            ? 'spaceLimitReached'
+            : 'Failed to create encrypted space: $error',
       );
     }
   }
@@ -792,6 +805,7 @@ class BridgeController extends Notifier<BridgeState> {
                     historyStartSeq: item.historyStartSeq,
                     currentStateStartSeq: issued.currentStateStartSeq,
                     role: item.role,
+                    unsnapshotted: item.unsnapshotted,
                   )
                 : item,
           )
@@ -803,7 +817,8 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
-        error: 'Failed to create invite code: $error',
+        error: rotationRefusalKey('$error') ??
+            'Failed to create invite code: $error',
       );
       return null;
     }
@@ -839,6 +854,7 @@ class BridgeController extends Notifier<BridgeState> {
           historyStartSeq: redeemed.historyStartSeq,
           currentStateStartSeq: redeemed.currentStateStartSeq,
           role: redeemed.role,
+          unsnapshotted: current[existingIndex].unsnapshotted,
         );
       } else {
         current.add(
@@ -1229,6 +1245,7 @@ class BridgeController extends Notifier<BridgeState> {
         historyStartSeq: collection.historyStartSeq,
         currentStateStartSeq: collection.currentStateStartSeq,
         role: collection.role,
+        unsnapshotted: collection.unsnapshotted,
       );
     }).toList(growable: false);
   }

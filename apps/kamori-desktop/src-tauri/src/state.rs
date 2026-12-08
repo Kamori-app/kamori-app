@@ -345,6 +345,11 @@ pub struct CollectionRecord {
     pub synced_items: u64,
     /// The role of the account in the space does not let it write.
     pub read_only: bool,
+    /// A member was removed without copies of the items (the `unsnapshotted` marker of
+    /// the space's metadata): devices connected later do not see the older items yet.
+    /// Read at each update of the spaces; a space read from the cache has `false`
+    /// until then.
+    pub unsnapshotted: bool,
 }
 
 /// No runner: nobody is signed in in this window.
@@ -604,6 +609,7 @@ impl DesktopState {
                 id: record.id.clone(),
                 name: record.name.clone(),
                 synced_items: record.synced_items,
+                unsnapshotted: record.unsnapshotted,
             })
             .collect()
     }
@@ -676,6 +682,7 @@ mod tests {
                     sync_start_seq: 0,
                     synced_items: 0,
                     read_only: false,
+                    unsnapshotted: false,
                 })
                 .await;
         }

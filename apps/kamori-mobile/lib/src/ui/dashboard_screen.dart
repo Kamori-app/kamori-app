@@ -605,6 +605,12 @@ class _CollectionsCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(collection.id),
+                      // Stays for as long as the space's metadata says so.
+                      if (collection.unsnapshotted)
+                        Text(
+                          context.strings.text('unsnapshottedNotice'),
+                          key: Key('unsnapshotted-${collection.id}'),
+                        ),
                       ..._stateLines(context, statusOf(collection.id)),
                     ],
                   ),

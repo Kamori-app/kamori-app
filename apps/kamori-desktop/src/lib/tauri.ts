@@ -92,6 +92,8 @@ export interface CollectionSummary {
   id: string;
   name: string;
   synced_items: number;
+  /** A member was removed without copies of the items: devices connected later do not see the older items yet. */
+  unsnapshotted: boolean;
 }
 
 /** One space as the desktop reports it, read from the cache without a request. */

@@ -126,6 +126,7 @@ pub(super) async fn create_space(
         synced_items: 0,
         // Who creates a space owns it.
         read_only: false,
+        unsnapshotted: false,
     };
     // Only while the runner is the live one: a sign-out meanwhile has erased the session,
     // and its next sign-in finds the space in the server's list.
@@ -159,6 +160,7 @@ pub(super) async fn create_space(
         id,
         name,
         synced_items: 0,
+        unsnapshotted: false,
     })
 }
 

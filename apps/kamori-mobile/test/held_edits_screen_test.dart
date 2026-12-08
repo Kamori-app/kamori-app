@@ -83,11 +83,17 @@ BridgeState _state({
   List<SpaceStatus> statuses = const [],
   List<HeldEdit> held = const [],
   String? error,
+  bool unsnapshotted = false,
 }) =>
     BridgeState.initial().copyWith(
       isAuthenticated: true,
       collections: [
-        CollectionEntry(id: _space, name: 'Family', cmk: List.filled(32, 1)),
+        CollectionEntry(
+          id: _space,
+          name: 'Family',
+          cmk: List.filled(32, 1),
+          unsnapshotted: unsnapshotted,
+        ),
       ],
       spaceStatuses: statuses,
       heldEdits: held,
@@ -142,6 +148,35 @@ Future<void> _dashboard(
 }
 
 void main() {
+  for (final (language, marked) in [
+    ('ru', true),
+    ('en', true),
+    ('en', false),
+  ]) {
+    testWidgets(
+        'a space removed without snapshots shows its notice '
+        '($language, marked: $marked)', (tester) async {
+      tester.view.physicalSize = const Size(900, 4000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await _pump(
+          tester, _state(unsnapshotted: marked), const DashboardScreen(),
+          language: language);
+      final notice = find.byKey(const Key('unsnapshotted-$_space'));
+      if (!marked) {
+        expect(notice, findsNothing);
+        return;
+      }
+      expect(notice, findsOneWidget);
+      expect(
+        tester.widget<Text>(notice).data,
+        language == 'ru'
+            ? contains('ничего не удалено')
+            : contains('nothing was deleted'),
+      );
+    });
+  }
+
   group('dashboard row of a space', () {
     final synced = DateTime(2026, 3, 3, 14, 5);
     final cases = <({

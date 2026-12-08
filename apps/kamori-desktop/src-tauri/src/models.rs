@@ -78,6 +78,9 @@ pub struct CollectionSummary {
     pub id: String,
     pub name: String,
     pub synced_items: u64,
+    /// A member was removed without copies of the items: the window says so for as
+    /// long as the space's metadata carries the marker.
+    pub unsnapshotted: bool,
 }
 
 /// Combined snapshot for dashboard cards.

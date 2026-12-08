@@ -20,6 +20,8 @@ export interface MsgpackRequestOptions {
   headers?: Record<string, string>;
   credentials?: RequestCredentials;
   timers?: RequestTimers;
+  /** How long this request may take, its body included: {@link REQUEST_TIMEOUT_MS} by default. */
+  timeoutMs?: number;
 }
 
 /**
@@ -29,6 +31,8 @@ export interface MsgpackRequestOptions {
 export class HttpStatusError extends Error {
   readonly code?: string;
   readonly request_id?: string;
+  /** The seconds of the answer's `Retry-After`, when it gave a number. */
+  retryAfter?: number;
 
   constructor(
     message: string,
@@ -44,13 +48,20 @@ export class HttpStatusError extends Error {
   }
 }
 
-/** The server did not answer in {@link REQUEST_TIMEOUT_MS}. It has no status. */
+/** The server did not answer in the request's time, {@link REQUEST_TIMEOUT_MS} by default. It has no status. */
 export class RequestTimeoutError extends Error {
-  constructor() {
-    super(`The server did not answer within ${REQUEST_TIMEOUT_MS / 1000} seconds.`);
+  constructor(timeoutMs = REQUEST_TIMEOUT_MS) {
+    super(`The server did not answer within ${Math.round(timeoutMs / 1000)} seconds.`);
     this.name = "RequestTimeoutError";
   }
 }
+
+/** The seconds of a `Retry-After` header, unless it is no number (a date is not read). */
+const retryAfterOf = (response: Response): number | undefined => {
+  const value = response.headers.get("retry-after")?.trim();
+  if (!value || !/^\d+$/.test(value)) return undefined;
+  return Number(value);
+};
 
 /** Whether `error` carries Kamori's error body: `code`, `message` and `request_id`. */
 export const isKamoriError = (error: unknown): boolean => {
@@ -88,7 +99,7 @@ const statusError = async (response: Response): Promise<HttpStatusError> => {
   }
 };
 
-/** Sends one request and decodes its MessagePack answer, within {@link REQUEST_TIMEOUT_MS}. */
+/** Sends one request and decodes its MessagePack answer, within its time ({@link REQUEST_TIMEOUT_MS}). */
 const request = async <TResponse>(
   method: "GET" | "POST" | "DELETE",
   baseUrl: string,
@@ -104,9 +115,10 @@ const request = async <TResponse>(
     ...(options?.headers ?? {}),
   };
   const timers = options?.timers ?? browserTimers;
+  const timeoutMs = options?.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const controller = new AbortController();
-  const timeout = new RequestTimeoutError();
-  const timer = timers.setTimeout(() => controller.abort(timeout), REQUEST_TIMEOUT_MS);
+  const timeout = new RequestTimeoutError(timeoutMs);
+  const timer = timers.setTimeout(() => controller.abort(timeout), timeoutMs);
   try {
     const response = await fetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
       method,
@@ -117,6 +129,7 @@ const request = async <TResponse>(
     });
     if (!response.ok) {
       const error = await statusError(response);
+      error.retryAfter = retryAfterOf(response);
       // The body of the refusal did not come in time.
       if (controller.signal.aborted) throw timeout;
       throw error;
@@ -139,6 +152,18 @@ export const postMsgpack = <TRequest, TResponse>(
   accessToken?: string | null,
   options?: MsgpackRequestOptions,
 ): Promise<TResponse> => request("POST", baseUrl, path, accessToken, options, encode(payload));
+
+/**
+ * Sends bytes that are MessagePack already as a `POST`, and decodes the answer. A
+ * request that is sent again with them carries exactly the same body.
+ */
+export const postMsgpackBytes = <TResponse>(
+  baseUrl: string,
+  path: string,
+  body: Uint8Array,
+  accessToken?: string | null,
+  options?: MsgpackRequestOptions,
+): Promise<TResponse> => request("POST", baseUrl, path, accessToken, options, body);
 
 /** Sends a `GET` and decodes its MessagePack response. */
 export const getMsgpack = <TResponse>(

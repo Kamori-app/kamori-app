@@ -291,6 +291,16 @@ class AppLocalizations {
           'This space is almost out of room: items cannot be created or changed, only deleted. Deleting does not free any room. The owner of the server can make room by raising the limit; new items can be created in a new space.',
       'ownerStorageFull':
           'The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.',
+      'inviteQuotaExceeded':
+          'Nobody can be invited: this space is almost out of room. Every invite writes a copy of all items.',
+      'rotationConflict':
+          'The space changed during the key change. Try again later.',
+      'rotationUnconfirmed':
+          'The server did not confirm the key change. Sync and try again.',
+      'spaceLimitReached':
+          'This account already owns as many spaces as the server allows, counting those in the trash.',
+      'unsnapshottedNotice':
+          'A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.',
       'emptyTasks':
           'No open tasks. Create one with a due time, priority, or DAV reminder metadata.',
       'emptyEvents': 'No events on this date. Tap New item to schedule one.',
@@ -576,6 +586,16 @@ class AppLocalizations {
           'В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. Удаление место не освобождает. Место освободит владелец сервера, подняв предел; новые элементы можно создавать в новом пространстве.',
       'ownerStorageFull':
           'У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.',
+      'inviteQuotaExceeded':
+          'Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов.',
+      'rotationConflict':
+          'Пространство изменилось во время смены ключей. Повторите позже.',
+      'rotationUnconfirmed':
+          'Смена ключей не подтверждена сервером. Синхронизируйте и повторите.',
+      'spaceLimitReached':
+          'У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине.',
+      'unsnapshottedNotice':
+          'Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.',
       'emptyTasks':
           'Открытых задач нет. Создайте задачу со сроком, приоритетом или напоминанием для DAV.',
       'emptyEvents':

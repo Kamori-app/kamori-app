@@ -19,7 +19,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const pending = new Map<string, { resolve: (value?: any) => void; reject: (error: IpcFailure) => void }>();
   const holds = new Set<string>();
   if (startFailure) failures.set("restore_session", startFailure);
-  let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4 }];
+  let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: false }];
   let spaceStates: any[] = [];
   let heldEdits: any[] = [];
   await page.exposeFunction("uiIpc", async (call: Call) => {
@@ -52,7 +52,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       }
       case "list_collections": return collections;
       case "create_collection": {
-        const collection = { id: "space-2", name: call.payload.name, synced_items: 0 };
+        const collection = { id: "space-2", name: call.payload.name, synced_items: 0, unsnapshotted: false };
         collections = [...collections, collection]; return collection;
       }
       default: throw new Error(`Unexpected IPC ${call.command}`);
@@ -65,7 +65,8 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const endSession = () => { restored = false; running = false; syncProblem = "session_ended"; };
   const setStates = (next: any[]) => { spaceStates = next; };
   const setHeld = (next: any[]) => { heldEdits = next; };
-  return { calls, failures, holds, pending, endSession, setStates, setHeld };
+  const setCollections = (next: typeof collections) => { collections = next; };
+  return { calls, failures, holds, pending, endSession, setStates, setHeld, setCollections };
 }
 
 test("desktop is sign-in-only, blocks blank credentials, and recovers after a rejected sign-in", async ({ page }) => {
@@ -127,6 +128,24 @@ test("restored desktop preserves cached controls through offline sync failure an
     { command: "apply_window_preferences", payload: { closeBehavior: "quit", showTrayIcon: false } },
   ]);
 });
+
+for (const [language, words] of [
+  ["en", "nothing was deleted"],
+  ["ru", "ничего не удалено"],
+] as const) {
+  test(`a space whose member was removed without snapshots says so in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.setCollections([
+      { id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: true },
+      { id: "space-3", name: "Whole", synced_items: 1, unsnapshotted: false },
+    ]);
+    await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
+    const notices = page.getByTestId("space-unsnapshotted");
+    await expect(notices).toHaveCount(1);
+    await expect(notices).toContainText(words);
+  });
+}
 
 test("desktop space creation rejects whitespace and sends a trimmed name before refreshing the visible list", async ({ page }) => {
   const ipc = await desktop(page, true);

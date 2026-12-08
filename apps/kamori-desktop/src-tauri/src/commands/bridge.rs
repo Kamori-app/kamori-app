@@ -228,6 +228,7 @@ fn collection_record(space: &SpaceRecord) -> CollectionRecord {
         sync_start_seq: space.sync_start_seq,
         synced_items: 0,
         read_only: space.read_only,
+        unsnapshotted: false,
     }
 }
 
@@ -823,6 +824,7 @@ mod tests {
                 sync_start_seq: 0,
                 synced_items: 0,
                 read_only,
+                unsnapshotted: false,
             })
             .await;
         *state.bridge.lock().await = Some(runner.clone());
@@ -1022,6 +1024,7 @@ mod tests {
                     sync_start_seq: 0,
                     synced_items: 0,
                     read_only: false,
+                    unsnapshotted: false,
                 })
                 .await;
         }
