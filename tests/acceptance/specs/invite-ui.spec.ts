@@ -20,13 +20,21 @@ for (const minutes of [15, 10080]) {
     const invites: any[] = [];
     const rotations: any[] = [];
     const requests: { path: string; authorization?: string; contentType?: string }[] = [];
+    // A rotation takes a fresh token right before its body goes out (Task 13): the
+    // cookie session is rotated once, as the API does, and the new token is used.
+    const freshToken = "synthetic-owner-fresh";
+    const refreshes: { csrf?: string; transport?: string }[] = [];
     // The page and its engine worker both reach the host: `page.route` does not see the worker.
     host.failures.length = 0;
     host.api = async ({ path, headers, body }) => {
       const payload: any = body.length ? decode(body) : undefined;
       requests.push({ path, authorization: headers.authorization, contentType: headers["content-type"] });
       let response: any;
-      if (path === "/spaces") response = { spaces: [{ space_id: space, key_epoch: epoch, role: "owner", history_start_seq: 0, current_state_start_seq: 0, encrypted_metadata: metadata, device_key_packages: devicePackages.has(epoch) ? [devicePackages.get(epoch)] : [] }] };
+      if (path === "/auth/csrf") response = { csrf_token: "synthetic-csrf" };
+      else if (path === "/auth/refresh") {
+        refreshes.push({ csrf: headers["x-kamori-csrf-token"] as string | undefined, transport: headers["x-kamori-refresh-transport"] as string | undefined });
+        response = { access_token: freshToken, username: "synthetic-owner", csrf_token: "synthetic-csrf-next" };
+      } else if (path === "/spaces") response = { spaces: [{ space_id: space, key_epoch: epoch, role: "owner", history_start_seq: 0, current_state_start_seq: 0, encrypted_metadata: metadata, device_key_packages: devicePackages.has(epoch) ? [devicePackages.get(epoch)] : [] }] };
       else if (path === "/spaces/recovery-key-packages") response = { packages: recoveryPackages.has(epoch) ? [{ space_id: space, key_epoch: epoch, encrypted_key_package: recoveryPackages.get(epoch) }] : [] };
       else if (path === "/spaces/trash") response = { spaces: [] };
       else if (path.endsWith("/members")) response = { members: [{ user_id: owner, username: "synthetic-owner", role: "owner", key_epoch: epoch, public_key_bundle: encode({ version: 2, account_recovery_public_key: new Uint8Array(seed.recovery) }) }] };
@@ -65,7 +73,11 @@ for (const minutes of [15, 10080]) {
     expect(payload.encrypted_key_package.byteLength).toBe(72);
     expect(payload.encrypted_note.byteLength).toBe(67);
     expect(Buffer.from(payload.encrypted_note).includes(Buffer.from("Synthetic encrypted welcome"))).toBe(false);
-    expect(requests.find(request => request.path === "/invite-codes")).toEqual({ path: "/invite-codes", authorization: "Bearer synthetic-owner-access", contentType: "application/msgpack" });
+    expect(refreshes).toEqual([{ csrf: "synthetic-csrf", transport: "cookie" }]);
+    const order = requests.map(request => request.path);
+    expect(order.indexOf("/auth/refresh")).toBeLessThan(order.findIndex(path => path.endsWith("/rotate-key")));
+    expect(requests.find(request => request.path.endsWith("/rotate-key"))?.authorization).toBe(`Bearer ${freshToken}`);
+    expect(requests.find(request => request.path === "/invite-codes")).toEqual({ path: "/invite-codes", authorization: `Bearer ${freshToken}`, contentType: "application/msgpack" });
     expect(rotations[0]).toMatchObject({ expected_key_epoch: 1, new_key_epoch: 2, base_space_seq: 0 });
     expect(requests.some(request => request.path === "/operations" && request.authorization === "Bearer synthetic-owner-access")).toBe(true);
     expect(host.failures).toEqual([]);
