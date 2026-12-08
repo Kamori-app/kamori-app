@@ -1916,13 +1916,70 @@ void main() {
         expect(state.pimItems.single.title, 'Offline task');
         expect(
             (await tokens.readQueuedRevocation())?.refreshToken, 'old-session');
-        expect(state.error, contains('revocation'));
+        // The notice is a phrase key on its own line, never the raw error.
+        expect(state.error!.split('\n').first, 'earlierSessionNotEnded');
+        expect(state.error, isNot(contains('offline')));
         expect(state.error, contains('account reconciliation'));
         if (backgroundEnabled) {
           expect(state.error, contains('scheduler unavailable'));
         }
       });
     }
+
+    // A sign-out the server did not confirm was queued; at the next start the server
+    // does not answer again. The phone says so in words, never with the raw error.
+    test('a queued revocation that fails again at start is said in words',
+        () async {
+      final bridge = _FakeRustBridgeApi()..failRevocation = true;
+      final tokens = _FakeRefreshTokenStorage();
+      await tokens.queueRevocation(
+          cloudBaseUrl: 'https://old.example', refreshToken: 'old-session');
+      final container =
+          createContainer(bridge: bridge, refreshTokenStorage: tokens);
+      addTearDown(container.dispose);
+
+      await container
+          .read(bridgeControllerProvider.notifier)
+          .restorePersistedSession();
+
+      final error = container.read(bridgeControllerProvider).error;
+      expect(error, 'earlierSessionNotEnded');
+      expect(
+          (await tokens.readQueuedRevocation())?.refreshToken, 'old-session');
+      const en = AppLocalizations(Locale('en'));
+      const ru = AppLocalizations(Locale('ru'));
+      expect(
+        en.text('earlierSessionNotEnded'),
+        startsWith('The server did not confirm the end of an earlier session '
+            'on this phone. Kamori ends it the next time the app starts and '
+            'the server answers.'),
+      );
+      expect(
+        ru.text('earlierSessionNotEnded'),
+        startsWith('Сервер не подтвердил завершение прежнего сеанса на этом '
+            'телефоне. Kamori завершит его при следующем запуске приложения, '
+            'когда сервер ответит.'),
+      );
+      // The same way to close it now as the notice of a sign-out.
+      for (final strings in [en, ru]) {
+        final tail = strings.text('logoutNotConfirmed').split('. ').last;
+        expect(strings.text('earlierSessionNotEnded'), endsWith(tail));
+      }
+    });
+
+    test('a joined error shows each phrase in words', () {
+      for (final (language, phrase) in [
+        ('en', 'The server did not confirm the end of an earlier session'),
+        ('ru', 'Сервер не подтвердил завершение прежнего сеанса'),
+      ]) {
+        final strings = AppLocalizations(Locale(language));
+        final shown = strings.message(
+            'earlierSessionNotEnded\nOffline data is available; retry: x');
+        expect(shown, startsWith(phrase));
+        expect(shown, endsWith('\nOffline data is available; retry: x'));
+        expect(shown, isNot(contains('earlierSessionNotEnded')));
+      }
+    });
 
     test('password login surfaces totp required message', () async {
       final bridge = _FakeRustBridgeApi()

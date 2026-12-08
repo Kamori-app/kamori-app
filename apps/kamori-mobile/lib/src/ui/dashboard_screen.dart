@@ -365,8 +365,8 @@ class _ErrorBanner extends StatelessWidget {
       color: Theme.of(context).colorScheme.errorContainer,
       child: Padding(
         padding: const EdgeInsets.all(12),
-        // A projection refusal arrives as a key; other errors keep their text.
-        child: Text(context.strings.text(message)),
+        // Phrases arrive as keys, one per line; other errors keep their text.
+        child: Text(context.strings.message(message)),
       ),
     );
   }

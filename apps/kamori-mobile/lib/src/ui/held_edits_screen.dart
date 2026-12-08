@@ -146,7 +146,7 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
                 color: Theme.of(context).colorScheme.errorContainer,
                 child: Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Text(strings.text(error)),
+                  child: Text(strings.message(error)),
                 ),
               ),
               const SizedBox(height: 12),

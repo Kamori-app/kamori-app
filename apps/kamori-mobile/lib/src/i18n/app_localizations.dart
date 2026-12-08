@@ -21,6 +21,10 @@ class AppLocalizations {
       _copy['en']![key] ??
       key;
 
+  /// An error as the app keeps it: phrase keys and plain text, one per line. Each line
+  /// that is a key is put in words; other lines stay as they are.
+  String message(String error) => error.split('\n').map(text).join('\n');
+
   /// Fills `{name}` marks in a text.
   String format(String key, Map<String, Object> values) {
     var result = text(key);
@@ -329,6 +333,8 @@ class AppLocalizations {
           'The connection is too slow for an entry of this space; Kamori tries again later',
       'logoutNotConfirmed':
           'Signed out on this device, but the server did not confirm it. Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.',
+      'earlierSessionNotEnded':
+          'The server did not confirm the end of an earlier session on this phone. Kamori ends it the next time the app starts and the server answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.',
       'heldEditsTitle': 'Edits not sent',
       'heldEditsEmpty': 'No edits are held',
       'heldEditChange': 'Change',
@@ -632,6 +638,8 @@ class AppLocalizations {
           'Соединение слишком медленное для записи этого пространства; Kamori повторит попытку позже',
       'logoutNotConfirmed':
           'Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.',
+      'earlierSessionNotEnded':
+          'Сервер не подтвердил завершение прежнего сеанса на этом телефоне. Kamori завершит его при следующем запуске приложения, когда сервер ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.',
       'heldEditsTitle': 'Неотправленные правки',
       'heldEditsEmpty': 'Задержанных правок нет',
       'heldEditChange': 'Изменение',

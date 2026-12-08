@@ -192,9 +192,9 @@ class BridgeController extends Notifier<BridgeState> {
       } catch (error) {
         // A queued logout belongs to an earlier session. Keep it queued without
         // making the current account's offline cache depend on network access.
-        state = state.copyWith(
-          error: 'Server session revocation will retry when online: $error',
-        );
+        // The phrase says what happens next; the raw error is only logged.
+        debugPrint('the queued session revocation failed again: $error');
+        state = state.copyWith(error: 'earlierSessionNotEnded');
       }
       final snapshot = await _syncRuntimeStorage.read();
       if (snapshot == null) {
