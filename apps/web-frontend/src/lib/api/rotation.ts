@@ -1,5 +1,6 @@
 import { decode, encode } from "@msgpack/msgpack";
 
+import { VaultSupersededError } from "../engine/client";
 import { HttpStatusError, RequestTimeoutError } from "./msgpack";
 
 /**
@@ -140,7 +141,10 @@ export interface MembershipRotation<B extends BuiltRotation> {
   freshToken(): Promise<void>;
   /** Sends the body within the milliseconds given. */
   send(built: B, timeoutMs: number): Promise<unknown>;
-  /** After no answer said it: whether the server holds this very rotation. */
+  /**
+   * After no answer said it: whether the server holds this very rotation. A check that
+   * fails counts as "not known" (`rotation_unconfirmed`).
+   */
   confirm(built: B): Promise<boolean>;
   clock?: RotationClock;
 }
@@ -186,7 +190,15 @@ export async function runMembershipRotation<B extends BuiltRotation>(rotation: M
     }
     if (failure === null) return built;
     if (failure instanceof RotationUnconfirmed) {
-      if (await rotation.confirm(built)) return built;
+      // A check that cannot reach the server says nothing either: the rotation stays
+      // unconfirmed, never claimed done or not done. A newer page still stops it.
+      let taken = false;
+      try {
+        taken = await rotation.confirm(built);
+      } catch (error) {
+        if (error instanceof VaultSupersededError) throw error;
+      }
+      if (taken) return built;
       throw new RotationError("rotation_unconfirmed");
     }
     if (refusedWith(failure, 409) || refusedWith(failure, 400, "invalid_request")) {

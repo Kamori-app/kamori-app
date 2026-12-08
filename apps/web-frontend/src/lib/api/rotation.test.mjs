@@ -15,6 +15,7 @@ import {
   unsnapshottedOf,
   withMarker,
 } from "./rotation.ts";
+import { VaultSupersededError } from "../engine/client.ts";
 import { engineErrorText, ROTATION_ERROR_TEXT, SERVER_CODE_TEXT, UNSNAPSHOTTED_NOTICE_TEXT } from "../sync/engineText.ts";
 
 const originalFetch = globalThis.fetch;
@@ -180,7 +181,7 @@ describe("one rotation body", () => {
 });
 
 /** A rotation whose builds are numbered, sent through `outcomes`. */
-function rotation({ removal = false, outcomes, confirmed = false }) {
+function rotation({ removal = false, outcomes, confirmed = false, confirmError = null }) {
   const log = [];
   let builds = 0;
   const { send } = scripted(outcomes);
@@ -207,6 +208,7 @@ function rotation({ removal = false, outcomes, confirmed = false }) {
       },
       confirm: async (built) => {
         log.push(`confirm ${built.id}`);
+        if (confirmError) throw confirmError;
         return confirmed;
       },
     },
@@ -276,6 +278,26 @@ describe("a rotation for a member", () => {
     const error = await runMembershipRotation(unknown.rotation).catch((caught) => caught);
     expect(error.code).toBe("rotation_unconfirmed");
     expect(engineErrorText(error, "ru")).toBe("Смена ключей не подтверждена сервером. Синхронизируйте и повторите.");
+  });
+});
+
+describe("a check that cannot reach the server", () => {
+  test("a_throwing_confirm_ends_in_rotation_unconfirmed", async () => {
+    // The rotation went unanswered because the network is down, and so is the check.
+    for (const confirmError of [new TypeError("Failed to fetch"), new RequestTimeoutError(20), refusal(503, "server_busy")]) {
+      const lost = rotation({ outcomes: [new RequestTimeoutError(90)], confirmError });
+      const error = await runMembershipRotation(lost.rotation).catch((caught) => caught);
+      expect(error).toBeInstanceOf(RotationError);
+      expect(error.code).toBe("rotation_unconfirmed");
+      expect(engineErrorText(error, "ru")).toBe("Смена ключей не подтверждена сервером. Синхронизируйте и повторите.");
+      expect(lost.log.at(-1)).toBe("confirm r-1");
+    }
+  });
+
+  test("a_newer_page_still_stops_the_check", async () => {
+    const superseded = new VaultSupersededError({ cause: new Error("newer") });
+    const lost = rotation({ outcomes: [new RequestTimeoutError(90)], confirmError: superseded });
+    expect(await runMembershipRotation(lost.rotation).catch((caught) => caught)).toBe(superseded);
   });
 });
 
