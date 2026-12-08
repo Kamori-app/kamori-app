@@ -1262,15 +1262,20 @@ test("this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault", async ({
   await newer.evaluate(() => (globalThis as { oldVault?: IDBDatabase }).oldVault?.close());
 
   // The next time this tab needs its vault (the catalog reads the space keys), it
-  // says that it must reload. An automatic sync may get there first, and its
-  // notice then covers "Sync now": a click is needed only while it is not shown.
+  // says that it must reload. When an automatic sync raises the notice first, the
+  // notice covers "Sync now" and the click is skipped: it is needed only while the
+  // notice is not shown.
   const reload = page.getByText("Kamori was updated in another tab. Reload this page.");
   await expect(async () => {
     if ((await reload.count()) === 0) await syncButton(page).click({ timeout: 5_000 });
     await expect(reload).toBeVisible({ timeout: 5_000 });
   }).toPass({ timeout: 30_000 });
-  // Said once: no second notice ("Sync failed: …") repeats it.
+  // The notice comes early in the pass, a "Sync failed: …" one would come at its end:
+  // once the pass has ended with the reload as its failure, the notice is still the
+  // only one, and no space says that its key could not be read.
+  await expect(syncButton(page)).toHaveAttribute("title", /^Kamori was updated in another tab/);
   await expect(reload).toHaveCount(1);
+  await expect(spaceState(page, spaceId)).not.toContainText("could not be read");
 });
 
 // --- Task 8: key rotation and a member's removal from the core's snapshots ---
