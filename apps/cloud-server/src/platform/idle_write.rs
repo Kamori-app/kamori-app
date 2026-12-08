@@ -46,7 +46,7 @@ impl Listener for IdleWriteListener {
         // the headers alone; with Nagle on, the first frame would then wait
         // for the client's delayed ACK of them (40 ms or more on Linux).
         if let Err(error) = stream.set_nodelay(true) {
-            tracing::warn!(%error, "cannot set TCP_NODELAY on a connection");
+            tracing::debug!(%error, "cannot set TCP_NODELAY on a connection");
         }
         (IdleWriteStream::new(stream, self.idle), addr)
     }
