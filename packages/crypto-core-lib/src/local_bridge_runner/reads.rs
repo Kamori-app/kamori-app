@@ -39,16 +39,23 @@ pub(crate) const CUT_RETRIES_PER_PASS: u32 = 3;
 /// The time rules of a read. Every length is counted in `second`, which tests shorten;
 /// `jitter` gives a number from 0 to 1 for the random part of a pause.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReadTiming {
+pub struct ReadTiming {
     pub(crate) second: Duration,
     pub(crate) jitter: fn() -> f64,
 }
 
 impl ReadTiming {
-    pub(crate) const REAL: Self = Self {
+    /// The rules as the server keeps them.
+    pub const REAL: Self = Self {
         second: Duration::from_secs(1),
         jitter: random_fraction,
     };
+
+    /// The same rules with every length counted in `second`, and `jitter` for the random
+    /// part of a pause: for tests that cannot wait real seconds.
+    pub fn new(second: Duration, jitter: fn() -> f64) -> Self {
+        Self { second, jitter }
+    }
 
     /// How long the headers of an answer may take.
     pub(crate) fn headers(&self) -> Duration {

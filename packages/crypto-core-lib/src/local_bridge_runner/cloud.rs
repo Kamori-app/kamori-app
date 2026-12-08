@@ -168,11 +168,7 @@ pub(crate) async fn check_answer(
         return Ok(response);
     }
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u32>().ok());
+        let retry_after = retry_after_of(&response);
         let body = read_error_body(response).await;
         let error = body.and_then(|body| rmp_serde::from_slice::<ServerErrorBody>(&body).ok());
         let busy = error
@@ -201,6 +197,22 @@ pub(crate) async fn check_answer(
     };
     Err((refused, None))
 }
+
+/// The `Retry-After` of an answer in seconds, if it has one in that form.
+fn retry_after_of(response: &reqwest::Response) -> Option<u32> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+/// How long the server asked to wait before the request is sent again: the
+/// `Retry-After` of a refused answer, in seconds. It is in the chain of a failure of
+/// [`send_checked`] whose answer had one; reach it with `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the server asks to wait {0} s")]
+pub struct RetryAfter(pub u32);
 
 /// The body of an error answer, unless it could not be read or is over
 /// [`MAX_ERROR_BODY_BYTES`]: then it is no Kamori error.
@@ -261,9 +273,38 @@ pub async fn send_checked(request: reqwest::RequestBuilder) -> anyhow::Result<re
         .await
         .map_err(|error| request_failure(error, "request"))?;
     let status = response.status();
-    check_response(response)
-        .await
-        .map_err(|error| with_operation(error, &status.to_string()))
+    let retry_after = retry_after_of(&response);
+    check_response(response).await.map_err(|error| {
+        let text = format!("{status}: {error}");
+        let failure = anyhow::Error::from(error);
+        match retry_after {
+            Some(seconds) => failure.context(RetryAfter(seconds)).context(text),
+            None => failure.context(text),
+        }
+    })
+}
+
+/// A `GET` for a caller that has no runner, under the rules of a read ([`reads`]):
+/// Kamori's `server_busy` is waited out, at most [`BUSY_ATTEMPTS`] sends, and the body
+/// is given the server's own deadline. Failures are typed as those of [`send_checked`].
+pub async fn read_checked(
+    build_request: impl Fn() -> reqwest::RequestBuilder,
+    timing: &ReadTiming,
+) -> Result<Vec<u8>> {
+    let mut attempt = 1;
+    loop {
+        let request = with_request_policy(build_request());
+        let response = reads::send_read(request, timing, "request").await?;
+        let status = response.status();
+        match check_answer(response).await {
+            Ok(response) => return reads::read_body(response, timing).await,
+            Err((_, Some(busy))) if attempt < BUSY_ATTEMPTS => {
+                super::rt::sleep(timing.busy_pause(busy.retry_after)).await;
+                attempt += 1;
+            }
+            Err((error, _)) => return Err(with_operation(error, &status.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

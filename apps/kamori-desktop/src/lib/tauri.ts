@@ -75,6 +75,12 @@ export interface DavConnectionInfo {
 
 export interface LogoutResult {
   server_session_revoked: boolean;
+  /**
+   * The server did not confirm the end of the session (no connection, a 5xx, a 403):
+   * it may live there until it expires. Kamori's 401 counts as confirmed.
+   */
+  server_not_confirmed: boolean;
+  /** What could not be done on this computer, in English. */
   warning?: string | null;
 }
 
@@ -149,7 +155,10 @@ export interface BrowserLoginStartResponse {
 }
 
 export interface BrowserLoginPollResponse {
-  status: "pending" | "approved";
+  /** `retry`: the server did not answer the poll; the attempt goes on. */
+  status: "pending" | "approved" | "retry";
+  /** For `retry`: what the server asked to wait, in seconds. */
+  retry_after_seconds?: number | null;
   username?: string | null;
   access_token?: string | null;
   refresh_token?: string | null;

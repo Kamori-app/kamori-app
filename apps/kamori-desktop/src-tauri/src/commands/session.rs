@@ -1,5 +1,6 @@
 //! Session and dashboard commands.
 use tauri::State;
+use tracing::warn;
 use zeroize::Zeroize;
 
 use crate::{
@@ -168,19 +169,18 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         pending.export_key.zeroize();
     }
     *state.pending_browser_login.lock().await = None;
-    let (server_session_revoked, server_warning) = match server_result {
-        Ok(revoked) => (revoked, None),
-        Err(error) => (
-            false,
-            Some(format!(
-                "Local data was locked, but the server session could not be revoked: {error}"
-            )),
-        ),
+    let (server_session_revoked, server_not_confirmed) = match server_result {
+        Ok(revoked) => (revoked, false),
+        // Kamori's 401: the session is over at the server already.
+        Err(error) if error.code == "session_ended" => (false, false),
+        // No answer, a failure of the server's own, or a refusal: the session may live
+        // at the server until it expires. The window says so in its own words.
+        Err(error) => {
+            warn!(%error, "the server did not confirm the end of the session");
+            (false, true)
+        }
     };
     let mut warnings = local_warnings;
-    if let Some(server) = server_warning {
-        warnings.push(server);
-    }
     if let Some(keychain) = keychain_warning {
         warnings.push(format!(
             "Signed out, but the refresh token could not be removed from the keychain: {keychain}"
@@ -194,6 +194,7 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     Ok(LogoutResult {
         server_session_revoked,
+        server_not_confirmed,
         warning,
     })
 }

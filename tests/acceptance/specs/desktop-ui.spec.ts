@@ -22,6 +22,9 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: false }];
   let spaceStates: any[] = [];
   let heldEdits: any[] = [];
+  // The answers of the next browser polls, in order; then `pending`.
+  let pollAnswers: any[] = [];
+  let logoutAnswer: any = { server_session_revoked: false, server_not_confirmed: false };
   await page.exposeFunction("uiIpc", async (call: Call) => {
     calls.push(call);
     if (failures.has(call.command)) throw failure(failures.get(call.command)!);
@@ -32,8 +35,12 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
       case "browser_login_start": return { flow_id: "flow-1", device_secret: "synthetic-secret", user_code: "KMR-123", verification_uri: "https://kamori.app/device", expires_in_seconds: 600, poll_interval_seconds: 1 };
-      case "browser_login_poll": return { status: "pending" };
-      case "logout": restored = false; running = false; return { server_session_revoked: false };
+      case "browser_login_poll": {
+        const answer = pollAnswers.shift() ?? { status: "pending" };
+        if (answer.status === "approved") restored = true;
+        return answer;
+      }
+      case "logout": restored = false; running = false; return logoutAnswer;
       case "dashboard_snapshot": return { signed_in: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4, sync_problem: syncProblem };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
       case "stop_local_server": running = false; return { running, bind_addr: "127.0.0.1:8181" };
@@ -66,7 +73,9 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const setStates = (next: any[]) => { spaceStates = next; };
   const setHeld = (next: any[]) => { heldEdits = next; };
   const setCollections = (next: typeof collections) => { collections = next; };
-  return { calls, failures, holds, pending, endSession, setStates, setHeld, setCollections };
+  const setPolls = (next: any[]) => { pollAnswers = next; };
+  const setLogout = (next: any) => { logoutAnswer = next; };
+  return { calls, failures, holds, pending, endSession, setStates, setHeld, setCollections, setPolls, setLogout };
 }
 
 test("desktop is sign-in-only, blocks blank credentials, and recovers after a rejected sign-in", async ({ page }) => {
@@ -365,6 +374,80 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
     expect(ipc.calls.filter(c => c.command === "browser_login_poll").length).toBe(polls);
   });
 }
+
+test("browser sign-in keeps waiting through 429, 503 and a dropped connection", async ({ page }) => {
+  await page.clock.install();
+  const ipc = await desktop(page);
+  // The desktop answers `retry` for a poll the server did not answer, with its `Retry-After`.
+  ipc.setPolls([
+    { status: "retry", retry_after_seconds: 60 }, // 429 of the whole server: 30 s at most
+    { status: "retry", retry_after_seconds: 5 }, // 503 server_busy
+    { status: "retry", retry_after_seconds: null }, // a dropped connection: the poll interval
+    { status: "approved" },
+  ]);
+  const polls = () => ipc.calls.filter(c => c.command === "browser_login_poll").length;
+  const waiting = "No connection to the server, still waiting for the approval.";
+  await page.getByRole("button", { name: "Continue in browser", exact: true }).click();
+  await expect(page.getByText("Approve code KMR-123 in the browser.", { exact: false })).toBeVisible();
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(1);
+  // Not a failure: the attempt goes on, and the code to approve stays on the page.
+  await expect(page.getByText(waiting, { exact: false })).toBeVisible();
+  await expect(page.getByText("Approve code KMR-123 in the browser.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Sign-in failed", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Stop signing in", exact: true })).toBeVisible();
+  await page.clock.runFor(29_000);
+  expect(polls()).toBe(1);
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(2);
+  await page.clock.runFor(4_000);
+  expect(polls()).toBe(2);
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(3);
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(4);
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+  await expect(page.getByText("Signed in through your browser.", { exact: true })).toBeVisible();
+  expect(ipc.calls.filter(c => c.command === "browser_login_start")).toHaveLength(1);
+});
+
+test("browser sign-in says it keeps waiting in Russian as well", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  const ipc = await desktop(page);
+  ipc.setPolls([{ status: "retry", retry_after_seconds: null }]);
+  await page.getByRole("button", { name: "Продолжить в браузере", exact: true }).click();
+  await expect(page.getByText("Нет связи с сервером, продолжаем ждать подтверждения.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
+  // The next poll that the server answers shows the code alone again.
+  await expect(page.getByText("Нет связи с сервером", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
+});
+
+for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
+  test(`a logout the server did not confirm says so in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.setLogout({ server_session_revoked: false, server_not_confirmed: true, warning: null });
+    await page.getByRole("button", { name: ru ? "Выйти" : "Log out", exact: true }).click();
+    await expect(page.getByRole("heading", { name: ru ? "Вход" : "Sign in", exact: true })).toBeVisible();
+    await expect(page.getByText(ru
+      ? "Выход выполнен на этом устройстве, но сервер его не подтвердил. Сеанс на сервере закроется сам, когда истечёт его срок."
+      : "Logged out on this device, but the server did not confirm it. The session on the server closes by itself when it expires.", { exact: true })).toBeVisible();
+  });
+}
+
+test("a confirmed logout says so, and a local warning is still shown", async ({ page }) => {
+  const ipc = await desktop(page, true);
+  await page.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(page.getByText("Logged out and revoked this server session.", { exact: true })).toBeVisible();
+  await page.locator("form input").nth(0).fill("alice");
+  await page.locator("form input").nth(1).fill("synthetic-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+  ipc.setLogout({ server_session_revoked: false, server_not_confirmed: true, warning: "Synthetic keychain warning" });
+  await page.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(page.getByText("Logged out on this device, but the server did not confirm it. The session on the server closes by itself when it expires. Synthetic keychain warning", { exact: true })).toBeVisible();
+});
 
 test("a restore without a network shows the dashboard and says that there is no network", async ({ page }) => {
   await desktop(page, true, true, undefined, "offline");

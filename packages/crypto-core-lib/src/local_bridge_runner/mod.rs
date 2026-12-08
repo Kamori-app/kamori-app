@@ -27,9 +27,11 @@ mod web_api_tests;
 pub(crate) use cache::confirm_unreadable;
 pub use cache::{SetAside, reset_unreadable_cache, web_cache_key, web_cache_salt};
 pub use cloud::{
-    AccessTokenFuture, AccessTokenSource, CloudError, cloud_http_client, send_checked,
+    AccessTokenFuture, AccessTokenSource, CloudError, RetryAfter, cloud_http_client, read_checked,
+    send_checked,
 };
 pub use outbox::HoldState;
+pub use reads::ReadTiming;
 pub use rt::MaybeSend;
 pub use types::{
     BranchChanged, CacheKey, CacheOpenError, DavResourceKind, DeletedPimItem, EditChanged,
