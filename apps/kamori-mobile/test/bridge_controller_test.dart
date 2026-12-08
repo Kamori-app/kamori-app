@@ -314,7 +314,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int statusReads = 0;
   Object? statusFailure;
   final List<String> released = [];
-  final List<({String space, String operation})> discarded = [];
+  final List<({String space, String operation, int shown})> discarded = [];
   Object? discardFailure;
   void Function()? onDiscard;
 
@@ -337,8 +337,10 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
+    required int shownDependents,
   }) async {
-    discarded.add((space: spaceId, operation: operationId));
+    discarded
+        .add((space: spaceId, operation: operationId, shown: shownDependents));
     onDiscard?.call();
     if (discardFailure case final failure?) throw failure;
     return 1;
@@ -2053,10 +2055,52 @@ void main() {
 
         await controller.discardBlockedEdit(edit());
 
-        expect(bridge.discarded.single, (space: space, operation: operation));
+        expect(bridge.discarded.single,
+            (space: space, operation: operation, shown: 0));
         expect(state().heldEdits, isEmpty);
         expect(state().pimItems, [item]);
         expect(state().spaceStatuses.single.blocked, 0);
+      });
+
+      test('discard passes the shown count', () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit(dependents: 2)];
+        await controller.syncNow();
+        bridge.onDiscard = () => bridge.held = [];
+
+        final outcome =
+            await controller.discardBlockedEdit(edit(dependents: 2));
+
+        expect(outcome, DiscardOutcome.discarded);
+        expect(bridge.discarded.single,
+            (space: space, operation: operation, shown: 2));
+        expect(state().error, isNull);
+      });
+
+      // An edit was made from the blocked one after the dialog showed its count. The
+      // core deleted nothing; the list is read again, so the screen can ask with the
+      // new number, and no raw error is shown.
+      test('a changed chain reads the edits again and shows no error',
+          () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()];
+        await controller.syncNow();
+        bridge
+          ..discardFailure = 'edit_changed: the edit changed and was not '
+              'discarded: 1 edits were made from it, not 0'
+          ..onDiscard = () => bridge
+            ..held = [edit(dependents: 1)]
+            ..statuses = [status(space, blocked: 2)];
+
+        final outcome = await controller.discardBlockedEdit(edit());
+
+        expect(outcome, DiscardOutcome.changed);
+        expect(bridge.discarded.single.shown, 0);
+        expect(state().error, isNull);
+        expect(state().heldEdits.single.dependents, 1);
+        expect(state().spaceStatuses.single.blocked, 2);
       });
 
       test('a failed deletion shows the error and reads the list again',
@@ -2065,7 +2109,8 @@ void main() {
           ..statuses = [status(space, blocked: 1)]
           ..held = [edit()]
           ..discardFailure = StateError('storage busy');
-        await controller.discardBlockedEdit(edit());
+        expect(
+            await controller.discardBlockedEdit(edit()), DiscardOutcome.failed);
 
         expect(state().error, contains('storage busy'));
         expect(state().heldEdits, hasLength(1));
@@ -3173,21 +3218,25 @@ void main() {
       // The queued revocation is sent at the next start, and the notice says so.
       expect(
         const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
-        contains('Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses'),
+        contains(
+            'Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses'),
       );
       expect(
         const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
-        contains('Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом'),
+        contains(
+            'Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом'),
       );
       // The expiry of a session slides with every use: it is never said to end by
       // itself, and the list of sessions on the web is named.
       expect(
         const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
-        endsWith('If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.'),
+        endsWith(
+            'If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.'),
       );
       expect(
         const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
-        endsWith('Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.'),
+        endsWith(
+            'Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.'),
       );
     });
 

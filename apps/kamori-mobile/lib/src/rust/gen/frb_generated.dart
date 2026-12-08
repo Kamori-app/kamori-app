@@ -145,7 +145,8 @@ abstract class RustLibApi extends BaseApi {
   Future<int> crateFrbApiMobileDiscardBlockedEdit(
       {required MobileSessionLease session,
       required String spaceId,
-      required String operationId});
+      required String operationId,
+      required int shownDependents});
 
   Future<String?> crateFrbApiMobileExportRefreshRotationRequestId(
       {required MobileSessionLease session});
@@ -659,13 +660,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Future<int> crateFrbApiMobileDiscardBlockedEdit(
       {required MobileSessionLease session,
       required String spaceId,
-      required String operationId}) {
+      required String operationId,
+      required int shownDependents}) {
     return handler.executeNormal(NormalTask(
       callFfi: (port_) {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_RustOpaque_MobileSessionLease(session, serializer);
         sse_encode_String(spaceId, serializer);
         sse_encode_String(operationId, serializer);
+        sse_encode_u_32(shownDependents, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
             funcId: 14, port: port_);
       },
@@ -674,7 +677,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         decodeErrorData: sse_decode_String,
       ),
       constMeta: kCrateFrbApiMobileDiscardBlockedEditConstMeta,
-      argValues: [session, spaceId, operationId],
+      argValues: [session, spaceId, operationId, shownDependents],
       apiImpl: this,
     ));
   }
@@ -682,7 +685,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateFrbApiMobileDiscardBlockedEditConstMeta =>
       const TaskConstMeta(
         debugName: "mobile_discard_blocked_edit",
-        argNames: ["session", "spaceId", "operationId"],
+        argNames: ["session", "spaceId", "operationId", "shownDependents"],
       );
 
   @override

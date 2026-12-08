@@ -49,7 +49,10 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
     }
   }
 
-  Future<void> _confirmDelete(HeldEdit edit) async {
+  /// Asks before an edit is deleted, with the number of edits made from it. The core
+  /// deletes only that number; if the chain changed meanwhile, nothing is deleted and
+  /// the user is asked again with the number read now ([changed]).
+  Future<void> _confirmDelete(HeldEdit edit, {bool changed = false}) async {
     final strings = context.strings;
     final title = safeTitle(edit.title, strings.text('heldEditUntitled'));
     final confirmed = await showDialog<bool>(
@@ -61,6 +64,10 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (changed) ...[
+                Text(strings.text('deleteEditChanged')),
+                const SizedBox(height: 8),
+              ],
               Text(strings.format('deleteEditBody', {'title': title})),
               if (edit.dependents > 0) ...[
                 const SizedBox(height: 8),
@@ -84,10 +91,27 @@ class _HeldEditsScreenState extends ConsumerState<HeldEditsScreen> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    await _run(
-      () =>
-          ref.read(bridgeControllerProvider.notifier).discardBlockedEdit(edit),
-    );
+    var outcome = DiscardOutcome.failed;
+    await _run(() async {
+      outcome = await ref
+          .read(bridgeControllerProvider.notifier)
+          .discardBlockedEdit(edit);
+    });
+    if (outcome != DiscardOutcome.changed || !mounted) return;
+    // The edits were read again. The next tap must confirm the number shown now, or
+    // nothing is deleted again.
+    final fresh = ref
+        .read(bridgeControllerProvider)
+        .heldEdits
+        .where(
+          (value) =>
+              value.spaceId == edit.spaceId &&
+              value.operationId == edit.operationId &&
+              value.state == HeldEditState.blocked,
+        )
+        .firstOrNull;
+    if (fresh == null) return;
+    await _confirmDelete(fresh, changed: true);
   }
 
   @override

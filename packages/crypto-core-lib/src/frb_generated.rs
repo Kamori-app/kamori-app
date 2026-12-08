@@ -589,6 +589,7 @@ fn wire__crate__frb_api__mobile_discard_blocked_edit_impl(
             let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
             let api_space_id = <String>::sse_decode(&mut deserializer);
             let api_operation_id = <String>::sse_decode(&mut deserializer);
+            let api_shown_dependents = <u32>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
@@ -597,6 +598,7 @@ fn wire__crate__frb_api__mobile_discard_blocked_edit_impl(
                             api_session,
                             api_space_id,
                             api_operation_id,
+                            api_shown_dependents,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

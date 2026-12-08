@@ -317,12 +317,14 @@ class FrbRustBridgeApi implements RustBridgeApi {
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
+    required int shownDependents,
   }) async {
     await _ensureInitialized();
     return frb_api.mobileDiscardBlockedEdit(
       session: _session,
       spaceId: spaceId,
       operationId: operationId,
+      shownDependents: shownDependents,
     );
   }
 

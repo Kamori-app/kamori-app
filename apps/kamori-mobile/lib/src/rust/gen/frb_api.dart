@@ -199,12 +199,20 @@ Future<void> mobileReleaseBlockedEdits(
         session: session, spaceId: spaceId);
 
 /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+///
+/// `shown_dependents` is the number of edits made from it that the user confirmed. If
+/// the chain has another number now, nothing is deleted and the error starts with
+/// `edit_changed:`: the app reads the edits again and asks with the new number.
 Future<int> mobileDiscardBlockedEdit(
         {required MobileSessionLease session,
         required String spaceId,
-        required String operationId}) =>
+        required String operationId,
+        required int shownDependents}) =>
     RustLib.instance.api.crateFrbApiMobileDiscardBlockedEdit(
-        session: session, spaceId: spaceId, operationId: operationId);
+        session: session,
+        spaceId: spaceId,
+        operationId: operationId,
+        shownDependents: shownDependents);
 
 /// Sends the saved edits without the session lease, so that nobody waits for it.
 Future<void> mobileSendPending() =>

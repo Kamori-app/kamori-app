@@ -358,6 +358,8 @@ class AppLocalizations {
           'One more edit made from it will be deleted too.',
       'deleteEditDependents_other':
           '{n} more edits made from it will be deleted too.',
+      'deleteEditChanged':
+          'Nothing was deleted: the edits made from it changed while you decided. Check what will be deleted now.',
     },
     'ru': {
       'registration':
@@ -662,6 +664,8 @@ class AppLocalizations {
           'Вместе с ней будут удалены ещё {n} правки, сделанные на её основе.',
       'deleteEditDependents_many':
           'Вместе с ней будут удалены ещё {n} правок, сделанных на её основе.',
+      'deleteEditChanged':
+          'Ничего не удалено: правки, сделанные на её основе, изменились, пока вы решали. Проверьте, что будет удалено теперь.',
     },
   };
 }

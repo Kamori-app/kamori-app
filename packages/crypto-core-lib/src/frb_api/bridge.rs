@@ -328,19 +328,33 @@ pub(super) async fn mobile_release_blocked_edits_impl(space_id: String) -> Resul
 pub(super) async fn mobile_discard_blocked_edit_impl(
     space_id: String,
     operation_id: String,
+    shown_dependents: u32,
 ) -> Result<u32, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     let space_id = parse_space_id(&space_id)?;
     let operation_id = uuid::Uuid::parse_str(&operation_id)
         .map_err(|error| format!("invalid operation id: {error}"))?;
-    // Only the user of the phone adds edits, and not while the dialog is open: nothing
-    // can make the chain longer than the dialog said.
+    // Edits can be made from this one between the dialog and the tap: nothing goes
+    // unless the chain still has the number the user confirmed.
     mobile_runner()
         .await?
-        .discard_blocked_edit(space_id, operation_id, None)
+        .discard_blocked_edit(space_id, operation_id, Some(shown_dependents))
         .await
-        .map_err(|error| format!("{error:#}"))
+        .map_err(|error| {
+            let changed = error
+                .chain()
+                .any(|cause| cause.is::<crate::local_bridge_runner::EditChanged>());
+            if changed {
+                format!("{EDIT_CHANGED} {error:#}")
+            } else {
+                format!("{error:#}")
+            }
+        })
 }
+
+/// How the error of a discard starts when the chain is not the one the user confirmed.
+/// Nothing was deleted; the app reads the edits again and asks with the new number.
+pub(super) const EDIT_CHANGED: &str = "edit_changed:";
 
 fn parse_space_id(space_id: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(space_id).map_err(|error| format!("invalid security-space id: {error}"))

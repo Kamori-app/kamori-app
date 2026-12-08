@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:kamori_mobile/src/models/bridge_models.dart';
+import 'package:kamori_mobile/src/rust/rust_bridge_api.dart';
 import 'package:kamori_mobile/src/rust/rust_bridge_mock.dart';
 
 void main() {
@@ -77,8 +78,16 @@ void main() {
         throwsStateError,
       );
       expect(await bridge.heldEdits(), [edit]);
+      // Another count than the one shown deletes nothing.
+      await expectLater(
+        bridge.discardBlockedEdit(
+            spaceId: 'gone', operationId: 'op', shownDependents: 1),
+        throwsA(predicate((error) => '$error'.startsWith(kEditChanged))),
+      );
+      expect(await bridge.heldEdits(), [edit]);
       expect(
-        await bridge.discardBlockedEdit(spaceId: 'gone', operationId: 'op'),
+        await bridge.discardBlockedEdit(
+            spaceId: 'gone', operationId: 'op', shownDependents: 2),
         3,
       );
       expect(await bridge.heldEdits(), isEmpty);

@@ -67,6 +67,19 @@ String? rotationRefusalKey(String error) => switch (error) {
       _ => null,
     };
 
+/// What became of a confirmed discard of a blocked edit.
+enum DiscardOutcome {
+  /// The edit and the edits made from it are gone.
+  discarded,
+
+  /// The chain is not the one the user confirmed. Nothing was deleted, and the edits
+  /// were read again: the screen asks with the new number.
+  changed,
+
+  /// The discard failed, or its answer did not arrive; the error says why.
+  failed,
+}
+
 enum PimSaveResult {
   saved,
   failed,
@@ -548,29 +561,39 @@ class BridgeController extends Notifier<BridgeState> {
   }
 
   /// Deletes a blocked edit from this phone, with the edits made from it.
-  Future<void> discardBlockedEdit(HeldEdit edit) =>
+  Future<DiscardOutcome> discardBlockedEdit(HeldEdit edit) =>
       _withSession(() => _discardBlockedEditUnlocked(edit));
 
-  Future<void> _discardBlockedEditUnlocked(HeldEdit edit) async {
+  Future<DiscardOutcome> _discardBlockedEditUnlocked(HeldEdit edit) async {
     state = state.copyWith(clearError: true);
+    var outcome = DiscardOutcome.discarded;
     try {
       await _rustBridge.discardBlockedEdit(
         spaceId: edit.spaceId,
         operationId: edit.operationId,
+        shownDependents: edit.dependents,
       );
     } catch (error) {
-      if (!ref.mounted) return;
-      state = state.copyWith(error: 'Failed to delete the edit: $error');
+      if (!ref.mounted) return DiscardOutcome.failed;
+      if ('$error'.contains(kEditChanged)) {
+        // Nothing was deleted. The list read below has the new number, and the
+        // screen asks with it; the error is not shown.
+        outcome = DiscardOutcome.changed;
+      } else {
+        outcome = DiscardOutcome.failed;
+        state = state.copyWith(error: 'Failed to delete the edit: $error');
+      }
     }
     // The items change with the deleted edits, also after an error.
     try {
       await _reloadPimItems();
       await _projectSystemCopies(state.pimItems);
     } catch (error) {
-      if (!ref.mounted) return;
+      if (!ref.mounted) return outcome;
       state = state.copyWith(error: 'Failed to load organizer items: $error');
     }
     await _reloadSpaceStates();
+    return outcome;
   }
 
   void clearError() {
