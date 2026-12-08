@@ -1,6 +1,6 @@
 //! The sync cycle against an HTTP server that keeps a log per space.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::PathBuf,
     sync::{
         Mutex as StdMutex,
@@ -74,6 +74,10 @@ struct CloudState {
     limits: Vec<u64>,
     /// So many reads of the log are cut in the middle of their body.
     cut_reads: usize,
+    /// Spaces whose every read is cut, whatever `cut_reads` says.
+    cut_spaces: HashSet<Uuid>,
+    /// The limit each read of `/operations` asked for, with its space.
+    space_limits: Vec<(Uuid, u64)>,
     /// Every request to `/operations` takes a while, so that overlapping ones are seen.
     slow_operations: bool,
     /// Reads and uploads of the log being answered now, and the most there were at once.
@@ -320,6 +324,7 @@ fn answer_read(state: &mut CloudState, path: &str) -> Reply {
     let limit: u64 = query["limit"].parse().unwrap();
     state.requests.push(("GET", space_id));
     state.limits.push(limit);
+    state.space_limits.push((space_id, limit));
     let log = state.log.get(&space_id).cloned().unwrap_or_default();
     let newer = log.into_iter().filter(|stored| stored.space_seq > since);
     let operations = newer.take(limit.min(2) as usize).collect::<Vec<_>>();
@@ -328,8 +333,8 @@ fn answer_read(state: &mut CloudState, path: &str) -> Reply {
         operations,
         storage: state.storage.get(&space_id).cloned(),
     });
-    if state.cut_reads > 0 {
-        state.cut_reads -= 1;
+    if state.cut_spaces.contains(&space_id) || state.cut_reads > 0 {
+        state.cut_reads = state.cut_reads.saturating_sub(1);
         let half = page.body.len() / 2;
         return page.cut_at(half);
     }
@@ -3235,10 +3240,11 @@ async fn a_cut_read_is_retried_with_half_the_limit() {
     let reports = device.sync(NOW).await;
     let stop = reports[&FIRST].stopped.clone().expect("the pass stopped");
     assert_eq!(stop.reason, SyncStopReason::Unavailable);
-    // The first pass ended at 25 and grew back twice, to 100.
-    assert_eq!(cloud.state().limits, [100, 50, 25, 12]);
+    // The first pass ended at 25 and grew back once, to 50: its last page was empty,
+    // which says nothing about the link.
+    assert_eq!(cloud.state().limits, [50, 25, 12, 6]);
     device.sync_fully(NOW).await;
-    assert_eq!(cloud.state().limits[4], 6);
+    assert_eq!(cloud.state().limits[4], 3);
     device.remove();
 }
 
@@ -3290,6 +3296,95 @@ async fn a_cut_single_row_stops_with_read_too_slow_and_keeps_edits() {
     assert_eq!(reports[&FIRST].applied, remote.len() as u64 + 1);
     assert_eq!(cloud.take_uploads(), [mine]);
     assert_eq!(device.status(FIRST).await.stopped, None);
+    device.remove();
+}
+
+/// A space whose reads are always cut does not shrink the pages of the others, and
+/// they do not grow its pages back: it reaches `read_too_slow` in its second pass.
+#[tokio::test]
+async fn one_slow_space_keeps_its_own_page_limit() {
+    let stuck = Uuid::from_u128(0x5106);
+    let healthy = (0..5)
+        .map(|n| Uuid::from_u128(0x6000 + n))
+        .collect::<Vec<_>>();
+    let cloud = Cloud::start();
+    remote_edits(&cloud, stuck, 2);
+    for space_id in &healthy {
+        remote_edits(&cloud, *space_id, 3);
+    }
+    let device = cloud.device();
+    device.register(stuck, 1).await;
+    for space_id in &healthy {
+        device.register(*space_id, 1).await;
+    }
+    cloud.state().cut_spaces.insert(stuck);
+
+    let first = device.sync(NOW).await;
+    assert_eq!(
+        first[&stuck].stopped.clone().unwrap().reason,
+        SyncStopReason::Unavailable
+    );
+    // The healthy spaces get new edits between the passes, so every pass reads them.
+    for space_id in &healthy {
+        remote_edits(&cloud, *space_id, 1);
+    }
+    let second = device.sync(NOW).await;
+    let stop = second[&stuck]
+        .stopped
+        .clone()
+        .expect("the slow space stopped");
+    assert_eq!(stop.reason, SyncStopReason::ReadTooSlow, "{stop:?}");
+    for space_id in &healthy {
+        assert!(first[space_id].stopped.is_none(), "{first:?}");
+        assert!(second[space_id].stopped.is_none(), "{second:?}");
+    }
+    let limits = cloud.state().space_limits.clone();
+    let of = |wanted: Uuid| {
+        limits
+            .iter()
+            .filter(|(space_id, _)| *space_id == wanted)
+            .map(|(_, limit)| *limit)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(stuck), [200, 100, 50, 25, 12, 6, 3, 1]);
+    for space_id in &healthy {
+        assert!(
+            of(*space_id).iter().all(|limit| *limit == 200),
+            "{limits:?}"
+        );
+    }
+    device.remove();
+}
+
+/// An empty page says nothing about the link: it does not grow a cut space's pages.
+#[tokio::test]
+async fn an_empty_page_does_not_grow_the_page_limit() {
+    let cloud = Cloud::start();
+    remote_edits(&cloud, FIRST, 1);
+    let device = cloud.device();
+    device.register(FIRST, 1).await;
+    cloud.state().cut_reads = 2;
+    device.sync_fully(NOW).await;
+    // 200 and 100 were cut; 50 brought the one edit.
+    assert_eq!(cloud.state().limits[..3], [200, 100, 50]);
+    cloud.state().limits.clear();
+    // Passes with nothing new keep it where it is; a page with an edit doubles it.
+    device.sync(NOW).await;
+    device.sync(NOW).await;
+    remote_edits(&cloud, FIRST, 1);
+    device.sync(NOW).await;
+    device.sync(NOW).await;
+    let limits = cloud.state().limits.clone();
+    assert_eq!(limits.first(), Some(&100), "{limits:?}");
+    assert!(
+        limits.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{limits:?}"
+    );
+    assert_eq!(limits.last(), Some(&200), "{limits:?}");
+    assert!(
+        limits.iter().filter(|limit| **limit == 100).count() >= 2,
+        "{limits:?}"
+    );
     device.remove();
 }
 

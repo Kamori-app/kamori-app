@@ -485,10 +485,12 @@ impl LocalBridgeState {
     }
 
     /// One page of the log, or none when a cut read is to be tried again with a smaller
-    /// page. A cut halves the page for the rest of the run, at most
+    /// page. A cut halves the space's page for the rest of the run, at most
     /// [`reads::CUT_RETRIES_PER_PASS`] times in a pass; then the pass stops as after any
-    /// temporary failure. A page that came through doubles it again, up to
-    /// [`reads::PAGE_LIMIT`]. A cut page of one operation cannot be made smaller: it is
+    /// temporary failure. A page that brought operations doubles it again, up to
+    /// [`reads::PAGE_LIMIT`]; an empty one says nothing about the link. Each space keeps
+    /// its own page, so that a slow space neither shrinks the others' nor is grown back
+    /// by them. A cut page of one operation cannot be made smaller: it is
     /// [`SyncStopReason::ReadTooSlow`]. Nothing is written for a cut read.
     async fn fetch_page(
         &self,
@@ -496,12 +498,12 @@ impl LocalBridgeState {
         cursor: u64,
         cuts: &mut u32,
     ) -> Result<Option<cloud::CloudOperationsPage>, SyncStop> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let limit = self.page_limit.load(Relaxed).clamp(1, reads::PAGE_LIMIT);
+        let limit = self.page_limit(space_id);
         match self.cloud.fetch_operations(space_id, cursor, limit).await {
             Ok(page) => {
-                let grown = limit.saturating_mul(2).min(reads::PAGE_LIMIT);
-                self.page_limit.store(grown, Relaxed);
+                if !page.operations.is_empty() {
+                    self.set_page_limit(space_id, limit.saturating_mul(2));
+                }
                 Ok(Some(page))
             }
             Err(error) if error.downcast_ref::<reads::ReadCut>().is_some() => {
@@ -511,7 +513,7 @@ impl LocalBridgeState {
                         message: format!("one operation of the log did not come through: {error}"),
                     });
                 }
-                self.page_limit.store((limit / 2).max(1), Relaxed);
+                self.set_page_limit(space_id, limit / 2);
                 *cuts += 1;
                 if *cuts > reads::CUT_RETRIES_PER_PASS {
                     return Err(stop(error));
@@ -520,6 +522,32 @@ impl LocalBridgeState {
                 Ok(None)
             }
             Err(error) => Err(stop(error)),
+        }
+    }
+
+    fn page_limit(&self, space_id: Uuid) -> u32 {
+        let limits = self
+            .page_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limits
+            .get(&space_id)
+            .copied()
+            .unwrap_or(reads::PAGE_LIMIT)
+            .clamp(1, reads::PAGE_LIMIT)
+    }
+
+    /// Keeps `limit` for the space; the full page needs no entry.
+    fn set_page_limit(&self, space_id: Uuid, limit: u32) {
+        let limit = limit.clamp(1, reads::PAGE_LIMIT);
+        let mut limits = self
+            .page_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if limit == reads::PAGE_LIMIT {
+            limits.remove(&space_id);
+        } else {
+            limits.insert(space_id, limit);
         }
     }
 
