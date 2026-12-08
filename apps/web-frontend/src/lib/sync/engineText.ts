@@ -3,7 +3,7 @@
 // server's reasons for refusing an edit. The meaning follows the desktop app's
 // dictionary. An unknown code gets the general phrase with the code.
 import { HttpStatusError, RequestTimeoutError } from "../api/msgpack";
-import { RELOAD_TEXT } from "../engine/client";
+import { RELOAD_TEXT, VaultSupersededError } from "../engine/client";
 import type { EngineError, EngineErrorCode } from "../engine/protocol";
 
 export type TextLocale = "en" | "ru";
@@ -52,6 +52,19 @@ export const CATALOG_STOP_TEXT: Record<CatalogStopCode, Phrase> = {
     ru: "Не удалось загрузить с сервера сведения о пространстве",
   },
 };
+
+/**
+ * Why the catalog could not describe a space at `step`: its key could not be read,
+ * or the server's details of it could not be loaded. A vault that a newer Kamori
+ * took is no fault of the space: it ends the whole catalog, and the page asks to
+ * be reloaded.
+ */
+export function catalogStopOf(step: "key" | "details", error: unknown): CatalogStopCode {
+  if (error instanceof VaultSupersededError) throw error;
+  return step === "key" && !(error instanceof HttpStatusError || error instanceof RequestTimeoutError || error instanceof TypeError)
+    ? "space_key_unreadable"
+    : "space_details_unavailable";
+}
 
 /** Why the catalog could not describe a space, in words. */
 export function catalogStopText(code: CatalogStopCode, locale: TextLocale): string {
@@ -337,6 +350,7 @@ const httpRefusalOf = (error: unknown): { status: number; code: string | null } 
 export function engineErrorText(error: unknown, locale: TextLocale): string {
   if (isEngineError(error)) return engineCodeText(error.code, locale);
   if (error instanceof RequestTimeoutError) return REQUEST_TIMEOUT_TEXT[locale];
+  if (error instanceof VaultSupersededError) return RELOAD_TEXT[locale];
   const refusal = httpRefusalOf(error);
   if (refusal) {
     // Kamori's 401 for a token just refreshed refuses access; it does not end the session.

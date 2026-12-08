@@ -49,6 +49,17 @@ export const RELOAD_TEXT = {
   ru: "Kamori обновился в другой вкладке. Обновите страницу.",
 } as const;
 
+/**
+ * A failure of the vault after a newer Kamori in another tab took it: the page has
+ * asked to be reloaded ({@link RELOAD_TEXT}), and none of its data is at fault.
+ */
+export class VaultSupersededError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super(RELOAD_TEXT.en, options);
+    this.name = "VaultSupersededError";
+  }
+}
+
 /** The part of a BroadcastChannel the client uses. */
 export interface TabChannel {
   postMessage(message: TabMessage): void;

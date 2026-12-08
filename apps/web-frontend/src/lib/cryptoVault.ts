@@ -2,7 +2,7 @@ import { browser } from "$app/env";
 import { decode, encode } from "@msgpack/msgpack";
 import { get } from "svelte/store";
 
-import { announceSignOut, RELOAD_TEXT } from "#lib/engine/client.ts";
+import { announceSignOut, RELOAD_TEXT, VaultSupersededError } from "#lib/engine/client.ts";
 import { rememberPendingRemoval, removeEngineFiles } from "#lib/engine/files.ts";
 import { locale } from "#lib/i18n.ts";
 import {
@@ -114,6 +114,9 @@ const askToReload = () => {
   notify(RELOAD_TEXT[get(locale)], { kind: "error", source: "Kamori", persistent: true });
 };
 
+/** A vault failure as the caller sees it: once a newer Kamori took the vault, it is that. */
+const vaultFailure = (error: unknown): unknown => (reloadAsked ? new VaultSupersededError({ cause: error }) : error);
+
 const openDatabase = (): Promise<IDBDatabase> => {
   if (!browser || !window.indexedDB) {
     return Promise.reject(new Error("Encrypted browser storage is unavailable."));
@@ -165,7 +168,7 @@ const openDatabase = (): Promise<IDBDatabase> => {
       dismissBlockedNotice();
       // The vault is at a newer version than this page's code.
       if (request.error?.name === "VersionError") askToReload();
-      reject(request.error ?? new Error("Failed to open encrypted storage."));
+      reject(vaultFailure(request.error ?? new Error("Failed to open encrypted storage.")));
     };
   });
 };
@@ -181,6 +184,8 @@ const readValue = async <T>(storeName: string, key: string, requireCurrent = () 
     });
     requireCurrent();
     return value;
+  } catch (error) {
+    throw vaultFailure(error);
   } finally {
     database.close();
   }
@@ -198,6 +203,8 @@ const writeValue = async (storeName: string, key: string, value: unknown, requir
       transaction.onabort = () => reject(transaction.error ?? new Error("Encrypted storage write aborted."));
     });
     requireCurrent();
+  } catch (error) {
+    throw vaultFailure(error);
   } finally {
     database.close();
   }
@@ -215,6 +222,8 @@ const deleteValue = async (storeName: string, key: string, requireCurrent = () =
       transaction.onabort = () => reject(transaction.error ?? new Error("Encrypted storage delete aborted."));
     });
     requireCurrent();
+  } catch (error) {
+    throw vaultFailure(error);
   } finally {
     database.close();
   }

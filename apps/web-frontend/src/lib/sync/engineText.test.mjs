@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import { HttpStatusError, RequestTimeoutError } from "../api/msgpack.ts";
+import { VaultSupersededError } from "../engine/client.ts";
 import {
+  catalogStopOf,
   ENGINE_ERROR_TEXT,
   STOP_REASON_TEXT,
   bothLanguages,
@@ -224,5 +226,26 @@ describe("what the page says when the engine cannot use the storage", () => {
     expect(STORAGE_FAULT_TEXT.en.body).not.toContain("private window");
     expect(STORAGE_FAULT_TEXT.ru.title).toBe("Kamori сейчас не может использовать хранилище этого устройства");
     expect(STORAGE_FAULT_TEXT.ru.body).toContain("Kamori повторяет попытку сама");
+  });
+});
+
+describe("catalog stops", () => {
+  test("a_vault_a_newer_kamori_took_ends_the_catalog_instead_of_an_unreadable_key", () => {
+    // The page has asked to reload: no space's key is unreadable, so none stops.
+    const superseded = new VaultSupersededError({ cause: new DOMException("newer", "VersionError") });
+    expect(() => catalogStopOf("key", superseded)).toThrow(superseded);
+    expect(() => catalogStopOf("details", superseded)).toThrow(superseded);
+    // The sync's failure says it in the page's language.
+    expect(engineErrorText(superseded, "en")).toBe("Kamori was updated in another tab. Reload this page.");
+    expect(engineErrorText(superseded, "ru")).toBe("Kamori обновился в другой вкладке. Обновите страницу.");
+  });
+
+  test("a_key_that_fails_locally_is_unreadable_and_a_request_that_fails_is_details", () => {
+    expect(catalogStopOf("key", new DOMException("closed", "InvalidStateError"))).toBe("space_key_unreadable");
+    expect(catalogStopOf("key", new Error("Invalid recovery key package"))).toBe("space_key_unreadable");
+    expect(catalogStopOf("key", new HttpStatusError("server busy", 503))).toBe("space_details_unavailable");
+    expect(catalogStopOf("key", new RequestTimeoutError())).toBe("space_details_unavailable");
+    expect(catalogStopOf("key", new TypeError("Failed to fetch"))).toBe("space_details_unavailable");
+    expect(catalogStopOf("details", new Error("any"))).toBe("space_details_unavailable");
   });
 });
