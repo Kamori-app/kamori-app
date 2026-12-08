@@ -298,40 +298,17 @@ pub(crate) async fn rotate_refresh_token(
             }
         }
         if current.replaced_by_token_id.is_some() {
-            let revoked = sqlx::query(
-                "UPDATE refresh_tokens SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
-            )
-            .bind(current.user_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal_error)?;
+            let client = LogoutClient {
+                user_agent,
+                ip_address,
+            };
             // A reused token presented again finds nothing left to revoke and
             // writes no second event, so repeating it cannot grow the table
             // (S3-SEC-7).
-            if revoked.rows_affected() == 0 {
+            if !revoke_account_sessions(&mut tx, current.user_id, current.id, now, client).await? {
                 return Err(unauthenticated("invalid refresh token"));
             }
-            sqlx::query(
-                r#"
-                INSERT INTO security_events (id, user_id, event_kind, details)
-                VALUES ($1, $2, 'refresh_token_reuse', jsonb_build_object(
-                    'refresh_token_id', $3::text,
-                    'user_agent', $4::text,
-                    'ip_address', $5::text
-                ))
-                "#,
-            )
-            .bind(Uuid::new_v4())
-            .bind(current.user_id)
-            .bind(current.id)
-            .bind(user_agent)
-            .bind(ip_address)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal_error)?;
             tx.commit().await.map_err(internal_error)?;
-            tracing::warn!(user_id = %current.user_id, refresh_token_id = %current.id, "refresh token reuse detected; all sessions revoked");
         }
         return Err(unauthenticated("invalid refresh token"));
     }
@@ -430,7 +407,8 @@ pub(crate) enum LogoutResult {
     AlreadyLoggedOut,
     /// The session had been rotated: whoever holds its replacement is not the
     /// one logging out, so the replacement and its own replacements are
-    /// revoked (S3-SEC-3).
+    /// revoked (S3-SEC-3); past the walk's bound, every session of the
+    /// account is.
     RotationChainRevoked,
     /// The session is live and the caller asked not to revoke a live one.
     Live,
@@ -446,11 +424,57 @@ impl LogoutResult {
     }
 }
 
+/// Revokes every live session of the account and, if that revoked any,
+/// writes one `refresh_token_reuse` event naming `refresh_token_id`. Returns
+/// whether anything was revoked. Used on reuse detection and when a logout's
+/// walk of a rotated chain does not reach its end.
+async fn revoke_account_sessions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    refresh_token_id: Uuid,
+    now: OffsetDateTime,
+    client: LogoutClient<'_>,
+) -> Result<bool, ApiError> {
+    let revoked = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal_error)?;
+    if revoked.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO security_events (id, user_id, event_kind, details)
+        VALUES ($1, $2, 'refresh_token_reuse', jsonb_build_object(
+            'refresh_token_id', $3::text,
+            'user_agent', $4::text,
+            'ip_address', $5::text
+        ))
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(refresh_token_id)
+    .bind(client.user_agent)
+    .bind(client.ip_address)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal_error)?;
+    tracing::warn!(%user_id, %refresh_token_id, "refresh token reuse detected; all sessions revoked");
+    Ok(true)
+}
+
 /// Logs out one session. A live session is revoked when `revoke_live`; a
 /// session that was rotated has its descendants revoked instead, up to
 /// [`SESSION_CHAIN_HOPS`] links, and a `refresh_logout_after_rotation` event
 /// is written when that revoked anything. The account's other sessions keep
-/// working. A repeated logout changes nothing more.
+/// working. A chain that goes on past those links fails closed: every
+/// session of the account is revoked, as on reuse detection. A repeated
+/// logout changes nothing more.
 pub(crate) async fn logout_refresh_session(
     pool: &PgPool,
     target: LogoutTarget<'_>,
@@ -533,6 +557,40 @@ async fn end_session(
         Some(row) => row,
     };
     debug_assert!(revoked_at.is_some() && replaced_by.is_some());
+    // The walk is bounded so a cycle cannot loop it. A chain longer than the
+    // bound is not followed further: its last link reached still has a
+    // replacement, and the whole account is signed out instead, so a thief
+    // who keeps rotating cannot outrun the owner's logout.
+    let past_the_bound: bool = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE chain (id, hops) AS (
+            SELECT replaced_by_token_id, 1
+            FROM refresh_tokens
+            WHERE id = $1 AND user_id = $2 AND replaced_by_token_id IS NOT NULL
+          UNION ALL
+            SELECT rt.replaced_by_token_id, chain.hops + 1
+            FROM chain
+            JOIN refresh_tokens rt ON rt.id = chain.id
+            WHERE rt.replaced_by_token_id IS NOT NULL AND chain.hops < $3
+        )
+        SELECT EXISTS (
+            SELECT 1
+            FROM chain
+            JOIN refresh_tokens rt ON rt.id = chain.id
+            WHERE chain.hops = $3 AND rt.replaced_by_token_id IS NOT NULL
+        )
+        "#,
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(SESSION_CHAIN_HOPS)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal_error)?;
+    if past_the_bound {
+        revoke_account_sessions(tx, user_id, session_id, now, client).await?;
+        return Ok(LogoutResult::RotationChainRevoked);
+    }
     let descendants = sqlx::query(
         r#"
         WITH RECURSIVE chain (id, hops) AS (

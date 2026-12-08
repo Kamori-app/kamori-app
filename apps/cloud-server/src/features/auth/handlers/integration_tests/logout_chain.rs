@@ -394,13 +394,14 @@ async fn a_cookie_logout_answers_a_database_error_with_5xx() {
     );
 }
 
-/// The walk follows at most 16 links from the session the logout names.
-#[tokio::test]
-async fn a_logout_of_a_rotated_session_follows_at_most_sixteen_links() {
-    let app = setup_test_app().await;
-    let username = format!("it-logout-hops-{}", Uuid::new_v4());
-    register_user(&app, &username, "P@ssword123!").await;
-    let victim = signin_user(&app, &username, "P@ssword123!", SigninTransport::Body).await;
+/// A victim whose first session was rotated `links` times (each link rotated
+/// and revoked, only the last live), plus a second session of the account.
+/// Returns the first session's refresh token, the chain from it to the tip,
+/// and the second session's refresh token.
+async fn rotated_chain(app: &TestApp, username: &str, links: usize) -> (String, Vec<Uuid>, String) {
+    register_user(app, username, "P@ssword123!").await;
+    let victim = signin_user(app, username, "P@ssword123!", SigninTransport::Body).await;
+    let other = signin_user(app, username, "P@ssword123!", SigninTransport::Body).await;
     let token = victim.refresh_token.clone().expect("refresh token");
     let token_hash = crate::features::auth::transport::hash_refresh_token(&token).unwrap();
     let (user, named): (Uuid, Uuid) =
@@ -410,7 +411,7 @@ async fn a_logout_of_a_rotated_session_follows_at_most_sixteen_links() {
             .await
             .unwrap();
     let mut chain = vec![named];
-    for _ in 0..17 {
+    for _ in 0..links {
         let successor = Uuid::new_v4();
         sqlx::query("INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, now() + interval '30 days')")
             .bind(successor)
@@ -429,20 +430,64 @@ async fn a_logout_of_a_rotated_session_follows_at_most_sixteen_links() {
         .unwrap();
         chain.push(successor);
     }
+    (token, chain, other.refresh_token.expect("refresh token"))
+}
+
+/// A chain of 16 links is walked to its end: only the tip is revoked, and
+/// the account's other sessions keep working.
+#[tokio::test]
+async fn a_logout_of_a_sixteen_link_chain_revokes_only_its_descendants() {
+    let app = setup_test_app().await;
+    let username = format!("it-logout-hops16-{}", Uuid::new_v4());
+    let (token, chain, other) = rotated_chain(&app, &username, 16).await;
 
     assert!(logged_out(&app, Some(&token), &HeaderMap::new()).await);
 
-    let live: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM refresh_tokens WHERE id = ANY($1) AND revoked_at IS NULL",
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM refresh_tokens WHERE id = ANY($1) AND revoked_at IS NULL",
     )
     .bind(&chain)
-    .fetch_all(&app.state.pool)
+    .fetch_one(&app.state.pool)
     .await
     .unwrap();
+    assert_eq!(live, 0, "the tip at link 16 is revoked");
     assert_eq!(
-        live,
-        vec![chain[17]],
-        "links 1 to 16 are revoked, the 17th is not"
+        events(&app, &username, "refresh_logout_after_rotation").await,
+        1
+    );
+    assert_eq!(events(&app, &username, "refresh_token_reuse").await, 0);
+    assert_eq!(
+        refresh_status(&app, &other).await,
+        StatusCode::OK,
+        "the account is not signed out everywhere"
+    );
+    app.shutdown().await;
+}
+
+/// The walk stops after 16 links. A chain that goes on past them fails
+/// closed: the whole account is signed out, as on reuse detection, with one
+/// `refresh_token_reuse` event, so a thief cannot outrun the walk.
+#[tokio::test]
+async fn a_logout_of_a_chain_past_sixteen_links_signs_the_account_out() {
+    let app = setup_test_app().await;
+    let username = format!("it-logout-hops17-{}", Uuid::new_v4());
+    let (token, _chain, other) = rotated_chain(&app, &username, 17).await;
+
+    assert!(logged_out(&app, Some(&token), &HeaderMap::new()).await);
+    // A retried logout finds nothing left to revoke and writes nothing.
+    assert!(logged_out(&app, Some(&token), &HeaderMap::new()).await);
+
+    let live = session_rows(&app, &username)
+        .await
+        .into_iter()
+        .filter(|(_, revoked_at)| revoked_at.is_none())
+        .count();
+    assert_eq!(live, 0, "every session of the account is revoked");
+    assert_eq!(refresh_status(&app, &other).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(events(&app, &username, "refresh_token_reuse").await, 1);
+    assert_eq!(
+        events(&app, &username, "refresh_logout_after_rotation").await,
+        0
     );
     app.shutdown().await;
 }
