@@ -3170,6 +3170,16 @@ void main() {
         startsWith(
             'Выход выполнен на этом устройстве, но сервер его не подтвердил.'),
       );
+      // The expiry of a session slides with every use: it is never said to end by
+      // itself, and the list of sessions on the web is named.
+      expect(
+        const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
+        endsWith('If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.'),
+      );
+      expect(
+        const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
+        endsWith('Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.'),
+      );
     });
 
     test('a confirmed logout says nothing', () async {

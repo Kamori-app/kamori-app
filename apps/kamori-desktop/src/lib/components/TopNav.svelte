@@ -8,8 +8,8 @@
   import LocaleSwitch from './LocaleSwitch.svelte';
 
   const copies = {
-    en: { dashboard: 'Dashboard', collections: 'Spaces', source: 'License', logout: 'Log out', loggedOut: 'Logged out and revoked this server session.', notConfirmed: 'Logged out on this device, but the server did not confirm it. The session on the server closes by itself when it expires.', general: (code: string) => `Something went wrong (code ${code}).` },
-    ru: { dashboard: 'Обзор', collections: 'Пространства', source: 'Лицензия', logout: 'Выйти', loggedOut: 'Вы вышли, серверная сессия отозвана.', notConfirmed: 'Выход выполнен на этом устройстве, но сервер его не подтвердил. Сеанс на сервере закроется сам, когда истечёт его срок.', general: (code: string) => `Что-то пошло не так (код ${code}).` },
+    en: { dashboard: 'Dashboard', collections: 'Spaces', source: 'License', logout: 'Log out', loggedOut: 'Logged out and revoked this server session.', notConfirmed: 'Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.', general: (code: string) => `Something went wrong (code ${code}).` },
+    ru: { dashboard: 'Обзор', collections: 'Пространства', source: 'Лицензия', logout: 'Выйти', loggedOut: 'Вы вышли, серверная сессия отозвана.', notConfirmed: 'Выход выполнен на этом устройстве, но сервер его не подтвердил. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.', general: (code: string) => `Что-то пошло не так (код ${code}).` },
   } as const;
   $: copy = copies[$locale];
 

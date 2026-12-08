@@ -438,8 +438,8 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
     await page.getByRole("button", { name: ru ? "Выйти" : "Log out", exact: true }).click();
     await expect(page.getByRole("heading", { name: ru ? "Вход" : "Sign in", exact: true })).toBeVisible();
     await expect(page.getByText(ru
-      ? "Выход выполнен на этом устройстве, но сервер его не подтвердил. Сеанс на сервере закроется сам, когда истечёт его срок."
-      : "Logged out on this device, but the server did not confirm it. The session on the server closes by itself when it expires.", { exact: true })).toBeVisible();
+      ? "Выход выполнен на этом устройстве, но сервер его не подтвердил. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori."
+      : "Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.", { exact: true })).toBeVisible();
   });
 }
 
@@ -453,7 +453,7 @@ test("a confirmed logout says so, and a local warning is still shown", async ({ 
   await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
   ipc.setLogout({ server_session_revoked: false, server_not_confirmed: true, warning: "Synthetic keychain warning" });
   await page.getByRole("button", { name: "Log out", exact: true }).click();
-  await expect(page.getByText("Logged out on this device, but the server did not confirm it. The session on the server closes by itself when it expires. Synthetic keychain warning", { exact: true })).toBeVisible();
+  await expect(page.getByText("Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app. Synthetic keychain warning", { exact: true })).toBeVisible();
 });
 
 test("a restore without a network shows the dashboard and says that there is no network", async ({ page }) => {

@@ -215,7 +215,11 @@ describe("what a log out says", () => {
     // Offline or a failure of the server's own: never said to be confirmed.
     expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device, but the server did not confirm it.");
     expect(logoutText(false, "none", "ru")).toStartWith("Выход выполнен на этом устройстве, но сервер его не подтвердил.");
-    expect(logoutText(false, "none", "en")).toContain("the session closes by itself when it expires");
+    // The expiry of a session slides with every use: it is never said to end by itself.
+    expect(logoutText(false, "none", "en")).toContain("If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.");
+    expect(logoutText(false, "none", "ru")).toContain("Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.");
+    expect(logoutText(false, "none", "en")).not.toContain("closes by itself");
+    expect(logoutText(false, "none", "ru")).not.toContain("закроется сам");
     expect(logoutText(false, "none", "en")).not.toContain("Logged out.");
   });
 
