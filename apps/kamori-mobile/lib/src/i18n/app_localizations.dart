@@ -21,9 +21,30 @@ class AppLocalizations {
       _copy['en']![key] ??
       key;
 
-  /// An error as the app keeps it: phrase keys and plain text, one per line. Each line
-  /// that is a key is put in words; other lines stay as they are.
-  String message(String error) => error.split('\n').map(text).join('\n');
+  /// The phrase keys the app puts into an error in place of text. Only these are put
+  /// into words: a line of raw error text that happens to equal another key (`ok`,
+  /// `retry`) stays as it is.
+  static const errorKeys = <String>{
+    'earlierSessionNotEnded',
+    'logoutNotConfirmed',
+    'spaceLimitReached',
+    'inviteQuotaExceeded',
+    'rotationConflict',
+    'rotationUnconfirmed',
+    'projection.contactsUnavailable',
+    'projection.contactsPermission',
+    'projection.noLocalCalendarSource',
+    'projection.calendarNotLocal',
+    'projection.calendarPaused',
+    'projection.calendarCreateFailed',
+  };
+
+  /// An error as the app keeps it: error keys and raw text, one per line. A line that
+  /// is one of [errorKeys] is put into words; every other line stays as it is.
+  String message(String error) => error
+      .split('\n')
+      .map((line) => errorKeys.contains(line) ? text(line) : line)
+      .join('\n');
 
   /// Fills `{name}` marks in a text.
   String format(String key, Map<String, Object> values) {

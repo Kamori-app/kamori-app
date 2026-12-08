@@ -1981,6 +1981,46 @@ void main() {
       }
     });
 
+    // Raw error text and phrase keys share one string. Only the keys the app puts
+    // there as errors are put into words; a raw line that equals another key stays.
+    test('only error keys are put into words', () {
+      const en = AppLocalizations(Locale('en'));
+      expect(en.text('ok'), isNot('ok'));
+      expect(en.message('ok'), 'ok');
+      expect(en.message('Failed: x\nok\nretry'), 'Failed: x\nok\nretry');
+      expect(
+        en.message('logoutNotConfirmed'),
+        en.text('logoutNotConfirmed'),
+      );
+      expect(
+        en.message('rotationConflict\nFailed: y\ndelete'),
+        '${en.text('rotationConflict')}\nFailed: y\ndelete',
+      );
+    });
+
+    test('every error key has words in both languages', () {
+      const keys = AppLocalizations.errorKeys;
+      // What the controller sets as an error key.
+      for (final key in [
+        'earlierSessionNotEnded',
+        'logoutNotConfirmed',
+        'spaceLimitReached',
+        'inviteQuotaExceeded',
+        'rotationConflict',
+        'rotationUnconfirmed',
+        for (final code in SystemProjectionRefusalCode.values)
+          'projection.${code.name}',
+      ]) {
+        expect(keys, contains(key));
+      }
+      for (final language in ['en', 'ru']) {
+        final strings = AppLocalizations(Locale(language));
+        for (final key in keys) {
+          expect(strings.message(key), isNot(key), reason: '$language $key');
+        }
+      }
+    });
+
     test('password login surfaces totp required message', () async {
       final bridge = _FakeRustBridgeApi()
         ..passwordLoginResult = const LoginResult(
