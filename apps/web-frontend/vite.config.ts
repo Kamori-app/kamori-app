@@ -1,11 +1,37 @@
 import adapter from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig, loadEnv } from 'vite';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
+import { cspDirectives, cspHeader } from './csp.config.js';
+
+/**
+ * Writes `build/worker-csp.json`, the policies the frontend server sends with
+ * the engine worker scripts (`worker`) and the service worker (`page`). It runs
+ * after SvelteKit's adapter, which empties `build/` first, so it is listed after
+ * `sveltekit()` and runs at the end of the build (`buildApp`, order `post`).
+ */
+function workerCsp(directives: ReturnType<typeof cspDirectives>): Plugin {
+  return {
+    name: 'kamori-worker-csp',
+    apply: 'build',
+    buildApp: {
+      order: 'post',
+      handler() {
+        mkdirSync('build', { recursive: true });
+        writeFileSync('build/worker-csp.json', `${JSON.stringify({
+          worker: cspHeader(directives.worker),
+          page: cspHeader(directives.page),
+        }, null, 2)}\n`);
+      },
+    },
+  };
+}
 
 export default defineConfig(({ mode }) => {
   const env = { ...loadEnv(mode, import.meta.dirname, ''), ...process.env };
   const apiOrigin = new URL(env.VITE_KAMORI_API_BASE_URL ?? 'https://api.kamori.app').origin;
+  const csp = cspDirectives(apiOrigin);
   return {
     plugins: [sveltekit({
       preprocess: vitePreprocess(),
@@ -16,23 +42,9 @@ export default defineConfig(({ mode }) => {
       paths: { relative: false },
       csp: {
         mode: 'auto',
-        directives: {
-          'default-src': ['self'],
-          'connect-src': [
-            'self',
-            apiOrigin,
-            'https://api.github.com',
-          ],
-          'script-src': ['self', 'wasm-unsafe-eval'],
-          'style-src': ['self', 'unsafe-inline'],
-          'img-src': ['self', 'data:'],
-          'font-src': ['self'],
-          'frame-ancestors': ['none'],
-          'base-uri': ['self'],
-          'form-action': ['self'],
-        },
+        directives: csp.page,
       },
-    })],
+    }), workerCsp(csp)],
     ssr: { noExternal: ['rrule'] },
     server: { port: 4173, strictPort: true },
   };

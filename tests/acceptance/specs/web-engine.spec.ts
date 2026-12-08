@@ -7,10 +7,13 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decode, encode } from "@msgpack/msgpack";
+import { cspDirectives, cspHeader } from "../../../apps/web-frontend/csp.config.js";
 
 // The web engine stand: the real engine WASM module in the web app's real
 // engine worker, served from `localhost` (a secure context, so OPFS works).
-// No CSP here: the first run under the real CSP is the acceptance smoke.
+// The worker script carries the production worker CSP for the stand's own
+// address (`csp.config.js`), as the frontend server sends it; the stand page
+// itself has no CSP (the acceptance smoke runs the app under the real one).
 //
 // Every test has a profile of its own on disk. WebKit gives an ephemeral
 // context no private file system (as Safari does in a private window), so the
@@ -40,7 +43,9 @@ const coreVersion = /^version\s*=\s*"([^"]+)"/m.exec(
 let server: ReturnType<typeof createServer>;
 let origin: string;
 let served: string[];
-type StandFile = { type: string; body: string | Buffer };
+// `csp` replaces the policy of the file; `null` serves it without one. Without
+// `csp`, the engine worker carries the production worker CSP for the stand.
+type StandFile = { type: string; body: string | Buffer; csp?: string | null };
 // A test may replace a file for itself; `beforeEach` clears the replacements.
 let replaced: Record<string, StandFile>;
 let engineWorker: string;
@@ -150,7 +155,11 @@ test.beforeAll(async () => {
       if (await serveCloud(request, response, url)) return;
       const file = replaced[url.pathname] ?? files[url.pathname];
       if (!file || request.method !== "GET") { fail(response, 404, "not_found", `The stand has no ${request.method} ${url.pathname}`); return; }
-      response.writeHead(200, { "content-type": file.type, "cache-control": "no-store" });
+      const csp = file.csp === undefined && url.pathname === "/engine-worker.js" ? workerCsp(origin) : file.csp;
+      response.writeHead(200, {
+        "content-type": file.type, "cache-control": "no-store",
+        ...(csp ? { "content-security-policy": csp } : {}),
+      });
       response.end(file.body);
     } catch (error) {
       fail(response, 500, "internal_error", String(error));
@@ -172,6 +181,9 @@ test.afterAll(async () => {
   server.closeAllConnections();
   await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 });
+
+/** The production policy of an engine worker whose API is `api`. */
+const workerCsp = (api: string) => cspHeader(cspDirectives(api).worker);
 
 // --- Talking to the stand page --------------------------------------------------
 
@@ -287,6 +299,82 @@ test("the engine worker loads the engine module", async ({ page }) => {
   expect(await call(page, "version")).toBe(coreVersion);
   expect(served).toContain("/kamori_engine_bg.wasm");
   expect(served).not.toContain("/crypto_core_lib_bg.wasm");
+});
+
+// --- The worker's Content-Security-Policy -----------------------------------------
+
+type Violation = { directive: string; blocked: string };
+type Fetched = { type: "stand:fetched"; outcome: string; violations: Violation[] };
+
+/** The stand's hook: the worker fetches `url`, and says how it went and what its policy refused. */
+async function workerFetch(page: Page, url: string): Promise<Fetched> {
+  await post(page, { type: "stand:fetch", url });
+  let fetched: Fetched | undefined;
+  await expect.poll(async () => {
+    fetched = (await notices(page)).find((notice): notice is Fetched => notice.type === "stand:fetched");
+    return Boolean(fetched);
+  }).toBe(true);
+  return fetched!;
+}
+
+/** A server on another origin that answers every page, CORS open: only a policy stops a worker. */
+async function foreignServer() {
+  const reached: string[] = [];
+  const foreign = createServer((request, response) => {
+    reached.push(request.url!);
+    response.writeHead(200, { "access-control-allow-origin": "*", "content-type": "text/plain" });
+    response.end("answered");
+  });
+  await new Promise<void>(resolve => foreign.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(foreign.address() as AddressInfo).port}/probe`;
+  return {
+    url, reached,
+    close: () => new Promise<void>(resolve => { foreign.closeAllConnections(); foreign.close(() => resolve()); }),
+  };
+}
+
+test("the engine runs under the production worker CSP", async ({ page, request }) => {
+  const header = (await request.get(`${origin}/engine-worker.js`)).headers()["content-security-policy"];
+  expect(header).toBe(`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ${origin}`);
+  expect(header).toBe(workerCsp(origin));
+
+  const owner = account();
+  const home = space();
+  cloud.devices = [{ device_id: owner.device.deviceId, signing_public_key: owner.device.signingPublicKey }];
+  await page.goto(origin);
+  await open(page, owner);
+  await register(page, home);
+  await save(page, home, "Saved under the policy");
+  expect((await sync(page, home)).stopped).toBeNull();
+  expect(cloud.operations).toHaveLength(1);
+  expect(await titles(page, home)).toEqual(["Saved under the policy"]);
+  expect(served).toContain("/kamori_engine_bg.wasm");
+  // The engine did all of it without a single refusal of the policy.
+  const probe = await workerFetch(page, `${origin}/stand-probe`);
+  expect(probe.outcome).toBe("status 404");
+  expect(probe.violations).toEqual([]);
+});
+
+test("the worker CSP refuses a foreign fetch", async ({ page }) => {
+  const foreign = await foreignServer();
+  try {
+    await page.goto(origin);
+    expect(await call(page, "version")).toBe(coreVersion);
+    const refused = await workerFetch(page, foreign.url);
+    expect(refused.outcome).toMatch(/^refused/);
+    expect(refused.violations).toEqual([
+      { directive: "connect-src", blocked: expect.stringContaining(new URL(foreign.url).host) },
+    ]);
+    expect(foreign.reached).toEqual([]);
+
+    // The same worker without the policy reaches the server: the policy refused it.
+    replaced["/engine-worker.js"] = { type: "text/javascript", body: engineWorker, csp: null };
+    await page.evaluate(() => (globalThis as any).stand.restart());
+    expect((await workerFetch(page, foreign.url)).outcome).toBe("status 200");
+    expect(foreign.reached).toEqual(["/probe"]);
+  } finally {
+    await foreign.close();
+  }
 });
 
 test("an engine module that fails to load is a worker error", async ({ page }) => {
@@ -727,11 +815,15 @@ test("html_404_is_unavailable", async ({ page }) => {
 test("offline_is_reported_only_when_the_browser_is_offline", async ({ page, context, browserName }) => {
   const owner = account();
   const home = space();
+  // Nothing answers, but the browser has a network: the server is unavailable. The
+  // worker's policy is the one of a build for that API, so the request is sent.
+  const closed = `http://localhost:${await closedPort()}`;
+  replaced["/engine-worker.js"] = { type: "text/javascript", body: engineWorker, csp: workerCsp(closed) };
   await page.goto(origin);
-  // Nothing answers, but the browser has a network: the server is unavailable.
-  await call(page, "open", { ...openOptions(owner), cloudBaseUrl: `http://localhost:${await closedPort()}` });
+  await call(page, "open", { ...openOptions(owner), cloudBaseUrl: closed });
   await register(page, home);
   expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
+  expect((await workerFetch(page, `${origin}/stand-probe`)).violations).toEqual([]);
   await call(page, "close");
 
   if (browserName === "firefox") {

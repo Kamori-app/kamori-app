@@ -2764,6 +2764,9 @@
                             <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-sand/50 p-2">
                                 <span class="text-xs text-slate">
                                     {member.username} · {t(member.role === "editor" ? "Read and Edit" : "Read only")}
+                                    {#if member.suspended}
+                                        · <span class="font-semibold text-coral">{localized("suspended", "заблокирован")}</span>
+                                    {/if}
                                 </span>
                                 <Button
                                     variant="danger"

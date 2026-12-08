@@ -83,3 +83,49 @@ for (const minutes of [15, 10080]) {
     expect(host.failures).toEqual([]);
   });
 }
+
+test("web sharing marks a suspended member for the owner and keeps the remove button", async ({ page }) => {
+  await page.goto(host.origin);
+  await page.waitForFunction(() => Boolean((window as any).inviteUi));
+  const seed = await page.evaluate(space => (window as any).inviteUi.start(space), space);
+  const bundle = encode({ version: 2, account_recovery_public_key: new Uint8Array(seed.recovery) });
+  const member = (user: string, username: string, role: string, suspended?: boolean) => ({
+    user_id: user, username, role, key_epoch: 1, public_key_bundle: bundle, ...(suspended === undefined ? {} : { suspended }),
+  });
+  host.failures.length = 0;
+  host.api = async ({ path }) => {
+    let response: any;
+    if (path === "/spaces") response = { spaces: [{ space_id: space, key_epoch: 1, role: "owner", history_start_seq: 0, current_state_start_seq: 0, encrypted_metadata: new Uint8Array(seed.metadata), device_key_packages: [] }] };
+    else if (path === "/spaces/recovery-key-packages") response = { packages: [] };
+    else if (path === "/spaces/trash") response = { spaces: [] };
+    // The server marks a suspended member for the owner only (C42); an older answer has no mark.
+    else if (path.endsWith("/members")) response = { members: [
+      member(owner, "synthetic-owner", "owner", false),
+      member("00000000-0000-0000-0000-000000000053", "suspended-editor", "editor", true),
+      member("00000000-0000-0000-0000-000000000054", "active-reader", "reader", false),
+      member("00000000-0000-0000-0000-000000000055", "unmarked-reader", "reader"),
+    ] };
+    else if (path.endsWith("/devices")) response = { devices: [{ device_id: seed.deviceId, user_id: owner, active: true, signing_public_key: new Uint8Array(seed.signing), hpke_public_key: new Uint8Array(seed.hpke) }] };
+    else if (path.endsWith("/device-key-packages") || path.endsWith("/recovery-key-package")) response = {};
+    else if (path === "/operations") response = { operations: [], next_cursor: 0 };
+    else if (path === "/auth/csrf") response = { csrf_token: "synthetic-csrf" };
+    else throw new Error(`Unexpected sharing HTTP ${path}`);
+    return encode(response);
+  };
+  await page.evaluate(() => (window as any).inviteUi.mount());
+  const row = (username: string) => page.getByText(username, { exact: false }).locator("..");
+  await expect(row("suspended-editor")).toBeVisible();
+  await expect(row("suspended-editor").getByText("suspended", { exact: true })).toBeVisible();
+  for (const username of ["active-reader", "unmarked-reader"]) {
+    await expect(row(username).getByText("suspended", { exact: true })).toHaveCount(0);
+  }
+  // The owner can still remove the suspended member.
+  for (const username of ["suspended-editor", "active-reader", "unmarked-reader"]) {
+    await expect(row(username).getByRole("button", { name: "Remove access" })).toBeEnabled();
+  }
+  await page.evaluate(() => (window as any).inviteUi.locale("ru"));
+  await expect(row("suspended-editor").getByText("заблокирован", { exact: true })).toBeVisible();
+  await expect(row("active-reader").getByText("заблокирован", { exact: true })).toHaveCount(0);
+  await expect(row("suspended-editor").getByRole("button", { name: "Отозвать доступ" })).toBeEnabled();
+  expect(host.failures).toEqual([]);
+});

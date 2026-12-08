@@ -336,6 +336,11 @@ export interface SpaceMemberSummary {
   role: "owner" | "editor" | "reader";
   key_epoch: number;
   public_key_bundle: Uint8Array;
+  /**
+   * The administrator suspended this member's account. Only the space's owner is
+   * told; everyone else reads `false` (C42). An older server leaves it out.
+   */
+  suspended?: boolean;
 }
 
 export interface MemberRecoveryKeyPackage {
