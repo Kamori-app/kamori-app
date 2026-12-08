@@ -93,11 +93,17 @@ export const runWithAccessRefreshRetry = async ({
 };
 
 /**
- * Performs best-effort logout and retries once via refresh when logout returns a
- * 401 that is not Kamori's. Answers whether the server session is over: the server
- * took the logout, or it or the refresh answered Kamori's 401 (the session is over
- * already). Any other outcome (offline, a timeout, 5xx, a proxy's page, no token in
- * memory) is not a confirmed logout: the session may still be live on the server.
+ * Performs best-effort logout and retries once via refresh when logout returns 401.
+ * Answers whether the server session is over: the server took the logout, or its
+ * refresh answered Kamori's 401. Any other outcome (offline, a timeout, 5xx, a
+ * proxy's page, no token in memory) is not a confirmed logout: the session may
+ * still be live on the server.
+ *
+ * A 401 to the logout itself is not taken as the end of the session: the server
+ * answers Kamori's 401 for a missing or stale CSRF token or a foreign origin
+ * (`validate_cookie_csrf`, `validate_cookie_request_origin`) without revoking the
+ * cookie's session. The refresh renews those, and its own Kamori 401 is the one
+ * that says the session is over.
  */
 export const bestEffortLogoutWithRefresh = async ({
   accessToken,
@@ -113,9 +119,6 @@ export const bestEffortLogoutWithRefresh = async ({
     await logout(accessToken);
     return true;
   } catch (error) {
-    if (isSessionEndedError(error)) {
-      return true;
-    }
     if (!isUnauthorizedError(error)) {
       return false;
     }

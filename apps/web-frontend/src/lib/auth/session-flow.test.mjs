@@ -277,22 +277,36 @@ test("bestEffortLogoutWithRefresh_says_whether_the_server_ended_the_session", as
   assert.equal(await bestEffortLogoutWithRefresh({ accessToken: null, logout: logout([]), refresh: refresh({}) }), false);
 });
 
-// Kamori's own 401 to the logout says the session is over already: nothing is left
-// to end, and no refresh is sent for it.
+// A 401 means logged out once the refresh says it: the session is over. A 401 to
+// the logout alone can be a stale CSRF token, which leaves the session live, so the
+// refresh is asked and the logout sent again with what it gives.
 test("logout_401_counts_as_logged_out", async () => {
-  let refreshes = 0;
-  const confirmed = await bestEffortLogoutWithRefresh({
+  const sent = [];
+  const over = await bestEffortLogoutWithRefresh({
     accessToken: "a",
-    logout: async () => {
+    logout: async (token) => {
+      sent.push(token);
       throw kamori401;
     },
     refresh: async () => {
-      refreshes += 1;
-      return { access_token: "b" };
+      throw kamori401;
     },
   });
-  assert.equal(confirmed, true);
-  assert.equal(refreshes, 0);
+  assert.equal(over, true);
+  assert.deepEqual(sent, ["a"]);
+
+  sent.length = 0;
+  const csrf = { status: 401, code: "unauthenticated", message: "csrf token mismatch", request_id: "r" };
+  const retried = await bestEffortLogoutWithRefresh({
+    accessToken: "a",
+    logout: async (token) => {
+      sent.push(token);
+      if (token === "a") throw csrf;
+    },
+    refresh: async () => ({ access_token: "b" }),
+  });
+  assert.equal(retried, true);
+  assert.deepEqual(sent, ["a", "b"]);
 });
 
 // No answer, a 5xx or a proxy's page leaves the session possibly live on the server.
