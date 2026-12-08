@@ -433,19 +433,21 @@ fn removal_bound(space_bytes: u64) -> u64 {
 /// larger than the log it came from.
 #[tokio::test]
 async fn a_removal_over_the_hard_limit_passes_with_a_snapshot_of_twice_the_log() {
-    let ciphertext = usize::try_from(removal_bound(10_100) - snapshot_charge(0)).unwrap();
-    assert_eq!(snapshot_charge(ciphertext), removal_bound(10_100));
+    // Over the 200 000 hard limits, under their 400 000 ceilings: only the
+    // bound by the log decides.
+    let ciphertext = usize::try_from(removal_bound(100_000) - snapshot_charge(0)).unwrap();
+    assert_eq!(snapshot_charge(ciphertext), removal_bound(100_000));
     let (status, code, before, after) =
-        removal_at(10_000, 10_000, 10_100, 10_100, ciphertext).await;
+        removal_at(200_000, 200_000, 100_000, 100_000, ciphertext).await;
     assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
     assert_eq!((before.0, after.0), (1, 2));
 }
 
 #[tokio::test]
 async fn a_removal_over_the_hard_limit_with_a_larger_snapshot_is_refused() {
-    let ciphertext = usize::try_from(removal_bound(10_100) - snapshot_charge(0) + 1).unwrap();
+    let ciphertext = usize::try_from(removal_bound(100_000) - snapshot_charge(0) + 1).unwrap();
     let (status, code, before, after) =
-        removal_at(10_000, 10_000, 10_100, 10_100, ciphertext).await;
+        removal_at(200_000, 200_000, 100_000, 100_000, ciphertext).await;
     assert_eq!(
         (status, code.as_str()),
         (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
@@ -466,9 +468,10 @@ async fn a_25_mib_removal_from_a_one_byte_space_over_the_hard_limit_is_refused()
 
 #[tokio::test]
 async fn a_removal_over_the_accounts_hard_limit_is_bounded_by_the_space_log() {
-    // The space is far from its limit; the owner's account is over its own.
+    // The space is far from its limit; the owner's account is over its own
+    // but stays under twice it.
     let (status, code, before, after) =
-        removal_at(100_000_000, 10_000, 1, 10_100, 70_000).await;
+        removal_at(100_000_000, 200_000, 1, 200_100, 70_000).await;
     assert_eq!(
         (status, code.as_str()),
         (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
@@ -483,6 +486,49 @@ async fn a_removal_under_the_hard_limit_is_not_bounded() {
         removal_at(100_000_000, 100_000_000, 1, 1, 1024 * 1024).await;
     assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
     assert_eq!((before.0, after.0), (1, 2));
+}
+
+// --- Absolute ceiling for removals: 2x the hard limits ---------------------
+
+/// The ciphertext whose snapshot is charged exactly `charge` bytes.
+fn ciphertext_for(charge: u64) -> usize {
+    usize::try_from(charge - snapshot_charge(0)).unwrap()
+}
+
+/// Protective: an honest removal just over the hard limit, up to exactly
+/// twice it, passes.
+#[tokio::test]
+async fn a_removal_up_to_twice_the_hard_limit_passes() {
+    // 10 100 used of a 10 000 hard limit; the snapshot takes it to 20 000.
+    let (status, code, before, after) =
+        removal_at(10_000, 100_000_000, 10_100, 10_100, ciphertext_for(9_900)).await;
+    assert_eq!((status, code.as_str()), (StatusCode::OK, ""));
+    assert_eq!((before.0, after.0), (1, 2));
+}
+
+#[tokio::test]
+async fn a_removal_past_twice_the_spaces_hard_limit_is_refused() {
+    // Within 2x the log + 64 KiB, but it would take the space past 20 000.
+    let (status, code, before, after) =
+        removal_at(10_000, 100_000_000, 10_100, 10_100, ciphertext_for(9_901)).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+    );
+    assert_eq!(after, before, "nothing is written");
+}
+
+#[tokio::test]
+async fn a_removal_past_twice_the_accounts_hard_limit_is_refused() {
+    // The space is far from its limit and the snapshot within 2x its log
+    // + 64 KiB, but the owner's account would pass 2 x 10 000.
+    let (status, code, before, after) =
+        removal_at(100_000_000, 10_000, 5_000, 15_000, ciphertext_for(5_001)).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+    );
+    assert_eq!(after, before, "nothing is written");
 }
 
 // --- Spaces per account -----------------------------------------------------

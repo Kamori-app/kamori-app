@@ -503,7 +503,8 @@ async fn rotate_space_key(
             "the encrypted log would pass its soft storage limit; free space before inviting",
         )),
         RevokeMemberResult::RemovalTooLarge => Err(quota_exceeded(
-            "over the hard storage limit, a removal's snapshots may be at most twice the space's log",
+            "over the hard storage limit, a removal's snapshots may be at most twice the space's log, \
+             and no removal may take the space or the account past twice its hard limit",
         )),
         RevokeMemberResult::PackageCoverageMismatch => Err(bad_request(
             "new epoch must cover every remaining device, recovery identity, and active stream",

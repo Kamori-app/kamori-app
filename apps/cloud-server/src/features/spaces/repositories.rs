@@ -834,7 +834,8 @@ pub(crate) enum RevokeMemberResult {
     /// limit of the space or of its owner's account; nothing was written.
     QuotaExceeded,
     /// A removal whose snapshots would take the log over a hard limit and
-    /// are larger than `removal_growth_bound`; nothing was written.
+    /// are larger than `removal_growth_bound`, or would take it over twice a
+    /// hard limit; nothing was written.
     RemovalTooLarge,
 }
 
@@ -842,6 +843,12 @@ pub(crate) enum RevokeMemberResult {
 /// space's log and 64 KiB.
 pub(crate) fn removal_growth_bound(space_used: u64) -> u64 {
     space_used.saturating_mul(2).saturating_add(64 * 1024)
+}
+
+/// The most a removal may take a log to: twice its hard limit, so repeated
+/// removals over the hard limit cannot compound without end.
+pub(crate) fn removal_ceiling(hard: u64) -> u64 {
+    hard.saturating_mul(2)
 }
 
 pub(crate) struct MemberRotation<'a> {
@@ -1180,7 +1187,9 @@ pub(crate) async fn revoke_member_and_rotate(
     // removal must stay possible on a full log, so it may pass even the hard
     // limits, but then only with snapshots of at most twice the space's log
     // and 64 KiB: an honest removal re-encrypts the current state, which is
-    // not larger than the log it came from (S3-SEC-4, C41).
+    // not larger than the log it came from (S3-SEC-4, C41). Since each such
+    // removal may grow the log again, no removal may take the space or the
+    // account past twice its hard limit (owner decision, 8 December 2026).
     let snapshot_bytes = snapshots.iter().try_fold(0_u64, |total, snapshot| {
         let charged = snapshot
             .nonce
@@ -1211,8 +1220,11 @@ pub(crate) async fn revoke_member_and_rotate(
         }
     } else {
         let over = |used: u64, hard: u64| used.saturating_add(snapshot_bytes) > hard;
-        if (over(space_used, limits.space_hard) || over(account_used, limits.account_hard))
-            && snapshot_bytes > removal_growth_bound(space_used)
+        let past_ceiling = over(space_used, removal_ceiling(limits.space_hard))
+            || over(account_used, removal_ceiling(limits.account_hard));
+        if past_ceiling
+            || ((over(space_used, limits.space_hard) || over(account_used, limits.account_hard))
+                && snapshot_bytes > removal_growth_bound(space_used))
         {
             tx.rollback().await?;
             return Ok(RevokeMemberResult::RemovalTooLarge);

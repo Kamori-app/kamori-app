@@ -303,7 +303,9 @@ Important settings:
   `quota_exceeded` and writes nothing. Removing a member is not limited
   below the hard limits; a removal that would take the space or the account
   past its hard limit gets 429 `quota_exceeded` and writes nothing if its
-  snapshots are charged more than twice the space's log plus 64 KiB.
+  snapshots are charged more than twice the space's log plus 64 KiB, and
+  any removal that would take the space or the account past twice its hard
+  limit gets the same answer.
   The operation size limit may not exceed the page limit
   (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
 - `KAMORI_MAX_SPACES_PER_ACCOUNT` (default `500`, from `1` to `100000`): the
