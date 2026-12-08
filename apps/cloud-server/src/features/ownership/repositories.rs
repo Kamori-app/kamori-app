@@ -4,6 +4,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::dto::{OwnershipResourceKind, OwnershipTransferOffer};
+use crate::platform::response_budget::ListSize;
 
 const OFFER_TTL_HOURS: i32 = 24;
 
@@ -21,6 +22,9 @@ pub(crate) enum AcceptOfferResult {
     NoLongerValid,
     BlobStorageQuotaExceeded,
     OperationStorageQuotaExceeded,
+    /// The recipient already owns its limit of spaces, the trash included;
+    /// the offer stays pending.
+    SpaceLimitReached,
 }
 
 async fn lock_quota(tx: &mut Transaction<'_, Postgres>, owner_id: Uuid) -> anyhow::Result<()> {
@@ -177,66 +181,87 @@ pub(crate) async fn create_offer(
     Ok(CreateOfferResult::Created(offer))
 }
 
-pub(crate) async fn list_incoming(
-    pool: &PgPool,
-    target_user_id: Uuid,
-) -> anyhow::Result<Vec<OwnershipTransferOffer>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT offer.id, offer.resource_kind, offer.resource_id,
-               offer.current_owner_id, owner.username, offer.target_user_id,
-               (extract(epoch FROM offer.expires_at) * 1000)::bigint AS expires_at_ms,
-               (extract(epoch FROM offer.created_at) * 1000)::bigint AS created_at_ms
+/// The pending offers to or from `$1`: `offer.target_user_id` for the
+/// incoming list, `offer.current_owner_id` for the outgoing one.
+macro_rules! offers_from {
+    ($party:literal) => {
+        concat!(
+            r#"
         FROM ownership_transfer_offers offer
         JOIN users owner ON owner.id = offer.current_owner_id
-        WHERE offer.target_user_id = $1
+        WHERE "#,
+            $party,
+            r#" = $1
           AND offer.accepted_at IS NULL AND offer.cancelled_at IS NULL
           AND offer.expires_at > now()
-        ORDER BY offer.created_at DESC
-        "#,
-    )
-    .bind(target_user_id)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(OwnershipTransferOffer {
-                transfer_id: row.try_get("id")?,
-                resource_kind: OwnershipResourceKind::from_db(
-                    &row.try_get::<String, _>("resource_kind")?,
-                )?,
-                resource_id: row.try_get("resource_id")?,
-                current_owner_id: row.try_get("current_owner_id")?,
-                current_owner_username: row.try_get("username")?,
-                target_user_id: row.try_get("target_user_id")?,
-                expires_at_unix_ms: row.try_get("expires_at_ms")?,
-                created_at_unix_ms: row.try_get("created_at_ms")?,
-            })
-        })
-        .collect()
+        "#
+        )
+    };
 }
 
-pub(crate) async fn list_outgoing(
-    pool: &PgPool,
-    current_owner_id: Uuid,
+macro_rules! offer_rows {
+    ($party:literal) => {
+        concat!(
+            "SELECT offer.id, offer.resource_kind, offer.resource_id, ",
+            "offer.current_owner_id, owner.username, offer.target_user_id, ",
+            "(extract(epoch FROM offer.expires_at) * 1000)::bigint AS expires_at_ms, ",
+            "(extract(epoch FROM offer.created_at) * 1000)::bigint AS created_at_ms",
+            offers_from!($party),
+            "ORDER BY offer.created_at DESC"
+        )
+    };
+}
+
+macro_rules! offer_size {
+    ($party:literal) => {
+        concat!(
+            "SELECT count(*)::bigint AS rows, ",
+            "coalesce(sum(octet_length(owner.username)), 0)::bigint AS payload_bytes",
+            offers_from!($party)
+        )
+    };
+}
+
+/// Which pending offers a list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferList {
+    /// Offers to the caller.
+    Incoming,
+    /// Offers from the caller.
+    Outgoing,
+}
+
+/// The size of an offer list of `user_id`.
+pub(crate) async fn offer_list_size(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    list: OfferList,
+) -> anyhow::Result<ListSize> {
+    let query = match list {
+        OfferList::Incoming => offer_size!("offer.target_user_id"),
+        OfferList::Outgoing => offer_size!("offer.current_owner_id"),
+    };
+    let row = sqlx::query(query)
+        .bind(user_id)
+        .fetch_one(connection)
+        .await?;
+    ListSize::from_row(&row)
+}
+
+/// An offer list of `user_id`, newest first.
+pub(crate) async fn list_offers(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    list: OfferList,
 ) -> anyhow::Result<Vec<OwnershipTransferOffer>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT offer.id, offer.resource_kind, offer.resource_id,
-               offer.current_owner_id, owner.username, offer.target_user_id,
-               (extract(epoch FROM offer.expires_at) * 1000)::bigint AS expires_at_ms,
-               (extract(epoch FROM offer.created_at) * 1000)::bigint AS created_at_ms
-        FROM ownership_transfer_offers offer
-        JOIN users owner ON owner.id = offer.current_owner_id
-        WHERE offer.current_owner_id = $1
-          AND offer.accepted_at IS NULL AND offer.cancelled_at IS NULL
-          AND offer.expires_at > now()
-        ORDER BY offer.created_at DESC
-        "#,
-    )
-    .bind(current_owner_id)
-    .fetch_all(pool)
-    .await?;
+    let query = match list {
+        OfferList::Incoming => offer_rows!("offer.target_user_id"),
+        OfferList::Outgoing => offer_rows!("offer.current_owner_id"),
+    };
+    let rows = sqlx::query(query)
+        .bind(user_id)
+        .fetch_all(connection)
+        .await?;
     rows.into_iter()
         .map(|row| {
             Ok(OwnershipTransferOffer {
@@ -261,6 +286,7 @@ pub(crate) async fn accept_offer(
     transfer_id: Uuid,
     account_storage_limit: i64,
     account_operation_storage_limit: i64,
+    max_spaces: u64,
 ) -> anyhow::Result<AcceptOfferResult> {
     let mut tx = pool.begin().await?;
     // Ownership is admission into the recipient's deletion set, including a
@@ -409,6 +435,18 @@ pub(crate) async fn accept_offer(
                 if !eligible {
                     tx.rollback().await?;
                     return Ok(AcceptOfferResult::NoLongerValid);
+                }
+                // The same count as space creation, under the recipient's
+                // row lock: every owned space, the trash included.
+                let owned: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM security_spaces WHERE owner_user_id = $1",
+                )
+                .bind(actor_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if u64::try_from(owned).unwrap_or(u64::MAX) >= max_spaces {
+                    tx.rollback().await?;
+                    return Ok(AcceptOfferResult::SpaceLimitReached);
                 }
                 let target_bytes: i64 =
                     sqlx::query_scalar("SELECT blob_storage_bytes FROM users WHERE id = $1")

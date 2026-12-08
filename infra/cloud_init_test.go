@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -307,6 +309,188 @@ func TestEveryContainerHasBoundedLocalLogs(t *testing.T) {
 	}
 }
 
+func TestCloudAndEdgeHaveAStopGracePeriod(t *testing.T) {
+	t.Parallel()
+	contents, err := deploymentAsset("cloud-server/compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compose struct {
+		Services map[string]struct {
+			StopGracePeriod string `yaml:"stop_grace_period"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(contents), &compose); err != nil {
+		t.Fatal(err)
+	}
+	// The cloud server drains for 20 seconds by default; the stop must
+	// outlast that, or the container is killed with requests in flight.
+	for _, service := range []string{"cloud", "edge"} {
+		if got := compose.Services[service].StopGracePeriod; got != "30s" {
+			t.Errorf("service %s stop_grace_period = %q, want 30s", service, got)
+		}
+	}
+}
+
+// caddyBlock returns the lines of the first block opened by a line equal to
+// `opener {` after the start of contents, without the nested blocks' braces.
+func caddyBlock(t *testing.T, contents, opener string) []string {
+	t.Helper()
+	lines := strings.Split(contents, "\n")
+	for index, line := range lines {
+		if strings.TrimSpace(line) != opener+" {" {
+			continue
+		}
+		depth := 1
+		var block []string
+		for _, inner := range lines[index+1:] {
+			trimmed := strings.TrimSpace(inner)
+			if strings.HasSuffix(trimmed, "{") {
+				depth++
+			}
+			if trimmed == "}" {
+				depth--
+				if depth == 0 {
+					return block
+				}
+			}
+			block = append(block, trimmed)
+		}
+		t.Fatalf("block %q is not closed", opener)
+	}
+	t.Fatalf("Caddyfile has no %q block", opener)
+	return nil
+}
+
+func TestCaddyTimeoutsCoverTheLongestBodyDeadline(t *testing.T) {
+	t.Parallel()
+	caddyfile, err := deploymentAsset("edge/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := caddyBlock(t, caddyfile, "servers")
+	timeouts := caddyBlock(t, strings.Join(servers, "\n"), "timeouts")
+	values := make(map[string]time.Duration)
+	for _, line := range timeouts {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("unexpected timeouts line %q", line)
+		}
+		value, err := time.ParseDuration(fields[1])
+		if err != nil {
+			t.Fatalf("timeout %s: %v", fields[0], err)
+		}
+		values[fields[0]] = value
+	}
+	// The cloud server reads a large body for at most 660 s
+	// (KAMORI_MAX_BODY_TIMEOUT_SECONDS); Caddy must not cut it earlier.
+	if got := values["read_body"]; got < 660*time.Second {
+		t.Errorf("read_body = %v, want at least 660s", got)
+	}
+	if got := values["read_header"]; got != 10*time.Second {
+		t.Errorf("read_header = %v, want 10s", got)
+	}
+	if got := values["idle"]; got != 2*time.Minute {
+		t.Errorf("idle = %v, want 2m", got)
+	}
+	if _, ok := values["write"]; ok {
+		t.Error("write must stay unset: a slow download is bounded by the server")
+	}
+}
+
+func TestCaddyHidesMetricsFromTheAPIHost(t *testing.T) {
+	t.Parallel()
+	caddyfile, err := deploymentAsset("edge/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The public API host answers 404 for /metrics before it proxies anything;
+	// only the bearer token would protect it otherwise.
+	api := caddyBlock(t, caddyfile, "handle @api")
+	metrics, proxy := -1, -1
+	for index, line := range api {
+		switch line {
+		case "respond /metrics 404":
+			metrics = index
+		case "reverse_proxy cloud:8080":
+			proxy = index
+		}
+	}
+	if metrics < 0 {
+		t.Fatalf("handle @api must answer 404 for /metrics: %q", api)
+	}
+	if proxy < 0 || proxy < metrics {
+		t.Fatalf("handle @api must still proxy the API after the /metrics refusal: %q", api)
+	}
+	// Prometheus scrapes over the private network without the API host name,
+	// and only its own address may: a public request with another Host
+	// reaches the same listener through the load balancer (10.42.0.5).
+	if strings.Contains(caddyfile, "handle /metrics {") {
+		t.Fatal("a /metrics handler without a peer gate serves any Host from the internet")
+	}
+	matcher := caddyBlock(t, caddyfile, "@prometheus")
+	want := []string{"path /metrics", "remote_ip " + valkeyPrivateIP + "/32"}
+	if strings.Join(matcher, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("@prometheus must match /metrics from the ops host %s only: %q", valkeyPrivateIP, matcher)
+	}
+	scrape := caddyBlock(t, caddyfile, "handle @prometheus")
+	if len(scrape) != 1 || scrape[0] != "reverse_proxy cloud:8080" {
+		t.Fatalf("handle @prometheus must proxy to the cloud server: %q", scrape)
+	}
+	// Everything else falls through to the site's final 404.
+	site := caddyBlock(t, caddyfile, ":8080")
+	if site[len(site)-1] != "respond 404" {
+		t.Fatalf("the site must end with respond 404: %q", site[len(site)-3:])
+	}
+}
+
+// composeBytes parses a Compose byte value such as 512m or 1g (binary units).
+func composeBytes(t *testing.T, value string) int64 {
+	t.Helper()
+	units := map[byte]int64{'b': 1, 'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return 0
+	}
+	multiplier, ok := units[value[len(value)-1]]
+	number := value
+	if ok {
+		number = value[:len(value)-1]
+	} else {
+		multiplier = 1
+	}
+	parsed, err := strconv.ParseInt(number, 10, 64)
+	if err != nil {
+		t.Fatalf("invalid byte value %q: %v", value, err)
+	}
+	return parsed * multiplier
+}
+
+func TestCloudHasAMemoryLimit(t *testing.T) {
+	t.Parallel()
+	contents, err := deploymentAsset("cloud-server/compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compose struct {
+		Services map[string]struct {
+			MemLimit string `yaml:"mem_limit"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(contents), &compose); err != nil {
+		t.Fatal(err)
+	}
+	limit := composeBytes(t, compose.Services["cloud"].MemLimit)
+	// Twice the worst peak RSS of the rotation at the limits (task 8a,
+	// 194.1 MiB), rounded up to 256 MiB, or the provisional 1 GiB.
+	if limit != 1<<30 {
+		t.Errorf("cloud mem_limit = %d bytes, want 1g", limit)
+	}
+	if got := compose.Services["migration"].MemLimit; got != "" {
+		t.Errorf("migration must not inherit the server's memory limit: %q", got)
+	}
+}
+
 func TestHostDiskAlertsHaveEarlyAndCriticalThresholds(t *testing.T) {
 	t.Parallel()
 	alerts, err := deploymentAsset("ops/alerts.yml")
@@ -324,6 +508,30 @@ func TestHostDiskAlertsHaveEarlyAndCriticalThresholds(t *testing.T) {
 		if !strings.Contains(alerts, required) {
 			t.Fatalf("host disk alert rules are missing %q", required)
 		}
+	}
+}
+
+func TestValkeyAlertExists(t *testing.T) {
+	t.Parallel()
+	alerts, err := deploymentAsset("ops/alerts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"alert: KamoriValkeyUnavailable",
+		"expr: max(kamori_valkey_up) == 0",
+		"for: 2m",
+	} {
+		if !strings.Contains(alerts, required) {
+			t.Fatalf("Valkey alert rule is missing %q", required)
+		}
+	}
+	rule := alerts[strings.Index(alerts, "alert: KamoriValkeyUnavailable"):]
+	if end := strings.Index(rule, "\n\n"); end >= 0 {
+		rule = rule[:end]
+	}
+	if !strings.Contains(rule, "severity: critical") {
+		t.Fatalf("Valkey alert is not critical:\n%s", rule)
 	}
 }
 
@@ -1147,5 +1355,41 @@ func TestEdgePreservesApplicationGeneratedCSP(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(caddyfile), "content-security-policy") {
 		t.Fatal("edge must preserve SvelteKit's nonce-bearing CSP instead of replacing it")
+	}
+}
+
+func TestWalArchiveAlertsExist(t *testing.T) {
+	t.Parallel()
+	alerts, err := deploymentAsset("ops/alerts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ name, expr, forDuration, severity string }{
+		{
+			"KamoriWalArchiveFailing",
+			"expr: max(kamori_postgres_wal_archive_last_failure_timestamp_seconds) > max(kamori_postgres_wal_archive_last_success_timestamp_seconds)",
+			"for: 10m",
+			"severity: critical",
+		},
+		{
+			"KamoriWalArchiveLagging",
+			"expr: max(kamori_postgres_wal_archive_pending_segments) > 3",
+			"for: 15m",
+			"severity: warning",
+		},
+	} {
+		start := strings.Index(alerts, "alert: "+want.name)
+		if start < 0 {
+			t.Fatalf("alert %s is missing", want.name)
+		}
+		rule := alerts[start:]
+		if end := strings.Index(rule, "\n\n"); end >= 0 {
+			rule = rule[:end]
+		}
+		for _, required := range []string{want.expr, want.forDuration, want.severity} {
+			if !strings.Contains(rule, required) {
+				t.Fatalf("%s is missing %q:\n%s", want.name, required, rule)
+			}
+		}
 	}
 }

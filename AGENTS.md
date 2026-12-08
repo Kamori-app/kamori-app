@@ -84,6 +84,10 @@ Web WASM modules (generated, committed with their `manifest.json`):
 - The CI `wasm` job rebuilds both modules in the image whenever an input, `packages/*` or a committed module changes (and weekly without cache), and fails when the bytes differ from the commit. Only the image's bytes reach `main`. If a machine cannot run linux/amd64 containers (no emulation, too little memory), push the native bytes: the failing job uploads the image's modules as the artifact `wasm-modules-<head sha>`; commit those files to the same pull request, from a run on its head commit only, and the job checks them again.
 - `bun run --cwd tests/acceptance engine`: the web engine stand (`tests/acceptance/web-engine.config.ts`) in Chromium, Firefox and WebKit. Install the browsers once with `bun run --cwd tests/acceptance playwright install chromium firefox webkit`.
 
+Server tests need a throwaway PostgreSQL 18 (`DATABASE_URL`) and a separate Valkey (`KAMORI_TEST_VALKEY_URL`, for example `valkey://127.0.0.1:56379/0`); a missing address fails the tests with a message, it does not skip them. Tests write under their own random key prefix and check only their own connection, never server-wide state, so they run in parallel on one container:
+- `podman run -d --name kamori-stage3-test-valkey -p 127.0.0.1:56379:6379 docker.io/valkey/valkey:9-alpine@sha256:ee91f7a174ac4d6a6b0685b3a60e321f0a9dbbb691f9b0e285be2ba1d1be8328 valkey-server --save "" --appendonly no`
+- `DATABASE_URL=postgres://... KAMORI_TEST_VALKEY_URL=valkey://127.0.0.1:56379/0 cargo test -p cloud-server`
+
 FRB codegen:
 - `flutter_rust_bridge_codegen generate` (from repo root with current config)
 - Regenerated bindings in `apps/kamori-mobile/lib/src/rust/gen/` and `packages/crypto-core-lib/src/frb_generated.rs` are committed.

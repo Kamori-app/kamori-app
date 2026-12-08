@@ -4,6 +4,8 @@ use crypto_core_lib::operation_envelope::OperationEnvelopeV1;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::features::common::storage::StorageUsage;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppendOperationRequest {
     pub envelope: OperationEnvelopeV1,
@@ -14,6 +16,7 @@ pub struct AppendOperationResponse {
     pub accepted: bool,
     pub duplicate: bool,
     pub space_seq: u64,
+    pub storage: StorageUsage,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -27,6 +30,7 @@ pub struct StoredOperation {
 pub struct ListOperationsResponse {
     pub operations: Vec<StoredOperation>,
     pub next_cursor: u64,
+    pub storage: StorageUsage,
 }
 
 #[derive(Clone, Debug, Deserialize)]

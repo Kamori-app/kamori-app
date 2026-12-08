@@ -7,7 +7,10 @@ use crate::features::{
     cas::repositories::{StoreBlobResult, store_blob},
     spaces::{
         dto::{DeviceKeyPackage, MemberRecoveryKeyPackage},
-        repositories::{MemberRotation, RevokeMemberResult, revoke_member_and_rotate},
+        repositories::{
+            MemberRotation, RevokeMemberResult, list_members, list_space_devices,
+            revoke_member_and_rotate,
+        },
     },
 };
 use std::time::Duration;
@@ -107,6 +110,18 @@ async fn final_rotation_and_recovery_serialize_in_both_orders() {
                     snapshots: &[snapshot],
                     quarantined_streams: &[],
                     request_hash: &[8; 32],
+                    // Verified before the recovery could revoke the device.
+                    signers: &std::collections::HashMap::from([(
+                        envelope.author_device_id,
+                        SigningKey::from_bytes(&[17; 32])
+                            .verifying_key()
+                            .as_bytes()
+                            .to_vec(),
+                    )]),
+                    limits: &crate::features::common::storage::StorageLimits {
+                        space_hard: 1_000_000,
+                        account_hard: 1_000_000,
+                    },
                 },
             )
             .await
@@ -255,7 +270,7 @@ async fn final_blob_reservation_and_ownership_accept_serialize() {
             recipient,
             offer.transfer_id,
             1_000_000,
-            1_000_000,
+            1_000_000, u64::MAX,
         )
         .await
     });
@@ -659,6 +674,11 @@ async fn late_workspace_admission(personal: bool) {
                 }],
                 encrypted_recovery_key_package: vec![2; 49],
             },
+            &crate::features::common::storage::StorageLimits {
+                space_hard: 1_000_000,
+                account_hard: 1_000_000,
+            },
+            500,
         )
         .await
         .unwrap();
@@ -857,7 +877,7 @@ async fn final_workspace_offer_and_account_deletion_share_admission() {
                 recipient,
                 offer.transfer_id,
                 1_000_000,
-                1_000_000,
+                1_000_000, u64::MAX,
             )
             .await
         };
@@ -1027,7 +1047,7 @@ async fn final_admitted_invite_space_ownership_cannot_escape_account_deletion() 
                 recipient,
                 offer.transfer_id,
                 1_000_000,
-                1_000_000,
+                1_000_000, u64::MAX,
             )
             .await
         });
@@ -1107,30 +1127,144 @@ async fn final_admitted_invite_space_ownership_cannot_escape_account_deletion() 
     drop_admission_database(&admin, pool, &schema).await;
 }
 
-// Invite redemption locks the space FOR UPDATE and then rewrites the revoked
-// member row. A former member's read must therefore not hold that row while
-// it waits for the space.
+// Reads and refused writes answer from what is committed, so a space held
+// FOR UPDATE by a rotation, a redemption or an append does not delay them.
+const UNLOCKED_ANSWER: Duration = Duration::from_secs(1);
+
+/// Holds the space row and the caller's member row FOR UPDATE on a connection
+/// of its own, as a rotation does until it commits.
+async fn lock_space(space: Uuid, user: Uuid) -> (PgPool, sqlx::Transaction<'static, sqlx::Postgres>) {
+    let locker = named_pool(&format!("space-locker-{}", Uuid::new_v4())).await;
+    let mut lock = locker.begin().await.unwrap();
+    sqlx::query("SELECT id FROM security_spaces WHERE id=$1 FOR UPDATE")
+        .bind(space)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM security_space_members WHERE space_id=$1 AND user_id=$2 FOR UPDATE")
+        .bind(space)
+        .bind(user)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    (locker, lock)
+}
+
+/// A reader connected before the lock is taken, so the bound measures only
+/// the call.
+async fn reader_pool() -> PgPool {
+    let pool = named_pool(&format!("unlocked-reader-{}", Uuid::new_v4())).await;
+    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+    pool
+}
+
+/// A write's admission as the request guard grants it; `http` trusts any
+/// session, so no session row is needed.
+fn admitted(user: Uuid) -> crate::features::common::AdmittedSession {
+    crate::features::common::AdmittedSession {
+        user_id: user,
+        session_id: Uuid::new_v4(),
+        device_id: None,
+    }
+}
+
 #[tokio::test]
-async fn former_member_read_waits_for_the_space_without_holding_the_member_row() {
+async fn a_read_does_not_wait_for_a_locked_space() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let space = envelope.space_id;
+    assert!(matches!(
+        append_operation(&pool, owner, &envelope, 1 << 20, 1 << 20)
+            .await
+            .unwrap(),
+        AppendResult::Accepted(1)
+    ));
+    let reader = reader_pool().await;
+
+    let (locker, lock) = lock_space(space, owner).await;
+    let read = tokio::time::timeout(
+        UNLOCKED_ANSWER,
+        list_operations(&reader, owner, space, 0, 10, 1 << 20),
+    )
+    .await;
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    reader.close().await;
+    remove_fixture(&pool, workspace, owner).await;
+
+    let page = read
+        .expect("a read must not wait for a locked space")
+        .unwrap()
+        .expect("the owner may read");
+    assert_eq!(page.operations.len(), 1);
+}
+
+#[tokio::test]
+async fn a_devices_read_does_not_wait_for_a_locked_space() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let space = envelope.space_id;
+    let reader = reader_pool().await;
+
+    let (locker, lock) = lock_space(space, owner).await;
+    let read = tokio::time::timeout(UNLOCKED_ANSWER, list_space_devices(&reader, owner, space)).await;
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    reader.close().await;
+    remove_fixture(&pool, workspace, owner).await;
+
+    let devices = read
+        .expect("a devices read must not wait for a locked space")
+        .unwrap()
+        .expect("the owner may list devices");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device_id, envelope.author_device_id);
+}
+
+#[tokio::test]
+async fn a_members_read_does_not_wait_for_a_locked_space() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let space = envelope.space_id;
+    let reader = reader_pool().await;
+
+    let (locker, lock) = lock_space(space, owner).await;
+    let read = tokio::time::timeout(UNLOCKED_ANSWER, list_members(&reader, owner, space)).await;
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    reader.close().await;
+    remove_fixture(&pool, workspace, owner).await;
+
+    let members = read
+        .expect("a members read must not wait for a locked space")
+        .unwrap()
+        .expect("the owner may list members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user_id, owner);
+}
+
+// Invite redemption locks the space FOR UPDATE and then rewrites the revoked
+// member row. A former member's read takes no lock: it is answered at once
+// and cannot stand in the way of the redemption.
+#[tokio::test]
+async fn former_member_read_does_not_wait_for_a_locked_space() {
     let pool = test_pool().await;
     let owner = Uuid::new_v4();
     let (workspace, envelope) = operation_fixture(&pool, owner).await;
     let space = envelope.space_id;
     let (former, _, _) = other_user(&pool, [31; 32]).await;
     join(&pool, space, former, "editor", "revoked").await;
-    let label = format!("former-read-{former}");
-    let reader_pool = named_pool(&label).await;
+    let reader = reader_pool().await;
 
-    let mut redeem = pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM security_spaces WHERE id=$1 FOR UPDATE")
-        .bind(space)
-        .execute(&mut *redeem)
-        .await
-        .unwrap();
-    let reader = tokio::spawn(async move {
-        list_operations(&reader_pool, former, space, 0, 10, 1 << 20).await
-    });
-    waiting(&pool, &label).await;
+    let (locker, mut redeem) = lock_space(space, former).await;
+    let read = tokio::time::timeout(
+        UNLOCKED_ANSWER,
+        list_operations(&reader, former, space, 0, 10, 1 << 20),
+    )
+    .await;
     let rejoin = sqlx::query(
         "UPDATE security_space_members SET status='active', revoked_at=NULL WHERE space_id=$1 AND user_id=$2",
     )
@@ -1140,19 +1274,300 @@ async fn former_member_read_waits_for_the_space_without_holding_the_member_row()
     .await;
     if rejoin.is_ok() {
         redeem.commit().await.unwrap();
+    } else {
+        redeem.rollback().await.unwrap();
     }
-    let read = reader.await.unwrap();
+    let after = list_operations(&reader, former, space, 0, 10, 1 << 20).await;
+    locker.close().await;
+    reader.close().await;
     sqlx::query("DELETE FROM users WHERE id=$1")
         .bind(former)
         .execute(&pool)
         .await
         .unwrap();
     remove_fixture(&pool, workspace, owner).await;
-    rejoin.expect("redeeming must not deadlock with a former member's read");
-    assert!(read.expect("the read must not fail").is_ok());
+
+    let read = read.expect("a former member's read must not wait for a locked space");
+    assert_eq!(read.unwrap().err(), Some(SpaceRefusal::MembershipEnded));
+    rejoin.expect("redeeming must not wait for a former member's read");
+    assert!(after.unwrap().is_ok(), "the member reads again once rejoined");
+}
+
+#[tokio::test]
+async fn a_reader_write_is_refused_without_locking_the_space() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(&pool, owner).await;
+    let space = base.space_id;
+    let (reader, device, key) = other_user(&pool, [32; 32]).await;
+    join(&pool, space, reader, "reader", "active").await;
+    let operation = authored(&base, device, &key);
+    let admitted = admitted(reader);
+
+    let (locker, lock) = lock_space(space, reader).await;
+    let answer = tokio::time::timeout(
+        UNLOCKED_ANSWER,
+        crate::features::operations::services::append(&api.state, &admitted, operation),
+    )
+    .await;
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(reader)
+        .execute(&pool)
+        .await
+        .unwrap();
+    remove_fixture(&pool, workspace, owner).await;
+
+    let refusal = answer
+        .expect("a reader's write must be refused without waiting for the space")
+        .expect_err("a reader may not write");
+    assert_eq!(
+        (refusal.0, refusal.1.0.code.as_str()),
+        (StatusCode::FORBIDDEN, "space_read_only")
+    );
+}
+
+#[tokio::test]
+async fn a_stale_epoch_write_is_refused_without_locking_the_space() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let space = envelope.space_id;
+    sqlx::query("UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1")
+        .bind(space)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let admitted = admitted(owner);
+
+    let (locker, lock) = lock_space(space, owner).await;
+    let answer = tokio::time::timeout(
+        UNLOCKED_ANSWER,
+        crate::features::operations::services::append(&api.state, &admitted, envelope),
+    )
+    .await;
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    remove_fixture(&pool, workspace, owner).await;
+
+    let refusal = answer
+        .expect("a stale-epoch write must be refused without waiting for the space")
+        .expect_err("an old epoch may not be written");
+    assert_eq!(
+        (refusal.0, refusal.1.0.code.as_str()),
+        (StatusCode::CONFLICT, "stale_key_epoch")
+    );
+}
+
+// The fast refusal applies only to an operation the log does not hold yet:
+// an exact retry of an accepted one still gets its first sequence.
+#[tokio::test]
+async fn an_exact_retry_after_demotion_still_answers_the_first_seq() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    for changed in ["reader", "epoch"] {
+        let owner = Uuid::new_v4();
+        let (workspace, envelope) = operation_fixture(&pool, owner).await;
+        let admitted = admitted(owner);
+        let first = crate::features::operations::services::append(
+            &api.state,
+            &admitted,
+            envelope.clone(),
+        )
+        .await
+        .expect("the first write is accepted");
+        let change = if changed == "reader" {
+            "UPDATE security_space_members SET role='reader' WHERE space_id=$1"
+        } else {
+            "UPDATE security_spaces SET current_key_epoch=2 WHERE id=$1"
+        };
+        sqlx::query(change)
+            .bind(envelope.space_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let retry =
+            crate::features::operations::services::append(&api.state, &admitted, envelope.clone())
+                .await;
+        let mut fresh = envelope.clone();
+        fresh.client_op_id = Uuid::new_v4();
+        fresh.sign(&SigningKey::from_bytes(&[17; 32]));
+        let new_write =
+            crate::features::operations::services::append(&api.state, &admitted, fresh).await;
+        remove_fixture(&pool, workspace, owner).await;
+
+        let retry = retry.unwrap_or_else(|_| panic!("an exact retry after a {changed} change is answered"));
+        assert!(first.accepted && !first.duplicate);
+        assert!(retry.accepted && retry.duplicate);
+        assert_eq!(retry.space_seq, first.space_seq);
+        let expected = if changed == "reader" {
+            "space_read_only"
+        } else {
+            "stale_key_epoch"
+        };
+        assert_eq!(
+            new_write.expect_err("a new write is refused").1.0.code,
+            expected
+        );
+    }
+}
+
+/// Every scan of `devices` and `operation_log` in a plan must carry an index
+/// condition. The one exception is the active devices of a member, which the
+/// planner may fetch as a bitmap heap scan: its condition then sits on its
+/// bitmap index scans, and those must all use `idx_devices_user_active`.
+fn assert_index_driven(plan: &serde_json::Value, used_indexes: &mut Vec<String>) {
+    fn bitmap_index_scans(node: &serde_json::Value) -> Vec<&serde_json::Value> {
+        let mut found = Vec::new();
+        if node["Node Type"] == "Bitmap Index Scan" {
+            found.push(node);
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            found.extend(bitmap_index_scans(child));
+        }
+        found
+    }
+    if let Some(index) = plan["Index Name"].as_str() {
+        used_indexes.push(index.to_owned());
+    }
+    if let Some(relation @ ("devices" | "operation_log")) = plan["Relation Name"].as_str() {
+        let indexed = plan.get("Index Cond").is_some()
+            || (relation == "devices" && plan["Node Type"] == "Bitmap Heap Scan" && {
+                let scans = plan["Plans"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(bitmap_index_scans)
+                    .collect::<Vec<_>>();
+                !scans.is_empty()
+                    && scans.iter().all(|scan| {
+                        scan.get("Index Cond").is_some()
+                            && scan["Index Name"] == "idx_devices_user_active"
+                    })
+            });
+        assert!(
+            indexed,
+            "{} on {relation} is not index-driven: {plan:#}",
+            plan["Node Type"]
+        );
+    }
+    for child in plan["Plans"].as_array().into_iter().flatten() {
+        assert_index_driven(child, used_indexes);
+    }
+}
+
+// The devices of a space are found through the space's own log and members,
+// never by reading every device or every operation.
+#[tokio::test]
+async fn devices_query_uses_indexes() {
+    use crate::features::spaces::repositories::SPACE_DEVICES_QUERY;
+    use sqlx::Row;
+
+    let (admin, pool, schema) = admission_database().await;
+    // 2 000 users with 10 devices each (every fourth revoked), 501 spaces of
+    // 4 members, 100 operations in each of 500 spaces and 30 in the last.
+    for statement in [
+        r#"INSERT INTO users (id, username, opaque_record, encrypted_master_key, public_key_bundle, recovery_verifier_hash)
+           SELECT md5('u' || u)::uuid, 'plan-' || u, '\x01', decode(repeat('02', 49), 'hex'), '\x03', decode(repeat('07', 32), 'hex')
+           FROM generate_series(1, 2000) u"#,
+        r#"INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform, status, revoked_at)
+           SELECT md5('d' || u || '-' || d)::uuid, md5('u' || u)::uuid, decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), '\x01', 'web',
+                  CASE WHEN d % 4 = 0 THEN 'revoked' ELSE 'active' END, CASE WHEN d % 4 = 0 THEN now() END
+           FROM generate_series(1, 2000) u, generate_series(1, 10) d"#,
+        r#"INSERT INTO workspaces (id, owner_user_id, kind, encrypted_metadata)
+           SELECT md5('w' || s)::uuid, md5('u' || (s % 2000 + 1))::uuid, 'team', '\x04'
+           FROM generate_series(1, 501) s"#,
+        r#"INSERT INTO security_spaces (id, workspace_id, owner_user_id, encrypted_metadata, next_sequence)
+           SELECT md5('s' || s)::uuid, md5('w' || s)::uuid, md5('u' || (s % 2000 + 1))::uuid, '\x07', CASE WHEN s = 501 THEN 30 ELSE 100 END
+           FROM generate_series(1, 501) s"#,
+        r#"INSERT INTO security_space_members (id, space_id, user_id, role, key_epoch)
+           SELECT md5('m' || s || '-' || m)::uuid, md5('s' || s)::uuid, md5('u' || ((s + m * 500) % 2000 + 1))::uuid,
+                  CASE WHEN m = 0 THEN 'owner' ELSE 'editor' END, 1
+           FROM generate_series(1, 501) s, generate_series(0, 3) m"#,
+        r#"INSERT INTO operation_log (space_id, space_seq, stream_id, client_op_id, author_device_id, key_epoch, envelope_kind, cipher_suite, nonce, ciphertext, signature)
+           SELECT md5('s' || s)::uuid, n, md5('t' || s || '-' || n)::uuid, md5('o' || s || '-' || n)::uuid,
+                  md5('d' || ((s + (n % 4) * 500) % 2000 + 1) || '-' || (n % 3 + 1))::uuid,
+                  1, 'operation', 'xchacha20_poly1305', '\x00', '\x00', decode(repeat('00', 64), 'hex')
+           FROM generate_series(1, 501) s, generate_series(1, CASE WHEN s = 501 THEN 30 ELSE 100 END) n"#,
+        "ANALYZE users, devices, workspaces, security_spaces, security_space_members, operation_log",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let space: Uuid = sqlx::query_scalar("SELECT md5('s501')::uuid")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let mut plans = Vec::new();
+    for history_start_seq in [0_i64, 15] {
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {SPACE_DEVICES_QUERY}"
+        )))
+        .bind(space)
+        .bind(history_start_seq)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        plans.push(plan);
+    }
+    // A cached statement may switch to the plan made without the values.
+    // The simple protocol lets `$1` and `$2` stay unbound.
+    let generic: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (FORMAT JSON, GENERIC_PLAN) {SPACE_DEVICES_QUERY}"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .try_get(0_usize)
+    .unwrap();
+    plans.push(generic);
+    let listed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM ({SPACE_DEVICES_QUERY}) listed"
+    )))
+    .bind(space)
+    .bind(0_i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    drop_admission_database(&admin, pool, &schema).await;
+
+    assert!(listed > 0, "the space has devices to list");
+    for plan in &plans {
+        let mut used_indexes = Vec::new();
+        assert_index_driven(&plan[0]["Plan"], &mut used_indexes);
+        for index in ["idx_operation_log_space_device_seq", "idx_devices_user_active"] {
+            assert!(
+                used_indexes.iter().any(|used| used == index),
+                "{index} is not used: {plan:#}"
+            );
+        }
+    }
 }
 
 mod readiness_contention {
     use super::*;
     include!("readiness_contention.rs");
+}
+
+mod shutdown_regressions {
+    use super::*;
+    include!("shutdown_regressions.rs");
+}
+
+mod rotation_bench {
+    use super::*;
+    include!("../spaces/rotation_bench.rs");
+}
+
+mod large_requests {
+    use super::*;
+    include!("large_requests.rs");
+}
+
+mod storage_usage_tests {
+    use super::*;
+    include!("storage_usage_tests.rs");
 }

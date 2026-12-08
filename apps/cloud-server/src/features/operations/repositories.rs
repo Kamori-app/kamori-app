@@ -4,19 +4,16 @@ use crypto_core_lib::operation_envelope::{EnvelopeCipherSuite, EnvelopeKind, Ope
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::features::common::SpaceRefusal;
+use crate::features::common::{
+    SpaceRefusal,
+    storage::{Counters, read_counters},
+};
 
 use super::dto::StoredOperation;
 
 // Conservative accounting for UUIDs, timestamps, row headers, and the two
 // idempotency/catch-up indexes in addition to the variable encrypted bytes.
-const OPERATION_STORAGE_OVERHEAD_BYTES: usize = 192;
-
-pub(crate) struct AppendAuthorization {
-    pub(crate) signing_public_key: Vec<u8>,
-    pub(crate) current_key_epoch: u32,
-    pub(crate) can_write: bool,
-}
+pub(crate) const OPERATION_STORAGE_OVERHEAD_BYTES: usize = 192;
 
 pub(crate) enum AppendResult {
     Accepted(u64),
@@ -29,43 +26,8 @@ pub(crate) enum AppendResult {
 pub(crate) struct OperationPage {
     pub(crate) operations: Vec<StoredOperation>,
     pub(crate) effective_since: u64,
-}
-
-pub(crate) async fn load_append_authorization(
-    pool: &PgPool,
-    user_id: Uuid,
-    envelope: &OperationEnvelopeV1,
-) -> anyhow::Result<Option<AppendAuthorization>> {
-    let row = sqlx::query(
-        r#"
-        SELECT d.signing_public_key, s.current_key_epoch, sm.role
-        FROM devices d
-        JOIN security_spaces s ON s.id = $1 AND s.status = 'active'
-        JOIN security_space_members sm
-          ON sm.space_id = s.id
-         AND sm.user_id = d.user_id
-         AND sm.status = 'active'
-        WHERE d.id = $2
-          AND d.user_id = $3
-          AND d.status = 'active'
-        "#,
-    )
-    .bind(envelope.space_id)
-    .bind(envelope.author_device_id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-
-    row.map(|row| {
-        let epoch: i32 = row.try_get("current_key_epoch")?;
-        let role: String = row.try_get("role")?;
-        Ok(AppendAuthorization {
-            signing_public_key: row.try_get("signing_public_key")?,
-            current_key_epoch: u32::try_from(epoch)?,
-            can_write: matches!(role.as_str(), "owner" | "editor"),
-        })
-    })
-    .transpose()
+    /// The log's counters in the page's own snapshot.
+    pub(crate) counters: Counters,
 }
 
 /// Everything about one caller, space and author device that decides a write.
@@ -130,20 +92,52 @@ async fn load_append_state(
     .transpose()
 }
 
-/// Unlocked pre-check that yields the key to verify the signature with. Role
-/// and epoch are left to `append_operation`, because an exact retry of an
+/// What the unlocked pre-check knows about a write once membership, space and
+/// device have passed.
+pub(crate) struct AppendPrecheck {
+    pub(crate) signing_public_key: Vec<u8>,
+    pub(crate) can_write: bool,
+    pub(crate) current_key_epoch: u32,
+}
+
+/// Unlocked pre-check that yields the key to verify the signature with, and
+/// the role and epoch as committed. Role and epoch decide under the locks only
+/// for an operation the log may already hold, because an exact retry of an
 /// accepted operation must survive both changing.
 pub(crate) async fn load_append_signing_key(
     pool: &PgPool,
     user_id: Uuid,
     envelope: &OperationEnvelopeV1,
-) -> anyhow::Result<Result<Vec<u8>, SpaceRefusal>> {
+) -> anyhow::Result<Result<AppendPrecheck, SpaceRefusal>> {
     let Some(state) = load_append_state(pool, user_id, envelope).await? else {
         return Ok(Err(SpaceRefusal::NoAccess));
     };
-    Ok(state
-        .check_membership()
-        .and_then(|()| state.signing_public_key.ok_or(SpaceRefusal::NoAccess)))
+    if let Err(refusal) = state.check_membership() {
+        return Ok(Err(refusal));
+    }
+    let Some(signing_public_key) = state.signing_public_key else {
+        return Ok(Err(SpaceRefusal::NoAccess));
+    };
+    Ok(Ok(AppendPrecheck {
+        signing_public_key,
+        can_write: matches!(state.role.as_str(), "owner" | "editor"),
+        current_key_epoch: u32::try_from(state.current_key_epoch)?,
+    }))
+}
+
+/// Whether the log already holds an operation with this id, read without a
+/// lock. An insert still in flight is not seen.
+pub(crate) async fn operation_exists(
+    pool: &PgPool,
+    envelope: &OperationEnvelopeV1,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM operation_log WHERE space_id = $1 AND client_op_id = $2)",
+    )
+    .bind(envelope.space_id)
+    .bind(envelope.client_op_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 pub(crate) async fn append_operation(
@@ -310,6 +304,133 @@ pub(crate) async fn append_operation(
     Ok(result)
 }
 
+/// One page read in one read-only snapshot: first the sizes of its rows,
+/// then, once the response budget is reserved, their payloads.
+pub(crate) struct PageRead {
+    transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    space_id: Uuid,
+    effective_since: u64,
+}
+
+/// The rows a page will hold, chosen by their sizes before any payload is
+/// read.
+pub(crate) struct PagePlan {
+    pub(crate) rows: u64,
+    /// The nonces, ciphertexts and signatures of those rows.
+    pub(crate) payload_bytes: u64,
+    last_seq: Option<i64>,
+}
+
+/// Decides read access in a new snapshot; `Err` inside is a refusal.
+pub(crate) async fn open_page_read(
+    pool: &PgPool,
+    user_id: Uuid,
+    space_id: Uuid,
+    since: u64,
+) -> anyhow::Result<Result<PageRead, SpaceRefusal>> {
+    let mut transaction = begin_read_snapshot(pool).await?;
+    let history_start_seq = match read_access(&mut transaction, user_id, space_id).await? {
+        Ok(history_start_seq) => history_start_seq,
+        Err(refusal) => {
+            transaction.rollback().await?;
+            return Ok(Err(refusal));
+        }
+    };
+    Ok(Ok(PageRead {
+        transaction,
+        space_id,
+        effective_since: since.max(u64::try_from(history_start_seq)?),
+    }))
+}
+
+impl PageRead {
+    /// Chooses the page without reading payloads: at most `limit` rows
+    /// after the cursor whose sizes, 192 bytes each added, stay within
+    /// `max_page_bytes`; the first row always, whatever its size.
+    pub(crate) async fn plan(
+        &mut self,
+        limit: u16,
+        max_page_bytes: u64,
+    ) -> anyhow::Result<PagePlan> {
+        let row = sqlx::query(
+            r#"
+            WITH candidates AS (
+                SELECT space_seq,
+                       octet_length(nonce) + octet_length(ciphertext) +
+                       octet_length(signature) AS payload_bytes,
+                       row_number() OVER (ORDER BY space_seq ASC) AS page_row,
+                       sum(
+                           octet_length(nonce) + octet_length(ciphertext) +
+                           octet_length(signature) + 192
+                       ) OVER (ORDER BY space_seq ASC) AS cumulative_bytes
+                FROM operation_log
+                WHERE space_id = $1 AND space_seq > $2
+                ORDER BY space_seq ASC
+                LIMIT $3
+            )
+            SELECT count(*)::bigint AS rows,
+                   coalesce(sum(payload_bytes), 0)::bigint AS payload_bytes,
+                   max(space_seq) AS last_seq
+            FROM candidates
+            WHERE cumulative_bytes <= $4 OR page_row = 1
+            "#,
+        )
+        .bind(self.space_id)
+        .bind(i64::try_from(self.effective_since)?)
+        .bind(i64::from(limit))
+        .bind(i64::try_from(max_page_bytes)?)
+        .fetch_one(&mut *self.transaction)
+        .await?;
+        Ok(PagePlan {
+            rows: u64::try_from(row.try_get::<i64, _>("rows")?)?,
+            payload_bytes: u64::try_from(row.try_get::<i64, _>("payload_bytes")?)?,
+            last_seq: row.try_get("last_seq")?,
+        })
+    }
+
+    /// Reads the planned rows, in the plan's snapshot, one at a time: each
+    /// database row is freed once its operation is built.
+    pub(crate) async fn fetch(mut self, plan: &PagePlan) -> anyhow::Result<OperationPage> {
+        use futures_util::TryStreamExt;
+
+        let mut operations = Vec::with_capacity(usize::try_from(plan.rows)?);
+        if let Some(last_seq) = plan.last_seq {
+            let mut rows = sqlx::query(
+                r#"
+                SELECT space_seq, stream_id, client_op_id, author_device_id, key_epoch,
+                       envelope_kind, cipher_suite, nonce, ciphertext, signature,
+                       (extract(epoch FROM received_at) * 1000)::bigint AS received_at_ms
+                FROM operation_log
+                WHERE space_id = $1 AND space_seq > $2 AND space_seq <= $3
+                ORDER BY space_seq ASC
+                "#,
+            )
+            .bind(self.space_id)
+            .bind(i64::try_from(self.effective_since)?)
+            .bind(last_seq)
+            .fetch(&mut *self.transaction);
+            while let Some(row) = rows.try_next().await? {
+                operations.push(operation_from_row(self.space_id, &row)?);
+            }
+        }
+        anyhow::ensure!(
+            operations.len() as u64 == plan.rows,
+            "a page's rows changed within its snapshot"
+        );
+        let counters = read_counters(&mut *self.transaction, self.space_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("a readable space has no usage counters"))?;
+        self.transaction.commit().await?;
+        Ok(OperationPage {
+            operations,
+            effective_since: self.effective_since,
+            counters,
+        })
+    }
+}
+
+/// A page without a response budget, for tests.
+#[cfg(test)]
 pub(crate) async fn list_operations(
     pool: &PgPool,
     user_id: Uuid,
@@ -318,82 +439,33 @@ pub(crate) async fn list_operations(
     limit: u16,
     max_page_bytes: u64,
 ) -> anyhow::Result<Result<OperationPage, SpaceRefusal>> {
-    let mut transaction = pool.begin().await?;
-    let history_start_seq = match lock_read_access(&mut transaction, user_id, space_id).await? {
-        Ok(history_start_seq) => history_start_seq,
-        Err(refusal) => {
-            transaction.rollback().await?;
-            return Ok(Err(refusal));
-        }
+    let mut read = match open_page_read(pool, user_id, space_id, since).await? {
+        Ok(read) => read,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    let effective_since = since.max(u64::try_from(history_start_seq)?);
-
-    let rows = sqlx::query(
-        r#"
-        WITH candidates AS (
-            SELECT space_seq, stream_id, client_op_id, author_device_id, key_epoch,
-                   envelope_kind, cipher_suite, nonce, ciphertext, signature,
-                   (extract(epoch FROM received_at) * 1000)::bigint AS received_at_ms,
-                   row_number() OVER (ORDER BY space_seq ASC) AS page_row,
-                   sum(
-                       octet_length(nonce) + octet_length(ciphertext) +
-                       octet_length(signature) + 192
-                   ) OVER (ORDER BY space_seq ASC) AS cumulative_bytes
-            FROM operation_log
-            WHERE space_id = $1 AND space_seq > $2
-            ORDER BY space_seq ASC
-            LIMIT $3
-        )
-        SELECT space_seq, stream_id, client_op_id, author_device_id, key_epoch,
-               envelope_kind, cipher_suite, nonce, ciphertext, signature,
-               received_at_ms
-        FROM candidates
-        WHERE cumulative_bytes <= $4 OR page_row = 1
-        ORDER BY space_seq ASC
-        "#,
-    )
-    .bind(space_id)
-    .bind(i64::try_from(effective_since)?)
-    .bind(i64::from(limit))
-    .bind(i64::try_from(max_page_bytes)?)
-    .fetch_all(&mut *transaction)
-    .await?;
-
-    let operations = rows
-        .iter()
-        .map(|row| operation_from_row(space_id, row))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    transaction.commit().await?;
-    Ok(Ok(OperationPage {
-        operations,
-        effective_since,
-    }))
+    let plan = read.plan(limit, max_page_bytes).await?;
+    Ok(Ok(read.fetch(&plan).await?))
 }
 
-/// Share-locks the caller's membership and the space for a read and returns
-/// the first sequence the member may see.
-pub(crate) async fn lock_read_access(
+/// Opens a read-only transaction whose every statement sees one snapshot. It
+/// takes no row lock, so a rotation or redemption holding the space does not
+/// delay it; it answers from what was committed when its first query ran.
+pub(crate) async fn begin_read_snapshot(
+    pool: &PgPool,
+) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    Ok(pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await?)
+}
+
+/// Decides a read in the snapshot of `begin_read_snapshot` and returns the
+/// first sequence the member may see. The refusals come in the order of the
+/// writes: never listed, membership ended, space trashed.
+pub(crate) async fn read_access(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
     space_id: Uuid,
 ) -> anyhow::Result<Result<i64, SpaceRefusal>> {
-    // Space before member, as in invite redemption and maintenance; the order
-    // of a join's FOR SHARE list does not decide it. The plain read first keeps
-    // an outsider from locking anything.
-    let is_listed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM security_space_members WHERE space_id = $1 AND user_id = $2)",
-    )
-    .bind(space_id)
-    .bind(user_id)
-    .fetch_one(&mut **transaction)
-    .await?;
-    if !is_listed {
-        return Ok(Err(SpaceRefusal::NoAccess));
-    }
-    sqlx::query("SELECT id FROM security_spaces WHERE id = $1 FOR SHARE")
-        .bind(space_id)
-        .execute(&mut **transaction)
-        .await?;
     let row = sqlx::query(
         r#"
         SELECT sm.history_start_seq, sm.status AS member_status, s.status AS space_status
@@ -401,7 +473,6 @@ pub(crate) async fn lock_read_access(
         JOIN security_spaces s ON s.id = sm.space_id
         WHERE sm.space_id = $1
           AND sm.user_id = $2
-        FOR SHARE OF sm
         "#,
     )
     .bind(space_id)

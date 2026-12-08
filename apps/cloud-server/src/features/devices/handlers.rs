@@ -3,6 +3,7 @@
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
+    response::Response,
 };
 use uuid::Uuid;
 
@@ -13,8 +14,7 @@ use crate::{
 
 use super::{
     dto::{
-        ListDevicesResponse, RegisterDeviceRequest, RegisterDeviceResponse, RevokeDeviceRequest,
-        RevokeDeviceResponse,
+        RegisterDeviceRequest, RegisterDeviceResponse, RevokeDeviceRequest, RevokeDeviceResponse,
     },
     services,
 };
@@ -29,11 +29,8 @@ pub async fn register(
     ))
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<MsgPack<ListDevicesResponse>, ApiError> {
-    Ok(MsgPack(services::list(&state, &headers).await?))
+pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    services::list(&state, &headers).await
 }
 
 pub async fn revoke(

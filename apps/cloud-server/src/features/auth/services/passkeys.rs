@@ -21,8 +21,8 @@ use crate::{
     features::auth::{
         repositories::{
             create_refresh_token, delete_passkey_for_user, get_user_and_passkey_by_credential_id,
-            get_user_passkey, list_user_passkey_metadata, update_passkey_name_for_user,
-            update_user_passkey, upsert_owned_user_passkey,
+            get_user_passkey, list_user_passkey_metadata, passkey_list_size,
+            update_passkey_name_for_user, update_user_passkey, upsert_owned_user_passkey,
         },
         transport::{
             RefreshTransport, client_metadata_from_headers, generate_csrf_token,
@@ -122,15 +122,40 @@ pub(crate) async fn passkey_add_finish(
     Ok(PasskeyAddFinishResponse { passkey: metadata })
 }
 
-pub(crate) async fn passkey_list(
+/// What a passkey's encoding adds to its credential id and encrypted name
+/// (`small_list_estimates_bound_their_encoding`).
+pub(crate) const PASSKEY_ENCODING_BOUND: u64 = 128;
+
+/// The caller's passkeys under the response budget
+/// (`platform::response_budget`).
+pub(crate) async fn passkey_list(state: &AppState, headers: &HeaderMap) -> Response {
+    crate::platform::response_budget::respond(state, passkeys(state, headers).await)
+}
+
+async fn passkeys(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<PasskeyListResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let passkeys = list_user_passkey_metadata(&state.pool, user_id)
+) -> Result<
+    (
+        crate::platform::response_budget::ResponseHold,
+        PasskeyListResponse,
+    ),
+    ApiError,
+> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = crate::platform::response_budget::take_list_slot(state, &principal)?;
+    let mut tx = crate::features::operations::repositories::begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
-    Ok(PasskeyListResponse { passkeys })
+    let size = passkey_list_size(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(PASSKEY_ENCODING_BOUND))?;
+    let passkeys = list_user_passkey_metadata(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, PasskeyListResponse { passkeys }))
 }
 
 pub(crate) async fn passkey_update(

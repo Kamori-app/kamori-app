@@ -1,19 +1,30 @@
 //! Security-space service rules.
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use axum::http::HeaderMap;
+use axum::{http::HeaderMap, response::Response};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     features::{
         common::{
-            ApiError, authorize_session, bad_request, conflict, internal_error, unauthorized,
+            AdmittedSession, ApiError, authorize_admitted, authorize_principal, authorize_session,
+            bad_request, conflict, database_error, internal_error, quota_exceeded,
+            removal_too_large, space_limit_reached, storage::StorageLimits, unauthorized,
+            with_retry_after,
         },
+        operations::repositories::{begin_read_snapshot, read_access},
         workspaces::repositories::ensure_personal_workspace_for_user,
     },
-    platform::state::AppState,
+    platform::{
+        request_guard::RotationPermit,
+        response_budget::{ResponseHold, framed_msgpack, respond, take_list_slot, take_read_slot},
+        state::AppState,
+    },
 };
 
 use super::{
@@ -22,12 +33,17 @@ use super::{
         ListSpaceDevicesResponse, ListSpaceMembersResponse, ListSpacesResponse,
         PutDeviceKeyPackageRequest, PutDeviceKeyPackageResponse, PutRecoveryKeyPackageRequest,
         PutRecoveryKeyPackageResponse, RevokeSpaceMemberRequest, RevokeSpaceMemberResponse,
-        RotateSpaceKeyRequest, RotateSpaceKeyResponse, SpaceLifecycleResponse,
+        RotateSpaceKeyRequest, RotateSpaceKeyResponse, SpaceLifecycleResponse, SpaceSummary,
     },
     repositories,
 };
 
-const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
+/// The largest device key package accepted anywhere. A real package (an
+/// `EncryptedGroupKey`) is about 135 bytes; 8 KiB leaves room for the stage 4
+/// hybrid while keeping a hostile owner's packages small (S3-SEC-15).
+pub(crate) const DEVICE_KEY_PACKAGE_MAX_BYTES: usize = 8 * 1024;
+const DEVICE_KEY_PACKAGE_TOO_LARGE: &str = "device key package is larger than 8 KiB";
 const ROTATION_SNAPSHOT_MAX_COUNT: usize = 10_000;
 const MAX_DATABASE_KEY_EPOCH: u32 = i32::MAX as u32;
 
@@ -44,6 +60,13 @@ pub(crate) async fn create(
     }
     if request.encrypted_metadata.is_empty() || request.encrypted_metadata.len() > 64 * 1024 {
         return Err(bad_request("encrypted space metadata has invalid size"));
+    }
+    if request
+        .device_key_packages
+        .iter()
+        .any(|package| package.encrypted_key_package.len() > DEVICE_KEY_PACKAGE_MAX_BYTES)
+    {
+        return Err(bad_request(DEVICE_KEY_PACKAGE_TOO_LARGE));
     }
     if request.device_key_packages.is_empty()
         || request.device_key_packages.iter().any(|package| {
@@ -75,9 +98,17 @@ pub(crate) async fn create(
         Some(workspace_id) => workspace_id,
         None => ensure_personal_workspace_for_user(&state.pool, user_id).await?,
     };
-    let result = repositories::create_space(&state.pool, user_id, workspace_id, &request)
-        .await
-        .map_err(internal_error)?;
+    let limits = StorageLimits::effective(state).await?;
+    let result = repositories::create_space(
+        &state.pool,
+        user_id,
+        workspace_id,
+        &request,
+        &limits,
+        state.config.max_spaces_per_account,
+    )
+    .await
+    .map_err(internal_error)?;
     match result {
         repositories::CreateSpaceResult::Created(space) => Ok(CreateSpaceResponse { space }),
         repositories::CreateSpaceResult::WorkspaceAccessDenied => {
@@ -87,6 +118,9 @@ pub(crate) async fn create(
             "device key package references an inactive or foreign device",
         )),
         repositories::CreateSpaceResult::IdConflict => Err(conflict("space_id is already in use")),
+        repositories::CreateSpaceResult::SpaceLimitReached => Err(space_limit_reached(
+            "this account owns its limit of spaces, those in the trash included",
+        )),
     }
 }
 
@@ -121,15 +155,38 @@ pub(crate) async fn put_recovery_key_package(
     Ok(PutRecoveryKeyPackageResponse { stored })
 }
 
-pub(crate) async fn list_recovery_key_packages(
+/// What a recovery package's encoding adds to its package bytes
+/// (`small_list_estimates_bound_their_encoding`).
+pub(crate) const RECOVERY_PACKAGE_ENCODING_BOUND: u64 = 128;
+/// What a member's encoding adds to its username and key bundle.
+pub(crate) const MEMBER_ENCODING_BOUND: u64 = 192;
+/// What a space device's encoding adds to its two public keys.
+pub(crate) const SPACE_DEVICE_ENCODING_BOUND: u64 = 160;
+
+/// The caller's recovery packages, one per space and up to 64 KiB each,
+/// under the response budget (`platform::response_budget`).
+pub(crate) async fn list_recovery_key_packages(state: &AppState, headers: &HeaderMap) -> Response {
+    respond(state, recovery_key_packages(state, headers).await)
+}
+
+async fn recovery_key_packages(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListRecoveryKeyPackagesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let packages = repositories::list_recovery_key_packages(&state.pool, user_id)
+) -> Result<(ResponseHold, ListRecoveryKeyPackagesResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_list_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
-    Ok(ListRecoveryKeyPackagesResponse { packages })
+    let size = repositories::recovery_package_size(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(RECOVERY_PACKAGE_ENCODING_BOUND))?;
+    let packages = repositories::recovery_packages(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListRecoveryKeyPackagesResponse { packages }))
 }
 
 pub(crate) async fn put_device_key_package(
@@ -139,6 +196,9 @@ pub(crate) async fn put_device_key_package(
     request: PutDeviceKeyPackageRequest,
 ) -> Result<PutDeviceKeyPackageResponse, ApiError> {
     let user_id = authorize_session(state, headers).await?;
+    if request.package.encrypted_key_package.len() > DEVICE_KEY_PACKAGE_MAX_BYTES {
+        return Err(bad_request(DEVICE_KEY_PACKAGE_TOO_LARGE));
+    }
     if space_id.is_nil()
         || request.package.device_id.is_nil()
         || request.package.key_epoch == 0
@@ -160,40 +220,91 @@ pub(crate) async fn put_device_key_package(
     Ok(PutDeviceKeyPackageResponse { stored })
 }
 
+/// A space's members, with a key bundle of up to 64 KiB each, under the
+/// response budget. Read access is checked before the size is read, so a
+/// non-member gets the single 401 and never learns the list's size.
 pub(crate) async fn list_members(
     state: &AppState,
     headers: &HeaderMap,
     space_id: Uuid,
-) -> Result<ListSpaceMembersResponse, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
-    let members = repositories::list_members(&state.pool, actor_id, space_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("security-space read access denied"))?;
-    Ok(ListSpaceMembersResponse { members })
+) -> Response {
+    respond(state, members(state, headers, space_id).await)
 }
 
+async fn members(
+    state: &AppState,
+    headers: &HeaderMap,
+    space_id: Uuid,
+) -> Result<(ResponseHold, ListSpaceMembersResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_list_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    // Every refusal keeps this endpoint's single answer.
+    if read_access(&mut tx, principal.user_id, space_id)
+        .await
+        .map_err(internal_error)?
+        .is_err()
+    {
+        return Err(unauthorized("security-space read access denied"));
+    }
+    let size = repositories::member_list_size(&mut tx, space_id)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(MEMBER_ENCODING_BOUND))?;
+    let members = repositories::members(&mut tx, principal.user_id, space_id)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListSpaceMembersResponse { members }))
+}
+
+/// The devices a member must know in a space, under the response budget;
+/// read access is checked first, as for the members.
 pub(crate) async fn list_devices(
     state: &AppState,
     headers: &HeaderMap,
     space_id: Uuid,
-) -> Result<ListSpaceDevicesResponse, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
-    let devices = repositories::list_space_devices(&state.pool, actor_id, space_id)
+) -> Response {
+    respond(state, devices(state, headers, space_id).await)
+}
+
+async fn devices(
+    state: &AppState,
+    headers: &HeaderMap,
+    space_id: Uuid,
+) -> Result<(ResponseHold, ListSpaceDevicesResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_list_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let history_start_seq = read_access(&mut tx, principal.user_id, space_id)
         .await
         .map_err(internal_error)?
         .map_err(crate::features::common::read_refusal_error)?;
-    Ok(ListSpaceDevicesResponse { devices })
+    let size = repositories::space_device_list_size(&mut tx, space_id, history_start_seq)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(SPACE_DEVICE_ENCODING_BOUND))?;
+    let devices = repositories::space_devices(&mut tx, space_id, history_start_seq)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListSpaceDevicesResponse { devices }))
 }
 
 pub(crate) async fn revoke_member(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
+    slot: RotationPermit,
     space_id: Uuid,
     user_id: Uuid,
     request: RevokeSpaceMemberRequest,
 ) -> Result<RevokeSpaceMemberResponse, ApiError> {
-    let key_epoch = rotate_space_key(state, headers, space_id, Some(user_id), request).await?;
+    let key_epoch =
+        rotate_space_key(state, admitted, slot, space_id, Some(user_id), request).await?;
     Ok(RevokeSpaceMemberResponse {
         revoked: true,
         key_epoch,
@@ -202,25 +313,31 @@ pub(crate) async fn revoke_member(
 
 pub(crate) async fn rotate_key(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
+    slot: RotationPermit,
     space_id: Uuid,
     request: RotateSpaceKeyRequest,
 ) -> Result<RotateSpaceKeyResponse, ApiError> {
-    let key_epoch = rotate_space_key(state, headers, space_id, None, request).await?;
+    let key_epoch = rotate_space_key(state, admitted, slot, space_id, None, request).await?;
     Ok(RotateSpaceKeyResponse {
         rotated: true,
         key_epoch,
     })
 }
 
+/// `slot` is the rotation's hold on the process's rotation budget, kept here
+/// until the transaction ends; each blocking job takes a clone, so a rotation
+/// whose request ends (a timeout or a dropped connection) keeps its slot
+/// until its CPU work ends too.
 async fn rotate_space_key(
     state: &AppState,
-    headers: &HeaderMap,
+    admitted: &AdmittedSession,
+    slot: RotationPermit,
     space_id: Uuid,
     target_user_id: Option<Uuid>,
     request: RotateSpaceKeyRequest,
 ) -> Result<u32, ApiError> {
-    let actor_id = authorize_session(state, headers).await?;
+    let actor_id = authorize_admitted(state, admitted).await?;
     if space_id.is_nil()
         || request.rotation_id.is_nil()
         || target_user_id.is_some_and(|user_id| user_id.is_nil())
@@ -245,6 +362,13 @@ async fn rotate_space_key(
     if request.new_encrypted_metadata.is_empty() || request.new_encrypted_metadata.len() > 64 * 1024
     {
         return Err(bad_request("new encrypted space metadata has invalid size"));
+    }
+    if request
+        .remaining_device_packages
+        .iter()
+        .any(|package| package.encrypted_key_package.len() > DEVICE_KEY_PACKAGE_MAX_BYTES)
+    {
+        return Err(bad_request(DEVICE_KEY_PACKAGE_TOO_LARGE));
     }
     if request.remaining_device_packages.iter().any(|package| {
         package.device_id.is_nil()
@@ -302,7 +426,19 @@ async fn rotate_space_key(
         return Err(bad_request("quarantined snapshot streams are invalid"));
     }
 
-    let request_hash = rotation_request_hash(space_id, target_user_id, &request);
+    // Hashing and checking up to 25 MiB of snapshots is CPU work: it runs on
+    // the blocking pool, not on the threads that serve other requests.
+    let request = Arc::new(request);
+    let request_hash = {
+        let request = request.clone();
+        let slot = slot.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            rotation_request_hash(space_id, target_user_id, &request)
+        })
+        .await
+        .map_err(internal_error)?
+    };
     match repositories::check_rotation_retry(
         &state.pool,
         actor_id,
@@ -313,7 +449,7 @@ async fn rotate_space_key(
         &request_hash,
     )
     .await
-    .map_err(internal_error)?
+    .map_err(database_error)?
     {
         repositories::RotationRetryResult::Committed => {
             return Ok(request.new_key_epoch);
@@ -327,25 +463,32 @@ async fn rotate_space_key(
         repositories::RotationRetryResult::NotFound => {}
     }
 
-    for snapshot in &request.snapshots {
-        let authorization = crate::features::operations::repositories::load_append_authorization(
-            &state.pool,
-            actor_id,
-            snapshot,
-        )
+    // Signatures are checked before the transaction, so no lock is held
+    // while they are; the transaction then locks the authors and requires
+    // the very keys checked here.
+    let mut authors = request
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.author_device_id)
+        .collect::<Vec<_>>();
+    authors.sort_unstable();
+    authors.dedup();
+    let signers = repositories::load_rotation_signers(&state.pool, actor_id, space_id, &authors)
         .await
-        .map_err(internal_error)?
-        .ok_or_else(|| unauthorized("snapshot author device is not active"))?;
-        if !authorization.can_write || authorization.current_key_epoch != request.expected_key_epoch
-        {
-            return Err(conflict("snapshot author authorization or epoch changed"));
-        }
-        snapshot
-            .verify(&authorization.signing_public_key)
-            .map_err(|_| bad_request("rotation snapshot signature is invalid"))?;
-    }
+        .map_err(database_error)?;
+    let signers = {
+        let request = request.clone();
+        let slot = slot.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            verify_rotation_snapshots(&request.snapshots, &signers).map(|()| signers)
+        })
+        .await
+        .map_err(internal_error)??
+    };
 
     use repositories::RevokeMemberResult;
+    let limits = StorageLimits::effective(state).await?;
     match repositories::revoke_member_and_rotate(
         &state.pool,
         repositories::MemberRotation {
@@ -362,10 +505,12 @@ async fn rotate_space_key(
             snapshots: &request.snapshots,
             quarantined_streams: &request.quarantined_streams,
             request_hash: &request_hash,
+            signers: &signers,
+            limits: &limits,
         },
     )
     .await
-    .map_err(internal_error)?
+    .map_err(database_error)?
     {
         RevokeMemberResult::Revoked | RevokeMemberResult::AlreadyRevoked => {
             Ok(request.new_key_epoch)
@@ -377,10 +522,34 @@ async fn rotate_space_key(
         }
         RevokeMemberResult::TargetNotFound => Err(bad_request("active member not found")),
         RevokeMemberResult::CannotRevokeOwner => Err(bad_request("space owner cannot be revoked")),
+        RevokeMemberResult::QuotaExceeded => Err(quota_exceeded(
+            "the encrypted log would pass its soft storage limit; free space before inviting",
+        )),
+        RevokeMemberResult::RemovalTooLarge => Err(removal_too_large(
+            "the removal's snapshots do not fit the storage limits; repeat it without snapshots, \
+             naming every stream as quarantined",
+        )),
         RevokeMemberResult::PackageCoverageMismatch => Err(bad_request(
             "new epoch must cover every remaining device, recovery identity, and active stream",
         )),
     }
+}
+
+/// Checks every snapshot against the signing key of its author. An author
+/// missing from `signers` is not an active device of the caller in the space.
+fn verify_rotation_snapshots(
+    snapshots: &[crypto_core_lib::operation_envelope::OperationEnvelopeV1],
+    signers: &HashMap<Uuid, Vec<u8>>,
+) -> Result<(), ApiError> {
+    for snapshot in snapshots {
+        let signing_public_key = signers
+            .get(&snapshot.author_device_id)
+            .ok_or_else(|| unauthorized("snapshot author device is not active"))?;
+        snapshot
+            .verify(signing_public_key)
+            .map_err(|_| bad_request("rotation snapshot signature is invalid"))?;
+    }
+    Ok(())
 }
 
 fn validate_rotation_snapshots(
@@ -482,26 +651,55 @@ fn rotation_request_hash(
     hasher.finalize().into()
 }
 
+/// Bytes the MessagePack encoding of one `SpaceSummary` takes besides its
+/// metadata and key packages (`a_space_list_estimate_bounds_its_encoding`).
+pub(crate) const SPACE_ENCODING_BOUND: u64 = 1024;
+/// Bytes one `DeviceKeyPackage` takes besides its package.
+pub(crate) const PACKAGE_ENCODING_BOUND: u64 = 256;
+/// Bytes a list response takes besides its spaces.
+pub(crate) const SPACE_LIST_ENCODING_BOUND: u64 = 64;
+
+/// An upper bound of a space list's encoded size.
+pub(crate) fn space_list_estimate(size: &repositories::SpaceListSize) -> u64 {
+    // An empty list encodes in under `EMPTY_BODY_BYTES` and costs nothing.
+    if size.spaces == 0 {
+        return 0;
+    }
+    size.payload_bytes
+        .saturating_add(size.spaces.saturating_mul(SPACE_ENCODING_BOUND))
+        .saturating_add(size.packages.saturating_mul(PACKAGE_ENCODING_BOUND))
+        .saturating_add(SPACE_LIST_ENCODING_BOUND)
+}
+
+/// A list of spaces under the response budget (`platform::response_budget`):
+/// it carries the metadata of every listed space and the caller's key
+/// packages of every epoch.
 pub(crate) async fn list(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListSpacesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let spaces = repositories::list_spaces(&state.pool, user_id)
-        .await
-        .map_err(internal_error)?;
-    Ok(ListSpacesResponse { spaces })
+    list: repositories::SpaceList,
+) -> Response {
+    match list_spaces(state, headers, list).await {
+        Ok((hold, spaces)) => framed_msgpack(state, hold, ListSpacesResponse { spaces }),
+        Err(error) => with_retry_after(error),
+    }
 }
 
-pub(crate) async fn list_trash(
+async fn list_spaces(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListSpacesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let spaces = repositories::list_trashed_spaces(&state.pool, user_id)
+    list: repositories::SpaceList,
+) -> Result<(ResponseHold, Vec<SpaceSummary>), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_read_slot(state, &principal)?;
+    let limits = StorageLimits::effective(state).await?;
+    let mut read = repositories::open_space_list(&state.pool, principal.user_id, list)
         .await
         .map_err(internal_error)?;
-    Ok(ListSpacesResponse { spaces })
+    let size = read.size().await.map_err(internal_error)?;
+    let hold = slot.reserve(state, space_list_estimate(&size))?;
+    let spaces = read.fetch(&limits).await.map_err(internal_error)?;
+    Ok((hold, spaces))
 }
 
 pub(crate) async fn move_to_trash(
@@ -537,6 +735,60 @@ pub(crate) async fn restore_from_trash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The permits a space list takes cover its encoding.
+    #[test]
+    fn a_space_list_estimate_bounds_its_encoding() {
+        use crate::features::{
+            common::{encode_msgpack, storage::StorageUsage},
+            spaces::dto::{DeviceKeyPackage, ListSpacesResponse, SpaceRole, SpaceSummary},
+        };
+        let package = |bytes: usize| DeviceKeyPackage {
+            device_id: Uuid::max(),
+            key_epoch: u32::MAX,
+            encrypted_key_package: vec![0xff; bytes],
+        };
+        let space = |metadata: usize, packages: Vec<DeviceKeyPackage>| SpaceSummary {
+            space_id: Uuid::max(),
+            workspace_id: Uuid::max(),
+            role: SpaceRole::Editor,
+            key_epoch: u32::MAX,
+            history_start_seq: u64::MAX,
+            current_state_start_seq: u64::MAX,
+            encrypted_metadata: vec![0xff; metadata],
+            device_key_packages: packages,
+            created_at_unix_ms: i64::MIN,
+            storage: StorageUsage::new(u64::MAX, u64::MAX, u64::MAX, u64::MAX, true),
+        };
+        for (spaces, packages, metadata, package_bytes) in [
+            (0, 0, 0, 0),
+            (1, 0, 1, 0),
+            (3, 2, 300, 70_000),
+            (50, 5, 70_000, 300),
+        ] {
+            let list = ListSpacesResponse {
+                spaces: (0..spaces)
+                    .map(|_| {
+                        space(
+                            metadata,
+                            (0..packages).map(|_| package(package_bytes)).collect(),
+                        )
+                    })
+                    .collect(),
+            };
+            let size = repositories::SpaceListSize {
+                spaces: spaces as u64,
+                packages: (spaces * packages) as u64,
+                payload_bytes: (spaces * (metadata + packages * package_bytes)) as u64,
+            };
+            let encoded = encode_msgpack(&list).unwrap().len() as u64;
+            assert!(
+                encoded <= crate::platform::response_budget::body_bound(space_list_estimate(&size)),
+                "{size:?}: {encoded} > {}",
+                space_list_estimate(&size)
+            );
+        }
+    }
     use crate::features::spaces::dto::{DeviceKeyPackage, MemberRecoveryKeyPackage};
     use crypto_core_lib::operation_envelope::{
         EnvelopeCipherSuite, EnvelopeKind, OperationEnvelopeV1,

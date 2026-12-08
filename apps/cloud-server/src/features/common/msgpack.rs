@@ -2,13 +2,14 @@
 
 use axum::{
     body::Bytes,
-    extract::{FromRequest, Request},
+    extract::{FromRequest, Request, rejection::BytesRejection},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use tower_http::timeout::TimeoutError;
 
-use super::{ApiError, ErrorResponse};
+use super::{ApiError, ErrorResponse, payload_too_large, request_timeout};
 
 /// MessagePack request/response wrapper used by binary-heavy endpoints.
 #[derive(Debug)]
@@ -17,7 +18,7 @@ pub struct MsgPack<T>(pub T);
 impl<S, T> FromRequest<S> for MsgPack<T>
 where
     S: Send + Sync,
-    Bytes: FromRequest<S>,
+    Bytes: FromRequest<S, Rejection = BytesRejection>,
     T: DeserializeOwned,
 {
     type Rejection = ApiError;
@@ -38,15 +39,9 @@ where
                 )),
             ));
         }
-        let bytes = Bytes::from_request(req, state).await.map_err(|_error| {
-            (
-                StatusCode::BAD_REQUEST,
-                MsgPack(ErrorResponse::new(
-                    "invalid_request",
-                    "invalid msgpack request body",
-                )),
-            )
-        })?;
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(body_rejection)?;
 
         let mut deserializer = rmp_serde::Deserializer::new(bytes.as_ref()).with_human_readable();
         let value = T::deserialize(&mut deserializer).map_err(|_error| {
@@ -71,19 +66,48 @@ where
     }
 }
 
+/// Maps a failed body read: a read deadline (`TimeoutError` of the request
+/// guard's body wrappers, somewhere in the error's sources) is 408, a body
+/// over the route's limit 413, anything else 400.
+fn body_rejection(rejection: BytesRejection) -> ApiError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&rejection);
+    while let Some(error) = source {
+        if error.is::<TimeoutError>() {
+            return request_timeout();
+        }
+        source = error.source();
+    }
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return payload_too_large("request body exceeds this endpoint's limit");
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        MsgPack(ErrorResponse::new(
+            "invalid_request",
+            "invalid msgpack request body",
+        )),
+    )
+}
+
+/// Encodes a response body as every response is encoded: a map per struct,
+/// UUIDs as strings, bytes as MessagePack binaries.
+pub(crate) fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+    let mut body = Vec::new();
+    value.serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )?;
+    Ok(body)
+}
+
 impl<T> IntoResponse for MsgPack<T>
 where
     T: Serialize,
 {
     fn into_response(self) -> Response {
-        let mut body = Vec::new();
-        let result = self.0.serialize(
-            &mut rmp_serde::Serializer::new(&mut body)
-                .with_struct_map()
-                .with_human_readable(),
-        );
-        match result {
-            Ok(()) => (
+        match encode_msgpack(&self.0) {
+            Ok(body) => (
                 [(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/msgpack"),
@@ -181,5 +205,42 @@ mod tests {
             .await
             .expect_err("trailing value is rejected");
         assert_eq!(rejection.0, StatusCode::BAD_REQUEST);
+    }
+
+    fn msgpack_request(body: Body) -> Request<Body> {
+        Request::builder()
+            .header(header::CONTENT_TYPE, "application/msgpack")
+            .body(body)
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_body_that_times_out_is_408_not_400() {
+        use futures_util::StreamExt;
+        let stalled = futures_util::stream::once(async {
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(&[0x92]))
+        })
+        .chain(futures_util::stream::pending());
+        let body = tower_http::timeout::TimeoutBody::new(
+            std::time::Duration::from_millis(50),
+            Body::from_stream(stalled),
+        );
+        let rejection =
+            MsgPack::<BrowserContract>::from_request(msgpack_request(Body::new(body)), &())
+                .await
+                .expect_err("a stalled body is refused");
+        assert_eq!(rejection.0, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(rejection.1.0.code, "request_timeout");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_413_not_400() {
+        // Above axum's default 2 MiB body limit.
+        let body = Body::from(vec![0_u8; 3 * 1024 * 1024]);
+        let rejection = MsgPack::<BrowserContract>::from_request(msgpack_request(body), &())
+            .await
+            .expect_err("an oversized body is refused");
+        assert_eq!(rejection.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(rejection.1.0.code, "payload_too_large");
     }
 }

@@ -10,6 +10,10 @@ use crate::platform::state::AppState;
 
 use super::handlers;
 
+/// Largest body of a key rotation or member removal; the request guard
+/// refuses a larger declared `Content-Length` before reading it.
+pub(crate) const ROTATION_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/spaces", post(handlers::create).get(handlers::list))
@@ -27,7 +31,7 @@ pub fn router() -> Router<AppState> {
         .route("/spaces/{space_id}/devices", get(handlers::list_devices))
         .route(
             "/spaces/{space_id}/rotate-key",
-            post(handlers::rotate_key).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(handlers::rotate_key).layer(DefaultBodyLimit::max(ROTATION_BODY_LIMIT)),
         )
         .route(
             "/spaces/{space_id}/device-key-packages",
@@ -39,6 +43,6 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/spaces/{space_id}/members/{user_id}/revoke",
-            post(handlers::revoke_member).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(handlers::revoke_member).layer(DefaultBodyLimit::max(ROTATION_BODY_LIMIT)),
         )
 }

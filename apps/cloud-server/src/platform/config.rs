@@ -2,8 +2,103 @@
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
-use std::env;
+use std::{env, time::Duration};
 use url::Host;
+
+/// How long a request body may take to arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyTimeouts {
+    /// Longest pause between two parts of a body, on every route.
+    pub idle: Duration,
+    /// Whole body of a route outside the large ones.
+    pub small_total: Duration,
+    /// Ceiling of the whole-body deadline of a large route.
+    pub max_total: Duration,
+}
+
+/// Base of a large route's whole-body deadline, before its size share.
+const LARGE_BODY_BASE: Duration = Duration::from_secs(90);
+/// The slowest link a large upload is planned for: 1 Mbit/s, 125 000 B/s,
+/// that is 8 microseconds per byte.
+const LARGE_BODY_MICROS_PER_BYTE: u64 = 8;
+/// A response's floor: 40 000 B/s.
+const RESPONSE_MICROS_PER_BYTE: u64 = 25;
+/// A body of at most this many bytes gets `small_total` on a large route too:
+/// at 70 kbit/s it arrives within 30 s.
+pub const SMALL_BODY_THRESHOLD: u64 = 256 * 1024;
+
+impl BodyTimeouts {
+    /// The whole-body deadline of a large transfer: 90 s plus the body's time
+    /// at 125 000 B/s, at most `max_total`.
+    pub fn large_body_deadline(&self, content_length: u64) -> Duration {
+        let transfer =
+            Duration::from_micros(content_length.saturating_mul(LARGE_BODY_MICROS_PER_BYTE));
+        LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
+    }
+
+    /// The whole-body deadline of a framed response: 90 s plus its time at
+    /// 40 000 B/s, at most `max_total`. With the default 660 s cap, the
+    /// largest rotation row (about 26 MiB) must be taken at about 330 kbit/s
+    /// on average.
+    pub fn response_deadline(&self, length: u64) -> Duration {
+        let transfer = Duration::from_micros(length.saturating_mul(RESPONSE_MICROS_PER_BYTE));
+        LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
+    }
+
+    /// The whole-body deadline of a request on a large route, by its declared
+    /// length: `small_total` up to `SMALL_BODY_THRESHOLD`, else
+    /// `large_body_deadline`.
+    pub fn request_deadline(&self, content_length: u64) -> Duration {
+        if content_length <= SMALL_BODY_THRESHOLD {
+            self.small_total
+        } else {
+            self.large_body_deadline(content_length)
+        }
+    }
+}
+
+/// What one session or one account may hold of the response budget of the
+/// large reads (`GET /operations`, `/spaces`, `/spaces/trash` and the lists
+/// that `platform::response_budget` names).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadShares {
+    /// Large reads in flight per session, from before the query until the
+    /// last frame of the response is accepted.
+    pub per_session: u32,
+    /// Response bytes in flight per account, all its sessions together.
+    pub account_bytes: u64,
+}
+
+/// The largest `KAMORI_MAX_OPERATION_BYTES`: the append route's body limit is
+/// this plus the envelope's encoding, fixed at build time.
+pub const MAX_OPERATION_BYTES_CEILING: u64 = 1024 * 1024;
+
+/// A positive integer setting, `default` when unset.
+fn positive(raw: Option<&str>, default: u64, name: &str) -> Result<u64> {
+    let value = match raw {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("{name} must be a positive integer"))?,
+        None => default,
+    };
+    if value == 0 {
+        bail!("{name} must be a positive integer");
+    }
+    Ok(value)
+}
+
+/// What one session or one account may hold of the process's large-request
+/// budget at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LargeRequestShares {
+    /// Large requests in flight per session.
+    pub per_session: u32,
+    /// Large requests in flight per account, all its sessions together.
+    pub per_account: u32,
+    /// Declared body bytes in flight per account.
+    pub account_bytes: u64,
+}
 
 #[derive(Clone)]
 /// Runtime configuration values.
@@ -66,6 +161,8 @@ pub struct Config {
     pub valkey_key_prefix: String,
     /// Valkey default TTL in seconds.
     pub valkey_ttl_seconds: u64,
+    /// How long a stopping node waits for requests in flight, in seconds (1-120).
+    pub shutdown_grace_seconds: u64,
     /// Maximum authentication requests per source IP per minute.
     pub auth_rate_limit_per_minute: u64,
     /// Maximum total API requests per source IP per minute.
@@ -92,18 +189,32 @@ pub struct Config {
     pub beta_account_limit: u64,
     /// Maximum normal encrypted operation payload.
     pub max_operation_bytes: u64,
-    /// Maximum encrypted snapshot payload.
-    pub max_snapshot_bytes: u64,
     /// Maximum encoded bytes returned by one operation-log page.
     pub max_operation_page_bytes: u64,
     /// Maximum operation-log bytes charged to one security space.
     pub space_operation_storage_bytes: u64,
     /// Maximum operation-log bytes charged to one account.
     pub account_operation_storage_bytes: u64,
+    /// Most spaces one account may own, those in the trash included
+    /// (`KAMORI_MAX_SPACES_PER_ACCOUNT`).
+    pub max_spaces_per_account: u64,
     /// Maximum concurrent large authenticated request bodies per process.
     pub max_concurrent_large_requests: u64,
     /// Maximum aggregate bytes admitted for large request bodies per process.
     pub max_inflight_request_bytes: u64,
+    /// One session's and one account's caps within the large-request budget.
+    pub large_request_shares: LargeRequestShares,
+    /// Maximum aggregate bytes of large-read responses per process.
+    pub max_inflight_response_bytes: u64,
+    /// One session's and one account's caps within the response budget.
+    pub read_shares: ReadShares,
+    /// Maximum key rotations per process whose bodies are read or processed.
+    pub max_concurrent_rotations: u64,
+    /// Request body read deadlines.
+    pub body_timeouts: BodyTimeouts,
+    /// A connection whose socket takes no byte of a pending write for this
+    /// long is closed (`platform::idle_write`).
+    pub idle_write_timeout: Duration,
     /// Maximum padded ciphertext blob size.
     pub max_blob_bytes: u64,
     /// Maximum stored ciphertext charged to an owning account.
@@ -245,6 +356,182 @@ impl Config {
             bail!("{name} must be > 0");
         }
         Ok(value)
+    }
+
+    /// `KAMORI_MAX_SPACES_PER_ACCOUNT`: 500 when unset, 1 to 100 000.
+    pub(crate) fn parse_max_spaces_per_account(raw: Option<&str>) -> Result<u64> {
+        const NAME: &str = "KAMORI_MAX_SPACES_PER_ACCOUNT";
+        let value = match raw {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("{NAME} must be an integer from 1 to 100000"))?,
+            None => 500,
+        };
+        if !(1..=100_000).contains(&value) {
+            bail!("{NAME} must be an integer from 1 to 100000");
+        }
+        Ok(value)
+    }
+
+    /// `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS`: 30 when unset, 5 to 300.
+    pub(crate) fn parse_idle_write_timeout(raw: Option<&str>) -> Result<Duration> {
+        const NAME: &str = "KAMORI_IDLE_WRITE_TIMEOUT_SECONDS";
+        let seconds = match raw {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("{NAME} must be an integer from 5 to 300"))?,
+            None => 30,
+        };
+        if !(5..=300).contains(&seconds) {
+            bail!("{NAME} must be an integer from 5 to 300");
+        }
+        Ok(Duration::from_secs(seconds))
+    }
+
+    /// `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, `KAMORI_SMALL_BODY_TIMEOUT_SECONDS`
+    /// and `KAMORI_MAX_BODY_TIMEOUT_SECONDS`: 30, 30 and 660 when unset.
+    pub(crate) fn parse_body_timeouts(
+        idle: Option<&str>,
+        small_total: Option<&str>,
+        max_total: Option<&str>,
+    ) -> Result<BodyTimeouts> {
+        let seconds = |raw: Option<&str>, default: u64, name: &str| -> Result<Duration> {
+            let value = match raw {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("{name} must be a positive integer"))?,
+                None => default,
+            };
+            if value == 0 {
+                bail!("{name} must be a positive integer");
+            }
+            Ok(Duration::from_secs(value))
+        };
+        let timeouts = BodyTimeouts {
+            idle: seconds(idle, 30, "KAMORI_BODY_IDLE_TIMEOUT_SECONDS")?,
+            small_total: seconds(small_total, 30, "KAMORI_SMALL_BODY_TIMEOUT_SECONDS")?,
+            max_total: seconds(max_total, 660, "KAMORI_MAX_BODY_TIMEOUT_SECONDS")?,
+        };
+        if timeouts.idle > timeouts.small_total || timeouts.small_total > timeouts.max_total {
+            bail!(
+                "body timeouts must be ordered: KAMORI_BODY_IDLE_TIMEOUT_SECONDS <= \
+                 KAMORI_SMALL_BODY_TIMEOUT_SECONDS <= KAMORI_MAX_BODY_TIMEOUT_SECONDS"
+            );
+        }
+        Ok(timeouts)
+    }
+
+    /// An operation must fit a page, and a space's log limit may not exceed
+    /// its account's.
+    pub(crate) fn validate_operation_limits(
+        max_operation_bytes: u64,
+        max_operation_page_bytes: u64,
+        space_operation_storage_bytes: u64,
+        account_operation_storage_bytes: u64,
+    ) -> Result<()> {
+        if max_operation_bytes > max_operation_page_bytes
+            || space_operation_storage_bytes > account_operation_storage_bytes
+        {
+            bail!("operation, page, space, and account limits must be monotonically increasing");
+        }
+        if max_operation_bytes > MAX_OPERATION_BYTES_CEILING {
+            bail!(
+                "KAMORI_MAX_OPERATION_BYTES must not exceed {MAX_OPERATION_BYTES_CEILING}: the \
+                 append route's body limit is built for it"
+            );
+        }
+        Ok(())
+    }
+
+    /// `KAMORI_MAX_INFLIGHT_RESPONSE_BYTES`, `KAMORI_MAX_READS_PER_SESSION`
+    /// and `KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES`: 96 MiB, 4 and 40 MiB
+    /// when unset. An account's share holds the largest page, so every page
+    /// can be served, and fits the process's budget.
+    pub(crate) fn parse_read_budget(
+        total: Option<&str>,
+        per_session: Option<&str>,
+        account_bytes: Option<&str>,
+        largest_page: u64,
+    ) -> Result<(u64, ReadShares)> {
+        let total = positive(
+            total,
+            96 * 1024 * 1024,
+            "KAMORI_MAX_INFLIGHT_RESPONSE_BYTES",
+        )?;
+        let per_session = positive(per_session, 4, "KAMORI_MAX_READS_PER_SESSION")?;
+        let account_bytes = positive(
+            account_bytes,
+            40 * 1024 * 1024,
+            "KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES",
+        )?;
+        if total > 4 * 1024 * 1024 * 1024 || per_session > 1024 {
+            bail!("response budget limits exceed their safety ceilings");
+        }
+        if account_bytes < largest_page || account_bytes > total {
+            bail!(
+                "KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES must hold the largest page \
+                 ({largest_page}) and not exceed KAMORI_MAX_INFLIGHT_RESPONSE_BYTES"
+            );
+        }
+        Ok((
+            total,
+            ReadShares {
+                per_session: u32::try_from(per_session)?,
+                account_bytes,
+            },
+        ))
+    }
+
+    /// `KAMORI_MAX_LARGE_REQUESTS_PER_SESSION`, `KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT`
+    /// and `KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES`: 2, 8 and 40 MiB when
+    /// unset. Ordered per session <= per account <= the process's count, and
+    /// an account's bytes hold the largest body and fit the process's budget.
+    pub(crate) fn parse_large_request_shares(
+        per_session: Option<&str>,
+        per_account: Option<&str>,
+        account_bytes: Option<&str>,
+        max_concurrent_large_requests: u64,
+        max_inflight_request_bytes: u64,
+        largest_body: u64,
+    ) -> Result<LargeRequestShares> {
+        let per_session = positive(per_session, 2, "KAMORI_MAX_LARGE_REQUESTS_PER_SESSION")?;
+        let per_account = positive(per_account, 8, "KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT")?;
+        let account_bytes = positive(
+            account_bytes,
+            40 * 1024 * 1024,
+            "KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES",
+        )?;
+        if per_session > per_account || per_account > max_concurrent_large_requests {
+            bail!(
+                "large request caps must be ordered: KAMORI_MAX_LARGE_REQUESTS_PER_SESSION <= \
+                 KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT <= KAMORI_MAX_CONCURRENT_LARGE_REQUESTS"
+            );
+        }
+        if account_bytes < largest_body || account_bytes > max_inflight_request_bytes {
+            bail!(
+                "KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES must hold the largest request body \
+                 ({largest_body}) and not exceed KAMORI_MAX_INFLIGHT_REQUEST_BYTES"
+            );
+        }
+        Ok(LargeRequestShares {
+            per_session: u32::try_from(per_session)?,
+            per_account: u32::try_from(per_account)?,
+            account_bytes,
+        })
+    }
+
+    /// `KAMORI_SHUTDOWN_GRACE_SECONDS`: 1 to 120, 20 when unset.
+    pub(crate) fn parse_shutdown_grace(raw: Option<&str>) -> Result<u64> {
+        let Some(raw) = raw else {
+            return Ok(20);
+        };
+        match raw.trim().parse::<u64>() {
+            Ok(value) if (1..=120).contains(&value) => Ok(value),
+            _ => bail!("KAMORI_SHUTDOWN_GRACE_SECONDS must be an integer from 1 to 120"),
+        }
     }
 
     fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
@@ -425,6 +712,8 @@ impl Config {
         let valkey_key_prefix =
             env::var("KAMORI_VALKEY_KEY_PREFIX").unwrap_or_else(|_| "kamori:".to_string());
         let valkey_ttl_seconds = Self::parse_positive_u64_env("KAMORI_VALKEY_TTL_SECONDS", 300)?;
+        let shutdown_grace_seconds =
+            Self::parse_shutdown_grace(env::var("KAMORI_SHUTDOWN_GRACE_SECONDS").ok().as_deref())?;
         let auth_rate_limit_per_minute =
             Self::parse_positive_u64_env("KAMORI_AUTH_RATE_LIMIT_PER_MINUTE", 30)?;
         let api_rate_limit_per_minute =
@@ -470,24 +759,23 @@ impl Config {
         let beta_account_limit = Self::parse_positive_u64_env("KAMORI_BETA_ACCOUNT_LIMIT", 1_000)?;
         let max_operation_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_OPERATION_BYTES", 1024 * 1024)?;
-        let max_snapshot_bytes =
-            Self::parse_positive_u64_env("KAMORI_MAX_SNAPSHOT_BYTES", 4 * 1024 * 1024)?;
         let max_operation_page_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_OPERATION_PAGE_BYTES", 8 * 1024 * 1024)?;
         let space_operation_storage_bytes =
             Self::parse_positive_u64_env("KAMORI_SPACE_OPERATION_STORAGE_BYTES", 250_000_000)?;
         let account_operation_storage_bytes =
             Self::parse_positive_u64_env("KAMORI_ACCOUNT_OPERATION_STORAGE_BYTES", 1_000_000_000)?;
-        if max_operation_bytes > max_snapshot_bytes
-            || max_snapshot_bytes > max_operation_page_bytes
-            || space_operation_storage_bytes > account_operation_storage_bytes
-        {
-            bail!(
-                "operation, snapshot, page, space, and account limits must be monotonically increasing"
-            );
-        }
+        Self::validate_operation_limits(
+            max_operation_bytes,
+            max_operation_page_bytes,
+            space_operation_storage_bytes,
+            account_operation_storage_bytes,
+        )?;
+        let max_spaces_per_account = Self::parse_max_spaces_per_account(
+            env::var("KAMORI_MAX_SPACES_PER_ACCOUNT").ok().as_deref(),
+        )?;
         let max_concurrent_large_requests =
-            Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_LARGE_REQUESTS", 16)?;
+            Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_LARGE_REQUESTS", 64)?;
         let max_inflight_request_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_INFLIGHT_REQUEST_BYTES", 128 * 1024 * 1024)?;
         if max_concurrent_large_requests > 1024
@@ -495,6 +783,49 @@ impl Config {
         {
             bail!("large request process limits exceed their safety ceilings");
         }
+        let large_request_shares = Self::parse_large_request_shares(
+            env::var("KAMORI_MAX_LARGE_REQUESTS_PER_SESSION")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES")
+                .ok()
+                .as_deref(),
+            max_concurrent_large_requests,
+            max_inflight_request_bytes,
+            crate::platform::request_guard::largest_request_body(),
+        )?;
+        let (max_inflight_response_bytes, read_shares) = Self::parse_read_budget(
+            env::var("KAMORI_MAX_INFLIGHT_RESPONSE_BYTES")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_READS_PER_SESSION").ok().as_deref(),
+            env::var("KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES")
+                .ok()
+                .as_deref(),
+            crate::features::operations::services::largest_page_estimate(max_operation_page_bytes),
+        )?;
+        let max_concurrent_rotations =
+            Self::parse_positive_u64_env("KAMORI_MAX_CONCURRENT_ROTATIONS", 2)?;
+        if max_concurrent_rotations > max_concurrent_large_requests {
+            bail!(
+                "KAMORI_MAX_CONCURRENT_ROTATIONS cannot exceed KAMORI_MAX_CONCURRENT_LARGE_REQUESTS"
+            );
+        }
+        let body_timeouts = Self::parse_body_timeouts(
+            env::var("KAMORI_BODY_IDLE_TIMEOUT_SECONDS").ok().as_deref(),
+            env::var("KAMORI_SMALL_BODY_TIMEOUT_SECONDS")
+                .ok()
+                .as_deref(),
+            env::var("KAMORI_MAX_BODY_TIMEOUT_SECONDS").ok().as_deref(),
+        )?;
+        let idle_write_timeout = Self::parse_idle_write_timeout(
+            env::var("KAMORI_IDLE_WRITE_TIMEOUT_SECONDS")
+                .ok()
+                .as_deref(),
+        )?;
         let max_blob_bytes =
             Self::parse_positive_u64_env("KAMORI_MAX_BLOB_BYTES", 25 * 1024 * 1024)?;
         let account_storage_bytes =
@@ -644,6 +975,7 @@ impl Config {
             valkey_url,
             valkey_key_prefix,
             valkey_ttl_seconds,
+            shutdown_grace_seconds,
             auth_rate_limit_per_minute,
             api_rate_limit_per_minute,
             session_rate_limit_units_per_minute,
@@ -657,12 +989,18 @@ impl Config {
             registration_enabled,
             beta_account_limit,
             max_operation_bytes,
-            max_snapshot_bytes,
             max_operation_page_bytes,
             space_operation_storage_bytes,
             account_operation_storage_bytes,
+            max_spaces_per_account,
             max_concurrent_large_requests,
             max_inflight_request_bytes,
+            large_request_shares,
+            max_inflight_response_bytes,
+            read_shares,
+            max_concurrent_rotations,
+            body_timeouts,
+            idle_write_timeout,
             max_blob_bytes,
             account_storage_bytes,
             owner_monthly_egress_bytes,
@@ -687,6 +1025,260 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn operation_bytes_must_still_fit_a_page() {
+        let check = Config::validate_operation_limits;
+        assert!(check(1024, 8192, 100, 200).is_ok());
+        assert!(check(8192, 8192, 100, 200).is_ok());
+        assert!(check(8193, 8192, 100, 200).is_err());
+        assert!(check(1024, 8192, 201, 200).is_err());
+    }
+
+    #[test]
+    fn operation_bytes_may_not_exceed_the_append_route_ceiling() {
+        let check = Config::validate_operation_limits;
+        let ceiling = super::MAX_OPERATION_BYTES_CEILING;
+        assert_eq!(ceiling, 1024 * 1024, "the deployed value must stay allowed");
+        assert!(check(ceiling, 8 * ceiling, 100, 200).is_ok());
+        assert!(check(ceiling + 1, 8 * ceiling, 100, 200).is_err());
+    }
+
+    #[test]
+    fn large_request_shares_are_ordered_and_hold_the_largest_body() {
+        use super::LargeRequestShares;
+        const MIB: u64 = 1024 * 1024;
+        let parse = |session, account, bytes| {
+            Config::parse_large_request_shares(session, account, bytes, 64, 128 * MIB, 32 * MIB)
+        };
+        assert_eq!(
+            parse(None, None, None).unwrap(),
+            LargeRequestShares {
+                per_session: 2,
+                per_account: 8,
+                account_bytes: 40 * MIB,
+            }
+        );
+        assert_eq!(
+            parse(Some("1"), Some("1"), Some("33554432")).unwrap(),
+            LargeRequestShares {
+                per_session: 1,
+                per_account: 1,
+                account_bytes: 32 * MIB,
+            }
+        );
+        for (session, account, bytes) in [
+            // A session may not hold more than its account.
+            (Some("3"), Some("2"), None),
+            // An account may not hold more than the process.
+            (None, Some("65"), None),
+            // An account must be able to send the largest body.
+            (None, None, Some("33554431")),
+            // And may not hold more than the process's budget.
+            (None, None, Some("134217729")),
+            (Some("0"), None, None),
+            (None, Some("0"), None),
+            (None, None, Some("0")),
+            (Some("two"), None, None),
+            (None, None, Some("-1")),
+        ] {
+            assert!(
+                parse(session, account, bytes).is_err(),
+                "{session:?} {account:?} {bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_read_budget_holds_the_largest_page() {
+        use super::ReadShares;
+        const MIB: u64 = 1024 * 1024;
+        let largest_page = 26 * MIB;
+        let parse = |total, session, account| {
+            Config::parse_read_budget(total, session, account, largest_page)
+        };
+        assert_eq!(
+            parse(None, None, None).unwrap(),
+            (
+                96 * MIB,
+                ReadShares {
+                    per_session: 4,
+                    account_bytes: 40 * MIB,
+                }
+            )
+        );
+        assert_eq!(
+            parse(Some("27262976"), Some("1"), Some("27262976")).unwrap(),
+            (
+                26 * MIB,
+                ReadShares {
+                    per_session: 1,
+                    account_bytes: 26 * MIB,
+                }
+            )
+        );
+        for (total, session, account) in [
+            // An account must be able to take the largest page.
+            (None, None, Some("27262975")),
+            // And may not hold more than the process's budget.
+            (Some("33554432"), None, None),
+            (Some("5000000000"), None, Some("33554432")),
+            (None, Some("1025"), None),
+            (Some("0"), None, None),
+            (None, Some("0"), None),
+            (None, None, Some("0")),
+            (Some("lots"), None, None),
+        ] {
+            assert!(
+                parse(total, session, account).is_err(),
+                "{total:?} {session:?} {account:?}"
+            );
+        }
+    }
+
+    /// A response is cut when slower than 40 000 B/s on average (about
+    /// 330 kbit/s for a 26 MiB row, with the 660 s cap), after 90 s of grace.
+    #[test]
+    fn a_response_deadline_allows_40_kb_per_second() {
+        use super::BodyTimeouts;
+        use std::time::Duration;
+        let timeouts = BodyTimeouts {
+            idle: Duration::from_secs(30),
+            small_total: Duration::from_secs(30),
+            max_total: Duration::from_secs(660),
+        };
+        assert_eq!(timeouts.response_deadline(0), Duration::from_secs(90));
+        assert_eq!(timeouts.response_deadline(40_000), Duration::from_secs(91));
+        assert_eq!(
+            timeouts.response_deadline(8 * 1024 * 1024),
+            Duration::from_micros(90_000_000 + 8 * 1024 * 1024 * 25)
+        );
+        assert_eq!(
+            timeouts.response_deadline(22_800_000),
+            Duration::from_secs(660)
+        );
+        assert_eq!(
+            timeouts.response_deadline(27_262_976),
+            Duration::from_secs(660)
+        );
+        assert_eq!(
+            timeouts.response_deadline(u64::MAX),
+            Duration::from_secs(660)
+        );
+        // Uploads keep their own formula.
+        assert_eq!(
+            timeouts.large_body_deadline(8 * 1024 * 1024),
+            Duration::from_micros(90_000_000 + 8 * 1024 * 1024 * 8)
+        );
+    }
+
+    #[test]
+    fn a_large_route_deadline_follows_the_declared_size_from_zero() {
+        use super::{BodyTimeouts, SMALL_BODY_THRESHOLD};
+        use std::time::Duration;
+        let timeouts = BodyTimeouts {
+            idle: Duration::from_secs(30),
+            small_total: Duration::from_secs(30),
+            max_total: Duration::from_secs(660),
+        };
+        assert_eq!(SMALL_BODY_THRESHOLD, 256 * 1024);
+        assert_eq!(timeouts.request_deadline(0), Duration::from_secs(30));
+        assert_eq!(timeouts.request_deadline(100), Duration::from_secs(30));
+        assert_eq!(
+            timeouts.request_deadline(SMALL_BODY_THRESHOLD),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            timeouts.request_deadline(SMALL_BODY_THRESHOLD + 1),
+            timeouts.large_body_deadline(SMALL_BODY_THRESHOLD + 1)
+        );
+        assert_eq!(
+            timeouts.request_deadline(26_214_400),
+            Duration::from_micros(299_715_200)
+        );
+    }
+
+    #[test]
+    fn shutdown_grace_must_be_between_1_and_120() {
+        assert_eq!(Config::parse_shutdown_grace(None).unwrap(), 20);
+        assert_eq!(Config::parse_shutdown_grace(Some("1")).unwrap(), 1);
+        assert_eq!(Config::parse_shutdown_grace(Some("120")).unwrap(), 120);
+        for bad in ["0", "121", "-1", "", "abc", "1.5"] {
+            assert!(Config::parse_shutdown_grace(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS`: 30 s when unset, 5 to 300 s.
+    #[test]
+    fn the_spaces_per_account_limit_is_1_to_100000() {
+        let parse = Config::parse_max_spaces_per_account;
+        assert_eq!(parse(None).unwrap(), 500);
+        assert_eq!(parse(Some("1")).unwrap(), 1);
+        assert_eq!(parse(Some(" 100000 ")).unwrap(), 100_000);
+        for raw in ["0", "100001", "-1", "", "many", "1.5"] {
+            let error = parse(Some(raw)).unwrap_err().to_string();
+            assert!(
+                error.contains("KAMORI_MAX_SPACES_PER_ACCOUNT"),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_idle_write_timeout_is_5_to_300_seconds() {
+        use std::time::Duration;
+        let parse = Config::parse_idle_write_timeout;
+        assert_eq!(parse(None).unwrap(), Duration::from_secs(30));
+        assert_eq!(parse(Some("5")).unwrap(), Duration::from_secs(5));
+        assert_eq!(parse(Some(" 300 ")).unwrap(), Duration::from_secs(300));
+        for raw in ["0", "4", "301", "-1", "", "thirty"] {
+            let error = parse(Some(raw)).unwrap_err().to_string();
+            assert!(
+                error.contains("KAMORI_IDLE_WRITE_TIMEOUT_SECONDS"),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_timeouts_must_be_ordered() {
+        use super::BodyTimeouts;
+        use std::time::Duration;
+        let parse = Config::parse_body_timeouts;
+        assert_eq!(
+            parse(None, None, None).unwrap(),
+            BodyTimeouts {
+                idle: Duration::from_secs(30),
+                small_total: Duration::from_secs(30),
+                max_total: Duration::from_secs(660),
+            }
+        );
+        assert_eq!(
+            parse(Some("1"), Some("3"), Some("3")).unwrap(),
+            BodyTimeouts {
+                idle: Duration::from_secs(1),
+                small_total: Duration::from_secs(3),
+                max_total: Duration::from_secs(3),
+            }
+        );
+        for (idle, small_total, max_total) in [
+            // The idle timeout may not exceed a whole-body deadline.
+            (Some("31"), None, None),
+            // A small route may not wait longer than a large one.
+            (None, Some("661"), None),
+            (Some("10"), Some("20"), Some("15")),
+            (Some("0"), None, None),
+            (None, Some("0"), None),
+            (None, None, Some("0")),
+            (Some("abc"), None, None),
+            (None, None, Some("-1")),
+        ] {
+            assert!(
+                parse(idle, small_total, max_total).is_err(),
+                "{idle:?} {small_total:?} {max_total:?}"
+            );
+        }
+    }
 
     #[test]
     fn cookie_names_accept_tokens_and_reject_header_delimiters() {

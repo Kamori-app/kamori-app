@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { get } from "svelte/store";
 
+import { RELOAD_TEXT } from "../engine/client.ts";
 import { clearNotifications, dismissNotification, notificationStore, notify } from "./notifications.ts";
 
 const messages = () => get(notificationStore).map((item) => item.message);
@@ -32,5 +33,19 @@ describe("the notifications", () => {
     notify("Sync failed: offline", { kind: "error", persistent: true });
     notify("Sync failed: offline", { kind: "error", persistent: true });
     expect(messages()).toEqual(["Sync failed: offline"]);
+  });
+
+  test("the_reload_notice_comes_back_once_after_it_was_dismissed", () => {
+    // The vault raises it; "Sync now" raises it again, which shows it once whether or
+    // not the user dismissed it.
+    const reload = () => notify(RELOAD_TEXT.en, { kind: "error", source: "Kamori", persistent: true });
+    reload();
+    reload();
+    expect(messages()).toEqual([RELOAD_TEXT.en]);
+    dismissNotification(get(notificationStore)[0].id);
+    expect(messages()).toEqual([]);
+    reload();
+    reload();
+    expect(messages()).toEqual([RELOAD_TEXT.en]);
   });
 });

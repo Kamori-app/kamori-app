@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     features::common::{ApiError, ErrorResponse, MsgPack},
-    platform::state::AppState,
+    platform::{state::AppState, state_store::StateStoreError},
 };
 
 pub(crate) const VERIFIED_CLIENT_IP_HEADER: &str = "x-kamori-verified-client-ip";
@@ -123,7 +123,9 @@ fn is_credential_endpoint(path: &str) -> bool {
         "/auth/signin/",
         "/auth/account-recovery/",
         "/auth/passkey/login/",
-        "/auth/device-authorization/",
+        "/auth/device-authorization/start",
+        "/auth/device-authorization/inspect",
+        "/auth/device-authorization/approve",
         "/auth/reauth/",
         "/auth/refresh",
         "/admin-api/bootstrap/",
@@ -131,6 +133,19 @@ fn is_credential_endpoint(path: &str) -> bool {
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))
+}
+
+/// The reply to a credential request's two counters, `[api, auth]`. Any other
+/// shape is a backend error, so the request takes the outage path (503, or
+/// unthrottled for `/auth/refresh`) instead of panicking (S3-SEC-10).
+fn credential_counts(counts: &[u64]) -> Result<(u64, u64), StateStoreError> {
+    match counts {
+        [api, auth] => Ok((*api, *auth)),
+        other => Err(StateStoreError::Backend(format!(
+            "expected 2 rate-limit counters, got {}",
+            other.len()
+        ))),
+    }
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
@@ -169,7 +184,9 @@ pub async fn enforce(State(state): State<AppState>, mut request: Request, next: 
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    if request.uri().path() == "/health/live" {
+    // Probes never wait on Valkey: liveness checks nothing, readiness checks
+    // PostgreSQL only.
+    if matches!(request.uri().path(), "/health/live" | "/health/ready") {
         return next.run(request).await;
     }
     let client_ip = resolve_client_ip(&request, &state.config.trusted_proxy_cidrs);
@@ -186,52 +203,64 @@ pub async fn enforce(State(state): State<AppState>, mut request: Request, next: 
     let credential_endpoint = is_credential_endpoint(&path);
     let ttl = Duration::from_secs(60);
     let global_key = format!("rate:api:{source}");
-    let global_count = match state.state_store.increment(&global_key, ttl).await {
-        Ok(count) => count,
-        Err(error) => {
-            tracing::error!(%error, "rate-limit backend unavailable");
-            if credential_endpoint {
-                return error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "authentication guard unavailable",
-                );
-            }
-            // Auth remains fail-closed because an outage must not remove the
-            // online guessing limit. Authenticated encrypted sync remains
-            // available: PostgreSQL authorization, signatures, operation size
-            // limits and blob quota admission still apply independently.
-            return next.run(request).await;
-        }
-    };
-    let limited = if global_count > state.config.api_rate_limit_per_minute {
-        true
-    } else if credential_endpoint {
+    let limited = if credential_endpoint {
         let auth_key = format!("rate:auth:{source}");
-        match state.state_store.increment(&auth_key, ttl).await {
-            Ok(count) => count > state.config.auth_rate_limit_per_minute,
-            Err(error) => {
-                tracing::error!(%error, "authentication rate-limit backend unavailable");
-                return error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "authentication guard unavailable",
-                );
-            }
-        }
-    } else if let Some(session) = authenticated_session_identifier(&state, &request) {
-        let key = format!("rate:session:{session}");
+        // Both counters take one call, so a credential request is one Valkey
+        // round trip and either both count or neither does.
         match state
             .state_store
-            .increment_by(&key, request_cost(request.method(), &path), ttl)
+            .increment_many(&[(global_key.as_str(), 1), (auth_key.as_str(), 1)], ttl)
             .await
+            .and_then(|counts| credential_counts(&counts))
         {
-            Ok(units) => units > state.config.session_rate_limit_units_per_minute,
+            Ok((api, auth)) => {
+                api > state.config.api_rate_limit_per_minute
+                    || auth > state.config.auth_rate_limit_per_minute
+            }
             Err(error) => {
-                tracing::error!(%error, "session rate-limit backend unavailable");
-                false
+                tracing::error!(%error, "authentication rate-limit backend unavailable");
+                // Refresh is bound to an existing session and its single-use
+                // rotation token, so it keeps working through an outage, which
+                // must not sign everyone out. Every other sign-in path stays
+                // fail-closed: an outage must not remove the online guessing
+                // limit.
+                if path == "/auth/refresh" {
+                    return next.run(request).await;
+                }
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authentication guard unavailable",
+                );
             }
         }
     } else {
-        false
+        match state.state_store.increment(&global_key, ttl).await {
+            Ok(count) if count > state.config.api_rate_limit_per_minute => true,
+            Ok(_) => match authenticated_session_identifier(&state, &request) {
+                Some(session) => {
+                    let key = format!("rate:session:{session}");
+                    match state
+                        .state_store
+                        .increment_by(&key, request_cost(request.method(), &path), ttl)
+                        .await
+                    {
+                        Ok(units) => units > state.config.session_rate_limit_units_per_minute,
+                        Err(error) => {
+                            tracing::error!(%error, "session rate-limit backend unavailable");
+                            false
+                        }
+                    }
+                }
+                None => false,
+            },
+            Err(error) => {
+                // Authenticated encrypted sync remains available: PostgreSQL
+                // authorization, signatures, operation size limits and blob
+                // quota admission still apply independently.
+                tracing::error!(%error, "rate-limit backend unavailable");
+                return next.run(request).await;
+            }
+        }
     };
     if limited {
         let mut response = error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
@@ -261,12 +290,27 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_counter_reply_of_another_shape_is_a_backend_error() {
+        assert_eq!(credential_counts(&[3, 4]).unwrap(), (3, 4));
+        for reply in [&[][..], &[1][..], &[1, 2, 3][..]] {
+            assert!(
+                matches!(credential_counts(reply), Err(StateStoreError::Backend(_))),
+                "{reply:?} must take the outage path (503), not panic"
+            );
+        }
+    }
+
+    #[test]
     fn credential_paths_are_scoped_strictly() {
         assert!(is_credential_endpoint("/auth/signin/start"));
         assert!(is_credential_endpoint("/auth/refresh"));
         assert!(is_credential_endpoint("/auth/device-authorization/start"));
         assert!(is_credential_endpoint("/auth/reauth/start"));
         assert!(is_credential_endpoint("/admin-api/auth/start"));
+        assert!(is_credential_endpoint("/auth/device-authorization/inspect"));
+        assert!(is_credential_endpoint("/auth/device-authorization/approve"));
+        // The poll is limited per attempt in the handler, not per address.
+        assert!(!is_credential_endpoint("/auth/device-authorization/token"));
         assert!(!is_credential_endpoint("/auth/sessions"));
         assert!(!is_credential_endpoint("/operations"));
     }

@@ -4,7 +4,6 @@
     import { toStore } from "svelte/store";
     const page = toStore(() => ({ url: pageState.url }));
     import { cloudApi, type SpaceMemberSummary, type SpaceSummary } from "#lib/api/cloud.ts";
-    import { HttpStatusError, RequestTimeoutError } from "#lib/api/msgpack.ts";
     import { decode, encode } from "@msgpack/msgpack";
     import { normalizeByteArray } from "#lib/binary.ts";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
@@ -15,6 +14,7 @@
         RELOAD_TEXT,
         SIGNED_OUT_KEY,
         UNRESPONSIVE_TEXT,
+        VaultSupersededError,
         type EngineClient,
     } from "#lib/engine/client.ts";
     import { accessTokenAnswers } from "#lib/engine/tokens.ts";
@@ -49,6 +49,7 @@
     } from "#lib/sync/engineSync.ts";
     import {
         bothLanguages,
+        catalogStopOf,
         catalogStopText,
         inviteRedeemErrorText,
         stopReasonText,
@@ -1027,15 +1028,6 @@
     };
 
     /**
-     * Why the catalog could not describe a space, as its state says it: its key
-     * could not be read, or the server's details of it could not be loaded.
-     */
-    const catalogStopOf = (step: "key" | "details", error: unknown): CatalogStopCode =>
-        step === "key" && !(error instanceof HttpStatusError || error instanceof RequestTimeoutError || error instanceof TypeError)
-            ? "space_key_unreadable"
-            : "space_details_unavailable";
-
-    /**
      * A failure of one space's part of the catalog, unless the whole workspace ended:
      * a sign-out, another account, or the end of the session (the refresh's 401
      * dropped the token) stops the whole fetch.
@@ -1396,7 +1388,11 @@
             const message = engineErrorText(error, $locale);
             markSyncFailure(bothLanguages((language) => engineErrorText(error, language)), !navigator.onLine);
             withoutCatalog();
-            if (options.announce) {
+            if (options.announce && error instanceof VaultSupersededError) {
+                // The vault's own notice again, should the user have dismissed it: the
+                // same persistent notice replaces the older copy, so it shows once.
+                notify(RELOAD_TEXT[$locale], { kind: "error", source: "Kamori", persistent: true });
+            } else if (options.announce) {
                 notify(`${localized("Sync failed", "Ошибка синхронизации")}: ${message}`, {
                     kind: "error",
                     source: localized("Sync", "Синхронизация"),

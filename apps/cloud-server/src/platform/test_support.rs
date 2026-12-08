@@ -5,7 +5,11 @@ use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 
-use crate::platform::{config::Config, state::AppState, state_store::InMemoryStore};
+use crate::platform::{
+    config::Config,
+    state::AppState,
+    state_store::{InMemoryStore, ValkeyConfig, ValkeyStore},
+};
 
 /// Requires a dedicated PostgreSQL database for integration tests.
 ///
@@ -29,6 +33,31 @@ fn resolve_test_database_url<'a>(
     explicit
         .filter(|url| !url.trim().is_empty())
         .or_else(|| fallback.filter(|url| !url.trim().is_empty()))
+}
+
+/// Requires a separate Valkey for integration tests: `KAMORI_TEST_VALKEY_URL`.
+///
+/// An empty or whitespace-only value counts as missing. Tests never use the
+/// address of a running server; they write under their own random key prefix.
+pub fn required_test_valkey_url() -> String {
+    let url = std::env::var("KAMORI_TEST_VALKEY_URL").unwrap_or_default();
+    assert!(
+        !url.trim().is_empty(),
+        "Valkey integration tests require a separate Valkey for tests: set a nonempty \
+         KAMORI_TEST_VALKEY_URL, for example valkey://127.0.0.1:6379/0; see \
+         apps/cloud-server/README.md"
+    );
+    url
+}
+
+/// A Valkey store on the test Valkey with its own random key prefix.
+pub fn test_valkey_store() -> ValkeyStore {
+    ValkeyStore::new(ValkeyConfig::new(
+        required_test_valkey_url(),
+        format!("kamori:test:{}:", uuid::Uuid::new_v4()),
+        Duration::from_secs(300),
+    ))
+    .expect("test valkey store")
 }
 
 /// Returns a stable config baseline for unit tests.
@@ -63,6 +92,7 @@ pub fn test_config() -> Config {
         valkey_url: "valkey://127.0.0.1:6379/0".to_string(),
         valkey_key_prefix: "kamori:".to_string(),
         valkey_ttl_seconds: 300,
+        shutdown_grace_seconds: 20,
         auth_rate_limit_per_minute: 1000,
         api_rate_limit_per_minute: 10000,
         session_rate_limit_units_per_minute: 20000,
@@ -82,12 +112,29 @@ pub fn test_config() -> Config {
         registration_enabled: true,
         beta_account_limit: 1000,
         max_operation_bytes: 1024 * 1024,
-        max_snapshot_bytes: 4 * 1024 * 1024,
         max_operation_page_bytes: 8 * 1024 * 1024,
         space_operation_storage_bytes: 250_000_000,
         account_operation_storage_bytes: 1_000_000_000,
-        max_concurrent_large_requests: 16,
+        max_concurrent_large_requests: 64,
         max_inflight_request_bytes: 128 * 1024 * 1024,
+        large_request_shares: crate::platform::config::LargeRequestShares {
+            per_session: 2,
+            per_account: 8,
+            account_bytes: 40 * 1024 * 1024,
+        },
+        max_inflight_response_bytes: 96 * 1024 * 1024,
+        read_shares: crate::platform::config::ReadShares {
+            per_session: 4,
+            account_bytes: 40 * 1024 * 1024,
+        },
+        max_concurrent_rotations: 2,
+        max_spaces_per_account: 500,
+        body_timeouts: crate::platform::config::BodyTimeouts {
+            idle: Duration::from_secs(30),
+            small_total: Duration::from_secs(30),
+            max_total: Duration::from_secs(660),
+        },
+        idle_write_timeout: Duration::from_secs(30),
         max_blob_bytes: 25 * 1024 * 1024,
         account_storage_bytes: 5_000_000_000,
         owner_monthly_egress_bytes: 10_000_000_000,

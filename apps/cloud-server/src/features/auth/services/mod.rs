@@ -15,6 +15,8 @@ pub(crate) use device_authorization::{
     approve as device_authorization_approve, inspect as device_authorization_inspect,
     start as device_authorization_start, token as device_authorization_token,
 };
+#[cfg(test)]
+pub(crate) use passkeys::PASSKEY_ENCODING_BOUND;
 pub(crate) use passkeys::{
     passkey_add_finish, passkey_add_start, passkey_delete, passkey_list, passkey_login_finish,
     passkey_login_start, passkey_update,

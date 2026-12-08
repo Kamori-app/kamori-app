@@ -1,5 +1,6 @@
 //! Application bootstrap: wiring config, infrastructure and HTTP server startup.
 
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 use std::{
     io::{Read, Write},
@@ -7,6 +8,8 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use axum::serve::ListenerExt;
+use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
@@ -14,7 +17,8 @@ use crate::{
     platform::{
         config::Config,
         db::{assert_postgres_url, create_pool},
-        state::AppState,
+        idle_write::IdleWriteListener,
+        state::{AppState, verify_opaque_setup_fingerprint},
         state_store::{ValkeyConfig, ValkeyStore},
     },
 };
@@ -29,11 +33,9 @@ fn init_tracing() {
         .init();
 }
 
-pub async fn run() -> anyhow::Result<()> {
-    init_tracing();
-
-    let config = Config::load()?;
-    let bind_addr = config.bind_addr.clone();
+/// Connects PostgreSQL and Valkey, builds the state and checks that this
+/// node's OPAQUE setup is the one the deployment registered.
+pub async fn prepare(config: Config) -> anyhow::Result<AppState> {
     assert_postgres_url(&config.database_url)?;
     let pool = create_pool(&config.database_url, config.database_max_connections).await?;
 
@@ -42,19 +44,112 @@ pub async fn run() -> anyhow::Result<()> {
         config.valkey_key_prefix.clone(),
         std::time::Duration::from_secs(config.valkey_ttl_seconds),
     ))?;
+    let persistent_setup = config.opaque_server_setup_path.is_some();
     let state = AppState::new(pool, config, Arc::new(valkey))?;
-    tokio::spawn(crate::platform::maintenance::run(state.clone()));
-    let app = build_router(state)?;
-    let addr: std::net::SocketAddr = bind_addr.parse()?;
-    tracing::info!(%addr, "starting cloud-server");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(
+    if persistent_setup {
+        verify_opaque_setup_fingerprint(&state.pool, &state.opaque.setup_fingerprint()).await?;
+    } else {
+        // An ephemeral setup differs on every start and between nodes, so a
+        // comparison would only fail; it is allowed for local use only.
+        tracing::warn!("ephemeral OPAQUE setup: skipping the setup fingerprint check");
+    }
+    Ok(state)
+}
+
+/// Serves HTTP until `shutdown` completes, then drains.
+///
+/// On the signal the node reports "draining" on readiness, stops starting
+/// maintenance cycles and stops accepting connections, and waits for requests
+/// in flight. Maintenance is started by `run`, not here, so test servers do
+/// not take the database-wide maintenance locks. After `shutdown_grace_seconds` it returns anyway; the process
+/// then exits and PostgreSQL rolls back any transaction still open.
+pub async fn serve(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let grace = StdDuration::from_secs(state.config.shutdown_grace_seconds);
+    let lifecycle = state.lifecycle.clone();
+    let pool = state.pool.clone();
+    let app = build_router(state.clone())?;
+
+    let signal_lifecycle = lifecycle.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown.await;
+        signal_lifecycle.begin_shutdown();
+    });
+
+    // `tap_io` keeps `ConnectInfo<SocketAddr>`, which axum provides for a
+    // tapped listener whose address is a `SocketAddr`.
+    let listener = IdleWriteListener::new(listener, state.config.idle_write_timeout).tap_io(|_| {});
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(lifecycle.shutdown_requested())
+    .into_future();
+    tokio::pin!(server);
+    let drained = async {
+        lifecycle.shutdown_requested().await;
+        tokio::time::sleep(grace).await;
+    };
+    let (result, drained_cleanly) = tokio::select! {
+        result = &mut server => {
+            tracing::info!("cloud-server stopped after draining");
+            (result.map_err(anyhow::Error::from), true)
+        }
+        () = drained => {
+            tracing::warn!(
+                grace_seconds = grace.as_secs(),
+                "grace period elapsed with requests still in flight; exiting"
+            );
+            (Ok(()), false)
+        }
+    };
+    signal_task.abort();
+    if drained_cleanly {
+        // Nothing is in flight, so the pool can close; it would otherwise wait
+        // for connections that requests past the grace period still hold.
+        let _ = tokio::time::timeout(StdDuration::from_secs(2), pool.close()).await;
+    }
+    result
+}
 
-    Ok(())
+/// Waits for SIGTERM (container stop) or Ctrl-C.
+async fn termination_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    () = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot listen for SIGTERM; only Ctrl-C stops the server");
+                ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    init_tracing();
+
+    let config = Config::load()?;
+    let addr: std::net::SocketAddr = config.bind_addr.parse()?;
+    let state = prepare(config).await?;
+    // The loop ends by itself when `serve` starts the drain.
+    tokio::spawn(crate::platform::maintenance::run(state.clone()));
+    tracing::info!(%addr, "starting cloud-server");
+    let listener = TcpListener::bind(addr).await?;
+    serve(listener, state, termination_signal()).await
 }
 
 /// Applies embedded PostgreSQL migrations and exits without starting HTTP.

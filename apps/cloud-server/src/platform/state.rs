@@ -1,17 +1,18 @@
 //! Shared server state and Valkey-backed ephemeral stores.
 
 use crate::platform::config::Config;
-use crate::platform::db::assert_postgres_url;
+use crate::platform::inflight::PrincipalLedger;
 use crate::platform::jwt::{JwtManager, TokenKind};
 use crate::platform::metrics::HttpMetrics;
 use crate::platform::object_storage::build_object_store;
 use crate::platform::security::opaque::OpaqueServer;
 use crate::platform::security::passkey::PasskeyService;
-use crate::platform::state_store::{StateStore, ValkeyConfig, ValkeyStore};
+use crate::platform::state_store::StateStore;
 use anyhow::{Result, anyhow};
 use object_store::ObjectStore;
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use time::Duration;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -33,12 +34,26 @@ pub struct AppState {
     pub object_store: Arc<dyn ObjectStore>,
     /// Low-cardinality process metrics with no user or content labels.
     pub http_metrics: Arc<HttpMetrics>,
+    /// Skipped and stopped cleanup passes, without labels.
+    pub cleanup_metrics: Arc<crate::platform::maintenance::CleanupMetrics>,
     /// Process-local memory/backpressure guard for streamed blob delivery.
     pub blob_download_semaphore: Arc<Semaphore>,
     /// Process-local concurrency cap for large authenticated request bodies.
     pub large_request_semaphore: Arc<Semaphore>,
     /// Aggregate request-body budget measured in 64 KiB permits.
     pub request_byte_semaphore: Arc<Semaphore>,
+    /// Large requests and their declared bytes in flight per session and
+    /// per account.
+    pub large_request_shares: Arc<PrincipalLedger>,
+    /// Aggregate budget of large-read responses measured in 64 KiB permits.
+    pub response_byte_semaphore: Arc<Semaphore>,
+    /// Large reads and their response bytes in flight per session and per
+    /// account.
+    pub read_shares: Arc<PrincipalLedger>,
+    /// Process-local cap on key rotations being read or processed.
+    pub rotation_semaphore: Arc<Semaphore>,
+    /// Sessions with a key rotation in flight: one at a time per session.
+    pub active_rotation_sessions: Arc<Mutex<HashSet<Uuid>>>,
     /// OPAQUE server instance.
     pub opaque: Arc<OpaqueServer>,
     /// Passkey service instance.
@@ -47,6 +62,10 @@ pub struct AppState {
     pub admin_passkeys: Arc<PasskeyService>,
     /// Whether every access token is checked against authoritative account state.
     pub account_state_checks_enabled: bool,
+    /// Short-lived single-flight cache of the readiness probe.
+    pub readiness: Arc<crate::platform::readiness::ReadinessCache>,
+    /// Shutdown flag: readiness, maintenance and the HTTP server follow it.
+    pub lifecycle: Arc<crate::platform::lifecycle::Lifecycle>,
 }
 
 /// Decoded and validated JWT claims used by feature-level auth helpers.
@@ -85,6 +104,27 @@ impl AppState {
         let request_byte_semaphore = Arc::new(Semaphore::new(usize::try_from(
             config.max_inflight_request_bytes.div_ceil(64 * 1024),
         )?));
+        let rotation_semaphore = Arc::new(Semaphore::new(usize::try_from(
+            config.max_concurrent_rotations,
+        )?));
+        let shares = config.large_request_shares;
+        let large_request_shares =
+            PrincipalLedger::new(shares.per_session, shares.per_account, shares.account_bytes);
+        let response_byte_semaphore = Arc::new(Semaphore::new(usize::try_from(
+            config.max_inflight_response_bytes.div_ceil(64 * 1024),
+        )?));
+        let read_shares = PrincipalLedger::with_lone_bytes(
+            config.read_shares.per_session,
+            u32::MAX,
+            config.read_shares.account_bytes,
+            crate::platform::response_budget::lone_response_bytes(
+                config.max_inflight_response_bytes,
+                crate::features::operations::services::largest_page_estimate(
+                    config.max_operation_page_bytes,
+                ),
+                config.read_shares.account_bytes,
+            ),
+        );
 
         Ok(Self {
             pool,
@@ -93,13 +133,21 @@ impl AppState {
             state_store,
             object_store,
             http_metrics,
+            cleanup_metrics: Arc::default(),
             blob_download_semaphore,
             large_request_semaphore,
             request_byte_semaphore,
+            large_request_shares,
+            response_byte_semaphore,
+            read_shares,
+            rotation_semaphore,
+            active_rotation_sessions: Arc::default(),
             opaque,
             passkeys,
             admin_passkeys,
             account_state_checks_enabled: true,
+            readiness: Arc::default(),
+            lifecycle: Arc::default(),
         })
     }
 
@@ -164,26 +212,11 @@ impl AppState {
     }
 }
 
-/// Loads configuration, DB pool, and Valkey store.
-pub async fn load_state(database_url: &str) -> Result<AppState> {
-    let config = Config::load()?;
-    assert_postgres_url(&config.database_url)?;
-
-    let pool =
-        crate::platform::db::create_pool(database_url, config.database_max_connections).await?;
-
-    let valkey = ValkeyStore::new(ValkeyConfig::new(
-        config.valkey_url.clone(),
-        config.valkey_key_prefix.clone(),
-        std::time::Duration::from_secs(config.valkey_ttl_seconds),
-    ))?;
-
-    let state = AppState::new(pool, config, Arc::new(valkey))?;
-    verify_opaque_setup_fingerprint(&state.pool, &state.opaque.setup_fingerprint()).await?;
-    Ok(state)
-}
-
-async fn verify_opaque_setup_fingerprint(pool: &PgPool, fingerprint: &[u8; 32]) -> Result<()> {
+/// Records the OPAQUE setup fingerprint on first start and refuses a different one later.
+pub(crate) async fn verify_opaque_setup_fingerprint(
+    pool: &PgPool,
+    fingerprint: &[u8; 32],
+) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO server_security_config (singleton, opaque_setup_version, opaque_setup_fingerprint)

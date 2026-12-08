@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::repositories::{
-    AppendResult, append_operation, list_operations, load_append_authorization,
+    AppendResult, append_operation, list_operations, load_append_signing_key,
 };
 
 use crate::platform::test_support::required_test_database_url;
@@ -56,7 +56,7 @@ async fn append_is_signed_authorized_and_idempotent() {
     let space_id = envelope.space_id;
     let signing_key = SigningKey::from_bytes(&[17; 32]);
 
-    let authorization = load_append_authorization(&pool, user_id, &envelope)
+    let authorization = load_append_signing_key(&pool, user_id, &envelope)
         .await
         .expect("load authorization")
         .expect("authorized");
@@ -298,6 +298,7 @@ async fn append_is_signed_authorized_and_idempotent() {
             transfer_id,
             transferred_blob_bytes - 1,
             i64::MAX,
+            u64::MAX,
         )
         .await
         .expect("reject blob over-quota ownership transfer"),
@@ -310,15 +311,23 @@ async fn append_is_signed_authorized_and_idempotent() {
             transfer_id,
             i64::MAX,
             current_space_bytes - 1,
+            u64::MAX,
         )
         .await
         .expect("reject over-quota ownership transfer"),
         AcceptOfferResult::OperationStorageQuotaExceeded
     ));
     assert!(matches!(
-        accept_offer(&pool, recipient_id, transfer_id, i64::MAX, i64::MAX)
-            .await
-            .expect("accept ownership transfer"),
+        accept_offer(
+            &pool,
+            recipient_id,
+            transfer_id,
+            i64::MAX,
+            i64::MAX,
+            u64::MAX
+        )
+        .await
+        .expect("accept ownership transfer"),
         AcceptOfferResult::Accepted
     ));
     let transferred_owner: Uuid =
@@ -1131,6 +1140,227 @@ async fn snapshots_are_accepted_only_from_key_rotation() {
     remove_fixture(&pool, workspace, owner).await;
 }
 
+/// The members as `GET /spaces/{id}/members` answers `caller`.
+async fn listed_members(
+    api: &Http,
+    caller: Uuid,
+    space: Uuid,
+) -> Vec<crate::features::spaces::dto::SpaceMemberSummary> {
+    let token = api
+        .state
+        .issue_access_token(caller, &format!("oplog-{caller}"), Uuid::new_v4())
+        .unwrap();
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/spaces/{space}/members"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ACCEPT, "application/msgpack")
+        .body(Body::empty())
+        .unwrap();
+    let response = api.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let mut deserializer = rmp_serde::Deserializer::new(bytes.as_ref()).with_human_readable();
+    serde::Deserialize::deserialize(&mut deserializer)
+        .map(|response: crate::features::spaces::dto::ListSpaceMembersResponse| response.members)
+        .expect("members response")
+}
+
+async fn suspend(pool: &PgPool, user: Uuid) {
+    sqlx::query("UPDATE users SET suspended_at = now() WHERE id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An owner, a suspended editor and an active editor in one space.
+async fn space_with_a_suspended_member(
+    pool: &PgPool,
+) -> (Uuid, OperationEnvelopeV1, Uuid, Uuid, Uuid) {
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(pool, owner).await;
+    let (suspended, _, _) = other_user(pool, [61; 32]).await;
+    let (active, _, _) = other_user(pool, [62; 32]).await;
+    join(pool, base.space_id, suspended, "editor", "active").await;
+    join(pool, base.space_id, active, "editor", "active").await;
+    suspend(pool, suspended).await;
+    (workspace, base, owner, suspended, active)
+}
+
+#[tokio::test]
+async fn a_suspended_member_is_listed_with_a_mark() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let (workspace, base, owner, suspended, active) = space_with_a_suspended_member(&pool).await;
+
+    let members = listed_members(&api, owner, base.space_id).await;
+    let mark = |user: Uuid| {
+        members
+            .iter()
+            .find(|member| member.user_id == user)
+            .map(|member| member.suspended)
+    };
+    assert_eq!(members.len(), 3);
+    assert_eq!(mark(suspended), Some(true));
+    assert_eq!(mark(active), Some(false));
+    assert_eq!(mark(owner), Some(false));
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn a_non_owner_does_not_see_the_suspension_mark() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let (workspace, base, owner, suspended, active) = space_with_a_suspended_member(&pool).await;
+
+    for caller in [active, suspended] {
+        let members = listed_members(&api, caller, base.space_id).await;
+        assert_eq!(members.len(), 3);
+        assert!(
+            members.iter().any(|member| member.user_id == suspended),
+            "the member stays listed so a rotation can cover it"
+        );
+        assert!(members.iter().all(|member| !member.suspended));
+    }
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn suspension_keeps_the_membership() {
+    let pool = test_pool().await;
+    let (workspace, base, owner, suspended, _) = space_with_a_suspended_member(&pool).await;
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM security_space_members WHERE space_id = $1 AND user_id = $2",
+    )
+    .bind(base.space_id)
+    .bind(suspended)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "active");
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+/// A rotation body for `target` removed or `None` for an invite rotation,
+/// built the way a client builds it: from the member list the server answered.
+async fn rotation_from_the_member_list(
+    pool: &PgPool,
+    api: &Http,
+    owner: Uuid,
+    space: Uuid,
+    target: Option<Uuid>,
+) -> Vec<u8> {
+    let members = listed_members(api, owner, space).await;
+    let remaining: Vec<Uuid> = members
+        .iter()
+        .map(|member| member.user_id)
+        .filter(|user| Some(*user) != target)
+        .collect();
+    let devices: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM devices WHERE user_id = ANY($1) AND status = 'active'")
+            .bind(&remaining)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let base_space_seq: i64 =
+        sqlx::query_scalar("SELECT next_sequence FROM security_spaces WHERE id = $1")
+            .bind(space)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut body = Vec::new();
+    RotateSpaceKeyRequest {
+        rotation_id: Uuid::new_v4(),
+        expected_key_epoch: 1,
+        new_key_epoch: 2,
+        base_space_seq: u64::try_from(base_space_seq).unwrap(),
+        new_encrypted_metadata: vec![1],
+        remaining_device_packages: devices
+            .into_iter()
+            .map(|device_id| DeviceKeyPackage {
+                device_id,
+                key_epoch: 2,
+                encrypted_key_package: vec![1],
+            })
+            .collect(),
+        remaining_recovery_packages: remaining
+            .into_iter()
+            .map(|user_id| MemberRecoveryKeyPackage {
+                user_id,
+                key_epoch: 2,
+                encrypted_key_package: vec![2; 49],
+            })
+            .collect(),
+        snapshots: Vec::new(),
+        quarantined_streams: Vec::new(),
+    }
+    .serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )
+    .unwrap();
+    body
+}
+
+#[tokio::test]
+async fn an_invite_rotation_with_a_suspended_member_passes() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let (workspace, base, owner, suspended, _) = space_with_a_suspended_member(&pool).await;
+    let space = base.space_id;
+
+    let body = rotation_from_the_member_list(&pool, &api, owner, space, None).await;
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/spaces/{space}/rotate-key"));
+    let (status, code, message) = api.call(owner, request, body).await;
+    assert_eq!(status, StatusCode::OK, "{code} {message}");
+    let epoch: i32 =
+        sqlx::query_scalar("SELECT current_key_epoch FROM security_spaces WHERE id = $1")
+            .bind(space)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(epoch, 2);
+    let covered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM security_space_recovery_keys WHERE space_id = $1 AND user_id = $2 AND key_epoch = 2)",
+    )
+    .bind(space)
+    .bind(suspended)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(covered, "the suspended member receives the new epoch's key");
+    remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn the_owner_can_remove_a_suspended_member() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let (workspace, base, owner, suspended, _) = space_with_a_suspended_member(&pool).await;
+    let space = base.space_id;
+
+    let body = rotation_from_the_member_list(&pool, &api, owner, space, Some(suspended)).await;
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/spaces/{space}/members/{suspended}/revoke"));
+    let (status, code, message) = api.call(owner, request, body).await;
+    assert_eq!(status, StatusCode::OK, "{code} {message}");
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM security_space_members WHERE space_id = $1 AND user_id = $2",
+    )
+    .bind(space)
+    .bind(suspended)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "revoked");
+    remove_fixture(&pool, workspace, owner).await;
+}
+
 #[tokio::test]
 async fn refusals_have_their_own_codes() {
     let pool = test_pool().await;
@@ -1166,6 +1396,11 @@ async fn refusals_have_their_own_codes() {
         (status.as_u16(), code.as_str()),
         (403, "space_membership_ended")
     );
+    // The member list keeps its single answer for every refusal.
+    let (status, _, _) = api.get(reader, format!("/spaces/{space}/members")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, code, _) = api.get(former, format!("/spaces/{space}/members")).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "forbidden"));
 
     // The owner's second device was revoked; the session that sends the
     // request belongs to the user, not to that device.
@@ -1191,12 +1426,34 @@ async fn refusals_have_their_own_codes() {
     let stale_op = authored(&base, base.author_device_id, &owner_key);
     let (status, code, _) = api.post(owner, &stale_op).await;
     assert_eq!((status.as_u16(), code.as_str()), (409, "stale_key_epoch"));
+    // A reader on an old epoch is told about the role first.
+    let stale_reader_op = authored(&base, reader_device, &reader_key);
+    let (status, code, _) = api.post(reader, &stale_reader_op).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "space_read_only"));
 
     sqlx::query("UPDATE security_spaces SET status='deleted', deleted_at=now() WHERE id=$1")
         .bind(space)
         .execute(&pool)
         .await
         .unwrap();
+    // An ended membership is named before the trash, also on the reads.
+    let (status, code, _) = api.post(former, &former_op).await;
+    assert_eq!(
+        (status.as_u16(), code.as_str()),
+        (403, "space_membership_ended")
+    );
+    let (status, code, _) = api
+        .get(former, format!("/operations?space_id={space}"))
+        .await;
+    assert_eq!(
+        (status.as_u16(), code.as_str()),
+        (403, "space_membership_ended")
+    );
+    let (status, code, _) = api.get(former, format!("/spaces/{space}/devices")).await;
+    assert_eq!(
+        (status.as_u16(), code.as_str()),
+        (403, "space_membership_ended")
+    );
     let (status, code, _) = api.post(owner, &stale_op).await;
     assert_eq!((status.as_u16(), code.as_str()), (403, "space_trashed"));
     let (status, code, _) = api
@@ -1205,6 +1462,8 @@ async fn refusals_have_their_own_codes() {
     assert_eq!((status.as_u16(), code.as_str()), (403, "space_trashed"));
     let (status, code, _) = api.get(owner, format!("/spaces/{space}/devices")).await;
     assert_eq!((status.as_u16(), code.as_str()), (403, "space_trashed"));
+    let (status, code, _) = api.get(owner, format!("/spaces/{space}/members")).await;
+    assert_eq!((status.as_u16(), code.as_str()), (403, "forbidden"));
 
     for user in [reader, former, outsider] {
         sqlx::query("DELETE FROM users WHERE id=$1")
@@ -1271,6 +1530,156 @@ async fn outsider_cannot_probe_spaces() {
         .await
         .unwrap();
     remove_fixture(&pool, workspace, owner).await;
+}
+
+#[tokio::test]
+async fn a_read_snapshot_is_repeatable_and_read_only() {
+    use super::repositories::begin_read_snapshot;
+
+    let pool = test_pool().await;
+    let mut snapshot = begin_read_snapshot(&pool).await.unwrap();
+    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+        .fetch_one(&mut *snapshot)
+        .await
+        .unwrap();
+    let read_only: String = sqlx::query_scalar("SHOW transaction_read_only")
+        .fetch_one(&mut *snapshot)
+        .await
+        .unwrap();
+    snapshot.rollback().await.unwrap();
+    assert_eq!(
+        (isolation.as_str(), read_only.as_str()),
+        ("repeatable read", "on")
+    );
+}
+
+/// A member is told about the devices of the current members and about every
+/// device that wrote an operation the member can read, revoked or not.
+#[tokio::test]
+async fn space_devices_are_recent_authors_and_active_member_devices() {
+    use crate::features::spaces::repositories::list_space_devices;
+
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(&pool, owner).await;
+    let space = base.space_id;
+    let owner_device = base.author_device_id;
+    let listed = |caller: Uuid| {
+        let pool = pool.clone();
+        async move {
+            list_space_devices(&pool, caller, space)
+                .await
+                .unwrap()
+                .expect("a member may list the devices")
+                .into_iter()
+                .map(|device| (device.device_id, device.active))
+                .collect::<Vec<_>>()
+        }
+    };
+    let sorted = |mut devices: Vec<(Uuid, bool)>| {
+        devices.sort();
+        devices
+    };
+
+    // An owner's revoked device without operations is never listed.
+    let unused_revoked = Uuid::new_v4();
+    sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform, status, revoked_at) VALUES ($1, $2, $3, $4, $5, 'web', 'revoked', now())")
+        .bind(unused_revoked).bind(owner).bind(vec![8_u8; 32]).bind(vec![5_u8; 32]).bind(vec![6_u8])
+        .execute(&pool).await.unwrap();
+    let (early, early_device, early_key) = other_user(&pool, [51; 32]).await;
+    let (left, left_device, left_key) = other_user(&pool, [52; 32]).await;
+    let (late, late_device, late_key) = other_user(&pool, [53; 32]).await;
+    let (reader, reader_device, _) = other_user(&pool, [54; 32]).await;
+    let (gone, _, _) = other_user(&pool, [55; 32]).await;
+    for (user, role, status) in [
+        (early, "editor", "active"),
+        (left, "editor", "active"),
+        (late, "editor", "active"),
+        (reader, "reader", "active"),
+        (gone, "editor", "revoked"),
+    ] {
+        join(&pool, space, user, role, status).await;
+    }
+
+    // An empty log lists the active devices of the active members.
+    assert_eq!(
+        listed(owner).await,
+        sorted(vec![
+            (owner_device, true),
+            (early_device, true),
+            (left_device, true),
+            (late_device, true),
+            (reader_device, true),
+        ])
+    );
+
+    for (user, device, key) in [
+        (early, early_device, &early_key),
+        (left, left_device, &left_key),
+        (late, late_device, &late_key),
+    ] {
+        assert!(matches!(
+            append_operation(
+                &pool,
+                user,
+                &authored(&base, device, key),
+                1_000_000,
+                1_000_000
+            )
+            .await
+            .unwrap(),
+            AppendResult::Accepted(_)
+        ));
+    }
+    // Sequence 1 by `early`, whose device is then revoked; 2 by `left`, who
+    // then leaves with an active device; 3 by `late`, whose device is revoked.
+    sqlx::query("UPDATE devices SET status='revoked', revoked_at=now() WHERE id = ANY($1)")
+        .bind(vec![early_device, late_device])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE security_space_members SET status='revoked', revoked_at=now() WHERE space_id=$1 AND user_id=$2")
+        .bind(space).bind(left)
+        .execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE security_space_members SET history_start_seq=2 WHERE space_id=$1 AND user_id=$2",
+    )
+    .bind(space)
+    .bind(reader)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        listed(owner).await,
+        sorted(vec![
+            (owner_device, true),
+            (early_device, false),
+            (left_device, true),
+            (late_device, false),
+            (reader_device, true),
+        ])
+    );
+    // A member whose history starts after sequence 2 does not need the
+    // devices that wrote only before it.
+    assert_eq!(
+        listed(reader).await,
+        sorted(vec![
+            (owner_device, true),
+            (late_device, false),
+            (reader_device, true),
+        ])
+    );
+
+    // The log goes with the workspace before its authors' devices can.
+    remove_fixture(&pool, workspace, owner).await;
+    for user in [early, left, late, reader, gone] {
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

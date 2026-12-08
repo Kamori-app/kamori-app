@@ -1,15 +1,21 @@
 //! Device service rules.
 
-use axum::http::HeaderMap;
+use axum::{http::HeaderMap, response::Response};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    features::common::{
-        ApiError, authorize_enrollment_principal, authorize_session, bad_request, conflict,
-        internal_error,
+    features::{
+        common::{
+            ApiError, authorize_enrollment_principal, authorize_principal, bad_request, conflict,
+            internal_error,
+        },
+        operations::repositories::begin_read_snapshot,
     },
-    platform::state::AppState,
+    platform::{
+        response_budget::{ResponseHold, respond, take_list_slot},
+        state::AppState,
+    },
 };
 
 use super::{
@@ -85,15 +91,34 @@ pub(crate) async fn register(
     Ok(RegisterDeviceResponse { device })
 }
 
-pub(crate) async fn list(
+/// What a device's encoding adds to its keys and encrypted name
+/// (`small_list_estimates_bound_their_encoding`).
+pub(crate) const DEVICE_ENCODING_BOUND: u64 = 256;
+
+/// The caller's devices, with a name of up to 4 KiB each, under the response
+/// budget (`platform::response_budget`).
+pub(crate) async fn list(state: &AppState, headers: &HeaderMap) -> Response {
+    respond(state, devices(state, headers).await)
+}
+
+async fn devices(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<ListDevicesResponse, ApiError> {
-    let user_id = authorize_session(state, headers).await?;
-    let devices = repositories::list_devices(&state.pool, user_id)
+) -> Result<(ResponseHold, ListDevicesResponse), ApiError> {
+    let principal = authorize_principal(state, headers).await?;
+    let slot = take_list_slot(state, &principal)?;
+    let mut tx = begin_read_snapshot(&state.pool)
         .await
         .map_err(internal_error)?;
-    Ok(ListDevicesResponse { devices })
+    let size = repositories::device_list_size(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    let hold = slot.reserve(state, size.estimate(DEVICE_ENCODING_BOUND))?;
+    let devices = repositories::list_devices(&mut tx, principal.user_id)
+        .await
+        .map_err(internal_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok((hold, ListDevicesResponse { devices }))
 }
 
 pub(crate) async fn revoke(

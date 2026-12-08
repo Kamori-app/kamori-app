@@ -2,10 +2,14 @@
 
 use axum::{
     Router,
-    http::{HeaderName, HeaderValue, Method},
+    http::{HeaderName, HeaderValue, Method, Request, header::RETRY_AFTER},
     middleware,
 };
-use std::time::Duration;
+use std::{
+    task::{Context, Poll},
+    time::Duration,
+};
+use tower::{Layer, Service};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use url::{Host, Url};
@@ -128,7 +132,69 @@ fn build_cors_layer(config: &Config, allowed_origins: &[String]) -> anyhow::Resu
         cors = cors.allow_credentials(true);
     }
 
-    Ok(cors.max_age(Duration::from_secs(60 * 60)))
+    // A rate-limited answer carries Retry-After; the page may only read it
+    // when the policy exposes it.
+    Ok(cors
+        .expose_headers([RETRY_AFTER])
+        .max_age(Duration::from_secs(60 * 60)))
+}
+
+/// Selects the CORS policy by path, outside the rate limiter and the request
+/// guard so that their refusals carry it too: paths under `/admin-api/` get
+/// the operator policy, everything else the consumer policy.
+#[derive(Clone)]
+pub struct ScopedCorsLayer {
+    consumer: CorsLayer,
+    admin: CorsLayer,
+}
+
+impl ScopedCorsLayer {
+    pub fn new(consumer: CorsLayer, admin: CorsLayer) -> Self {
+        Self { consumer, admin }
+    }
+}
+
+impl<S: Clone> Layer<S> for ScopedCorsLayer {
+    type Service = ScopedCors<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ScopedCors {
+            consumer: self.consumer.layer(inner.clone()),
+            admin: self.admin.layer(inner),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ScopedCors<S> {
+    consumer: tower_http::cors::Cors<S>,
+    admin: tower_http::cors::Cors<S>,
+}
+
+impl<S, B, ResBody> Service<Request<B>> for ScopedCors<S>
+where
+    S: Service<Request<B>, Response = axum::http::Response<ResBody>>,
+    ResBody: Default,
+{
+    type Response = <tower_http::cors::Cors<S> as Service<Request<B>>>::Response;
+    type Error = <tower_http::cors::Cors<S> as Service<Request<B>>>::Error;
+    type Future = <tower_http::cors::Cors<S> as Service<Request<B>>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Either policy may take the next request, so both must be ready.
+        match self.consumer.poll_ready(cx) {
+            Poll::Ready(Ok(())) => self.admin.poll_ready(cx),
+            other => other,
+        }
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        if request.uri().path().starts_with("/admin-api/") {
+            self.admin.call(request)
+        } else {
+            self.consumer.call(request)
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> anyhow::Result<Router> {
@@ -157,25 +223,26 @@ pub fn build_router(state: AppState) -> anyhow::Result<Router> {
         .merge(crate::features::spaces::router::router())
         .merge(crate::features::operations::router::router())
         .merge(crate::features::ownership::router::router())
-        .merge(crate::features::invites::router::router())
-        .layer(consumer_cors);
-    let admin_router = crate::features::admin::router::router().layer(admin_cors);
+        .merge(crate::features::invites::router::router());
+    let admin_router = crate::features::admin::router::router();
 
     Ok(Router::new()
         .merge(consumer_router)
         .merge(admin_router)
+        // Outermost last: Trace, CORS, metrics, rate limit, request guard.
         .layer(middleware::from_fn_with_state(
             request_guard_state,
             crate::platform::request_guard::enforce,
         ))
         .layer(middleware::from_fn_with_state(
-            http_metrics,
-            crate::platform::metrics::record_http,
-        ))
-        .layer(middleware::from_fn_with_state(
             rate_limit_state,
             crate::platform::rate_limit::enforce,
         ))
+        .layer(middleware::from_fn_with_state(
+            http_metrics,
+            crate::platform::metrics::record_http,
+        ))
+        .layer(ScopedCorsLayer::new(consumer_cors, admin_cors))
         .layer(TraceLayer::new_for_http())
         .with_state(state))
 }

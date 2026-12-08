@@ -87,14 +87,17 @@ Core routes:
 - `GET /users/me/consents`
 - `POST /users/me/consents`
 - `POST /spaces`
-- `GET /spaces`
-- `GET /spaces/trash`
+- `GET /spaces` and `GET /spaces/trash` (each space carries the caller's
+  device key packages of its current key epoch only; older epochs stay in
+  the database until stage 4 pruning)
 - `DELETE /spaces/{space_id}`
 - `POST /spaces/{space_id}/restore`
 - `GET /spaces/{space_id}/members`
 - `GET /spaces/{space_id}/devices`
 - `GET /spaces/recovery-key-packages`
-- `POST /spaces/{space_id}/device-key-packages`
+- `POST /spaces/{space_id}/device-key-packages` (a device key package is at
+  most 8 KiB here, in `POST /spaces`, in rotations and in invites; larger is
+  400 `invalid_request`)
 - `POST /spaces/{space_id}/recovery-key-package`
 - `POST /spaces/{space_id}/rotate-key`
 - `POST /spaces/{space_id}/members/{user_id}/revoke`
@@ -278,18 +281,121 @@ Important settings:
 - `KAMORI_VALKEY_URL`
 - `KAMORI_VALKEY_KEY_PREFIX`
 - `KAMORI_VALKEY_TTL_SECONDS`
+- `KAMORI_SHUTDOWN_GRACE_SECONDS` (default `20`, allowed `1` to `120`; how long
+  a node that got SIGTERM or Ctrl-C waits for requests in flight. At once it
+  answers `/health/ready` with 503 `{"status":"draining"}` and stops accepting
+  connections. Keep the container's `stop_grace_period` above this value: the
+  compose file uses `30s` for the default.)
 - `KAMORI_TRUSTED_PROXY_CIDRS` (comma-separated proxy source CIDRs; forwarding
   headers are ignored for every other peer)
 - `KAMORI_REGISTRATION_ENABLED` (default `false`)
 - `KAMORI_BETA_ACCOUNT_LIMIT` (default `1000`)
-- `KAMORI_MAX_OPERATION_BYTES` (default `1048576`)
-- `KAMORI_MAX_SNAPSHOT_BYTES` (default `4194304`)
+- `KAMORI_MAX_OPERATION_BYTES` (default `1048576`, at most `1048576`: the
+  append route's body limit is built for it, 1 MiB plus 64 KiB of envelope;
+  a larger value stops the server at start)
 - `KAMORI_MAX_OPERATION_PAGE_BYTES` (default `8388608`; a page is bounded by
   both this encoded-byte budget and the item limit)
 - `KAMORI_SPACE_OPERATION_STORAGE_BYTES` (default `250000000`)
 - `KAMORI_ACCOUNT_OPERATION_STORAGE_BYTES` (default `1000000000`)
-- `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `16` per process)
-- `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process)
+  These are hard limits: an append that would pass one gets 429
+  `quota_exceeded`. The soft limit is 90 % of each, rounded down. Append and
+  list responses and space summaries carry `storage` (the space's usage and
+  limits, and the owner account's state `ok`/`soft`/`hard`; the account's
+  numbers go to the owner only). A key rotation for an invite (no member
+  removed) that would take the log past either soft limit gets 429
+  `quota_exceeded` and writes nothing. Removing a member is not limited
+  below the hard limits; a removal that would take the space or the account
+  past its hard limit gets 429 `removal_too_large` and writes nothing if its
+  snapshots are charged more than twice the space's log plus 64 KiB, and
+  a removal whose snapshots would take the space or the account past twice
+  its hard limit gets the same answer. A removal without snapshots, every
+  stream of the log named in `quarantined_streams`, is never refused for
+  storage, so a member can always be removed; the client repeats a
+  `removal_too_large` removal that way. Lowering a storage limit lowers the
+  ceiling too: lowering it below half of a space's current usage means
+  removals there carry no snapshots until the limit is raised again.
+  The operation size limit may not exceed the page limit
+  (`KAMORI_MAX_OPERATION_BYTES` <= `KAMORI_MAX_OPERATION_PAGE_BYTES`).
+- `KAMORI_MAX_SPACES_PER_ACCOUNT` (default `500`, from `1` to `100000`): the
+  most spaces one account may own, those in the trash included until they
+  are purged. A create past it gets 429 `space_limit_reached` and writes
+  nothing; restoring from the trash is not a create. Accepting an ownership
+  transfer at the limit gets the same answer, and the offer stays pending.
+- `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS` (default `64` per process)
+- `KAMORI_MAX_INFLIGHT_REQUEST_BYTES` (default `134217728` per process,
+  counted by declared `Content-Length` in 64 KiB units)
+- `KAMORI_MAX_LARGE_REQUESTS_PER_SESSION` (default `2`),
+  `KAMORI_MAX_LARGE_REQUESTS_PER_ACCOUNT` (default `8`, all the account's
+  sessions together) and `KAMORI_MAX_ACCOUNT_INFLIGHT_REQUEST_BYTES` (default
+  `41943040`, 40 MiB: one rotation body and room for appends). Appends, blob
+  uploads, key rotations and member removals count against them from
+  admission until the request ends; past one of them the request is refused
+  before its body with 503 `server_busy` and `Retry-After: 5`, and so is a
+  request past one of the process limits above. They must be ordered
+  per session <= per account <= `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS`, and
+  the account's bytes must hold the largest request body (32 MiB) and not
+  exceed `KAMORI_MAX_INFLIGHT_REQUEST_BYTES`.
+- `KAMORI_MAX_INFLIGHT_RESPONSE_BYTES` (default `100663296`, 96 MiB per
+  process), `KAMORI_MAX_READS_PER_SESSION` (default `4`) and
+  `KAMORI_MAX_ACCOUNT_INFLIGHT_RESPONSE_BYTES` (default `41943040`, 40 MiB):
+  the response budget of `GET /operations`, `GET /spaces`,
+  `GET /spaces/trash`, and of the lists without a count limit:
+  `GET /spaces/recovery-key-packages`, `GET /spaces/{id}/members`,
+  `GET /spaces/{id}/devices`, `GET /devices`, `GET /auth/passkeys` and
+  `GET /ownership-transfers/incoming` and `/outgoing` (`GET /auth/sessions`
+  lists at most 100 sessions, each with a user agent of at most 512 bytes).
+  `KAMORI_MAX_READS_PER_SESSION` counts only `GET /operations`,
+  `GET /spaces` and `GET /spaces/trash`; the other lists are limited by
+  bytes only. A read takes a place of its session before its
+  query; once the sizes of its rows are known, and before their payloads are
+  read, it takes exactly that many bytes of its account's share and of the
+  process's budget, in 64 KiB units. Past one of them it is answered 503
+  `server_busy` with `Retry-After: 5`. An empty page or list takes nothing,
+  and is served even beside its account's over-share response. An account
+  that holds no other response bytes may take one response above its share,
+  up to the process's budget less the largest single page (one 25 MiB
+  rotation snapshot row with its encoding, 401 units): 70.9 MiB at the
+  defaults, so that page always fits beside it. A larger response is
+  refused. The body is sent in 64 KiB frames and
+  the bytes go back when the last frame is taken or the client goes away. A
+  reader that takes no frame for `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, or not
+  the whole body within 90 s plus its size at 40 000 bytes per second (at
+  most `KAMORI_MAX_BODY_TIMEOUT_SECONDS`; about 330 kbit/s on average for
+  the largest 26 MiB row), is cut: the body ends with an
+  error, never as a short page. The account's share must hold the largest
+  page (one 25 MiB rotation snapshot, or a full
+  `KAMORI_MAX_OPERATION_PAGE_BYTES` page, with their encoding) and not
+  exceed the process's budget. While a page is built it takes about twice
+  its size in memory (its operations, then its encoding), and about its size
+  while it is sent.
+- `KAMORI_MAX_CONCURRENT_ROTATIONS` (default `2` per process, at most
+  `KAMORI_MAX_CONCURRENT_LARGE_REQUESTS`; key rotations and member removals
+  being processed. A rotation takes its slot once its body has been read, so
+  a slow upload holds only its share of the request budget. One rotation per
+  session at a time: a second one of the same session is refused at once. A
+  rotation that finds both slots taken waits up to 10 s for one, then gets
+  503 `server_busy` and `Retry-After: 5`, after its upload; the client
+  repeats the same request. A rotation keeps its slot until its transaction
+  and its CPU work end, even after its request timed out or its client went
+  away.)
+- `KAMORI_BODY_IDLE_TIMEOUT_SECONDS` (default `30`; the longest pause between
+  two parts of any request body)
+- `KAMORI_SMALL_BODY_TIMEOUT_SECONDS` (default `30`; the whole body of a route
+  other than the large ones, and of a request on a large route that declares
+  at most 256 KiB)
+- `KAMORI_MAX_BODY_TIMEOUT_SECONDS` (default `660`; the ceiling of a large
+  route's whole-body deadline, which is 90 s plus `Content-Length` / 125 000
+  bytes per second for a body above 256 KiB). The three must be ordered idle <= small <= max. A body
+  past its deadline is answered 408 `request_timeout`; a body over a route's
+  size limit 413 `payload_too_large`. Caddy's `read_body` (12 minutes) must
+  stay above the maximum.
+- `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS` (default `30`, from `5` to `300`): a
+  connection whose socket takes no byte of a pending write for this long is
+  closed. It bounds what a client that stops reading leaves outside the
+  response budget: hyper's write buffer (about 408 KiB), one 64 KiB frame
+  and the kernel's send buffer of that connection. A client that keeps
+  reading, however slowly, is never cut by it; only the response deadlines
+  above apply to it.
 - `KAMORI_MAX_BLOB_BYTES` (default `26214400`)
 - `KAMORI_ACCOUNT_STORAGE_BYTES` (default `5000000000`)
 - `KAMORI_OWNER_MONTHLY_EGRESS_BYTES` (default `10000000000`)
@@ -335,6 +441,14 @@ Important settings:
       - `KAMORI_WEB_REFRESH_COOKIE_NAME=kamori_rt`
       - `KAMORI_WEB_CSRF_COOKIE_NAME=kamori_csrf`
     - or use `apps/cloud-server/.env.web-dev.example` as a baseline.
+
+The large routes (`POST /operations`, `POST /spaces/{id}/blobs`,
+`POST /spaces/{id}/rotate-key` and `POST /spaces/{id}/members/{user}/revoke`)
+check the access token and the session once, before the body is read. After
+the body, the server re-checks only the session row, its device and the
+account block in the database (and membership in the transaction): an access
+token that expires during a long upload does not refuse it (`docs/CAVEATS.md`,
+C53).
 
 CORS:
 - `KAMORI_CORS_ALLOW_ORIGINS` (consumer API only)
@@ -404,6 +518,9 @@ Current migration chain:
   recovery material from soft-deleted account rows while preserving
   pseudonymous references required by shared encrypted history and quota
   ledgers.
+- `202612070001_statement_level_usage_triggers.sql` charges operation storage
+  once per statement (`REFERENCING NEW TABLE` / `OLD TABLE`), so a key rotation
+  updates its space and account rows a fixed number of times.
 
 Run in dev:
 
@@ -454,7 +571,36 @@ bun run test --filter=cloud-server
 
 Use a disposable database: tests apply the current migrations, write fixtures,
 and create/drop isolated schemas. The database user must have those permissions.
-No Valkey or object store is needed for these tests. Pure unit tests can still
+The Valkey tests need a separate Valkey: set a nonempty `KAMORI_TEST_VALKEY_URL`
+(for example `valkey://127.0.0.1:56379/0`); a missing value fails them with an
+actionable message. Each test writes under its own random key prefix and checks
+only its own connection (`CLIENT ID`, `CLIENT LIST ID`), so the tests run in
+parallel on one container and never use `FLUSHDB`, `INFO` or `CLIENT KILL TYPE`.
+A throwaway container:
+
+```bash
+podman run -d --name kamori-stage3-test-valkey -p 127.0.0.1:56379:6379 \
+  docker.io/valkey/valkey:9-alpine@sha256:ee91f7a174ac4d6a6b0685b3a60e321f0a9dbbb691f9b0e285be2ba1d1be8328 \
+  valkey-server --save "" --appendonly no
+export KAMORI_TEST_VALKEY_URL='valkey://127.0.0.1:56379/0'
+```
+
+Two measurements decide the key-rotation limits; they are ignored by default
+and each runs alone, in release mode:
+
+```bash
+cargo test -p cloud-server --release -- --ignored --nocapture --exact --test-threads=1 \
+  features::operations::integration_tests::final_lock_regressions::rotation_bench::rotation_at_the_limits_fits_the_client_timeout
+cargo test -p cloud-server --release -- --ignored --nocapture --exact --test-threads=1 \
+  features::operations::integration_tests::final_lock_regressions::rotation_bench::append_throughput_with_the_statement_trigger
+```
+
+The first sends a rotation at both limits (10 000 snapshots of 2 621 bytes, one
+snapshot of 25 MiB) through the router and prints the time, the body size, the
+margin to 30 s and 90 s and the process's peak RSS; the second prints appends
+per second for one writer and for 16.
+
+No object store is needed for these tests. Pure unit tests can still
 run without PostgreSQL by selecting them, for example:
 
 ```bash
@@ -528,8 +674,23 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
 - The production image supports `cloud-server healthcheck` for an internal readiness probe without adding HTTP tools to the runtime image.
 - PostgreSQL stores blob authorization, integrity, and quota metadata only; ciphertext bytes live in the configured private S3-compatible bucket.
 - Blob downloads are served through the authenticated API so strict owner and global egress reservations happen before delivery.
+- The server keeps one shared Valkey connection that reconnects by itself
+  (connect timeout 1 s, reply timeout 500 ms); a failed connection attempt is
+  remembered for 2 s, so calls fail at once instead of queuing. A credential
+  request counts its IP counters in one script call.
+- `/health/ready` depends on PostgreSQL only (`SELECT 1`, 2 s limit): without
+  Valkey a node stays in rotation, because sync and token refresh still work.
+  `/metrics` reports `kamori_valkey_up` (0 or 1; one `PING`, 1 s limit), and the
+  `KamoriValkeyUnavailable` alert fires after 2 minutes of `max(...) == 0`.
+- `/health/ready` is public, so the readiness result is cached in the process
+  for about 1 s and only one `SELECT 1` runs at a time; probes cost at most one
+  database round trip per second whatever the request rate.
+- One dropped Valkey connection gives 2 s of 503 on sign-in paths and 2 s with
+  no rate limiting on the rest (accepted).
 - Credential endpoints fail closed when the shared Valkey request guard is
-  unavailable. Authenticated sync fails open only at the rate-limit layer; its
+  unavailable, except `/auth/refresh`: it is bound to an existing session and a
+  single-use rotation token, so it keeps working and an outage does not sign
+  everyone out. Authenticated sync fails open only at the rate-limit layer; its
   PostgreSQL authorization, device signatures, payload bounds, and blob quota
   checks continue to apply. This keeps an ephemeral guard outage from taking
   offline-first synchronization down while never removing password/TOTP/passkey
@@ -537,3 +698,20 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
 - `/metrics` exposes aggregate process counters only, has no user/content labels, and requires a separate bearer secret.
 - Invite codes are owner-created, rotation-bound, exact-retry idempotent,
   transactionally redeemed, and usable only while valid.
+- A key rotation (`rotate-key`, `/revoke`) checks snapshot signatures before
+  its transaction, then writes the device and recovery packages and the
+  snapshots with one statement each. Its transaction waits at most 5 s for a
+  lock (`lock_timeout`) and 30 s per statement (`statement_timeout`), and the
+  work after the body is read is bounded to 60 s. Past any of these, the answer
+  is 503 `server_busy` with `Retry-After: 5`, the transaction rolls back, and
+  the client repeats the same bytes with the same `rotation_id`.
+- `operation_bytes` on spaces and accounts is kept by statement-level triggers
+  on `operation_log`. If a counter ever differs from the log, the operator
+  sets it back with `cloud-server storage recount [--space <id>]`: each space
+  is recounted in its own transaction, locking the space and then its owner as
+  writes do, so it runs beside live traffic. A space's counter becomes the sum
+  of its log, its owner's the sum of the owner's spaces; without `--space`,
+  every space is recounted and accounts left with a charge but no space are
+  set to zero. The command connects only to the database (like `migrate`),
+  reads `KAMORI_DATABASE_URL` or `DATABASE_URL`, and starts neither the server
+  nor maintenance.

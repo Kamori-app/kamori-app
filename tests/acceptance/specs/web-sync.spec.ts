@@ -1248,7 +1248,12 @@ test("a_blocked_upgrade_waits_and_asks_to_reload_the_old_tab", async ({ browser 
 test("this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault", async ({ browser }) => {
   const { context, page } = await device(browser);
   await signupAndSignIn(page, uniqueAccount("newertab"));
-  await createCollection(page, "Space before the upgrade");
+  const spaceId = await createCollection(page, "Space before the upgrade");
+  // The sync the new space started has ended, and its toast is gone: no pass of
+  // this tab is reading the vault while the newer tab upgrades it.
+  await expect(spaceState(page, spaceId)).toContainText("Synced");
+  await expect(syncButton(page)).toHaveAttribute("title", /^Synced/);
+  await expect(page.getByText('Space "Space before the upgrade" created.')).toBeHidden();
 
   // A tab of a newer version upgrades the vault.
   const newer = await context.newPage();
@@ -1257,9 +1262,20 @@ test("this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault", async ({
   await newer.evaluate(() => (globalThis as { oldVault?: IDBDatabase }).oldVault?.close());
 
   // The next time this tab needs its vault (the catalog reads the space keys), it
-  // says that it must reload.
-  await page.getByRole("button", { name: "Sync now", exact: true }).click();
-  await expect(page.getByText("Kamori was updated in another tab. Reload this page.")).toBeVisible();
+  // says that it must reload. When an automatic sync raises the notice first, the
+  // notice covers "Sync now" and the click is skipped: it is needed only while the
+  // notice is not shown.
+  const reload = page.getByText("Kamori was updated in another tab. Reload this page.");
+  await expect(async () => {
+    if ((await reload.count()) === 0) await syncButton(page).click({ timeout: 5_000 });
+    await expect(reload).toBeVisible({ timeout: 5_000 });
+  }).toPass({ timeout: 30_000 });
+  // The notice comes early in the pass, a "Sync failed: …" one would come at its end:
+  // once the pass has ended with the reload as its failure, the notice is still the
+  // only one, and no space says that its key could not be read.
+  await expect(syncButton(page)).toHaveAttribute("title", /^Kamori was updated in another tab/);
+  await expect(reload).toHaveCount(1);
+  await expect(spaceState(page, spaceId)).not.toContainText("could not be read");
 });
 
 // --- Task 8: key rotation and a member's removal from the core's snapshots ---
