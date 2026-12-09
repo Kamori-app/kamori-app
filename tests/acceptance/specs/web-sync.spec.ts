@@ -1323,6 +1323,12 @@ async function openMembers(page: Page, spaceName: string): Promise<void> {
     .click();
 }
 
+/**
+ * How long a member who has just joined may take to show up on the owner's open
+ * members page: one 30 s cycle of its reads, and 15 s for the read and the page.
+ */
+const MEMBER_CYCLE_MS = 45_000;
+
 /** The owner removes `username` from the space whose members page is open, and confirms. */
 async function removeMember(owner: Page, username: string): Promise<void> {
   owner.once("dialog", (dialog) => void dialog.accept());
@@ -1337,12 +1343,11 @@ test("a_suspended_member_is_marked_and_can_be_removed", async ({ browser }) => {
   const spaceId = await createCollection(owner.page, "Space with a suspended member");
   const memberAccount = await signupAndSignIn(member.page, uniqueAccount("suspendmember"));
   await invite(owner.page, member.page, "Space with a suspended member", "editor");
-  // The owner's members list comes with its catalog, which its automatic cycle fetches
-  // only every few minutes: "Sync now" fetches it with the member who has just joined.
-  await syncNow(owner.page);
+  // The member shows up on the owner's open panel by itself, without a press on Sync:
+  // the panel reads its list when it opens and on every cycle (`MEMBER_CYCLE_MS`).
   await openMembers(owner.page, "Space with a suspended member");
   const row = owner.page.getByText(memberAccount.username, { exact: false }).locator("..");
-  await expect(row.getByRole("button", { name: "Remove access" })).toBeVisible();
+  await expect(row.getByRole("button", { name: "Remove access" })).toBeVisible({ timeout: MEMBER_CYCLE_MS });
   await expect(row.getByText("suspended", { exact: true })).toHaveCount(0);
 
   // The operator suspends the member; the owner's next catalog marks them.
@@ -1721,6 +1726,8 @@ for (const language of ["EN", "RU"] as const) {
     // it the token the engine holds: the engine's next request may get one 401, after
     // which it asks this page for the current token and sends the same edit again. A
     // 401 carries no edit, so only the other answers count; it never comes twice.
+    // When stage 3Б tells the engine the new token at the rotation (the page's
+    // `onAccessTokenRotated`), there is no 401 and this goes back to exactly [200, 409].
     const outcomes = () => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome);
     await expect.poll(() => outcomes().filter((outcome) => outcome !== 401)).toEqual([200, 409]);
     expect(outcomes().filter((outcome) => outcome === 401).length).toBeLessThanOrEqual(1);
@@ -2177,13 +2184,15 @@ test("a_removal_without_room_for_snapshots_removes_the_member_and_deletes_nothin
   const [stream] = await streamsOf(owner.proxy, spaceId, 1);
   const memberAccount = await signupAndSignIn(member.page, uniqueAccount("roomlessmember"));
   await invite(owner.page, member.page, "Space without room", "editor");
-  // The owner's members list comes with its catalog: "Sync now" fetches it with the new member.
-  await syncNow(owner.page);
 
   // The server has no room for the removal's snapshots; without them it takes it.
   const revokes = (request: ProxiedRequest) => rotations(spaceId)(request) && /\/revoke$/.test(request.path);
   owner.proxy.refuse((request) => revokes(request) && (request.rotation?.snapshotStreams.length ?? 0) > 0, 429, "removal_too_large");
   await openMembers(owner.page, "Space without room");
+  // The member shows up on the open panel by itself, within one cycle (`MEMBER_CYCLE_MS`).
+  await expect(
+    owner.page.getByText(memberAccount.username, { exact: false }).locator("..").getByRole("button", { name: "Remove access" }),
+  ).toBeVisible({ timeout: MEMBER_CYCLE_MS });
   await removeMember(owner.page, memberAccount.username);
   await expect(owner.page.getByText(`${memberAccount.username} was removed and the space key was rotated.`)).toBeVisible({ timeout: 30_000 });
   const sent = owner.proxy.seen(revokes);
@@ -2260,7 +2269,10 @@ test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
   // The edit under the current address goes out, and its mark goes. The old
   // address's edits stay where they are, and so do their mark and its notice. That
   // notice stays until it is dismissed and covers the header's "Sync now", so the
-  // sync is started from the Today page's own button.
+  // sync is started from the Today page's own button. Stage 3Б item "a notice never
+  // covers a header control" moves the notices below the header; then this test, and
+  // this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault, use the header's
+  // button again.
   refusal.allow();
   await openAppSection(page, "Today");
   await page.getByRole("button", { name: "Sync Now", exact: true }).click();

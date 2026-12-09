@@ -128,6 +128,7 @@
         type SetAsideRecord,
     } from "#lib/sync/setAside.ts";
     import { recordUnsent, unsentElsewhere } from "#lib/sync/unsentElsewhere.ts";
+    import { watchMembers } from "#lib/sync/memberWatch.ts";
     import {
         dismissUnsentElsewhereNotices,
         showUnsentElsewhereNotices,
@@ -1288,6 +1289,7 @@
         catalogVersion = version;
         trashedCollections = trash;
         spaceMembers = nextSpaceMembers;
+        catalogMemberLists += 1;
         spaceMetadata = nextSpaceMetadata;
         const previous = new Map($appState.collections.map((collection) => [collection.id, collection.syncedItems]));
         for (const collection of collections) {
@@ -2372,6 +2374,42 @@
         $appState.collections.some((collection) => collection.id === item.spaceId),
     );
     $: requestedSpaceId = $page.url.searchParams.get("space") ?? "";
+
+    /** Set once the workspace's lifetime is known (`onMount`): reads wait for it. */
+    let workspaceMounted = false;
+    /** The space whose members panel the owner has open, and the end of its watch. */
+    let watchedMembersOf = "";
+    let stopMemberWatch: (() => void) | null = null;
+    /** How many member lists the catalog has shown: a panel read older than the last is dropped. */
+    let catalogMemberLists = 0;
+    /**
+     * While the owner has a space's members panel open, its member list is read when
+     * the panel opens and on every automatic cycle, not only with the catalog (every
+     * few minutes): someone who has just joined shows up, and can be removed, without
+     * a press on Sync. Another space, another view or the workspace's end stops it.
+     */
+    const watchMembersOf = (spaceId: string) => {
+        if (spaceId === watchedMembersOf) return;
+        stopMemberWatch?.();
+        stopMemberWatch = null;
+        watchedMembersOf = spaceId;
+        if (!spaceId) return;
+        stopMemberWatch = watchMembers({
+            spaceId,
+            intervalMs: AUTO_SYNC_INTERVAL_MS,
+            fetch: (id) => inWorkspace(withAccessRetry((accessToken) =>
+                cloudApi.listSpaceMembers($appState.cloudBaseUrl, id, accessToken),
+            )),
+            apply: (id, members) => {
+                spaceMembers = { ...spaceMembers, [id]: members };
+            },
+            isCurrent: () => isWorkspaceCurrent(),
+            listsShown: () => catalogMemberLists,
+        });
+    };
+    $: watchMembersOf(
+        workspaceMounted && view === "sharing" && selectedCollection?.role === "owner" ? selectedCollectionId : "",
+    );
     $: if (
         view === "spaces" &&
         $appState.collections.length === 0 &&
@@ -2405,10 +2443,13 @@
         void startEngine().catch((error) => {
             if (isCurrent() && !storageGone(error)) setNotice(engineErrorText(error, $locale), { kind: "error" });
         });
+        workspaceMounted = true;
     });
 
     onDestroy(() => {
         workspaceDestroyed = true;
+        workspaceMounted = false;
+        watchMembersOf("");
         // They speak of this workspace's account: the next one in this tab must not see them.
         dismissUnsentElsewhereNotices();
         if (catalogRetry) clearTimeout(catalogRetry);
