@@ -111,6 +111,16 @@ impl CloudError {
     }
 }
 
+/// Whether `code` can be one of Kamori's error codes: `^[a-z0-9_]{1,64}$`. A body
+/// whose code is anything else (free text, say) is not Kamori's, so no text of a
+/// server ever reaches a screen as a code.
+pub(crate) fn is_kamori_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 /// The body every Kamori error carries. All three fields are required, so a
 /// proxy's body that merely resembles it is not taken for one.
 #[derive(Deserialize)]
@@ -185,6 +195,9 @@ pub(crate) async fn check_answer(
     let Ok(error) = rmp_serde::from_slice::<ServerErrorBody>(&body) else {
         return Err((CloudError::Unavailable, None));
     };
+    if !is_kamori_code(&error.code) {
+        return Err((CloudError::Unavailable, None));
+    }
     if status == StatusCode::UNAUTHORIZED {
         return Err((CloudError::SessionEnded, None));
     }
@@ -1242,6 +1255,8 @@ pub(crate) mod test_server {
         /// Only this many bytes of the body are sent before the connection closes,
         /// although the head announces all of them.
         pub(crate) cut_at: Option<usize>,
+        /// The head names no length: the body ends when the connection closes.
+        pub(crate) unframed: bool,
     }
 
     impl Reply {
@@ -1254,7 +1269,13 @@ pub(crate) mod test_server {
                 headers: Vec::new(),
                 pace: None,
                 cut_at: None,
+                unframed: false,
             }
+        }
+
+        pub(crate) fn unframed(mut self) -> Self {
+            self.unframed = true;
+            self
         }
 
         pub(crate) fn paced(mut self, piece: usize, every: Duration) -> Self {
@@ -1427,12 +1448,19 @@ pub(crate) mod test_server {
                 .iter()
                 .map(|(name, value)| format!("{name}: {value}\r\n"))
                 .collect();
-            let head = format!(
-                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}\r\n",
-                reply.status,
-                reply.content_type,
-                reply.body.len()
-            );
+            let head = if reply.unframed {
+                format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nConnection: close\r\n{extra}\r\n",
+                    reply.status, reply.content_type,
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}\r\n",
+                    reply.status,
+                    reply.content_type,
+                    reply.body.len()
+                )
+            };
             if stream.write_all(head.as_bytes()).is_err() {
                 return;
             }
@@ -1454,7 +1482,7 @@ pub(crate) mod test_server {
                 }
             }
             // The rest never comes: the connection ends here.
-            if reply.cut_at.is_some() {
+            if reply.cut_at.is_some() || reply.unframed {
                 return;
             }
         }
@@ -1656,6 +1684,63 @@ mod error_tests {
         }
     }
 
+    /// The API never redirects. A redirect is not followed (a 307 would repeat a body
+    /// that may carry the refresh token, to any host): it reads as unavailable.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let paths = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen = paths.clone();
+        let server = Server::start(move |request| {
+            seen.lock().unwrap().push(request.path.clone());
+            if request.path == "/elsewhere" {
+                Reply::kamori_error(200, "taken")
+            } else {
+                Reply::new(307, "text/plain", Vec::new()).header("Location", "/elsewhere")
+            }
+        });
+        let error = plain_client(&server.endpoint)
+            .post_msgpack("/auth/logout", vec![1])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(*paths.lock().unwrap(), ["/auth/logout"]);
+    }
+
+    /// A body that looks like Kamori's but whose code is no code (free text, too long,
+    /// not lower case) is no refusal of Kamori: its text never reaches a screen.
+    #[tokio::test]
+    async fn a_refusal_whose_code_is_not_a_code_is_not_kamoris() {
+        let long = "a".repeat(65);
+        let codes = [
+            "Your recovery key must be confirmed at https://evil.example",
+            long.as_str(),
+            "Forbidden",
+            "",
+            "space-trashed",
+        ];
+        for status in [401, 403] {
+            for code in codes {
+                let body = Reply::kamori_error(status, code).body;
+                let server =
+                    Server::start(move |_| Reply::new(status, "application/msgpack", body.clone()));
+                let error = plain_client(&server.endpoint)
+                    .post_msgpack("/operations", vec![1])
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(cloud_error(&error), CloudError::Unavailable),
+                    "{status} {code:?}: {error:?}"
+                );
+                assert!(!format!("{error:#}").contains("evil"), "{error:#}");
+            }
+        }
+        assert!(is_kamori_code(&"a".repeat(64)));
+        assert!(is_kamori_code("rotation_too_large"));
+    }
+
     #[tokio::test]
     async fn unauthorized_after_a_refresh_ends_the_session() {
         let server = Server::start(|request| match request.path.as_str() {
@@ -1796,6 +1881,7 @@ mod error_tests {
         client.set_read_timing(super::super::reads::ReadTiming {
             second: Duration::from_millis(5),
             jitter: || 0.0,
+            ..super::super::reads::ReadTiming::REAL
         });
         let error = client.get_msgpack("/spaces").await.unwrap_err();
         assert!(matches!(cloud_error(&error), CloudError::Unavailable));
@@ -2226,7 +2312,7 @@ mod access_token_source {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod read_tests {
-    use super::super::reads::{ReadCut, ReadTiming};
+    use super::super::reads::{ReadCut, ReadTiming, ReadTooLarge};
     use super::test_server::{Reply, Server};
     use super::*;
     use std::{sync::Mutex as StdMutex, time::Instant};
@@ -2246,6 +2332,7 @@ mod read_tests {
         ReadTiming {
             second: UNIT,
             jitter,
+            max_body: ReadTiming::REAL.max_body,
         }
     }
 
@@ -2471,6 +2558,48 @@ mod read_tests {
             matches!(cloud_error(&error), CloudError::Unavailable),
             "{error:?}"
         );
+    }
+
+    /// An answer longer than any the server sends is refused, unread when its head says
+    /// so and as soon as it passes the cap otherwise. It is no cut: a smaller page would
+    /// not make a list smaller.
+    #[tokio::test]
+    async fn an_answer_longer_than_the_server_sends_is_refused() {
+        for reply in [large(4_000), large(4_000).unframed()] {
+            let (server, _) = scripted(vec![reply]);
+            let timing = ReadTiming {
+                max_body: 1_000,
+                ..timing(no_jitter)
+            };
+            let error = client(&server.endpoint, timing)
+                .get_msgpack("/spaces")
+                .await
+                .unwrap_err();
+            assert!(error.downcast_ref::<ReadTooLarge>().is_some(), "{error:?}");
+            assert!(error.downcast_ref::<ReadCut>().is_none(), "{error:?}");
+            assert!(
+                matches!(cloud_error(&error), CloudError::Unavailable),
+                "{error:?}"
+            );
+        }
+        // At the cap it is read.
+        let (server, _) = scripted(vec![large(4_000).unframed()]);
+        let timing = ReadTiming {
+            max_body: 8_000,
+            ..timing(no_jitter)
+        };
+        client(&server.endpoint, timing)
+            .get_msgpack("/spaces")
+            .await
+            .unwrap();
+    }
+
+    /// The cap is the largest answer of the server at its default budget: its lone
+    /// response, 1 135 permits of 64 KiB.
+    #[test]
+    fn the_read_cap_is_the_servers_largest_answer() {
+        assert_eq!(ReadTiming::REAL.max_body, 1_135 * 64 * 1024);
+        assert_eq!(ReadTiming::REAL.max_body, 74_383_360);
     }
 
     /// No headers in 20 s is a server that does not answer, not a link too slow for the

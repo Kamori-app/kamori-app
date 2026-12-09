@@ -260,21 +260,25 @@ const ROTATION_MIN_PAUSE_SECS: u32 = 5;
 /// One body goes out at most this often, and at most twice after a timeout.
 const ROTATION_MAX_SENDS: u32 = 3;
 const ROTATION_MAX_TIMED_OUT_SENDS: u32 = 2;
-/// An error body is read only this far.
+/// An error body, and the answer of a rotation, are read only this far: Kamori's
+/// answer to a rotation is two fields.
 const ROTATION_MAX_ERROR_BODY: usize = 64 * 1024;
 
-/// The time rules of a key rotation. Every length is counted in `second`, which tests
-/// shorten to milliseconds; `total` is the whole operation.
+/// The rules of a key rotation. Every length is counted in `second`, which tests
+/// shorten to milliseconds; `total` is the whole operation; `bounds` are what one
+/// rotation may carry, which tests make smaller.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RotationTiming {
     pub(super) second: Duration,
     pub(super) total: Duration,
+    pub(super) bounds: crate::rotation_bounds::RotationBounds,
 }
 
 impl RotationTiming {
     pub(super) const REAL: Self = Self {
         second: Duration::from_secs(1),
         total: Duration::from_secs(ROTATION_TOTAL_BUDGET_SECS as u64),
+        bounds: crate::rotation_bounds::RotationBounds::SERVER,
     };
 
     /// How long one send of a body of `body_len` bytes may take.
@@ -413,16 +417,18 @@ async fn send_rotation_once<T: DeserializeOwned>(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u32>().ok());
     if status.is_success() {
-        return match response.bytes().await {
-            Ok(bytes) => {
+        return match read_capped(response, ROTATION_MAX_ERROR_BODY).await {
+            Ok(Some(bytes)) => {
                 let mut deserializer =
-                    rmp_serde::Deserializer::new(bytes.as_ref()).with_human_readable();
+                    rmp_serde::Deserializer::new(bytes.as_slice()).with_human_readable();
                 match T::deserialize(&mut deserializer) {
                     Ok(answer) => RotationSend::Done(answer),
                     // Not Kamori's answer: a proxy's page says nothing about the change.
                     Err(_) => RotationSend::Again(None),
                 }
             }
+            // Longer than Kamori's answer can be: not Kamori's.
+            Ok(None) => RotationSend::Again(None),
             Err(error) if error.is_timeout() => RotationSend::TimedOut,
             Err(_) => RotationSend::Again(None),
         };
@@ -442,7 +448,7 @@ async fn send_rotation_once<T: DeserializeOwned>(
 }
 
 /// The code of a Kamori error body, which carries `code`, `message` and `request_id`.
-async fn read_rotation_error_code(mut response: reqwest::Response) -> Option<String> {
+async fn read_rotation_error_code(response: reqwest::Response) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct KamoriError {
         code: String,
@@ -451,16 +457,30 @@ async fn read_rotation_error_code(mut response: reqwest::Response) -> Option<Str
         #[allow(dead_code)]
         request_id: String,
     }
-    let mut body = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if body.len() + chunk.len() > ROTATION_MAX_ERROR_BODY {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_capped(response, ROTATION_MAX_ERROR_BODY).await.ok()??;
     rmp_serde::from_slice::<KamoriError>(&body)
         .ok()
         .map(|error| error.code)
+        .filter(|code| crate::local_bridge_runner::cloud::is_kamori_code(code))
+}
+
+/// The body of an answer, or `None` when it is longer than `cap`: no more than `cap`
+/// bytes are ever held.
+async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if response.content_length().is_some_and(|length| length > cap as u64) {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > cap {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
 }
 
 /// A new access token from the stored refresh token, which is replaced with it. Without
@@ -663,6 +683,7 @@ mod rotation_tests {
         RotationClock::start(RotationTiming {
             second: UNIT,
             total: UNIT * 900,
+            ..RotationTiming::REAL
         })
     }
 
@@ -804,12 +825,26 @@ mod rotation_tests {
         assert_eq!(bodies.lock().unwrap().len(), 2);
     }
 
+    /// Kamori's answer to a rotation is two fields: one longer than 64 KiB is not its
+    /// answer, and is not held. It says nothing about the change.
+    #[tokio::test]
+    async fn an_answer_longer_than_kamoris_is_not_taken() {
+        let filler = serde_bytes::ByteBuf::from(vec![7; 64 * 1024]);
+        let long = serde_json::json!({"rotated": true, "key_epoch": 2, "filler": filler});
+        for reply in [Reply::msgpack(200, &long), Reply::msgpack(200, &long).unframed()] {
+            let (server, bodies) = scripted(vec![reply, rotated()]);
+            post(&server, &clock()).await.unwrap();
+            assert_eq!(bodies.lock().unwrap().len(), 2);
+        }
+    }
+
     #[tokio::test]
     async fn a_rotation_stops_at_the_total_budget() {
         // 90 "seconds" for the body, but only 30 left of the whole operation.
         let clock = RotationClock::start(RotationTiming {
             second: UNIT,
             total: UNIT * 30,
+            ..RotationTiming::REAL
         });
         let (server, bodies) = scripted(vec![rotated().delayed(UNIT * 200)]);
         let started = Instant::now();
@@ -821,6 +856,7 @@ mod rotation_tests {
         let clock = RotationClock::start(RotationTiming {
             second: UNIT,
             total: UNIT * 30,
+            ..RotationTiming::REAL
         });
         let (server, bodies) = scripted(vec![busy("60"), rotated()]);
         let started = Instant::now();
@@ -853,6 +889,7 @@ mod read_tests {
         ReadTiming {
             second: UNIT,
             jitter: || 0.0,
+            ..ReadTiming::REAL
         }
     }
 

@@ -9,8 +9,13 @@
 /// the whole request timeout.
 pub(crate) const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The client of every native request to Kamori. The API never redirects, so no
+/// redirect is followed: a 307 would send a body with the refresh token again, to any
+/// host and over any scheme. A 3xx reads as unavailable.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().pool_idle_timeout(POOL_IDLE_TIMEOUT);
+    let builder = reqwest::Client::builder()
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
     #[cfg(target_os = "android")]
     let builder = android_client_builder(builder);
     builder

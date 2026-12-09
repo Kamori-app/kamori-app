@@ -23,6 +23,9 @@ class MobileCollection {
   /// do not see the older ones yet. Read from the space's metadata.
   final bool unsnapshotted;
 
+  /// Why: the space was too large for one key change, not out of room.
+  final bool unsnapshottedTooLarge;
+
   const MobileCollection({
     required this.collectionId,
     required this.name,
@@ -32,6 +35,7 @@ class MobileCollection {
     required this.currentStateStartSeq,
     required this.collectionKey,
     required this.unsnapshotted,
+    required this.unsnapshottedTooLarge,
   });
 
   @override
@@ -43,7 +47,8 @@ class MobileCollection {
       historyStartSeq.hashCode ^
       currentStateStartSeq.hashCode ^
       collectionKey.hashCode ^
-      unsnapshotted.hashCode;
+      unsnapshotted.hashCode ^
+      unsnapshottedTooLarge.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -57,7 +62,8 @@ class MobileCollection {
           historyStartSeq == other.historyStartSeq &&
           currentStateStartSeq == other.currentStateStartSeq &&
           collectionKey == other.collectionKey &&
-          unsnapshotted == other.unsnapshotted;
+          unsnapshotted == other.unsnapshotted &&
+          unsnapshottedTooLarge == other.unsnapshottedTooLarge;
 }
 
 class MobileDeviceSecrets {
@@ -105,6 +111,9 @@ class MobileHeldEdit {
   final String reasonCode;
   final int dependents;
 
+  /// Which edits go with it: passed back to `mobile_discard_blocked_edit`.
+  final String chainDigest;
+
   const MobileHeldEdit({
     required this.spaceId,
     required this.operationId,
@@ -113,6 +122,7 @@ class MobileHeldEdit {
     required this.state,
     required this.reasonCode,
     required this.dependents,
+    required this.chainDigest,
   });
 
   @override
@@ -123,7 +133,8 @@ class MobileHeldEdit {
       deletesItem.hashCode ^
       state.hashCode ^
       reasonCode.hashCode ^
-      dependents.hashCode;
+      dependents.hashCode ^
+      chainDigest.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -136,7 +147,8 @@ class MobileHeldEdit {
           deletesItem == other.deletesItem &&
           state == other.state &&
           reasonCode == other.reasonCode &&
-          dependents == other.dependents;
+          dependents == other.dependents &&
+          chainDigest == other.chainDigest;
 }
 
 class MobileIssuedInviteCode {

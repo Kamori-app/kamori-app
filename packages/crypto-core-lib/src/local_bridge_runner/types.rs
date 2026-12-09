@@ -614,15 +614,16 @@ pub struct HeldEdit {
     pub reason_code: String,
     /// How many other edits are discarded together with this one.
     pub dependents: u32,
+    /// Which: the digest a discard passes back, so that only the chain the user saw
+    /// is deleted.
+    pub chain_digest: String,
 }
 
 /// A blocked edit that was not discarded because edits were made from it, or left the
-/// queue, after the user was shown how many would be deleted with it. Nothing changed.
+/// queue, after the user was shown which would be deleted with it. Nothing changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditChanged {
-    /// The number of edits made from it that the user was shown.
-    pub shown: u32,
-    /// The number there is now.
+    /// The number of edits made from it now.
     pub found: u32,
 }
 
@@ -630,8 +631,9 @@ impl std::fmt::Display for EditChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the edit changed and was not discarded: {} edits were made from it, not {}",
-            self.found, self.shown
+            "the edit changed and was not discarded: {} edits made from it now, \
+             not the ones shown",
+            self.found
         )
     }
 }

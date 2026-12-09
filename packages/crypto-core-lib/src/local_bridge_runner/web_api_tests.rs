@@ -226,7 +226,7 @@ fn web_errors_carry_core_codes() {
         ),
         plain("space_read_only")
     );
-    let changed = EditChanged { shown: 1, found: 2 };
+    let changed = EditChanged { found: 2 };
     assert_eq!(
         code(changed.into()),
         Some(("edit_changed".to_string(), Some(changed)))
@@ -505,19 +505,20 @@ async fn blocked_chain(runner: &LocalBridgeRunner) -> (Uuid, Uuid) {
 }
 
 #[tokio::test]
-async fn edit_changed_reports_shown_and_found() {
+async fn edit_changed_reports_what_is_found() {
     let (runner, path) = web_runner("edit-changed").await;
     let (root, _) = blocked_chain(&runner).await;
     let before = runner.held_edits().await.unwrap();
     assert_eq!(before[0].dependents, 1);
 
     // The user was shown no edit made from it.
+    let nothing = super::outbox::chain_digest_of(&[]);
     let error = runner
-        .discard_blocked_edit_as(SPACE, root, Some(0), Uuid::new_v4())
+        .discard_blocked_edit_as(SPACE, root, Some(nothing), Uuid::new_v4())
         .await
         .unwrap_err();
 
-    let changed = EditChanged { shown: 0, found: 1 };
+    let changed = EditChanged { found: 1 };
     assert_eq!(error.downcast_ref::<EditChanged>(), Some(&changed));
     let code = error_code(&error).unwrap();
     assert_eq!(
@@ -534,13 +535,14 @@ async fn a_repeated_discard_answers_the_first_count() {
     let (runner, path) = web_runner("repeated-discard").await;
     let (root, _) = blocked_chain(&runner).await;
     let discard = Uuid::from_u128(0xa2);
+    let shown = runner.held_edits().await.unwrap()[0].chain_digest.clone();
 
     let first = runner
-        .discard_blocked_edit_as(SPACE, root, Some(1), discard)
+        .discard_blocked_edit_as(SPACE, root, Some(shown.clone()), discard)
         .await
         .unwrap();
     let again = runner
-        .discard_blocked_edit_as(SPACE, root, Some(1), discard)
+        .discard_blocked_edit_as(SPACE, root, Some(shown.clone()), discard)
         .await
         .unwrap();
 
@@ -550,7 +552,7 @@ async fn a_repeated_discard_answers_the_first_count() {
     // A new discard of the same edit finds nothing blocked.
     assert!(
         runner
-            .discard_blocked_edit_as(SPACE, root, Some(1), Uuid::new_v4())
+            .discard_blocked_edit_as(SPACE, root, Some(shown.clone()), Uuid::new_v4())
             .await
             .is_err()
     );
@@ -559,7 +561,7 @@ async fn a_repeated_discard_answers_the_first_count() {
     let runner = restarted(&path);
     assert_eq!(
         runner
-            .discard_blocked_edit_as(SPACE, root, Some(1), discard)
+            .discard_blocked_edit_as(SPACE, root, Some(shown.clone()), discard)
             .await
             .unwrap(),
         2
@@ -567,7 +569,7 @@ async fn a_repeated_discard_answers_the_first_count() {
     // The id names the discard of another edit.
     assert!(
         runner
-            .discard_blocked_edit_as(SPACE, Uuid::new_v4(), Some(0), discard)
+            .discard_blocked_edit_as(SPACE, Uuid::new_v4(), Some(shown.clone()), discard)
             .await
             .is_err()
     );

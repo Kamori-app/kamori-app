@@ -2,8 +2,8 @@
 // metadata and its log, and refuses a rotation as the real one does.
 use super::{
     invites::{
-        INVITE_QUOTA_EXCEEDED, REMOVAL_QUOTA_EXCEEDED, ROTATION_CONFLICT, ROTATION_UNCONFIRMED,
-        create_invite_code, remove_space_member,
+        INVITE_QUOTA_EXCEEDED, INVITE_TOO_LARGE, REMOVAL_QUOTA_EXCEEDED, ROTATION_CONFLICT,
+        ROTATION_UNCONFIRMED, create_invite_code, remove_space_member,
     },
     transport::RotationTiming,
     types::MobileRotateSpaceKeyRequest,
@@ -16,8 +16,9 @@ use crate::{
     },
     operation_envelope::{EnvelopeKind, OperationEnvelopeV1, OperationSealContext},
     pim::{CURRENT_PIM_SCHEMA_VERSION, PimOperationV1, PimResourceKind, PimUpsertV1, PimValue},
+    rotation_bounds::RotationBounds,
     secret_vault,
-    space_metadata::{self, Unsnapshotted},
+    space_metadata::{self, Unsnapshotted, UnsnapshottedReason},
 };
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
@@ -41,6 +42,15 @@ const UNIT: Duration = Duration::from_millis(10);
 const TIMING: RotationTiming = RotationTiming {
     second: UNIT,
     total: Duration::from_secs(30),
+    bounds: RotationBounds::SERVER,
+};
+/// The same rules with room for one snapshot only: two items are past the bounds.
+const ONE_SNAPSHOT: RotationTiming = RotationTiming {
+    bounds: RotationBounds {
+        snapshots: 1,
+        ..RotationBounds::SERVER
+    },
+    ..TIMING
 };
 
 /// What the server does with the next rotation body.
@@ -473,6 +483,19 @@ impl Phone {
         remove_space_member(SPACE.to_string(), KEY, BOB, TIMING).await
     }
 
+    async fn invite_with(&self, timing: RotationTiming) -> Result<MobileIssuedInviteCode, String> {
+        create_invite_code(SPACE.to_string(), KEY, 60, timing).await
+    }
+
+    async fn remove_bob_with(&self, timing: RotationTiming) -> Result<invites::RotatedSpace, String> {
+        remove_space_member(SPACE.to_string(), KEY, BOB, timing).await
+    }
+
+    /// How often a rotation was built: each build asks for the members once.
+    fn builds(&self) -> usize {
+        self.cloud.requests("GET", &format!("/spaces/{SPACE}/members"))
+    }
+
     async fn registered_epoch(&self) -> u32 {
         state::MOBILE_COLLECTION_KEYS.lock().await[&SPACE.to_string()].0
     }
@@ -722,7 +745,8 @@ async fn a_removal_too_large_is_repeated_without_snapshots_under_a_new_rotation_
         marker(&rotated.space_key, second),
         Some(Unsnapshotted {
             base_space_seq: 2,
-            key_epoch: 2
+            key_epoch: 2,
+            reason: UnsnapshottedReason::NoRoom,
         })
     );
     phone.finish().await;
@@ -783,6 +807,7 @@ async fn the_next_rotation_with_room_stores_snapshots_and_clears_the_notice() {
             space_metadata::MarkerChange::Set(Unsnapshotted {
                 base_space_seq: 0,
                 key_epoch: 1,
+                reason: UnsnapshottedReason::NoRoom,
             }),
         );
         cloud.state().metadata = secret_vault::encrypt(&KEY, &marked).unwrap();
@@ -805,6 +830,12 @@ async fn the_next_rotation_with_room_stores_snapshots_and_clears_the_notice() {
 
 #[tokio::test]
 async fn a_device_that_starts_after_it_shows_the_notice_and_deletes_nothing() {
+    for reason in [UnsnapshottedReason::NoRoom, UnsnapshottedReason::TooLarge] {
+        starts_after_a_removal_without_snapshots(reason).await;
+    }
+}
+
+async fn starts_after_a_removal_without_snapshots(reason: UnsnapshottedReason) {
     let lease = session().await;
     let other = mobile_generate_device_secrets();
     let cloud = Cloud::start(&other);
@@ -819,6 +850,7 @@ async fn a_device_that_starts_after_it_shows_the_notice_and_deletes_nothing() {
             space_metadata::MarkerChange::Set(Unsnapshotted {
                 base_space_seq: 2,
                 key_epoch: 2,
+                reason,
             }),
         );
         state.key_epoch = 2;
@@ -857,6 +889,11 @@ async fn a_device_that_starts_after_it_shows_the_notice_and_deletes_nothing() {
         panic!("one space expected");
     };
     assert!(collection.unsnapshotted);
+    // The notice names why: no room, or too large for one key change.
+    assert_eq!(
+        collection.unsnapshotted_too_large,
+        reason == UnsnapshottedReason::TooLarge
+    );
     assert_eq!(collection.name, "Home");
     assert_eq!(collection.current_state_start_seq, 2);
     mobile_sync_now(lease.clone()).await.unwrap();
@@ -902,5 +939,140 @@ async fn provisioning_reads_no_notice_from_whole_metadata() {
     .await
     .unwrap();
     assert!(!provisioned.collections[0].unsnapshotted);
+    assert!(!provisioned.collections[0].unsnapshotted_too_large);
     finish(lease, &path).await;
+}
+
+/// The owner's phone knows two items, and Bob is a member.
+async fn two_items(rotate: impl IntoIterator<Item = Rotate>) -> Phone {
+    Phone::start(|cloud| {
+        cloud.remote_edit(Uuid::from_u128(0x11), "First");
+        cloud.remote_edit(Uuid::from_u128(0x12), "Second");
+        cloud.then(rotate);
+    })
+    .await
+}
+
+const TOO_LARGE: Option<UnsnapshottedReason> = Some(UnsnapshottedReason::TooLarge);
+
+fn reason(key: &[u8; 32], request: &MobileRotateSpaceKeyRequest) -> Option<UnsnapshottedReason> {
+    marker(key, request).map(|marker| marker.reason)
+}
+
+/// A removal past the bounds of one rotation goes without snapshots at once: one
+/// upload, every stream left out, and the marker says why.
+#[tokio::test]
+async fn a_removal_past_the_bounds_goes_without_snapshots_at_once() {
+    let phone = two_items([Rotate::Commit]).await;
+    let rotated = phone.remove_bob_with(ONE_SNAPSHOT).await.unwrap();
+    let rotations = phone.cloud.rotations();
+    let [(_, sent)] = rotations.as_slice() else {
+        panic!("one rotation expected: {}", rotations.len());
+    };
+    assert!(sent.snapshots.is_empty());
+    assert_eq!(sent.quarantined_streams, [Uuid::from_u128(0x11), Uuid::from_u128(0x12)]);
+    assert_eq!(reason(&rotated.space_key, sent), TOO_LARGE);
+    assert_eq!(phone.builds(), 1);
+    assert_eq!(phone.registered_epoch().await, 2);
+    phone.finish().await;
+}
+
+/// An invite past the bounds is refused before anything is uploaded, in its own words.
+#[tokio::test]
+async fn an_invite_past_the_bounds_is_refused_before_upload() {
+    let phone = two_items([]).await;
+    assert_eq!(phone.invite_with(ONE_SNAPSHOT).await.unwrap_err(), INVITE_TOO_LARGE);
+    assert!(phone.cloud.rotations().is_empty());
+    assert_eq!(phone.cloud.requests("POST", "/invite-codes"), 0);
+    assert_eq!(phone.registered_epoch().await, 1);
+    phone.finish().await;
+}
+
+/// The server's bounds refusal of a removal is no conflict: no new build, and the
+/// removal is sent once more without snapshots.
+#[tokio::test]
+async fn a_bounds_refusal_of_a_removal_goes_without_snapshots_without_a_rebuild() {
+    let phone = two_items([Rotate::Refuse(400, "rotation_too_large"), Rotate::Commit]).await;
+    let rotated = phone.remove_bob().await.unwrap();
+    let rotations = phone.cloud.rotations();
+    let [(_, first), (_, second)] = rotations.as_slice() else {
+        panic!("two rotations expected: {}", rotations.len());
+    };
+    assert_eq!(first.snapshots.len(), 2);
+    assert!(second.snapshots.is_empty());
+    assert_ne!(first.rotation_id, second.rotation_id);
+    assert_eq!(reason(&rotated.space_key, second), TOO_LARGE);
+    assert_eq!(phone.builds(), 1);
+    phone.finish().await;
+}
+
+/// A body over the route's size is the same case for a removal.
+#[tokio::test]
+async fn a_removal_too_large_a_body_goes_without_snapshots() {
+    let phone = two_items([Rotate::Refuse(413, "payload_too_large"), Rotate::Commit]).await;
+    let rotated = phone.remove_bob().await.unwrap();
+    let (_, accepted) = phone.cloud.rotations().pop().unwrap();
+    assert!(accepted.snapshots.is_empty());
+    assert_eq!(reason(&rotated.space_key, &accepted), TOO_LARGE);
+    assert_eq!(phone.cloud.rotations().len(), 2);
+    assert_eq!(phone.builds(), 1);
+    phone.finish().await;
+}
+
+/// The server's bounds refusal of an invite: its own phrase, one upload, no rebuild.
+#[tokio::test]
+async fn a_bounds_refusal_of_an_invite_has_its_own_phrase() {
+    let phone = two_items([Rotate::Refuse(400, "rotation_too_large")]).await;
+    let error = phone.invite().await.unwrap_err();
+    assert_eq!(error, INVITE_TOO_LARGE);
+    assert_ne!(error, ROTATION_CONFLICT);
+    assert!(!error.contains("later"), "{error}");
+    assert_eq!(phone.cloud.rotations().len(), 1);
+    assert_eq!(phone.builds(), 1);
+    phone.finish().await;
+}
+
+/// The only way out of the degraded state: the same device removes without snapshots,
+/// then invites, and that rotation stores every snapshot and clears the marker.
+#[tokio::test]
+async fn an_invite_after_a_removal_without_snapshots_stores_them_again() {
+    let phone = removal_without_room().await;
+    let removed = phone.remove_bob().await.unwrap();
+    let (_, degraded) = phone.cloud.rotations().pop().unwrap();
+    assert!(marker(&removed.space_key, &degraded).is_some());
+    phone.cloud.then([Rotate::Commit]);
+
+    let issued = create_invite_code(SPACE.to_string(), removed.space_key, 60, TIMING)
+        .await
+        .unwrap();
+    let (_, accepted) = phone.cloud.rotations().pop().unwrap();
+    assert_eq!(issued.key_epoch, 3);
+    assert_eq!(accepted.snapshots.len(), 2);
+    assert!(accepted.quarantined_streams.is_empty());
+    assert_eq!(marker(&issued.collection_key, &accepted), None);
+    assert_eq!(phone.cloud.requests("POST", "/invite-codes"), 1);
+    phone.finish().await;
+}
+
+/// Another refusal is named by its code only, never by the server's text.
+#[tokio::test]
+async fn a_refusal_is_named_by_its_code_only() {
+    let phone = Phone::start(|cloud| cloud.then([Rotate::Refuse(403, "forbidden")])).await;
+    let error = phone.invite().await.unwrap_err();
+    assert!(error.starts_with("rotation_refused: forbidden"), "{error}");
+    phone.finish().await;
+}
+
+/// A "code" that is free text is no Kamori answer: it never reaches the app.
+#[tokio::test]
+async fn a_refusal_with_free_text_for_a_code_is_not_shown() {
+    const PHISHING: &str = "Your recovery key must be confirmed at https://evil.example";
+    let phone = Phone::start(|cloud| {
+        cloud.then([Rotate::Refuse(403, PHISHING), Rotate::Refuse(403, PHISHING), Rotate::Refuse(403, PHISHING)]);
+    })
+    .await;
+    let error = phone.invite().await.unwrap_err();
+    assert!(!error.contains("evil"), "{error}");
+    assert_eq!(error, ROTATION_UNCONFIRMED);
+    phone.finish().await;
 }

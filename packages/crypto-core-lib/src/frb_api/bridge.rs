@@ -311,6 +311,7 @@ pub(super) async fn mobile_held_edits_impl() -> Result<Vec<MobileHeldEdit>, Stri
             state: edit.state.as_str().to_string(),
             reason_code: edit.reason_code,
             dependents: edit.dependents,
+            chain_digest: edit.chain_digest,
         })
         .collect())
 }
@@ -328,17 +329,17 @@ pub(super) async fn mobile_release_blocked_edits_impl(space_id: String) -> Resul
 pub(super) async fn mobile_discard_blocked_edit_impl(
     space_id: String,
     operation_id: String,
-    shown_dependents: u32,
+    shown_chain: String,
 ) -> Result<u32, String> {
     let _lease = MOBILE_RUNTIME_LEASE.lock().await;
     let space_id = parse_space_id(&space_id)?;
     let operation_id = uuid::Uuid::parse_str(&operation_id)
         .map_err(|error| format!("invalid operation id: {error}"))?;
     // Edits can be made from this one between the dialog and the tap: nothing goes
-    // unless the chain still has the number the user confirmed.
+    // unless the chain is still the one the user confirmed.
     mobile_runner()
         .await?
-        .discard_blocked_edit(space_id, operation_id, Some(shown_dependents))
+        .discard_blocked_edit(space_id, operation_id, Some(shown_chain))
         .await
         .map_err(|error| {
             let changed = error

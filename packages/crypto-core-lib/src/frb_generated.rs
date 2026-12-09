@@ -589,7 +589,7 @@ fn wire__crate__frb_api__mobile_discard_blocked_edit_impl(
             let api_session = <RustOpaqueMoi<MobileSessionLease>>::sse_decode(&mut deserializer);
             let api_space_id = <String>::sse_decode(&mut deserializer);
             let api_operation_id = <String>::sse_decode(&mut deserializer);
-            let api_shown_dependents = <u32>::sse_decode(&mut deserializer);
+            let api_shown_chain = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
@@ -598,7 +598,7 @@ fn wire__crate__frb_api__mobile_discard_blocked_edit_impl(
                             api_session,
                             api_space_id,
                             api_operation_id,
-                            api_shown_dependents,
+                            api_shown_chain,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -1671,6 +1671,7 @@ impl SseDecode for crate::frb_api::types::MobileCollection {
         let mut var_currentStateStartSeq = <u64>::sse_decode(deserializer);
         let mut var_collectionKey = <[u8; 32]>::sse_decode(deserializer);
         let mut var_unsnapshotted = <bool>::sse_decode(deserializer);
+        let mut var_unsnapshottedTooLarge = <bool>::sse_decode(deserializer);
         return crate::frb_api::types::MobileCollection {
             collection_id: var_collectionId,
             name: var_name,
@@ -1680,6 +1681,7 @@ impl SseDecode for crate::frb_api::types::MobileCollection {
             current_state_start_seq: var_currentStateStartSeq,
             collection_key: var_collectionKey,
             unsnapshotted: var_unsnapshotted,
+            unsnapshotted_too_large: var_unsnapshottedTooLarge,
         };
     }
 }
@@ -1710,6 +1712,7 @@ impl SseDecode for crate::frb_api::types::MobileHeldEdit {
         let mut var_state = <String>::sse_decode(deserializer);
         let mut var_reasonCode = <String>::sse_decode(deserializer);
         let mut var_dependents = <u32>::sse_decode(deserializer);
+        let mut var_chainDigest = <String>::sse_decode(deserializer);
         return crate::frb_api::types::MobileHeldEdit {
             space_id: var_spaceId,
             operation_id: var_operationId,
@@ -1718,6 +1721,7 @@ impl SseDecode for crate::frb_api::types::MobileHeldEdit {
             state: var_state,
             reason_code: var_reasonCode,
             dependents: var_dependents,
+            chain_digest: var_chainDigest,
         };
     }
 }
@@ -2460,6 +2464,7 @@ impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileCollection {
             self.current_state_start_seq.into_into_dart().into_dart(),
             self.collection_key.into_into_dart().into_dart(),
             self.unsnapshotted.into_into_dart().into_dart(),
+            self.unsnapshotted_too_large.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2509,6 +2514,7 @@ impl flutter_rust_bridge::IntoDart for crate::frb_api::types::MobileHeldEdit {
             self.state.into_into_dart().into_dart(),
             self.reason_code.into_into_dart().into_dart(),
             self.dependents.into_into_dart().into_dart(),
+            self.chain_digest.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3102,6 +3108,7 @@ impl SseEncode for crate::frb_api::types::MobileCollection {
         <u64>::sse_encode(self.current_state_start_seq, serializer);
         <[u8; 32]>::sse_encode(self.collection_key, serializer);
         <bool>::sse_encode(self.unsnapshotted, serializer);
+        <bool>::sse_encode(self.unsnapshotted_too_large, serializer);
     }
 }
 
@@ -3125,6 +3132,7 @@ impl SseEncode for crate::frb_api::types::MobileHeldEdit {
         <String>::sse_encode(self.state, serializer);
         <String>::sse_encode(self.reason_code, serializer);
         <u32>::sse_encode(self.dependents, serializer);
+        <String>::sse_encode(self.chain_digest, serializer);
     }
 }
 

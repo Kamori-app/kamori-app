@@ -36,12 +36,14 @@ pub(crate) const PAGE_LIMIT: u32 = 200;
 /// How often a pass reads again with a smaller page after a cut.
 pub(crate) const CUT_RETRIES_PER_PASS: u32 = 3;
 
-/// The time rules of a read. Every length is counted in `second`, which tests shorten;
-/// `jitter` gives a number from 0 to 1 for the random part of a pause.
+/// The rules of a read. Every length is counted in `second`, which tests shorten;
+/// `jitter` gives a number from 0 to 1 for the random part of a pause; `max_body` is
+/// the most bytes of a body that are held ([`crate::read_bounds::READ_BODY_MAX_BYTES`]).
 #[derive(Clone, Copy, Debug)]
 pub struct ReadTiming {
     pub(crate) second: Duration,
     pub(crate) jitter: fn() -> f64,
+    pub(crate) max_body: u64,
 }
 
 impl ReadTiming {
@@ -49,12 +51,17 @@ impl ReadTiming {
     pub const REAL: Self = Self {
         second: Duration::from_secs(1),
         jitter: random_fraction,
+        max_body: crate::read_bounds::READ_BODY_MAX_BYTES,
     };
 
     /// The same rules with every length counted in `second`, and `jitter` for the random
     /// part of a pause: for tests that cannot wait real seconds.
     pub fn new(second: Duration, jitter: fn() -> f64) -> Self {
-        Self { second, jitter }
+        Self {
+            second,
+            jitter,
+            ..Self::REAL
+        }
     }
 
     /// How long the headers of an answer may take.
@@ -114,6 +121,21 @@ pub(crate) struct ServerBusy {
 #[error("the answer was cut: {0}")]
 pub(crate) struct ReadCut(String);
 
+/// The body of an answer is longer than any the server sends
+/// ([`ReadTiming::max_body`]): it is not read on. Not a cut, since a smaller page does
+/// not make a list smaller. It sits under [`CloudError::Unavailable`] in the chain.
+#[derive(Debug, thiserror::Error)]
+#[error("the answer is longer than the server sends ({0} bytes at most)")]
+pub(crate) struct ReadTooLarge(u64);
+
+fn too_large(cap: u64) -> anyhow::Error {
+    let kind = CloudError::Unavailable;
+    let text = format!("read response body: {kind}");
+    anyhow::Error::new(ReadTooLarge(cap))
+        .context(kind)
+        .context(text)
+}
+
 fn cut(why: impl Into<String>) -> anyhow::Error {
     let kind = CloudError::Unavailable;
     let text = format!("read response body: {kind}");
@@ -149,6 +171,9 @@ pub(crate) async fn read_body(
     timing: &ReadTiming,
 ) -> Result<Vec<u8>> {
     let expected = response.content_length();
+    if expected.is_some_and(|expected| expected > timing.max_body) {
+        return Err(too_large(timing.max_body));
+    }
     let total = super::rt::sleep(timing.body_total(expected));
     tokio::pin!(total);
     let capacity = expected.unwrap_or(0).min(16 * 1024 * 1024) as usize;
@@ -161,6 +186,9 @@ pub(crate) async fn read_body(
             () = super::rt::sleep(timing.idle()) => return Err(cut("no byte for too long")),
         };
         match chunk {
+            Ok(Some(chunk)) if (body.len() + chunk.len()) as u64 > timing.max_body => {
+                return Err(too_large(timing.max_body));
+            }
             Ok(Some(chunk)) => body.extend_from_slice(&chunk),
             Ok(None) => break,
             Err(error) => return Err(cut(error.without_url().to_string())),
@@ -174,15 +202,24 @@ pub(crate) async fn read_body(
 
 /// `fetch` in reqwest gives the body only as a whole, so no pause in it can be seen:
 /// only the server's whole deadline applies. Giving up drops the answer, which aborts
-/// the `fetch`.
+/// the `fetch`. Only a length the head names can be checked against the cap before
+/// the body is taken; the server always names it.
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn read_body(response: reqwest::Response, timing: &ReadTiming) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|expected| expected > timing.max_body)
+    {
+        return Err(too_large(timing.max_body));
+    }
     let total = timing.body_total(response.content_length());
     tokio::select! {
         biased;
-        body = response.bytes() => body
-            .map(|body| body.to_vec())
-            .map_err(|error| cut(error.without_url().to_string())),
+        body = response.bytes() => match body {
+            Ok(body) if body.len() as u64 > timing.max_body => Err(too_large(timing.max_body)),
+            Ok(body) => Ok(body.to_vec()),
+            Err(error) => Err(cut(error.without_url().to_string())),
+        },
         () = super::rt::sleep(total) => Err(cut("past the server's deadline")),
     }
 }

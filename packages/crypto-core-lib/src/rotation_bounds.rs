@@ -13,20 +13,44 @@ pub const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
 /// `POST /spaces/{id}/members/{user}/revoke`.
 pub const ROTATION_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// Whether a rotation with these snapshot ciphertext lengths, encoded in `body_len`
-/// bytes, is past the bounds of one key change.
+/// The bounds a client checks a rotation against before it is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotationBounds {
+    pub snapshots: usize,
+    pub snapshot_bytes: usize,
+    pub body_bytes: usize,
+}
+
+impl RotationBounds {
+    /// The server's bounds; tests use smaller ones.
+    pub const SERVER: Self = Self {
+        snapshots: ROTATION_SNAPSHOT_MAX_COUNT,
+        snapshot_bytes: ROTATION_SNAPSHOT_MAX_BYTES,
+        body_bytes: ROTATION_BODY_MAX_BYTES,
+    };
+
+    /// Whether a rotation with these snapshot ciphertext lengths, encoded in
+    /// `body_len` bytes, is past the bounds of one key change.
+    pub fn exceeded(
+        &self,
+        mut snapshot_ciphertext_lens: impl ExactSizeIterator<Item = usize>,
+        body_len: usize,
+    ) -> bool {
+        if snapshot_ciphertext_lens.len() > self.snapshots || body_len > self.body_bytes {
+            return true;
+        }
+        snapshot_ciphertext_lens
+            .try_fold(0usize, |total, len| total.checked_add(len))
+            .is_none_or(|total| total > self.snapshot_bytes)
+    }
+}
+
+/// [`RotationBounds::exceeded`] with the server's bounds.
 pub fn exceeds_rotation_bounds(
-    mut snapshot_ciphertext_lens: impl ExactSizeIterator<Item = usize>,
+    snapshot_ciphertext_lens: impl ExactSizeIterator<Item = usize>,
     body_len: usize,
 ) -> bool {
-    if snapshot_ciphertext_lens.len() > ROTATION_SNAPSHOT_MAX_COUNT
-        || body_len > ROTATION_BODY_MAX_BYTES
-    {
-        return true;
-    }
-    snapshot_ciphertext_lens
-        .try_fold(0usize, |total, len| total.checked_add(len))
-        .is_none_or(|total| total > ROTATION_SNAPSHOT_MAX_BYTES)
+    RotationBounds::SERVER.exceeded(snapshot_ciphertext_lens, body_len)
 }
 
 #[cfg(test)]

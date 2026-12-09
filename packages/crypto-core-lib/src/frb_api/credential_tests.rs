@@ -1109,7 +1109,7 @@ async fn native_statuses_are_read_from_the_cache_without_a_network() {
         lease.clone(),
         space.to_string(),
         Uuid::new_v4().to_string(),
-        0,
+        String::new(),
     )
     .await
     .unwrap_err();
@@ -1143,7 +1143,7 @@ async fn native_provisioning_holds_the_edits_of_a_space_that_left_the_list() {
             lease.clone(),
             space.to_string(),
             edit.operation_id.clone(),
-            edit.dependents,
+            edit.chain_digest.clone(),
         )
         .await
         .unwrap(),
@@ -2905,7 +2905,7 @@ mod sending_tests {
             lease.clone(),
             cloud.space.clone(),
             Uuid::new_v4().to_string(),
-            0,
+            String::new(),
         )
         .await;
         assert!(nothing.is_err());
@@ -2914,7 +2914,7 @@ mod sending_tests {
             lease.clone(),
             cloud.space.clone(),
             edit.operation_id.clone(),
-            edit.dependents,
+            edit.chain_digest.clone(),
         )
         .await
         .unwrap();
@@ -2972,7 +2972,7 @@ mod sending_tests {
             lease.clone(),
             cloud.space.clone(),
             edit.operation_id.clone(),
-            edit.dependents,
+            edit.chain_digest.clone(),
         )
         .await
         .unwrap_err();
@@ -2996,7 +2996,7 @@ mod sending_tests {
             lease.clone(),
             cloud.space.clone(),
             again.operation_id.clone(),
-            again.dependents,
+            again.chain_digest.clone(),
         )
         .await
         .unwrap();

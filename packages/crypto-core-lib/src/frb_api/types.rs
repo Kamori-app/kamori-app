@@ -127,6 +127,8 @@ pub struct MobileHeldEdit {
     pub state: String,
     pub reason_code: String,
     pub dependents: u32,
+    /// Which edits go with it: passed back to `mobile_discard_blocked_edit`.
+    pub chain_digest: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,6 +151,8 @@ pub struct MobileCollection {
     /// A member was removed without copies of the items: devices that connect later
     /// do not see the older ones yet. Read from the space's metadata.
     pub unsnapshotted: bool,
+    /// Why: the space was too large for one key change, not out of room.
+    pub unsnapshotted_too_large: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

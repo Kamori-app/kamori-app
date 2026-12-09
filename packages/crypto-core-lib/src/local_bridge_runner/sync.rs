@@ -177,15 +177,16 @@ impl LocalBridgeRunner {
     /// Gives up a blocked edit of this device and the edits made from it. Returns how
     /// many were lost.
     ///
-    /// With `shown_dependents`, the number of edits made from it that the user confirmed,
-    /// a different number refuses with [`super::EditChanged`] and changes nothing.
+    /// With `shown_chain`, the digest of the edits made from it that the user confirmed
+    /// ([`super::HeldEdit::chain_digest`]), another chain refuses with
+    /// [`super::EditChanged`] and changes nothing.
     pub async fn discard_blocked_edit(
         &self,
         space_id: Uuid,
         operation_id: Uuid,
-        shown_dependents: Option<u32>,
+        shown_chain: Option<String>,
     ) -> Result<u32> {
-        self.discard(space_id, operation_id, shown_dependents, None)
+        self.discard(space_id, operation_id, shown_chain, None)
             .await
     }
 
@@ -196,7 +197,7 @@ impl LocalBridgeRunner {
         &self,
         space_id: Uuid,
         operation_id: Uuid,
-        shown_dependents: Option<u32>,
+        shown_chain: Option<String>,
         client_op_id: Uuid,
     ) -> Result<u32> {
         let earlier = self
@@ -208,7 +209,7 @@ impl LocalBridgeRunner {
         if let Some(discarded) = earlier {
             return Ok(discarded);
         }
-        self.discard(space_id, operation_id, shown_dependents, Some(client_op_id))
+        self.discard(space_id, operation_id, shown_chain, Some(client_op_id))
             .await
     }
 
@@ -216,7 +217,7 @@ impl LocalBridgeRunner {
         &self,
         space_id: Uuid,
         operation_id: Uuid,
-        shown_dependents: Option<u32>,
+        shown_chain: Option<String>,
         client_op_id: Option<Uuid>,
     ) -> Result<u32> {
         let author = self.own_device_id().await.context("no device identity")?;
@@ -231,8 +232,13 @@ impl LocalBridgeRunner {
                 {
                     return Ok(discarded);
                 }
-                let discarded =
-                    outbox::discard(tx, space_id, operation_id, Some(author), shown_dependents)?;
+                let discarded = outbox::discard(
+                    tx,
+                    space_id,
+                    operation_id,
+                    Some(author),
+                    shown_chain.as_deref(),
+                )?;
                 let discarded = u32::try_from(discarded.len())?;
                 if let Some(client_op_id) = client_op_id {
                     outbox::remember_discard(tx, space_id, client_op_id, operation_id, discarded)?;

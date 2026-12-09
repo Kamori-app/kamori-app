@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     CipherAlgorithm, CryptoEngine, EncryptedPayload, secret_vault,
-    space_metadata::{self, MarkerChange, Unsnapshotted},
+    space_metadata::{self, MarkerChange, Unsnapshotted, UnsnapshottedReason},
 };
 
 use super::{
@@ -227,6 +227,11 @@ pub(super) const INVITE_QUOTA_EXCEEDED: &str = "invite_quota_exceeded: nobody ca
      this space is almost out of room, and every invite writes a copy of all items";
 pub(super) const REMOVAL_QUOTA_EXCEEDED: &str = "removal_quota_exceeded: the member was not \
      removed: the server could not check this space's storage. Nothing changed; try again later";
+/// The space is past the bounds of one key change (10 000 items, deleted ones
+/// included, or 25 MiB of copies). Neither "try later" nor "delete items": neither helps.
+pub(super) const INVITE_TOO_LARGE: &str = "invite_too_large: nobody can be invited: this \
+     space is too large for a new member to be added in this version. Its items and members \
+     are unchanged";
 pub(super) const ROTATION_CONFLICT: &str =
     "rotation_conflict: the space changed during the key change. Try again later";
 pub(super) const ROTATION_UNCONFIRMED: &str =
@@ -266,10 +271,23 @@ struct Prepared {
     space_key: [u8; 32],
 }
 
+/// The server's refusal of a rotation that does not fit one key change: past its
+/// bounds (`rotation_too_large`) or over the route's body size (`payload_too_large`).
+fn refused_as_too_large(status: u16, code: &str) -> bool {
+    matches!((status, code), (400, "rotation_too_large") | (413, "payload_too_large"))
+}
+
 impl Prepared {
+    /// Whether the body is past the bounds of one key change, as the server counts it.
+    fn past(&self, bounds: crate::rotation_bounds::RotationBounds) -> Result<bool, String> {
+        let body_len = encode_msgpack(&self.request)?.len();
+        let lens = self.request.snapshots.iter().map(|snapshot| snapshot.ciphertext.len());
+        Ok(bounds.exceeded(lens, body_len))
+    }
+
     /// The same removal without any snapshot, under a new rotation id: every stream of
-    /// the log is reported as left out, and the metadata says so.
-    fn without_snapshots(&self) -> Result<Self, String> {
+    /// the log is reported as left out, and the metadata says so and why.
+    fn without_snapshots(&self, reason: UnsnapshottedReason) -> Result<Self, String> {
         let request = &self.request;
         let mut quarantined_streams = request
             .snapshots
@@ -282,6 +300,7 @@ impl Prepared {
         let marker = MarkerChange::Set(Unsnapshotted {
             base_space_seq: request.base_space_seq,
             key_epoch: request.new_key_epoch,
+            reason,
         });
         let new_encrypted_metadata = secret_vault::encrypt(
             &self.space_key,
@@ -494,7 +513,8 @@ async fn prepare_rotation(
 /// device wrote or changed the key, or the space's members, devices or streams moved
 /// while it was built) is answered by one sync and one new build under a new rotation
 /// id, on the epoch the server then has. A removal the
-/// server has no room for is repeated without snapshots, also under a new rotation id.
+/// server has no room for, or one past the bounds of one key change, goes without
+/// snapshots, also under a new rotation id; an invite past those bounds is refused.
 /// When no answer said whether the change was made, the space's epoch is read once:
 /// the new key counts only when it opens the metadata the server now holds.
 async fn rotate_for_membership_change(
@@ -528,6 +548,17 @@ async fn rotate_for_membership_change(
     loop {
         let mut prepared = prepare_rotation(&runner, space_id, &mut known, change).await?;
         let mut repeated_without_snapshots = false;
+        // Past the bounds of one key change nothing would get through: a removal goes
+        // without snapshots at once, an invite is not made.
+        if prepared.past(clock.timing.bounds)? {
+            match change {
+                MembershipChange::Invite => return Err(INVITE_TOO_LARGE.to_string()),
+                MembershipChange::Remove(_) => {
+                    prepared = prepared.without_snapshots(UnsnapshottedReason::TooLarge)?;
+                    repeated_without_snapshots = true;
+                }
+            }
+        }
         let outcome = loop {
             let token = match access_token.as_mut() {
                 Some(token) => token,
@@ -542,7 +573,15 @@ async fn rotate_for_membership_change(
                         && matches!(change, MembershipChange::Remove(_))
                         && !repeated_without_snapshots =>
                 {
-                    prepared = prepared.without_snapshots()?;
+                    prepared = prepared.without_snapshots(UnsnapshottedReason::NoRoom)?;
+                    repeated_without_snapshots = true;
+                }
+                Err(RotationFailure::Refused { status, code })
+                    if refused_as_too_large(*status, code)
+                        && matches!(change, MembershipChange::Remove(_))
+                        && !repeated_without_snapshots =>
+                {
+                    prepared = prepared.without_snapshots(UnsnapshottedReason::TooLarge)?;
                     repeated_without_snapshots = true;
                 }
                 _ => break outcome,
@@ -550,6 +589,12 @@ async fn rotate_for_membership_change(
         };
         match outcome {
             Ok(()) => return finish_rotation(collection_id, space_id, &prepared).await,
+            // Never a conflict: a new build would be just as large.
+            Err(RotationFailure::Refused { status, code })
+                if change == MembershipChange::Invite && refused_as_too_large(status, &code) =>
+            {
+                return Err(INVITE_TOO_LARGE.to_string());
+            }
             Err(RotationFailure::Refused { status, code })
                 if status == 409 || (status == 400 && code == "invalid_request") =>
             {
@@ -566,8 +611,9 @@ async fn rotate_for_membership_change(
                 .to_string());
             }
             Err(RotationFailure::Refused { status, code }) => {
+                // `code` is Kamori's (`^[a-z0-9_]{1,64}$`); the server's text is never kept.
                 return Err(format!(
-                    "{code}: the server refused the key change ({status})"
+                    "rotation_refused: {code}: the server refused the key change ({status})"
                 ));
             }
             Err(RotationFailure::Failed(error)) => return Err(error),

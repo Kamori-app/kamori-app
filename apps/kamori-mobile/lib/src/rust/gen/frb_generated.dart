@@ -146,7 +146,7 @@ abstract class RustLibApi extends BaseApi {
       {required MobileSessionLease session,
       required String spaceId,
       required String operationId,
-      required int shownDependents});
+      required String shownChain});
 
   Future<String?> crateFrbApiMobileExportRefreshRotationRequestId(
       {required MobileSessionLease session});
@@ -661,14 +661,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       {required MobileSessionLease session,
       required String spaceId,
       required String operationId,
-      required int shownDependents}) {
+      required String shownChain}) {
     return handler.executeNormal(NormalTask(
       callFfi: (port_) {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_RustOpaque_MobileSessionLease(session, serializer);
         sse_encode_String(spaceId, serializer);
         sse_encode_String(operationId, serializer);
-        sse_encode_u_32(shownDependents, serializer);
+        sse_encode_String(shownChain, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer,
             funcId: 14, port: port_);
       },
@@ -677,7 +677,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         decodeErrorData: sse_decode_String,
       ),
       constMeta: kCrateFrbApiMobileDiscardBlockedEditConstMeta,
-      argValues: [session, spaceId, operationId, shownDependents],
+      argValues: [session, spaceId, operationId, shownChain],
       apiImpl: this,
     ));
   }
@@ -685,7 +685,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateFrbApiMobileDiscardBlockedEditConstMeta =>
       const TaskConstMeta(
         debugName: "mobile_discard_blocked_edit",
-        argNames: ["session", "spaceId", "operationId", "shownDependents"],
+        argNames: ["session", "spaceId", "operationId", "shownChain"],
       );
 
   @override
@@ -1497,8 +1497,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MobileCollection dco_decode_mobile_collection(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return MobileCollection(
       collectionId: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
@@ -1508,6 +1508,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       currentStateStartSeq: dco_decode_u_64(arr[5]),
       collectionKey: dco_decode_u_8_array_32(arr[6]),
       unsnapshotted: dco_decode_bool(arr[7]),
+      unsnapshottedTooLarge: dco_decode_bool(arr[8]),
     );
   }
 
@@ -1529,8 +1530,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MobileHeldEdit dco_decode_mobile_held_edit(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return MobileHeldEdit(
       spaceId: dco_decode_String(arr[0]),
       operationId: dco_decode_String(arr[1]),
@@ -1539,6 +1540,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       state: dco_decode_String(arr[4]),
       reasonCode: dco_decode_String(arr[5]),
       dependents: dco_decode_u_32(arr[6]),
+      chainDigest: dco_decode_String(arr[7]),
     );
   }
 
@@ -2142,6 +2144,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_currentStateStartSeq = sse_decode_u_64(deserializer);
     var var_collectionKey = sse_decode_u_8_array_32(deserializer);
     var var_unsnapshotted = sse_decode_bool(deserializer);
+    var var_unsnapshottedTooLarge = sse_decode_bool(deserializer);
     return MobileCollection(
         collectionId: var_collectionId,
         name: var_name,
@@ -2150,7 +2153,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         historyStartSeq: var_historyStartSeq,
         currentStateStartSeq: var_currentStateStartSeq,
         collectionKey: var_collectionKey,
-        unsnapshotted: var_unsnapshotted);
+        unsnapshotted: var_unsnapshotted,
+        unsnapshottedTooLarge: var_unsnapshottedTooLarge);
   }
 
   @protected
@@ -2178,6 +2182,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_state = sse_decode_String(deserializer);
     var var_reasonCode = sse_decode_String(deserializer);
     var var_dependents = sse_decode_u_32(deserializer);
+    var var_chainDigest = sse_decode_String(deserializer);
     return MobileHeldEdit(
         spaceId: var_spaceId,
         operationId: var_operationId,
@@ -2185,7 +2190,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         deletesItem: var_deletesItem,
         state: var_state,
         reasonCode: var_reasonCode,
-        dependents: var_dependents);
+        dependents: var_dependents,
+        chainDigest: var_chainDigest);
   }
 
   @protected
@@ -2874,6 +2880,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.currentStateStartSeq, serializer);
     sse_encode_u_8_array_32(self.collectionKey, serializer);
     sse_encode_bool(self.unsnapshotted, serializer);
+    sse_encode_bool(self.unsnapshottedTooLarge, serializer);
   }
 
   @protected
@@ -2897,6 +2904,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.state, serializer);
     sse_encode_String(self.reasonCode, serializer);
     sse_encode_u_32(self.dependents, serializer);
+    sse_encode_String(self.chainDigest, serializer);
   }
 
   @protected

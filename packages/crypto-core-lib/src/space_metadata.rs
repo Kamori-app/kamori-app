@@ -1,7 +1,8 @@
 //! The plaintext of a space's encrypted metadata, which every key rotation replaces.
 //!
 //! It is a MessagePack map. Besides the name it may carry `unsnapshotted`: a removal
-//! that the server had no room for went through without snapshots of the items, so
+//! that the server had no room for, or that was past the bounds of one key change,
+//! went through without snapshots of the items, so
 //! devices that connect later do not see the older ones yet. The rotation that did it
 //! sets the marker, and the next rotation that leaves no item out clears it. Metadata
 //! without the field reads as "not degraded".
@@ -9,11 +10,28 @@
 use serde::{Deserialize, Serialize};
 
 /// Where a rotation without snapshots left the space: the log before `base_space_seq`
-/// is read only by devices that hold it already; `key_epoch` is the epoch it began.
+/// is read only by devices that hold it already; `key_epoch` is the epoch it began;
+/// `reason` says why the snapshots were left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsnapshotted {
     pub base_space_seq: u64,
     pub key_epoch: u32,
+    #[serde(default)]
+    pub reason: UnsnapshottedReason,
+}
+
+/// Why a removal went without snapshots. The first is lifted when the operator gives
+/// the space more room; the second only by stage 4's staged rotation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsnapshottedReason {
+    /// The space is past the bounds of one key change (`rotation_too_large`).
+    TooLarge,
+    /// The server had no room for the snapshots (`removal_too_large`). A marker
+    /// without a reason, or with one this version does not know, reads as this.
+    #[default]
+    #[serde(other)]
+    NoRoom,
 }
 
 /// What a rotation does to the marker.
@@ -93,6 +111,7 @@ mod tests {
     const MARKER: Unsnapshotted = Unsnapshotted {
         base_space_seq: 42,
         key_epoch: 3,
+        reason: UnsnapshottedReason::NoRoom,
     };
 
     #[test]
@@ -117,11 +136,12 @@ mod tests {
             (read.version, read.kind.as_str(), read.name.as_str()),
             (1, "pim", "Home")
         );
-        // The field is a map with these two numbers, as the web app writes it.
+        // The field is a map with these two numbers and the reason, as the web app
+        // writes it.
         let value: serde_json::Value = rmp_serde::from_slice(&marked).unwrap();
         assert_eq!(
             value["unsnapshotted"],
-            serde_json::json!({"base_space_seq": 42, "key_epoch": 3})
+            serde_json::json!({"base_space_seq": 42, "key_epoch": 3, "reason": "no_room"})
         );
 
         let cleared = with_marker(&marked, MarkerChange::Clear);
@@ -129,6 +149,49 @@ mod tests {
         let read: Named = rmp_serde::from_slice(&cleared).unwrap();
         assert_eq!(read.name, "Home");
         assert_eq!(with_marker(&marked, MarkerChange::Keep), marked);
+    }
+
+    #[test]
+    fn the_marker_names_why_no_snapshots_were_sent() {
+        let too_large = Unsnapshotted {
+            reason: UnsnapshottedReason::TooLarge,
+            ..MARKER
+        };
+        let marked = with_marker(&named("Home"), MarkerChange::Set(too_large));
+        assert_eq!(unsnapshotted(&marked), Some(too_large));
+        let value: serde_json::Value = rmp_serde::from_slice(&marked).unwrap();
+        assert_eq!(
+            value["unsnapshotted"],
+            serde_json::json!({"base_space_seq": 42, "key_epoch": 3, "reason": "too_large"})
+        );
+    }
+
+    #[test]
+    fn a_marker_without_a_known_reason_reads_as_no_room() {
+        #[derive(Serialize)]
+        struct Marker<'a> {
+            base_space_seq: u64,
+            key_epoch: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reason: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        struct Marked<'a> {
+            name: &'a str,
+            unsnapshotted: Marker<'a>,
+        }
+        for reason in [None, Some("later_reason")] {
+            let marked = rmp_serde::to_vec_named(&Marked {
+                name: "Home",
+                unsnapshotted: Marker {
+                    base_space_seq: 42,
+                    key_epoch: 3,
+                    reason,
+                },
+            })
+            .unwrap();
+            assert_eq!(unsnapshotted(&marked), Some(MARKER), "{reason:?}");
+        }
     }
 
     #[test]

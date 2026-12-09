@@ -785,6 +785,7 @@ async fn refused_edit_does_not_stop_the_queue() {
                 state,
                 reason_code: code.into(),
                 dependents: 1,
+                chain_digest: super::outbox::chain_digest_of(&[dependent]),
             }]
         );
 
