@@ -25,9 +25,10 @@ func provisionHosts(
 	drBucketName string,
 	phase string,
 	deploymentLifecycle deploymentLifecycle,
+	security *securityMaterial,
 ) (*hostResources, error) {
 	lifecycle := hostLifecycleForPhase(phase)
-	return provisionAutomatedHosts(ctx, cfg, provider, network, subnet, appPlacement, sshKeys, drBucketName, lifecycle.replaceUserData, deploymentLifecycle)
+	return provisionAutomatedHosts(ctx, cfg, provider, network, subnet, appPlacement, sshKeys, drBucketName, lifecycle.replaceUserData, deploymentLifecycle, security)
 }
 
 func provisionAutomatedHosts(
@@ -41,29 +42,17 @@ func provisionAutomatedHosts(
 	drBucketName string,
 	replaceUserData bool,
 	deploymentLifecycle deploymentLifecycle,
+	security *securityMaterial,
 ) (*hostResources, error) {
 	opts := pulumi.Provider(provider)
 	databaseVolumeSizeGB := cfg.RequireInt("databaseVolumeSizeGB")
 	if err := validateDatabaseVolumeSizeGB(databaseVolumeSizeGB); err != nil {
 		return nil, err
 	}
-	passwords, err := provisionGeneratedPasswords(ctx)
-	if err != nil {
-		return nil, err
-	}
-	postgresIdentity, err := provisionPostgresPKI(ctx)
-	if err != nil {
-		return nil, err
-	}
+	passwords := security.passwords
+	postgresIdentity := security.postgres
+	sshIdentity := security.ssh
 	nodes := hostNodeSpecs(cfg)
-	hostNames := make([]string, 0, len(nodes))
-	for _, spec := range nodes {
-		hostNames = append(hostNames, "kamori-beta-"+spec.name)
-	}
-	sshIdentity, err := provisionSSHPKI(ctx, hostNames)
-	if err != nil {
-		return nil, err
-	}
 
 	appFirewall, err := hcloud.NewFirewall(ctx, "app-firewall", &hcloud.FirewallArgs{
 		Name: pulumi.String("kamori-beta-app"), Labels: commonLabels("app-firewall"),
@@ -98,9 +87,13 @@ func provisionAutomatedHosts(
 		return nil, err
 	}
 
-	volumeOptions := []pulumi.ResourceOption{opts, pulumi.RetainOnDelete(true)}
-	if deploymentLifecycle.volumeProtected {
-		volumeOptions = append(volumeOptions, pulumi.Protect(true))
+	// Both options are always explicit: the retiring update must record
+	// protect=false and retainOnDelete=false in state before retired deletes
+	// the volume, or Pulumi would only forget it and Hetzner would keep billing.
+	volumeOptions := []pulumi.ResourceOption{
+		opts,
+		pulumi.RetainOnDelete(deploymentLifecycle.volumeRetained),
+		pulumi.Protect(deploymentLifecycle.volumeProtected),
 	}
 	dataVolume, err := hcloud.NewVolume(ctx, "db-primary-data", &hcloud.VolumeArgs{
 		Name:             pulumi.String("kamori-beta-db-primary-data"),
@@ -371,6 +364,14 @@ func renderApplicationEnvironment(cfg *config.Config) pulumi.StringOutput {
 			objectStoreKeyID: values[5].(string), objectStoreSecretKey: values[6].(string), metricsBearerToken: values[7].(string),
 		}, backblazeEndpoint, backblazeRegion, backblazePrimaryBucket)
 	}).(pulumi.StringOutput)
+}
+
+func hostNames(nodes []nodeSpec) []string {
+	names := make([]string, 0, len(nodes))
+	for _, spec := range nodes {
+		names = append(names, "kamori-beta-"+spec.name)
+	}
+	return names
 }
 
 func hostNodeSpecs(cfg *config.Config) []nodeSpec {

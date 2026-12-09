@@ -41,7 +41,7 @@ func TestHostProvisioningPhaseIsExplicitlyBounded(t *testing.T) {
 }
 
 func TestDeploymentModeIsExplicitlyBounded(t *testing.T) {
-	for _, mode := range []string{deploymentModeActive, deploymentModePaused} {
+	for _, mode := range []string{deploymentModeActive, deploymentModePaused, deploymentModeRetiring, deploymentModeRetired} {
 		if err := validateDeploymentMode(mode); err != nil {
 			t.Fatalf("valid deployment mode %q rejected: %v", mode, err)
 		}
@@ -71,6 +71,69 @@ func TestRetirePhaseUnprotectsActiveRuntimeBeforePause(t *testing.T) {
 	}
 	if lifecycle.runtimeProtected || lifecycle.volumeProtected {
 		t.Fatal("retire phase did not disable active runtime and volume protection")
+	}
+}
+
+func TestDeploymentLifecycleCoversEveryModeAndPhase(t *testing.T) {
+	tests := []struct {
+		mode  string
+		phase string
+		want  deploymentLifecycle
+	}{
+		{deploymentModeActive, hostProvisioningRetire, deploymentLifecycle{active: true, hetzner: true, durableProtected: true, volumeRetained: true}},
+		{deploymentModeActive, hostProvisioningReplace, deploymentLifecycle{active: true, hetzner: true, durableProtected: true, volumeRetained: true}},
+		{deploymentModeActive, hostProvisioningProtect, deploymentLifecycle{active: true, runtimeProtected: true, volumeProtected: true, hetzner: true, durableProtected: true, volumeRetained: true}},
+		{deploymentModePaused, hostProvisioningRetire, deploymentLifecycle{volumeProtected: true, hetzner: true, durableProtected: true, volumeRetained: true}},
+		{deploymentModeRetiring, hostProvisioningRetire, deploymentLifecycle{hetzner: true, forceDestroyBucket: true}},
+		{deploymentModeRetired, hostProvisioningRetire, deploymentLifecycle{}},
+	}
+	for _, test := range tests {
+		if got := deploymentLifecycleFor(test.mode, test.phase); got != test.want {
+			t.Errorf("lifecycle for %s/%s = %+v, want %+v", test.mode, test.phase, got, test.want)
+		}
+	}
+}
+
+func TestRetiringModeLiftsEveryHetznerProtection(t *testing.T) {
+	lifecycle := deploymentLifecycleFor(deploymentModeRetiring, hostProvisioningRetire)
+	if !lifecycle.hetzner {
+		t.Fatal("retiring deletes Hetzner resources before their protection is lifted")
+	}
+	if lifecycle.active {
+		t.Fatal("retiring recreates the runtime")
+	}
+	if lifecycle.durableProtected || lifecycle.volumeProtected || lifecycle.volumeRetained {
+		t.Fatalf("retiring keeps a protection: %+v", lifecycle)
+	}
+	if !lifecycle.forceDestroyBucket {
+		t.Fatal("retiring does not let the DR bucket be deleted with its objects")
+	}
+}
+
+func TestRetiredModeDeclaresNoHetznerResources(t *testing.T) {
+	lifecycle := deploymentLifecycleFor(deploymentModeRetired, hostProvisioningRetire)
+	if lifecycle.hetzner || lifecycle.active {
+		t.Fatalf("retired still declares Hetzner resources: %+v", lifecycle)
+	}
+}
+
+func TestRetiringAndRetiredRequireRetirePhase(t *testing.T) {
+	for _, mode := range []string{deploymentModeRetiring, deploymentModeRetired} {
+		if err := validateDeploymentPhase(mode, hostProvisioningRetire); err != nil {
+			t.Fatalf("%s with the retire phase rejected: %v", mode, err)
+		}
+		for _, phase := range []string{hostProvisioningReplace, hostProvisioningProtect} {
+			if err := validateDeploymentPhase(mode, phase); err == nil {
+				t.Fatalf("%s with the %s phase was accepted", mode, phase)
+			}
+		}
+	}
+	for _, mode := range []string{deploymentModeActive, deploymentModePaused} {
+		for _, phase := range []string{hostProvisioningRetire, hostProvisioningReplace, hostProvisioningProtect} {
+			if err := validateDeploymentPhase(mode, phase); err != nil {
+				t.Fatalf("%s with the %s phase rejected: %v", mode, phase, err)
+			}
+		}
 	}
 }
 

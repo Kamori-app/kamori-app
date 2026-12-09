@@ -9,6 +9,7 @@ import (
 	"github.com/pulumi/pulumi-random/sdk/v4/go/random"
 	"github.com/pulumi/pulumi-tls/sdk/v5/go/tls"
 	"github.com/pulumi/pulumi/sdk/v3/go/pulumi"
+	"github.com/pulumi/pulumi/sdk/v3/go/pulumi/config"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -52,6 +53,31 @@ type sshPKI struct {
 	configPublicKey  pulumi.StringOutput
 	configPrivateKey pulumi.StringOutput
 	hosts            map[string]sshHostIdentity
+}
+
+// securityMaterial is the generated secret state that every deployment mode
+// keeps. Its resources stay top-level with the default providers and their
+// original names, so their URNs never change.
+type securityMaterial struct {
+	passwords *generatedPasswords
+	postgres  *postgresPKI
+	ssh       *sshPKI
+}
+
+func provisionSecurityMaterial(ctx *pulumi.Context, cfg *config.Config) (*securityMaterial, error) {
+	passwords, err := provisionGeneratedPasswords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	postgres, err := provisionPostgresPKI(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sshIdentity, err := provisionSSHPKI(ctx, hostNames(hostNodeSpecs(cfg)))
+	if err != nil {
+		return nil, err
+	}
+	return &securityMaterial{passwords: passwords, postgres: postgres, ssh: sshIdentity}, nil
 }
 
 func provisionGeneratedPasswords(ctx *pulumi.Context) (*generatedPasswords, error) {

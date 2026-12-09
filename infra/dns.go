@@ -57,6 +57,7 @@ func provisionPublicTLS(
 	ctx *pulumi.Context,
 	cfg *config.Config,
 	hcloudProvider *hcloud.Provider,
+	protected bool,
 ) (*publicEdgeResources, error) {
 	hcloudOpts := pulumi.Provider(hcloudProvider)
 
@@ -64,9 +65,9 @@ func provisionPublicTLS(
 		Name:             pulumi.String(publicDNSDomain),
 		Mode:             pulumi.String("primary"),
 		Ttl:              pulumi.Int(publicDNSTTL),
-		DeleteProtection: pulumi.Bool(true),
+		DeleteProtection: pulumi.Bool(protected),
 		Labels:           commonLabels("acme-dns"),
-	}, hcloudOpts, pulumi.Protect(true))
+	}, hcloudOpts, pulumi.Protect(protected))
 	if err != nil {
 		return nil, fmt.Errorf("create Hetzner ACME DNS zone: %w", err)
 	}
@@ -87,13 +88,16 @@ func provisionPublicTLS(
 		delegationName := acmeDelegationSubdomain(subdomain)
 		resourceName := publicDNSResourceName(subdomain)
 		for index := 0; index < hetznerNameserverCount; index++ {
+			// The records take their content from the zone, so a deletion
+			// always removes every delegation before the zone itself; a
+			// delegation left pointing at a deleted zone could be taken over.
 			delegation, err := porkbun.NewDnsRecord(ctx, fmt.Sprintf("acme-delegation-%s-%d", resourceName, index+1), &porkbun.DnsRecordArgs{
 				Domain:    pulumi.String(publicDNSDomain),
 				Subdomain: pulumi.String(delegationName),
 				Type:      pulumi.String("NS"),
 				Content:   assignedNameservers.Index(pulumi.Int(index)),
 				Ttl:       pulumi.Float64(publicDNSTTL).ToFloat64PtrOutput(),
-			}, porkbunOpts, pulumi.Protect(true))
+			}, porkbunOpts, pulumi.Protect(protected))
 			if err != nil {
 				return nil, fmt.Errorf("create Porkbun ACME delegation %d for %s: %w", index+1, publicDNSFQDN(delegationName), err)
 			}
@@ -105,7 +109,7 @@ func provisionPublicTLS(
 		Name:        pulumi.String("kamori-beta-public"),
 		DomainNames: stringsToInputs(publicDNSDomains()),
 		Labels:      commonLabels("public-tls"),
-	}, hcloudOpts, pulumi.DependsOn(acmeDelegations), pulumi.Protect(true))
+	}, hcloudOpts, pulumi.DependsOn(acmeDelegations), pulumi.Protect(protected))
 	if err != nil {
 		return nil, fmt.Errorf("create Hetzner managed certificate: %w", err)
 	}

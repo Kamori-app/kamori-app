@@ -23,6 +23,11 @@ const (
 	hostProvisioningProtect   = "protect"
 	deploymentModeActive      = "active"
 	deploymentModePaused      = "paused"
+	// The two teardown steps. retiring keeps every Hetzner resource but lifts
+	// all of its protection; retired then stops declaring it, so Pulumi deletes
+	// it. Both keep the generated passwords and PKI that the B2 backups need.
+	deploymentModeRetiring = "retiring"
+	deploymentModeRetired  = "retired"
 
 	// The generated Go SDK documents camelCase values, but the bridged hcloud
 	// provider validates the Terraform wire value.
@@ -46,6 +51,16 @@ type deploymentLifecycle struct {
 	active           bool
 	runtimeProtected bool
 	volumeProtected  bool
+	// hetzner declares the hcloud and Hetzner Object Storage resources, the
+	// Porkbun ACME delegation records and their three providers.
+	hetzner bool
+	// durableProtected sets Pulumi protect and Hetzner delete protection on
+	// the network, the ACME zone, the managed certificate, the delegation
+	// records and the DR bucket.
+	durableProtected bool
+	// volumeRetained keeps the database volume at Hetzner if Pulumi deletes it.
+	volumeRetained     bool
+	forceDestroyBucket bool
 }
 
 func hostLifecycleForPhase(phase string) hostLifecycle {
@@ -56,12 +71,21 @@ func hostLifecycleForPhase(phase string) hostLifecycle {
 }
 
 func deploymentLifecycleFor(mode, phase string) deploymentLifecycle {
+	switch mode {
+	case deploymentModeRetiring:
+		return deploymentLifecycle{hetzner: true, forceDestroyBucket: true}
+	case deploymentModeRetired:
+		return deploymentLifecycle{}
+	}
 	active := mode == deploymentModeActive
 	runtimeProtected := active && phase == hostProvisioningProtect
 	return deploymentLifecycle{
 		active:           active,
 		runtimeProtected: runtimeProtected,
 		volumeProtected:  !active || runtimeProtected,
+		hetzner:          true,
+		durableProtected: true,
+		volumeRetained:   true,
 	}
 }
 
@@ -76,11 +100,20 @@ func validateHostProvisioningPhase(value string) error {
 
 func validateDeploymentMode(value string) error {
 	switch value {
-	case deploymentModeActive, deploymentModePaused:
+	case deploymentModeActive, deploymentModePaused, deploymentModeRetiring, deploymentModeRetired:
 		return nil
 	default:
-		return fmt.Errorf("deploymentMode must be %q or %q", deploymentModeActive, deploymentModePaused)
+		return fmt.Errorf("deploymentMode must be %q, %q, %q, or %q", deploymentModeActive, deploymentModePaused, deploymentModeRetiring, deploymentModeRetired)
 	}
+}
+
+// validateDeploymentPhase keeps the teardown modes on the retire phase, so the
+// infrastructure workflow never delivers host configuration during them.
+func validateDeploymentPhase(mode, phase string) error {
+	if (mode == deploymentModeRetiring || mode == deploymentModeRetired) && phase != hostProvisioningRetire {
+		return fmt.Errorf("deploymentMode %q requires hostProvisioningPhase %q", mode, hostProvisioningRetire)
+	}
+	return nil
 }
 
 func validateDatabaseVolumeSizeGB(value int) error {
@@ -181,158 +214,179 @@ func renderCloudEnv(secrets cloudEnvSecrets, endpoint, region, bucket string) st
 }
 
 func main() {
-	pulumi.Run(func(ctx *pulumi.Context) error {
-		cfg := config.New(ctx, "kamori")
-		deploymentMode := cfg.Get("deploymentMode")
-		if deploymentMode == "" {
-			deploymentMode = deploymentModeActive
-		}
-		if err := validateDeploymentMode(deploymentMode); err != nil {
-			return err
-		}
-		hostProvisioningPhase := cfg.Get("hostProvisioningPhase")
-		if hostProvisioningPhase == "" {
-			hostProvisioningPhase = hostProvisioningRetire
-		}
-		if err := validateHostProvisioningPhase(hostProvisioningPhase); err != nil {
-			return err
-		}
-		lifecycle := deploymentLifecycleFor(deploymentMode, hostProvisioningPhase)
-		provider, err := hcloud.NewProvider(ctx, "hetzner", &hcloud.ProviderArgs{
-			Token: cfg.RequireSecret("hcloudToken").ToStringPtrOutput(),
-		})
-		if err != nil {
-			return err
-		}
-		opts := pulumi.Provider(provider)
+	pulumi.Run(program)
+}
 
-		guardrails := defaultBudgetGuardrails()
-		if err := guardrails.validate(); err != nil {
-			return err
-		}
-		encodedGuardrails, err := json.Marshal(guardrails)
-		if err != nil {
-			return err
-		}
-		drBucketName, err := hetznerDRBucketName(ctx.Stack())
-		if err != nil {
-			return err
-		}
-		sshKeys := splitRequiredCSV(cfg.Require("sshKeys"), "sshKeys")
+func program(ctx *pulumi.Context) error {
+	cfg := config.New(ctx, "kamori")
+	deploymentMode := cfg.Get("deploymentMode")
+	if deploymentMode == "" {
+		deploymentMode = deploymentModeActive
+	}
+	if err := validateDeploymentMode(deploymentMode); err != nil {
+		return err
+	}
+	hostProvisioningPhase := cfg.Get("hostProvisioningPhase")
+	if hostProvisioningPhase == "" {
+		hostProvisioningPhase = hostProvisioningRetire
+	}
+	if err := validateHostProvisioningPhase(hostProvisioningPhase); err != nil {
+		return err
+	}
+	if err := validateDeploymentPhase(deploymentMode, hostProvisioningPhase); err != nil {
+		return err
+	}
+	lifecycle := deploymentLifecycleFor(deploymentMode, hostProvisioningPhase)
 
-		network, err := hcloud.NewNetwork(ctx, "private-network", &hcloud.NetworkArgs{
-			Name:             pulumi.String("kamori-beta"),
-			IpRange:          pulumi.String("10.42.0.0/16"),
-			DeleteProtection: pulumi.Bool(true),
-			Labels:           commonLabels("network"),
-		}, opts)
-		if err != nil {
-			return err
-		}
-		subnet, err := hcloud.NewNetworkSubnet(ctx, "private-subnet", &hcloud.NetworkSubnetArgs{
-			NetworkId:   idToInt(network.ID()),
-			Type:        pulumi.String("cloud"),
-			NetworkZone: pulumi.String("eu-central"),
-			IpRange:     pulumi.String("10.42.0.0/24"),
-		}, opts, pulumi.DependsOn([]pulumi.Resource{network}))
-		if err != nil {
-			return err
-		}
+	guardrails := defaultBudgetGuardrails()
+	if err := guardrails.validate(); err != nil {
+		return err
+	}
+	encodedGuardrails, err := json.Marshal(guardrails)
+	if err != nil {
+		return err
+	}
 
-		appPlacement, err := hcloud.NewPlacementGroup(ctx, "app-placement", &hcloud.PlacementGroupArgs{
-			Name: pulumi.String("kamori-beta-app"), Type: pulumi.String("spread"), Labels: commonLabels("app"),
-		}, opts)
-		if err != nil {
-			return err
-		}
+	// Declared in every mode with unchanged names: pgbackrest-cipher-pass
+	// decrypts the PostgreSQL backups in B2, which outlive the Hetzner hosts.
+	security, err := provisionSecurityMaterial(ctx, cfg)
+	if err != nil {
+		return err
+	}
 
-		hosts, err := provisionHosts(ctx, cfg, provider, network, subnet, appPlacement, sshKeys, drBucketName, hostProvisioningPhase, lifecycle)
-		if err != nil {
-			return err
-		}
-		publicEdge, err := provisionPublicTLS(ctx, cfg, provider)
-		if err != nil {
-			return err
-		}
+	ctx.Export("deploymentMode", pulumi.String(deploymentMode))
+	ctx.Export("primaryBlobBucket", pulumi.String(backblazePrimaryBucket))
+	ctx.Export("postgresBackupBucket", pulumi.String(backblazePostgresBackupBucket))
+	ctx.Export("budgetGuardrails", pulumi.String(encodedGuardrails))
+	ctx.Export("databasePrimaryPrivateIP", pulumi.String(databasePrimaryPrivateIP))
+	ctx.Export("appOnePrivateIP", pulumi.String("10.42.0.11"))
+	ctx.Export("appTwoPrivateIP", pulumi.String("10.42.0.12"))
+	ctx.Export("opsPrivateIP", pulumi.String(valkeyPrivateIP))
 
-		if lifecycle.active {
-			servers := hosts.servers
-			loadBalancer, err := hcloud.NewLoadBalancer(ctx, "public-load-balancer", &hcloud.LoadBalancerArgs{
-				Name: pulumi.String("kamori-beta-public"), LoadBalancerType: pulumi.String("lb11"), Location: pulumi.String("nbg1"), DeleteProtection: pulumi.Bool(lifecycle.runtimeProtected), Labels: commonLabels("public-edge"), Algorithm: &hcloud.LoadBalancerAlgorithmArgs{Type: pulumi.String(loadBalancerAlgorithm)},
-			}, opts)
-			if err != nil {
-				return err
-			}
-			if err := provisionPublicDNSRecords(ctx, publicEdge.porkbunProvider, loadBalancer, lifecycle.runtimeProtected); err != nil {
-				return err
-			}
-			lbNetwork, err := hcloud.NewLoadBalancerNetwork(ctx, "load-balancer-network", &hcloud.LoadBalancerNetworkArgs{
-				LoadBalancerId: idToInt(loadBalancer.ID()), NetworkId: idToInt(network.ID()).ToIntPtrOutput(), EnablePublicInterface: pulumi.Bool(true), Ip: pulumi.String("10.42.0.5"),
-			}, opts, pulumi.DependsOn([]pulumi.Resource{subnet}))
-			if err != nil {
-				return err
-			}
-			for _, name := range []string{"app-1", "app-2"} {
-				_, err = hcloud.NewLoadBalancerTarget(ctx, "target-"+name, &hcloud.LoadBalancerTargetArgs{
-					LoadBalancerId: idToInt(loadBalancer.ID()), Type: pulumi.String("server"), ServerId: idToInt(servers[name].ID()).ToIntPtrOutput(), UsePrivateIp: pulumi.Bool(true),
-				}, opts, pulumi.DependsOn([]pulumi.Resource{lbNetwork, servers[name]}))
-				if err != nil {
-					return err
-				}
-			}
-			_, err = hcloud.NewLoadBalancerService(ctx, "https-service", &hcloud.LoadBalancerServiceArgs{
-				LoadBalancerId: loadBalancer.ID(), Protocol: pulumi.String("https"), ListenPort: pulumi.Int(443), DestinationPort: pulumi.Int(8080),
-				Http:        &hcloud.LoadBalancerServiceHttpArgs{Certificates: pulumi.IntArray{idToInt(publicEdge.certificate.ID())}, RedirectHttp: pulumi.Bool(true), StickySessions: pulumi.Bool(false), TimeoutIdle: pulumi.Int(60)},
-				HealthCheck: &hcloud.LoadBalancerServiceHealthCheckArgs{Protocol: pulumi.String("http"), Port: pulumi.Int(8080), Interval: pulumi.Int(15), Timeout: pulumi.Int(5), Retries: pulumi.Int(3), Http: &hcloud.LoadBalancerServiceHealthCheckHttpArgs{Path: pulumi.String("/health/ready"), StatusCodes: pulumi.StringArray{pulumi.String("200")}}},
-			}, opts, pulumi.DependsOn([]pulumi.Resource{lbNetwork, publicEdge.certificate}))
-			if err != nil {
-				return err
-			}
-			ctx.Export("loadBalancerIPv4", loadBalancer.Ipv4)
-			ctx.Export("loadBalancerIPv6", loadBalancer.Ipv6)
-			ctx.Export("opsPublicIPv4", servers["ops"].Ipv4Address)
-		}
-
-		drProvider, err := minio.NewProvider(ctx, "hetzner-object-storage", &minio.ProviderArgs{
-			MinioServer:           pulumi.String(hetznerObjectEndpoint),
-			MinioRegion:           pulumi.String(hetznerObjectLocation),
-			MinioUser:             cfg.RequireSecret("hetznerObjectAccessKey").ToStringPtrOutput(),
-			MinioPassword:         cfg.RequireSecret("hetznerObjectSecretKey").ToStringPtrOutput(),
-			MinioSsl:              pulumi.Bool(true),
-			S3CompatMode:          pulumi.Bool(hetznerObjectS3CompatMode),
-			SkipBucketTagging:     pulumi.Bool(true),
-			MaxRetries:            pulumi.Float64(6),
-			RequestTimeoutSeconds: pulumi.Float64(30),
-		})
-		if err != nil {
-			return err
-		}
-		drBucket, err := minio.NewS3Bucket(ctx, "dr-blobs", &minio.S3BucketArgs{
-			Bucket: pulumi.String(drBucketName), Acl: pulumi.String("private"), ForceDestroy: pulumi.Bool(false),
-		},
-			pulumi.Provider(drProvider),
-			pulumi.Protect(true),
-		)
-		if err != nil {
-			return err
-		}
-
-		ctx.Export("deploymentMode", pulumi.String(deploymentMode))
-		ctx.Export("publicDNSNameservers", publicEdge.certificateZone.AuthoritativeNameservers.Assigneds())
-		ctx.Export("tlsCertificateID", publicEdge.certificate.ID())
-		ctx.Export("tlsCertificateNotValidAfter", publicEdge.certificate.NotValidAfter)
-		ctx.Export("primaryBlobBucket", pulumi.String(backblazePrimaryBucket))
-		ctx.Export("postgresBackupBucket", pulumi.String(backblazePostgresBackupBucket))
-		ctx.Export("drBlobBucket", drBucket.Bucket)
-		ctx.Export("drBlobLocation", pulumi.String(hetznerObjectLocation))
-		ctx.Export("drBlobEndpoint", pulumi.String(hetznerObjectEndpoint))
-		ctx.Export("budgetGuardrails", pulumi.String(encodedGuardrails))
-		ctx.Export("databasePrimaryPrivateIP", pulumi.String(databasePrimaryPrivateIP))
-		ctx.Export("appOnePrivateIP", pulumi.String("10.42.0.11"))
-		ctx.Export("appTwoPrivateIP", pulumi.String("10.42.0.12"))
-		ctx.Export("opsPrivateIP", pulumi.String(valkeyPrivateIP))
+	if !lifecycle.hetzner {
+		// retired: no Hetzner, Hetzner Object Storage or Porkbun resource,
+		// provider or credential is declared or read.
 		return nil
+	}
+
+	provider, err := hcloud.NewProvider(ctx, "hetzner", &hcloud.ProviderArgs{
+		Token: cfg.RequireSecret("hcloudToken").ToStringPtrOutput(),
 	})
+	if err != nil {
+		return err
+	}
+	opts := pulumi.Provider(provider)
+
+	drBucketName, err := hetznerDRBucketName(ctx.Stack())
+	if err != nil {
+		return err
+	}
+	sshKeys := splitRequiredCSV(cfg.Require("sshKeys"), "sshKeys")
+
+	network, err := hcloud.NewNetwork(ctx, "private-network", &hcloud.NetworkArgs{
+		Name:             pulumi.String("kamori-beta"),
+		IpRange:          pulumi.String("10.42.0.0/16"),
+		DeleteProtection: pulumi.Bool(lifecycle.durableProtected),
+		Labels:           commonLabels("network"),
+	}, opts)
+	if err != nil {
+		return err
+	}
+	subnet, err := hcloud.NewNetworkSubnet(ctx, "private-subnet", &hcloud.NetworkSubnetArgs{
+		NetworkId:   idToInt(network.ID()),
+		Type:        pulumi.String("cloud"),
+		NetworkZone: pulumi.String("eu-central"),
+		IpRange:     pulumi.String("10.42.0.0/24"),
+	}, opts, pulumi.DependsOn([]pulumi.Resource{network}))
+	if err != nil {
+		return err
+	}
+
+	appPlacement, err := hcloud.NewPlacementGroup(ctx, "app-placement", &hcloud.PlacementGroupArgs{
+		Name: pulumi.String("kamori-beta-app"), Type: pulumi.String("spread"), Labels: commonLabels("app"),
+	}, opts)
+	if err != nil {
+		return err
+	}
+
+	hosts, err := provisionHosts(ctx, cfg, provider, network, subnet, appPlacement, sshKeys, drBucketName, hostProvisioningPhase, lifecycle, security)
+	if err != nil {
+		return err
+	}
+	publicEdge, err := provisionPublicTLS(ctx, cfg, provider, lifecycle.durableProtected)
+	if err != nil {
+		return err
+	}
+
+	if lifecycle.active {
+		servers := hosts.servers
+		loadBalancer, err := hcloud.NewLoadBalancer(ctx, "public-load-balancer", &hcloud.LoadBalancerArgs{
+			Name: pulumi.String("kamori-beta-public"), LoadBalancerType: pulumi.String("lb11"), Location: pulumi.String("nbg1"), DeleteProtection: pulumi.Bool(lifecycle.runtimeProtected), Labels: commonLabels("public-edge"), Algorithm: &hcloud.LoadBalancerAlgorithmArgs{Type: pulumi.String(loadBalancerAlgorithm)},
+		}, opts)
+		if err != nil {
+			return err
+		}
+		if err := provisionPublicDNSRecords(ctx, publicEdge.porkbunProvider, loadBalancer, lifecycle.runtimeProtected); err != nil {
+			return err
+		}
+		lbNetwork, err := hcloud.NewLoadBalancerNetwork(ctx, "load-balancer-network", &hcloud.LoadBalancerNetworkArgs{
+			LoadBalancerId: idToInt(loadBalancer.ID()), NetworkId: idToInt(network.ID()).ToIntPtrOutput(), EnablePublicInterface: pulumi.Bool(true), Ip: pulumi.String("10.42.0.5"),
+		}, opts, pulumi.DependsOn([]pulumi.Resource{subnet}))
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"app-1", "app-2"} {
+			_, err = hcloud.NewLoadBalancerTarget(ctx, "target-"+name, &hcloud.LoadBalancerTargetArgs{
+				LoadBalancerId: idToInt(loadBalancer.ID()), Type: pulumi.String("server"), ServerId: idToInt(servers[name].ID()).ToIntPtrOutput(), UsePrivateIp: pulumi.Bool(true),
+			}, opts, pulumi.DependsOn([]pulumi.Resource{lbNetwork, servers[name]}))
+			if err != nil {
+				return err
+			}
+		}
+		_, err = hcloud.NewLoadBalancerService(ctx, "https-service", &hcloud.LoadBalancerServiceArgs{
+			LoadBalancerId: loadBalancer.ID(), Protocol: pulumi.String("https"), ListenPort: pulumi.Int(443), DestinationPort: pulumi.Int(8080),
+			Http:        &hcloud.LoadBalancerServiceHttpArgs{Certificates: pulumi.IntArray{idToInt(publicEdge.certificate.ID())}, RedirectHttp: pulumi.Bool(true), StickySessions: pulumi.Bool(false), TimeoutIdle: pulumi.Int(60)},
+			HealthCheck: &hcloud.LoadBalancerServiceHealthCheckArgs{Protocol: pulumi.String("http"), Port: pulumi.Int(8080), Interval: pulumi.Int(15), Timeout: pulumi.Int(5), Retries: pulumi.Int(3), Http: &hcloud.LoadBalancerServiceHealthCheckHttpArgs{Path: pulumi.String("/health/ready"), StatusCodes: pulumi.StringArray{pulumi.String("200")}}},
+		}, opts, pulumi.DependsOn([]pulumi.Resource{lbNetwork, publicEdge.certificate}))
+		if err != nil {
+			return err
+		}
+		ctx.Export("loadBalancerIPv4", loadBalancer.Ipv4)
+		ctx.Export("loadBalancerIPv6", loadBalancer.Ipv6)
+		ctx.Export("opsPublicIPv4", servers["ops"].Ipv4Address)
+	}
+
+	drProvider, err := minio.NewProvider(ctx, "hetzner-object-storage", &minio.ProviderArgs{
+		MinioServer:           pulumi.String(hetznerObjectEndpoint),
+		MinioRegion:           pulumi.String(hetznerObjectLocation),
+		MinioUser:             cfg.RequireSecret("hetznerObjectAccessKey").ToStringPtrOutput(),
+		MinioPassword:         cfg.RequireSecret("hetznerObjectSecretKey").ToStringPtrOutput(),
+		MinioSsl:              pulumi.Bool(true),
+		S3CompatMode:          pulumi.Bool(hetznerObjectS3CompatMode),
+		SkipBucketTagging:     pulumi.Bool(true),
+		MaxRetries:            pulumi.Float64(6),
+		RequestTimeoutSeconds: pulumi.Float64(30),
+	})
+	if err != nil {
+		return err
+	}
+	drBucket, err := minio.NewS3Bucket(ctx, "dr-blobs", &minio.S3BucketArgs{
+		Bucket: pulumi.String(drBucketName), Acl: pulumi.String("private"), ForceDestroy: pulumi.Bool(lifecycle.forceDestroyBucket),
+	},
+		pulumi.Provider(drProvider),
+		pulumi.Protect(lifecycle.durableProtected),
+	)
+	if err != nil {
+		return err
+	}
+
+	ctx.Export("publicDNSNameservers", publicEdge.certificateZone.AuthoritativeNameservers.Assigneds())
+	ctx.Export("tlsCertificateID", publicEdge.certificate.ID())
+	ctx.Export("tlsCertificateNotValidAfter", publicEdge.certificate.NotValidAfter)
+	ctx.Export("drBlobBucket", drBucket.Bucket)
+	ctx.Export("drBlobLocation", pulumi.String(hetznerObjectLocation))
+	ctx.Export("drBlobEndpoint", pulumi.String(hetznerObjectEndpoint))
+	return nil
 }
 
 func commonLabels(role string) pulumi.StringMap {
