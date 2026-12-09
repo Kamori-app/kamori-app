@@ -70,7 +70,9 @@ atomic all-stream epoch rotation with an authenticated staged protocol:
 expiring rotation intents, bounded retry-safe snapshot/package batches,
 manifest coverage verification, an atomic epoch commit, and garbage collection
 for abandoned pre-commit data. The current atomic request remains the safe MVP
-boundary.
+boundary. Until then the bounds set in completion stage 3 hold: at most 10,000
+snapshots of at most 25 MiB each in one rotation, with the timeouts and retries
+described in `SPEC.md` §4.
 
 Advanced projects/kanban, document audit history UI, and larger attachments are
 considered here only after core document behavior is sound.

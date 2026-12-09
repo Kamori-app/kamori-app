@@ -360,9 +360,14 @@ Important settings:
   the bytes go back when the last frame is taken or the client goes away. A
   reader that takes no frame for `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, or not
   the whole body within 90 s plus its size at 40 000 bytes per second (at
-  most `KAMORI_MAX_BODY_TIMEOUT_SECONDS`; about 330 kbit/s on average for
-  the largest 26 MiB row), is cut: the body ends with an
-  error, never as a short page. The account's share must hold the largest
+  most `KAMORI_MAX_BODY_TIMEOUT_SECONDS`; about 318 kbit/s on average for
+  the largest row, a 25 MiB rotation snapshot of at most 26 216 024 bytes
+  with its encoding), is cut: the body ends with an
+  error, never as a short page. The clients wait for a read as long as the
+  server gives it (20 s for the headers, then the same body deadline and
+  idle time), retry `server_busy` after `Retry-After` (5 to 30 s, plus up to
+  2 s at random, three attempts), and halve their page of the log after a cut
+  (`docs/CAVEATS.md`, C54). The account's share must hold the largest
   page (one 25 MiB rotation snapshot, or a full
   `KAMORI_MAX_OPERATION_PAGE_BYTES` page, with their encoding) and not
   exceed the process's budget. While a page is built it takes about twice
@@ -387,8 +392,11 @@ Important settings:
   route's whole-body deadline, which is 90 s plus `Content-Length` / 125 000
   bytes per second for a body above 256 KiB). The three must be ordered idle <= small <= max. A body
   past its deadline is answered 408 `request_timeout`; a body over a route's
-  size limit 413 `payload_too_large`. Caddy's `read_body` (12 minutes) must
-  stay above the maximum.
+  size limit 413 `payload_too_large`, and a declared `Content-Length` over it
+  is refused with 413 before the body is read. So at the defaults the longest
+  deadlines are about 358 s for a key rotation (32 MiB route limit), 308 s for
+  a blob upload (26 MiB) and 99 s for an append; 660 s is only the ceiling.
+  Caddy's `read_body` (12 minutes) must stay above the maximum.
 - `KAMORI_IDLE_WRITE_TIMEOUT_SECONDS` (default `30`, from `5` to `300`): a
   connection whose socket takes no byte of a pending write for this long is
   closed. It bounds what a client that stops reading leaves outside the
@@ -396,6 +404,9 @@ Important settings:
   and the kernel's send buffer of that connection. A client that keeps
   reading, however slowly, is never cut by it; only the response deadlines
   above apply to it.
+- `KAMORI_MAX_SNAPSHOT_BYTES` is gone: the server takes snapshots only inside
+  a key rotation, which allows at most 10 000 snapshots of at most 25 MiB each
+  (fixed, not configurable). A value left in the environment is ignored.
 - `KAMORI_MAX_BLOB_BYTES` (default `26214400`)
 - `KAMORI_ACCOUNT_STORAGE_BYTES` (default `5000000000`)
 - `KAMORI_OWNER_MONTHLY_EGRESS_BYTES` (default `10000000000`)
