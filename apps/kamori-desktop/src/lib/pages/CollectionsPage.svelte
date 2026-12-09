@@ -8,8 +8,8 @@
   import { locale } from '../i18n';
 
   const copies = {
-    en: { title: 'Spaces', intro: 'Create encrypted spaces for calendars, tasks, and contacts. DAV can project compatible data locally.', name: 'Space name', placeholder: 'Personal', create: 'Create space', synced: 'Synced items', unsnapshotted: 'A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.', general: (code: string) => `Something went wrong (code ${code}).` },
-    ru: { title: 'Пространства', intro: 'Создавайте зашифрованные пространства для календарей, задач и контактов. Совместимые данные можно локально проецировать через DAV.', name: 'Название пространства', placeholder: 'Личное', create: 'Создать пространство', synced: 'Синхронизировано', unsnapshotted: 'Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.', general: (code: string) => `Что-то пошло не так (код ${code}).` },
+    en: { title: 'Spaces', intro: 'Create encrypted spaces for calendars, tasks, and contacts. DAV can project compatible data locally.', name: 'Space name', placeholder: 'Personal', create: 'Create space', synced: 'Synced items', unsnapshotted: 'A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.', unsnapshottedTooLarge: 'A member was removed without a copy of the items: the space is too large for one key change. Devices connected later do not see the older items yet, and nobody can be invited in this version; nothing was deleted.', errors: { space_limit_reached: 'This account already owns as many spaces as the server allows, counting those in the trash.' }, general: (code: string) => `Something went wrong (code ${code}).` },
+    ru: { title: 'Пространства', intro: 'Создавайте зашифрованные пространства для календарей, задач и контактов. Совместимые данные можно локально проецировать через DAV.', name: 'Название пространства', placeholder: 'Личное', create: 'Создать пространство', synced: 'Синхронизировано', unsnapshotted: 'Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.', unsnapshottedTooLarge: 'Участник удалён без копии элементов: пространство слишком велико для одной смены ключей. Устройства, подключённые позже, пока не увидят старые элементы, а пригласить в него в этой версии нельзя; ничего не удалено.', errors: { space_limit_reached: 'У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине.' }, general: (code: string) => `Что-то пошло не так (код ${code}).` },
   } as const;
   $: copy = copies[$locale];
 
@@ -31,7 +31,7 @@
       collectionName = '';
       await refresh();
     } catch (error) {
-      operationError = describeError(error, {}, copy.general);
+      operationError = describeError(error, copy.errors, copy.general);
     }
   };
 
@@ -72,7 +72,7 @@
         <p class="mt-1 text-xs text-slate/70">id: {collection.id}</p>
         <p class="mt-1 text-sm text-slate/80">{copy.synced}: {collection.synced_items}</p>
         {#if collection.unsnapshotted}
-          <p class="mt-2 text-sm text-amber-800" role="status" data-testid="space-unsnapshotted">{copy.unsnapshotted}</p>
+          <p class="mt-2 text-sm text-amber-800" role="status" data-testid="space-unsnapshotted">{collection.unsnapshotted_too_large ? copy.unsnapshottedTooLarge : copy.unsnapshotted}</p>
         {/if}
       </Card>
     {/each}

@@ -100,6 +100,8 @@ export interface CollectionSummary {
   synced_items: number;
   /** A member was removed without copies of the items: devices connected later do not see the older items yet. */
   unsnapshotted: boolean;
+  /** Why: the space was too large for one key change, not out of room. */
+  unsnapshotted_too_large: boolean;
 }
 
 /** One space as the desktop reports it, read from the cache without a request. */
@@ -131,6 +133,8 @@ export interface HeldEditView {
   reason_code: string;
   /** How many other edits are deleted together with this one. */
   dependents: number;
+  /** Which: the SHA-256 of their ids, hex. A deletion passes it back. */
+  chain_digest: string;
 }
 
 export interface OpaqueSigninFinishResponse {
@@ -221,11 +225,12 @@ export const api = {
   retrySpace: (spaceId: string) => call<void>("retry_space", { spaceId }),
   /**
    * Deletes one blocked edit and the edits made from it; returns how many were lost.
-   * `expectedDependents` is the number the user confirmed: if it changed meanwhile,
-   * nothing is deleted and the code is `edit_changed`.
+   * `expectedChain` is the `chain_digest` the user confirmed: if the edits made from
+   * it changed meanwhile, even to as many, nothing is deleted and the code is
+   * `edit_changed`.
    */
-  discardEdit: (spaceId: string, operationId: string, expectedDependents: number) =>
-    call<number>("discard_edit", { spaceId, operationId, expectedDependents }),
+  discardEdit: (spaceId: string, operationId: string, expectedChain: string) =>
+    call<number>("discard_edit", { spaceId, operationId, expectedChain }),
 
   createCollection: (name: string) =>
     call<CollectionSummary>("create_collection", { name }),

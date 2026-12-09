@@ -138,7 +138,7 @@
     if (!edit) return;
     await run(async () => {
       try {
-        await api.discardEdit(edit.space_id, edit.operation_id, edit.dependents);
+        await api.discardEdit(edit.space_id, edit.operation_id, edit.chain_digest);
       } catch (error) {
         // A DAV app added an edit made from it: nothing was deleted, and the user
         // decides again on what would be deleted now.

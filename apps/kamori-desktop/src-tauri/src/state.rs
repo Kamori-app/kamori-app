@@ -350,6 +350,9 @@ pub struct CollectionRecord {
     /// Read at each update of the spaces; a space read from the cache has `false`
     /// until then.
     pub unsnapshotted: bool,
+    /// Why: the space was too large for one key change, not out of room. Nobody can be
+    /// invited to it in this version.
+    pub unsnapshotted_too_large: bool,
 }
 
 /// No runner: nobody is signed in in this window.
@@ -610,6 +613,7 @@ impl DesktopState {
                 name: record.name.clone(),
                 synced_items: record.synced_items,
                 unsnapshotted: record.unsnapshotted,
+                unsnapshotted_too_large: record.unsnapshotted_too_large,
             })
             .collect()
     }
@@ -683,6 +687,7 @@ mod tests {
                     synced_items: 0,
                     read_only: false,
                     unsnapshotted: false,
+                    unsnapshotted_too_large: false,
                 })
                 .await;
         }

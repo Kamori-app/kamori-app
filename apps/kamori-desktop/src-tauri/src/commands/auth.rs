@@ -645,9 +645,13 @@ async fn reconcile_space_records(
         let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
             .ok()
             .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok());
-        let unsnapshotted = metadata
+        let marker = metadata
             .as_ref()
-            .is_some_and(|value| value.unsnapshotted.is_some());
+            .and_then(|value| value.unsnapshotted.as_ref());
+        let unsnapshotted = marker.is_some();
+        let unsnapshotted_too_large = marker.is_some_and(|marker| {
+            marker.reason == crypto_core_lib::space_metadata::UnsnapshottedReason::TooLarge
+        });
         records.insert(
             space.space_id.to_string(),
             CollectionRecord {
@@ -662,6 +666,7 @@ async fn reconcile_space_records(
                 synced_items: 0,
                 read_only: reads_only(&space.role),
                 unsnapshotted,
+                unsnapshotted_too_large,
             },
         );
     }
@@ -1880,6 +1885,7 @@ mod tests {
             synced_items: 4,
             read_only: false,
             unsnapshotted: false,
+            unsnapshotted_too_large: false,
         }
     }
 
@@ -2010,6 +2016,30 @@ mod tests {
                     crypto_core_lib::space_metadata::Unsnapshotted {
                         base_space_seq: 42,
                         key_epoch: 3,
+                        reason: crypto_core_lib::space_metadata::UnsnapshottedReason::NoRoom,
+                    },
+                ),
+            ),
+        )
+        .unwrap();
+        // Too large for one key change: the window names that reason.
+        let large = Uuid::new_v4();
+        let mut too_large = f.space(
+            large,
+            3,
+            11,
+            &[23; 32],
+            Some(f.device_package(&[23; 32], 3)),
+        );
+        too_large.encrypted_metadata = secret_vault::encrypt(
+            &[23; 32],
+            &crypto_core_lib::space_metadata::with_marker(
+                &rmp_serde::to_vec_named(&serde_json::json!({"name": "Large"})).unwrap(),
+                crypto_core_lib::space_metadata::MarkerChange::Set(
+                    crypto_core_lib::space_metadata::Unsnapshotted {
+                        base_space_seq: 43,
+                        key_epoch: 3,
+                        reason: crypto_core_lib::space_metadata::UnsnapshottedReason::TooLarge,
                     },
                 ),
             ),
@@ -2018,6 +2048,7 @@ mod tests {
         let (base, _) = cloud(
             vec![
                 degraded,
+                too_large,
                 // Metadata written before the marker existed: only a name.
                 f.space(
                     plain,
@@ -2044,10 +2075,20 @@ mod tests {
         .unwrap();
         let degraded = &records[&marked.to_string()];
         assert_eq!(
-            (degraded.name.as_str(), degraded.unsnapshotted),
-            ("Family", true)
+            (
+                degraded.name.as_str(),
+                degraded.unsnapshotted,
+                degraded.unsnapshotted_too_large
+            ),
+            ("Family", true, false)
+        );
+        let large = &records[&large.to_string()];
+        assert_eq!(
+            (large.unsnapshotted, large.unsnapshotted_too_large),
+            (true, true)
         );
         assert!(!records[&plain.to_string()].unsnapshotted);
+        assert!(!records[&plain.to_string()].unsnapshotted_too_large);
     }
 
     #[tokio::test]

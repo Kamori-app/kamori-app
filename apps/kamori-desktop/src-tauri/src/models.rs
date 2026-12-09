@@ -103,6 +103,8 @@ pub struct CollectionSummary {
     /// A member was removed without copies of the items: the window says so for as
     /// long as the space's metadata carries the marker.
     pub unsnapshotted: bool,
+    /// The marker's reason: too large for one key change, not out of room.
+    pub unsnapshotted_too_large: bool,
 }
 
 /// Combined snapshot for dashboard cards.
@@ -152,6 +154,8 @@ pub struct HeldEditView {
     /// Why the server refused the edit, as its own code.
     pub reason_code: String,
     pub dependents: u32,
+    /// Which edits: the SHA-256 of their ids, hex. A discard passes it back.
+    pub chain_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

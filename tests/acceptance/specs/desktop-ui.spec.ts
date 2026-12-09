@@ -19,7 +19,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const pending = new Map<string, { resolve: (value?: any) => void; reject: (error: IpcFailure) => void }>();
   const holds = new Set<string>();
   if (startFailure) failures.set("restore_session", startFailure);
-  let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: false }];
+  let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: false, unsnapshotted_too_large: false }];
   let spaceStates: any[] = [];
   let heldEdits: any[] = [];
   // The answers of the next browser polls, in order; then `pending`.
@@ -51,7 +51,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "discard_edit": {
         const edit = heldEdits.find(one => one.operation_id === call.payload.operationId);
         // As the core: a chain that differs from what the user confirmed stays whole.
-        if (edit && edit.dependents !== call.payload.expectedDependents) {
+        if (edit && edit.chain_digest !== call.payload.expectedChain) {
           throw failure({ code: "edit_changed", message: "the edit changed and was not discarded" });
         }
         heldEdits = heldEdits.filter(one => one !== edit);
@@ -59,7 +59,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       }
       case "list_collections": return collections;
       case "create_collection": {
-        const collection = { id: "space-2", name: call.payload.name, synced_items: 0, unsnapshotted: false };
+        const collection = { id: "space-2", name: call.payload.name, synced_items: 0, unsnapshotted: false, unsnapshotted_too_large: false };
         collections = [...collections, collection]; return collection;
       }
       default: throw new Error(`Unexpected IPC ${call.command}`);
@@ -146,13 +146,45 @@ for (const [language, words] of [
     if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
     const ipc = await desktop(page, true);
     ipc.setCollections([
-      { id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: true },
-      { id: "space-3", name: "Whole", synced_items: 1, unsnapshotted: false },
+      { id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: true, unsnapshotted_too_large: false },
+      { id: "space-3", name: "Whole", synced_items: 1, unsnapshotted: false, unsnapshotted_too_large: false },
     ]);
     await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
     const notices = page.getByTestId("space-unsnapshotted");
     await expect(notices).toHaveCount(1);
     await expect(notices).toContainText(words);
+  });
+}
+
+for (const [language, words] of [
+  ["en", "too large for one key change"],
+  ["ru", "слишком велико для одной смены ключей"],
+] as const) {
+  test(`a space too large for one key change says why in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.setCollections([
+      { id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: true, unsnapshotted_too_large: true },
+    ]);
+    await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
+    const notice = page.getByTestId("space-unsnapshotted");
+    await expect(notice).toContainText(words);
+    await expect(notice).toContainText(language === "ru" ? "ничего не удалено" : "nothing was deleted");
+  });
+}
+
+for (const [language, words] of [
+  ["en", "This account already owns as many spaces as the server allows, counting those in the trash."],
+  ["ru", "У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине."],
+] as const) {
+  test(`space_limit_reached on a new space has a phrase in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.failures.set("create_collection", { code: "space_limit_reached", message: "the server refused the request: space_limit_reached" });
+    await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
+    await page.getByPlaceholder(language === "ru" ? "Личное" : "Personal", { exact: true }).fill("Work");
+    await page.getByRole("button", { name: language === "ru" ? "Создать пространство" : "Create space", exact: true }).click();
+    await expect(page.getByText(words, { exact: true })).toBeVisible();
   });
 }
 
@@ -493,9 +525,11 @@ const space = (over: Record<string, unknown> = {}) => ({
   space_id: "space-1", name: "Family", available: true, read_only: false, synced_at_ms: SYNCED_AT,
   stopped: null, pending: 0, blocked: 0, waiting_for_keys: 0, ...over,
 });
+// The chain digest stands for the dependent edits; here it follows their number.
 const heldEdit = (over: Record<string, unknown> = {}) => ({
   space_id: "space-1", space_name: "Family", operation_id: "op-1", title: "Milk", deletes_item: false,
-  state: "blocked", reason_code: "space_read_only", dependents: 0, ...over,
+  state: "blocked", reason_code: "space_read_only", dependents: 0,
+  chain_digest: `chain-${(over.dependents as number | undefined) ?? 0}`, ...over,
 });
 const openStates = async (page: Page, ru = false) => {
   await page.getByRole("button", { name: ru ? "Состояние пространств" : "Space states", exact: true }).click();
@@ -638,7 +672,7 @@ test("deleting an edit asks first, names the dependent edits and defaults to Can
   await remove.click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete edit", exact: true }).click();
   await expect(page.getByText("No edits are held", { exact: true })).toBeVisible();
-  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedDependents: 2 } }]);
+  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedChain: "chain-2" } }]);
 });
 
 for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
@@ -662,8 +696,8 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
     await expect(dialog.getByRole("button", { name: ru ? "Отмена" : "Cancel", exact: true })).toBeFocused();
     await dialog.getByRole("button", { name: deleteEdit, exact: true }).click();
     await expect(page.getByText(ru ? "Задержанных правок нет" : "No edits are held", { exact: true })).toBeVisible();
-    expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([1, 2].map(expectedDependents => (
-      { command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedDependents } })));
+    expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual(["chain-1", "chain-2"].map(expectedChain => (
+      { command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedChain } })));
   });
 }
 
