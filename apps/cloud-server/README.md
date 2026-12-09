@@ -365,6 +365,10 @@ Important settings:
   74 383 360 bytes (1 135 units; `crypto_core_lib::read_bounds`, tied to the
   server's number by a test): an announced length past it, or a body that
   runs past it, is not read on and counts as the server being unavailable.
+  The cap is built into the clients and does not follow this setting: with a
+  larger `KAMORI_MAX_INFLIGHT_RESPONSE_BYTES` the server may answer a page or
+  list above 70.9 MiB, and every client refuses it, for good, as an
+  unavailable server (CAVEATS C54).
   The body is sent in 64 KiB frames and
   the bytes go back when the last frame is taken or the client goes away. A
   reader that takes no frame for `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, or not
