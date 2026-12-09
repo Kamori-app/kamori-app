@@ -20,11 +20,11 @@ export class WebEngine {
     deleteItem(space_id: string, deletion: any, client_op_id: string): Promise<any>;
     /**
      * Gives up a blocked edit and the edits made from it, and answers how many were
-     * lost. `expected_dependents` is the number of edits made from it that the user
-     * was shown: another number is `edit_changed`. A repeat with the same
+     * lost. `expected_chain` is the `chainDigest` of the held edit the user was shown:
+     * another chain, even of the same size, is `edit_changed`. A repeat with the same
      * `client_op_id` answers the first count.
      */
-    discardBlockedEdit(space_id: string, operation_id: string, expected_dependents: number, client_op_id: string): Promise<number>;
+    discardBlockedEdit(space_id: string, operation_id: string, expected_chain: string, client_op_id: string): Promise<number>;
     /**
      * The edits the server refused, or that wait for keys, oldest first.
      */
@@ -224,7 +224,7 @@ export interface InitOutput {
     readonly unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly webengine_close: (a: number) => any;
     readonly webengine_deleteItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
-    readonly webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+    readonly webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
     readonly webengine_heldEdits: (a: number) => any;
     readonly webengine_holdEditsOfMissingSpaces: (a: number, b: any) => any;
     readonly webengine_itemCounts: (a: number) => any;
