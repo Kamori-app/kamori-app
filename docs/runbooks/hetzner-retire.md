@@ -96,6 +96,23 @@ different mode.
 
 All later commands run in `infra` in this shell.
 
+Before anything changes, keep a local copy of the state. The value of
+`pgbackrest-cipher-pass`, which decrypts the PostgreSQL backups in B2, exists
+only in the Pulumi state, and this run rewrites that state several times.
+Secrets in the file stay encrypted with the passphrase.
+
+```fish
+pulumi stack export --file pulumi-production-2026-12-09-backup.json
+test -s pulumi-production-2026-12-09-backup.json; and echo non-empty
+git check-ignore -v pulumi-production-2026-12-09-backup.json
+git status --short
+```
+
+**Go:** `non-empty`; `git check-ignore` names the `.gitignore` rule
+`infra/pulumi-*-backup.json`; `git status --short` prints nothing. Keep the
+file outside the repository afterwards, next to the offline recovery record.
+**Stop:** an export error, an empty file, or the file shown by `git status`.
+
 ## 1. CAA records at Porkbun and a baseline of the delegation
 
 In Porkbun: **Domain Management → kamori.app → DNS**. Add two records for the
@@ -118,7 +135,7 @@ While you are in the record list:
   `_acme-challenge`, `_acme-challenge.app`, `_acme-challenge.api` and
   `_acme-challenge.admin` (Pulumi deletes them in step 5), and mail records if
   you use the domain for mail. **Stop** if any `A`, `AAAA`, `CNAME` or `NS`
-  record points at a Hetzner name or address.
+  record other than those 12 points at a Hetzner name or address.
 
 Find Porkbun's nameservers for `kamori.app` and check the CAA records on each
 of them:
@@ -175,7 +192,7 @@ generated passwords and PKI out of the host code kept their URNs.
 
 ```fish
 pulumi config set kamori:deploymentMode paused
-git diff --stat         # go: only Pulumi.production.yaml, 1 line changed
+git diff --stat         # go: only Pulumi.production.yaml changed
 pulumi preview --diff --refresh
 ```
 
@@ -188,6 +205,10 @@ pulumi preview --diff --refresh
 Acceptable drift that the refresh may show without counting it:
 - `dr-blobs` `[diff: -forceDestroy]` (the refresh always drops it)
 - output-only changes on `public-tls-certificate` if Hetzner renewed it
+
+`pulumi config set` may reformat the stack file, so `git diff --stat` can
+show more than one changed line; step 5 restores the committed file either
+way.
 
 Write down how many updates this preview showed. That is `N0`: 0 or 1.
 
@@ -277,6 +298,18 @@ git status --short                      # go: no output
 pulumi config get kamori:deploymentMode # go: retired
 ```
 
+Step B cannot be undone and runs with `--refresh=false`, so it trusts the
+state completely. Repeat two of the export checks from step 3 now, also when
+you resume a session later:
+
+```fish
+pulumi stack export | jq -r '.deployment.resources[] | select(.protect == true or .retainOnDelete == true) | .urn'
+pulumi stack export | jq '.deployment.resources[] | select(.type == "minio:index/s3Bucket:S3Bucket") | {forceDestroy: .outputs.forceDestroy, objectLocking: .outputs.objectLocking}'
+```
+
+**Go:** the first prints nothing; the second shows `forceDestroy: true`.
+**Stop:** any URN, or `forceDestroy` not `true`. Go back to step 3.
+
 Preview with the state exactly as step A wrote it, and keep a log:
 
 ```fish
@@ -298,7 +331,11 @@ grep -nE 'public-tls-certificate|acme-delegation-|certificate-dns-zone|private-s
   - the providers `hetzner`, `hetzner-object-storage` and `porkbun`
 - The 22 unchanged are the stack, the 3 `random` passwords (with
   `pgbackrest-cipher-pass`) and the 18 `tls` resources.
-- `grep -ci retain` prints `0`.
+- `grep -ci retain` prints `0`. This grep is only a weak signal: the exact
+  marker text of CLI 3.259 for a retained delete is not confirmed. The real
+  guards against a volume that leaves the state but stays billed are the
+  export check above (no `retainOnDelete`) and the empty Volumes list in
+  step 7.
 - In the `grep -n` listing, `public-tls-certificate` comes before every
   `acme-delegation-*`, every `acme-delegation-*` before
   `certificate-dns-zone`, and `private-subnet` before `private-network`.
@@ -330,7 +367,9 @@ anything in the Hetzner Console, through `hcloud`, or with
 `pulumi destroy --target`.
 - **BucketNotEmpty:** empty the bucket in the Hetzner Console's object browser,
   or with an S3 client and the Hetzner S3 pair in a separate shell that has
-  none of this shell's `AWS_*` variables. Then rerun the preview and the `up`
+  none of this shell's `AWS_*` variables. Use only the endpoint
+  `https://fsn1.your-objectstorage.com` and the bucket
+  `kamori-app-production-dr`. Then rerun the preview and the `up`
   above.
 - **Any other error:** run the preview above again. It should show only the
   remaining deletes. Then rerun the same `up`, once. **Stop** if it fails
@@ -361,8 +400,11 @@ records are still there. In the Porkbun UI, no `NS` record is left under
 if you have them.
 
 **Stop:**
-- any `DELEGATED` line: delete the record in the Porkbun UI at once, then find
-  out why Pulumi did not
+- any `DELEGATED` line: look at the Porkbun UI first. If the NS record is
+  still listed, delete it at once, then find out why Pulumi did not. If it is
+  not listed, Porkbun's nameservers may still serve the deleted record for a
+  short time: repeat `acme_delegation_check` after a minute, and stop only if
+  `DELEGATED` persists
 - `NO ANSWER`: repeat; if it persists, query another of `$porkbun_ns`
 - a CAA record missing
 
