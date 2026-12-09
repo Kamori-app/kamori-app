@@ -791,3 +791,25 @@ Expected: PASS каждой; рабочее дерево чистое; свои 
 - **Задача 16.** Проверка Chromium внутри service worker обращается к настоящему `api.github.com`; Playwright загружается в начале `frontend-server.test.mjs`, и без браузеров падают все 13 тестов; Firefox и WebKit не доказывают изнутри service worker, что политика действует; `standDatabase.ts` блокирует процесс, где работают прокси обоих устройств; у прокси нет обработчика ошибки ответа сервера; `members.test.mjs` не может упасть; гонка `freePort`.
 - **Задача 17.** Пустое утверждение «ничего не пишет» и проверка `onDestroy` регулярным выражением по исходнику.
 
+
+### Проверка (задача 18, шаг 3, локально)
+
+Код `199817a` и документы этой задачи (`0aae247`), машина разработчика (Apple Silicon, macOS), PostgreSQL 18 и Valkey 9 в своих контейнерах Podman, база для каждого прогона создана заново. Каждая команда запускалась отдельно.
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | чисто |
+| `cargo clippy --workspace --all-targets -- -D warnings` | без предупреждений по коду; только прежние предупреждения манифестов (`workspace.package`, неиспользуемые зависимости) |
+| `cargo clippy -p crypto-core-lib --no-default-features --features web-runner --target wasm32-unknown-unknown -- -D warnings` (LLVM clang) | без предупреждений по коду |
+| `cargo test --workspace` с PostgreSQL и Valkey | PASS: cloud-server 371 + 4 ignored, crypto-core-lib 323 + 1 ignored, 28, 2, 1, 2, kamori-desktop 122 |
+| `cargo test -p crypto-core-lib --features frb` | PASS: 431 + 1 ignored, 28, 2, 1, 2 |
+| Замеры задачи 8a (`--release --ignored --exact`, по одному запуску) | смена 10 000 × 2 621 Б — 0,82 с, один снимок 25 МиБ — 0,37 с, пиковый RSS 195,6 МиБ; записи: один писатель 551 в секунду, 16 писателей 2 250 в секунду |
+| `bun run wasm:check` | PASS |
+| Проверка FRB (`flutter_rust_bridge_codegen generate`, `cargo fmt -p crypto-core-lib`, `git status --porcelain`) | сгенерированные файлы совпадают |
+| `bun run verify` с PostgreSQL и Valkey | PASS: lint 6 задач, test 6 задач (cloud-server 371, crypto-core-lib 431, Flutter, web 285 и 8, admin 4 и 2, desktop 54 + 2 skipped) |
+| `bun run --cwd tests/acceptance check` | PASS |
+| `bun run --cwd tests/acceptance engine` (Chromium, Firefox, WebKit) | PASS: 205, 2 skipped |
+| `cd apps/kamori-mobile && flutter analyze && flutter test` | без замечаний; 301 тест |
+| `cd infra && go test ./...` | PASS |
+
+Не запускались локально (решение контроллера, см. «Итоги выполнения»): `bun run wasm:build`, `bun run acceptance:smoke`, `bash scripts/acceptance.sh web`, `bun run acceptance:full` — их проверяет CI PR 3.
