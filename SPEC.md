@@ -138,13 +138,23 @@ shows a standing notice for the space, and the next rotation that quarantines
 nothing clears it. Until stage 4, a device that starts or returns after such a
 removal does not read the space's earlier records and cannot rotate its keys,
 and account recovery reads only the current epoch; nothing is deleted on the
-server (`docs/CAVEATS.md`, C41 and C57).
+server (`docs/CAVEATS.md`, C41 and C57). The marker names its reason:
+`no_room` (the server had no room for the snapshots; the operator lifts it by
+raising a limit) or `too_large` (past the bounds of one rotation, below; only
+stage 4 lifts it), and the notice says which.
 
 Key rotation bounds (invites and removals alike):
 
-- One rotation carries at most 10,000 snapshots of at most 25 MiB each; the
-  route's body limit is 32 MiB. A larger space waits for the staged rotation
-  protocol (`docs/ROADMAP.md`, Post-MVP 2).
+- One rotation carries at most 10,000 snapshots and at most 25 MiB of
+  snapshot ciphertext; the route's body limit is 32 MiB. Past the first two
+  the server answers 400 `rotation_too_large`, past the body limit 413
+  `payload_too_large`; neither is a conflict. The clients check the same
+  bounds before they send (`crypto_core_lib::rotation_bounds`): a removal past
+  them goes without snapshots at once (the marker's reason `too_large`), and an
+  invite is refused with its own phrase ("this space is too large for a new
+  member to be added in this version"). The same answer from the server does
+  the same. Such a space stays that way until the staged rotation protocol of
+  stage 4 (`docs/ROADMAP.md`, Post-MVP 2; `docs/CAVEATS.md`, C41).
 - The client refreshes its access token right before the first send. Each
   attempt may take 90 s plus one second per 125,000 bytes of body, at most
   10 minutes; this assumes an upload link of at least 1 Mbit/s. The whole
@@ -158,9 +168,11 @@ Key rotation bounds (invites and removals alike):
   (the stream list no longer covers the log) gets one sync and one rebuild
   with new snapshots and a new rotation id; a second one is shown as "the
   space changed during the key change".
-- When no answer settles the outcome, the client syncs and checks the epoch.
-  The rotation counts as done only if it was committed; otherwise the client
-  shows "not confirmed" and registers no new key.
+- When no answer settles the outcome, or the answer names another epoch than
+  the one sent, the client reads `/spaces` and checks the epoch (it does not
+  sync). The rotation counts as done only if the space is at the new epoch and
+  its metadata opens with the new key; otherwise the client shows "not
+  confirmed" and registers no new key.
 - The server checks the access token and the session once, at admission,
   before the body: a token that expires during a long upload does not refuse
   it. After the body it re-checks the session, its device and the account

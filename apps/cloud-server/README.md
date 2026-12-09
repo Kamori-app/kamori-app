@@ -164,8 +164,13 @@ Key-rotation contract:
   metadata, snapshots, optional member revocation, and the epoch atomically;
 - an exact request retry returns the committed epoch; a changed or stale retry
   conflicts.
-- rotation/revocation request bodies are capped at 32 MiB; decoded snapshot
-  ciphertext is capped at 25 MiB in aggregate and at 10,000 snapshots.
+- rotation/revocation request bodies are capped at 32 MiB (413
+  `payload_too_large`); decoded snapshot ciphertext is capped at 25 MiB in
+  aggregate and at 10,000 snapshots: past either, 400 `rotation_too_large`,
+  never `invalid_request`, so a client does not take it for a conflict. The
+  bounds are shared with the clients (`crypto_core_lib::rotation_bounds`),
+  which check them before they send: a removal past them goes without
+  snapshots at once, an invite is refused.
 
 Passkey login contract:
 - User passkey enrollment requires a discoverable credential; `POST /auth/passkey/login/start` starts username-less discoverable authentication and returns `flow_id`.
@@ -356,7 +361,11 @@ Important settings:
   up to the process's budget less the largest single page (one 25 MiB
   rotation snapshot row with its encoding, 401 units): 70.9 MiB at the
   defaults, so that page always fits beside it. A larger response is
-  refused. The body is sent in 64 KiB frames and
+  refused. The clients read no more than this cap at the defaults,
+  74 383 360 bytes (1 135 units; `crypto_core_lib::read_bounds`, tied to the
+  server's number by a test): an announced length past it, or a body that
+  runs past it, is not read on and counts as the server being unavailable.
+  The body is sent in 64 KiB frames and
   the bytes go back when the last frame is taken or the client goes away. A
   reader that takes no frame for `KAMORI_BODY_IDLE_TIMEOUT_SECONDS`, or not
   the whole body within 90 s plus its size at 40 000 bytes per second (at
