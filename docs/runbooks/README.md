@@ -2,6 +2,7 @@
 
 - [Hosted beta bootstrap and deployment](hosted-beta.md)
 - [Backup and restore](backup-restore.md)
+- [Retiring the Hetzner deployment](hetzner-retire.md)
 - [Client release and signing](client-release.md)
 - [Release evidence template](release-evidence-template.md)
 - [Owner manual checks](owner-manual-checks.md)
