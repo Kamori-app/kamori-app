@@ -1,6 +1,6 @@
 import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -192,6 +192,8 @@ type Outcome = { ok: true; value: unknown } | { ok: false; error: EngineError };
 type Then = "terminate" | "reload";
 
 const bytes = (data: Uint8Array) => ({ $bytes: Array.from(data) });
+/** The 16 bytes of a UUID, as the core hashes it. */
+const uuidBytes = (id: string) => Buffer.from(id.replaceAll("-", ""), "hex");
 
 function outcome(page: Page, method: string, args: unknown[] = [], then?: Then): Promise<Outcome> {
   return page.evaluate(
@@ -1119,9 +1121,11 @@ test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
     spaceId: home.spaceId, available: true, syncedAtMs: expect.stringMatching(/^\d+$/), stopped: null,
     pending: 0, blocked: 2, waitingForKeys: 0,
   }]);
+  // The chain a discard confirms: the SHA-256 of the dependent edits' ids.
+  const chainDigest = createHash("sha256").update(uuidBytes(child.operationId)).digest("hex");
   const held = [{
     spaceId: home.spaceId, operationId: root.operationId, title: "Milk", deletesItem: false,
-    state: "blocked", reasonCode: "space_read_only", dependents: 1,
+    state: "blocked", reasonCode: "space_read_only", dependents: 1, chainDigest,
   }];
   expect(await call(page, "heldEdits")).toEqual(held);
   expect(await call(page, "spaceCursor", home.spaceId)).toBe("0");
@@ -1133,12 +1137,13 @@ test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
   expect(await call(page, "heldEdits")).toEqual(held);
 
   // The user was shown no edit made from it, but there is one.
-  const shownNone = await refusal(page, "discardBlockedEdit", home.spaceId, root.operationId, 0, randomUUID());
-  expect(shownNone).toMatchObject({ code: "edit_changed", details: { shown: 0, found: 1 } });
+  const none = createHash("sha256").digest("hex");
+  const shownNone = await refusal(page, "discardBlockedEdit", home.spaceId, root.operationId, none, randomUUID());
+  expect(shownNone).toMatchObject({ code: "edit_changed", details: { found: 1 } });
   const discard = randomUUID();
-  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, 1, discard)).toBe(2);
+  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, chainDigest, discard)).toBe(2);
   // A repeat answers the first count.
-  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, 1, discard)).toBe(2);
+  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, chainDigest, discard)).toBe(2);
   expect(await call(page, "heldEdits")).toEqual([]);
   expect(await titles(page, home)).toEqual([]);
   expect(child.operationId).not.toBe(root.operationId);

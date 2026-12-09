@@ -14,8 +14,9 @@ export interface SpaceEntry {
   /**
    * A member was removed without copies of the items (the `unsnapshotted` marker of
    * the space's metadata): devices connected later do not see the older items yet.
+   * Names why: the server had no room, or the space was too large for one key change.
    */
-  unsnapshotted?: boolean;
+  unsnapshotted?: "no_room" | "too_large" | null;
 }
 
 /**

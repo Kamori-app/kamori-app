@@ -5,6 +5,8 @@ import { cloudApi } from "./cloud.ts";
 import { HttpStatusError, postMsgpackBytes, RequestTimeoutError } from "./msgpack.ts";
 import {
   ensureInviteRoom,
+  exceedsRotationBounds,
+  ROTATION_BOUNDS,
   ROTATION_TIMING,
   ROTATION_TOTAL_BUDGET_MS,
   RotationError,
@@ -16,7 +18,13 @@ import {
   withMarker,
 } from "./rotation.ts";
 import { VaultSupersededError } from "../engine/client.ts";
-import { engineErrorText, ROTATION_ERROR_TEXT, SERVER_CODE_TEXT, UNSNAPSHOTTED_NOTICE_TEXT } from "../sync/engineText.ts";
+import {
+  engineErrorText,
+  ROTATION_ERROR_TEXT,
+  SERVER_CODE_TEXT,
+  UNSNAPSHOTTED_NOTICE_TEXT,
+  unsnapshottedNoticeText,
+} from "../sync/engineText.ts";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -181,7 +189,7 @@ describe("one rotation body", () => {
 });
 
 /** A rotation whose builds are numbered, sent through `outcomes`. */
-function rotation({ removal = false, outcomes, confirmed = false, confirmError = null }) {
+function rotation({ removal = false, outcomes, confirmed = false, confirmError = null, bounds = undefined }) {
   const log = [];
   let builds = 0;
   const { send } = scripted(outcomes);
@@ -190,14 +198,25 @@ function rotation({ removal = false, outcomes, confirmed = false, confirmError =
     rotation: {
       removal,
       clock: fakeClock(),
+      bounds,
       build: async () => {
         builds += 1;
         log.push(`build ${builds}`);
-        return { body: encode({ rotation_id: `r-${builds}`, snapshots: ["s"] }), id: `r-${builds}` };
+        return {
+          body: encode({ rotation_id: `r-${builds}`, snapshots: ["s"] }),
+          id: `r-${builds}`,
+          newKeyEpoch: 2,
+          snapshotLengths: [1],
+        };
       },
-      withoutSnapshots: async (built) => {
-        log.push(`without snapshots of ${built.id}`);
-        return { body: encode({ rotation_id: `${built.id}-bare`, snapshots: [] }), id: `${built.id}-bare` };
+      withoutSnapshots: async (built, reason) => {
+        log.push(`without snapshots of ${built.id}${reason === "too_large" ? " (too large)" : ""}`);
+        return {
+          body: encode({ rotation_id: `${built.id}-bare`, snapshots: [] }),
+          id: `${built.id}-bare`,
+          newKeyEpoch: 2,
+          snapshotLengths: [],
+        };
       },
       freshToken: async () => {
         log.push("fresh token");
@@ -269,6 +288,59 @@ describe("a rotation for a member", () => {
     expect(invite.log).not.toContain("without snapshots of r-1");
   });
 
+  test("a_removal_past_the_bounds_goes_without_snapshots_at_once", async () => {
+    const tight = { ...ROTATION_BOUNDS, snapshots: 0 };
+    const removal = rotation({ removal: true, bounds: tight, outcomes: [{ key_epoch: 2 }] });
+    expect((await runMembershipRotation(removal.rotation)).id).toBe("r-1-bare");
+    expect(removal.log).toEqual(["build 1", "without snapshots of r-1 (too large)", "fresh token", "send r-1-bare"]);
+  });
+
+  test("an_invite_past_the_bounds_is_refused_before_upload", async () => {
+    const tight = { ...ROTATION_BOUNDS, snapshots: 0 };
+    const invite = rotation({ bounds: tight, outcomes: [{ key_epoch: 2 }] });
+    const error = await runMembershipRotation(invite.rotation).catch((caught) => caught);
+    expect(error).toBeInstanceOf(RotationError);
+    expect(error.code).toBe("invite_too_large");
+    expect(invite.log).toEqual(["build 1"]);
+    for (const locale of ["en", "ru"]) {
+      const text = engineErrorText(error, locale);
+      expect(text).toBe(ROTATION_ERROR_TEXT.invite_too_large[locale]);
+      // Neither "try again later" nor "delete items": neither helps.
+      expect(text).not.toMatch(/later|позже|delet|удал/i);
+    }
+  });
+
+  test("a_bounds_refusal_of_a_removal_goes_without_snapshots_without_a_rebuild", async () => {
+    for (const refused of [refusal(400, "rotation_too_large"), refusal(413, "payload_too_large")]) {
+      const removal = rotation({ removal: true, outcomes: [refused, { key_epoch: 2 }] });
+      expect((await runMembershipRotation(removal.rotation)).id).toBe("r-1-bare");
+      expect(removal.log).toEqual([
+        "build 1",
+        "fresh token",
+        "send r-1",
+        "without snapshots of r-1 (too large)",
+        "send r-1-bare",
+      ]);
+    }
+  });
+
+  test("a_bounds_refusal_of_an_invite_has_its_own_phrase", async () => {
+    const invite = rotation({ outcomes: [refusal(400, "rotation_too_large")] });
+    const error = await runMembershipRotation(invite.rotation).catch((caught) => caught);
+    expect(error.code).toBe("invite_too_large");
+    expect(invite.log).toEqual(["build 1", "fresh token", "send r-1"]);
+  });
+
+  test("an_answer_for_another_epoch_is_not_taken_unchecked", async () => {
+    const other = rotation({ outcomes: [{ key_epoch: 7 }] });
+    const error = await runMembershipRotation(other.rotation).catch((caught) => caught);
+    expect(error.code).toBe("rotation_unconfirmed");
+    expect(other.log).toEqual(["build 1", "fresh token", "send r-1", "confirm r-1"]);
+
+    const taken = rotation({ outcomes: [{ key_epoch: 7 }], confirmed: true });
+    expect((await runMembershipRotation(taken.rotation)).id).toBe("r-1");
+  });
+
   test("an_unconfirmed_rotation_checks_the_epoch_first", async () => {
     const taken = rotation({ outcomes: [new RequestTimeoutError(90)], confirmed: true });
     expect((await runMembershipRotation(taken.rotation)).id).toBe("r-1");
@@ -314,6 +386,15 @@ describe("refusals before upload", () => {
     expect(() => ensureInviteRoom(storage("990"), "11")).toThrow(RotationError);
   });
 
+  test("the_bounds_are_the_servers", () => {
+    expect(ROTATION_BOUNDS).toEqual({ snapshots: 10_000, snapshotBytes: 25 * 1024 * 1024, bodyBytes: 32 * 1024 * 1024 });
+    expect(exceedsRotationBounds(Array(10_000).fill(1), 1024)).toBe(false);
+    expect(exceedsRotationBounds(Array(10_001).fill(1), 1024)).toBe(true);
+    expect(exceedsRotationBounds([25 * 1024 * 1024], 1024)).toBe(false);
+    expect(exceedsRotationBounds([25 * 1024 * 1024, 1], 1024)).toBe(true);
+    expect(exceedsRotationBounds([], 32 * 1024 * 1024 + 1)).toBe(true);
+  });
+
   test("space_limit_reached_has_a_phrase", () => {
     const error = refusal(429, "space_limit_reached");
     expect(engineErrorText(error, "en")).toBe(SERVER_CODE_TEXT.space_limit_reached.en);
@@ -324,7 +405,7 @@ describe("refusals before upload", () => {
 
 describe("the marker of a removal without snapshots", () => {
   const named = encode({ version: 1, kind: "pim", name: "Home" });
-  const marker = { base_space_seq: 42, key_epoch: 3 };
+  const marker = { base_space_seq: 42, key_epoch: 3, reason: "no_room" };
 
   test("metadata_without_the_marker_is_not_degraded", () => {
     expect(unsnapshottedOf(named)).toBeNull();
@@ -336,7 +417,7 @@ describe("the marker of a removal without snapshots", () => {
   test("the_marker_round_trips_and_keeps_every_other_field", () => {
     const marked = withMarker(named, { set: marker }, { name: "Home" });
     expect(unsnapshottedOf(marked)).toEqual(marker);
-    // The same map the core writes: the two numbers under `unsnapshotted`.
+    // The same map the core writes: the two numbers and the reason under `unsnapshotted`.
     expect(decode(marked)).toEqual({ version: 1, kind: "pim", name: "Home", unsnapshotted: marker });
     const cleared = withMarker(marked, "clear", { name: "Home" });
     expect(decode(cleared)).toEqual({ version: 1, kind: "pim", name: "Home" });
@@ -344,6 +425,28 @@ describe("the marker of a removal without snapshots", () => {
     expect(withMarker(named, "clear", { name: "Home" })).toBe(named);
     // Metadata that cannot be read gets the marker and the name.
     expect(decode(withMarker(null, { set: marker }, { name: "Home" }))).toEqual({ name: "Home", unsnapshotted: marker });
+  });
+
+  test("the_marker_names_why_no_snapshots_were_sent", () => {
+    const tooLarge = { ...marker, reason: "too_large" };
+    const marked = withMarker(named, { set: tooLarge }, { name: "Home" });
+    expect(decode(marked).unsnapshotted).toEqual(tooLarge);
+    expect(unsnapshottedOf(marked)).toEqual(tooLarge);
+    // Written without a reason, or with one this version does not know: no room.
+    for (const reason of [undefined, "later_reason"]) {
+      const written = encode({ name: "Home", unsnapshotted: { base_space_seq: 42, key_epoch: 3, reason } });
+      expect(unsnapshottedOf(written)).toEqual(marker);
+    }
+  });
+
+  test("the_notice_names_the_reason", () => {
+    for (const locale of ["en", "ru"]) {
+      expect(unsnapshottedNoticeText("no_room", locale)).toBe(UNSNAPSHOTTED_NOTICE_TEXT[locale]);
+      expect(unsnapshottedNoticeText("too_large", locale)).not.toBe(UNSNAPSHOTTED_NOTICE_TEXT[locale]);
+    }
+    expect(unsnapshottedNoticeText("too_large", "en")).toContain("too large for one key change");
+    expect(unsnapshottedNoticeText("too_large", "ru")).toContain("слишком велико для одной смены ключей");
+    expect(unsnapshottedNoticeText("too_large", "ru")).toContain("ничего не удалено");
   });
 
   test("the_notice_says_nothing_was_deleted", () => {

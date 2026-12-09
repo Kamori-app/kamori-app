@@ -26,6 +26,8 @@ const browserTimers: RequestTimers = {
 export interface ReadTiming {
   secondMs: number;
   jitter: () => number;
+  /** The largest body read: {@link READ_BODY_MAX_BYTES} unless a test makes it smaller. */
+  maxBodyBytes?: number;
 }
 
 export const READ_TIMING: ReadTiming = { secondMs: 1000, jitter: Math.random };
@@ -106,6 +108,21 @@ export class RequestTimeoutError extends Error {
   }
 }
 
+/**
+ * The largest answer the page reads: the server's lone response cap at its default
+ * budget (96 MiB less the largest page, 1 135 blocks of 64 KiB), as the core's
+ * `read_bounds::READ_BODY_MAX_BYTES`. The server never sends more.
+ */
+export const READ_BODY_MAX_BYTES = 1_135 * 64 * 1024;
+
+/** An answer larger than {@link READ_BODY_MAX_BYTES}: not read on, never buffered whole. */
+export class ResponseTooLargeError extends Error {
+  constructor() {
+    super("The server's answer is larger than Kamori reads.");
+    this.name = "ResponseTooLargeError";
+  }
+}
+
 /** The seconds of a `Retry-After` header, unless it is no number (a date is not read). */
 const retryAfterOf = (response: Response): number | undefined => {
   const value = response.headers.get("retry-after")?.trim();
@@ -113,11 +130,63 @@ const retryAfterOf = (response: Response): number | undefined => {
   return Number(value);
 };
 
-/** Whether `error` carries Kamori's error body: `code`, `message` and `request_id`. */
+/** The form of Kamori's error codes: anything else is no code of the server's, and is never shown. */
+const KAMORI_CODE = /^[a-z0-9_]{1,64}$/;
+
+/** The longest error body read: Kamori's are a few hundred bytes. */
+const ERROR_BODY_MAX_BYTES = 64 * 1024;
+
+/**
+ * Whether `error` carries Kamori's error body: `code`, `message` and `request_id`,
+ * with a code of the server's form.
+ */
 export const isKamoriError = (error: unknown): boolean => {
   if (!error || typeof error !== "object") return false;
   const { code, message, request_id } = error as Record<string, unknown>;
-  return typeof code === "string" && typeof message === "string" && typeof request_id === "string";
+  return typeof code === "string" && KAMORI_CODE.test(code) && typeof message === "string" && typeof request_id === "string";
+};
+
+/**
+ * Reads a body of at most `cap` bytes: an announced length past it is refused before
+ * the body, and the read stops at the byte past it. `onChunk` is told of every chunk.
+ */
+const readBody = async (
+  response: Response,
+  cap: number,
+  onChunk?: () => void,
+  reader: ReadableStreamDefaultReader<Uint8Array> | undefined = response.body?.getReader(),
+): Promise<Uint8Array> => {
+  const announced = Number(response.headers.get("content-length") ?? Number.NaN);
+  if (Number.isFinite(announced) && announced > cap) {
+    void reader?.cancel().catch(() => {});
+    throw new ResponseTooLargeError();
+  }
+  if (!reader) {
+    // An answer without a stream (a test's, for one) is read as a whole.
+    const whole = new Uint8Array(await response.arrayBuffer());
+    if (whole.length > cap) throw new ResponseTooLargeError();
+    return whole;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > cap) {
+      void reader.cancel().catch(() => {});
+      throw new ResponseTooLargeError();
+    }
+    chunks.push(value);
+    onChunk?.();
+  }
+  const body = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, at);
+    at += chunk.length;
+  }
+  return body;
 };
 
 /**
@@ -129,7 +198,7 @@ const statusError = async (response: Response): Promise<HttpStatusError> => {
   const contentType = response.headers.get("content-type") ?? "";
   try {
     if (contentType.includes(MSGPACK_CONTENT_TYPE)) {
-      const payload = decode(new Uint8Array(await response.arrayBuffer()));
+      const payload = decode(await readBody(response, ERROR_BODY_MAX_BYTES));
       if (isKamoriError(payload)) {
         const { code, message, request_id } = payload as Record<string, string>;
         return new HttpStatusError(message, response.status, { code, request_id });
@@ -233,27 +302,16 @@ const readOnce = async <TResponse>(
       if (ended.by) throw ended.by;
       throw error;
     }
-    if (!reader) {
-      // An answer without a stream (a test's, for one) is read as a whole.
-      return decode(new Uint8Array(await response.arrayBuffer())) as TResponse;
-    }
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (ended.by) throw ended.by;
-      if (done) break;
-      chunks.push(value);
-      size += value.length;
-      clear(idle);
-      idle = deadline(idleMs, stop);
-    }
-    const body = new Uint8Array(size);
-    let at = 0;
-    for (const chunk of chunks) {
-      body.set(chunk, at);
-      at += chunk.length;
-    }
+    const body = await readBody(
+      response,
+      timing.maxBodyBytes ?? READ_BODY_MAX_BYTES,
+      () => {
+        clear(idle);
+        idle = deadline(idleMs, stop);
+      },
+      reader,
+    );
+    if (ended.by) throw ended.by;
     return decode(body) as TResponse;
   } catch (error) {
     // Whatever the abort broke, the cause is the deadline.
@@ -299,7 +357,7 @@ const request = async <TResponse>(
       if (controller.signal.aborted) throw timeout;
       throw error;
     }
-    return decode(new Uint8Array(await response.arrayBuffer())) as TResponse;
+    return decode(await readBody(response, READ_BODY_MAX_BYTES)) as TResponse;
   } catch (error) {
     // Whatever the abort broke, the cause is the timeout.
     if (controller.signal.aborted) throw timeout;

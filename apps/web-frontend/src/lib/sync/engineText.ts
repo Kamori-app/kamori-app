@@ -2,7 +2,7 @@
 // codes of the engine protocol, the reasons a space stopped syncing, and the
 // server's reasons for refusing an edit. The meaning follows the desktop app's
 // dictionary. An unknown code gets the general phrase with the code.
-import { HttpStatusError, RequestTimeoutError } from "../api/msgpack";
+import { HttpStatusError, RequestTimeoutError, ResponseTooLargeError } from "../api/msgpack";
 import { RotationError, type RotationErrorCode } from "../api/rotation";
 import { RELOAD_TEXT, VaultSupersededError } from "../engine/client";
 import type { EngineError, EngineErrorCode } from "../engine/protocol";
@@ -339,6 +339,11 @@ export const ROTATION_ERROR_TEXT: Record<RotationErrorCode, Phrase> = {
     en: "Nobody can be invited: this space is almost out of room. Every invite writes a copy of all items.",
     ru: "Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов.",
   },
+  // Past the bounds of one key change: neither waiting nor deleting items helps.
+  invite_too_large: {
+    en: "Nobody can be invited: this space is too large for a new member to be added in this version. Its items and members are unchanged.",
+    ru: "Пригласить нельзя: пространство слишком велико, чтобы добавить нового участника в этой версии. Его элементы и участники не изменились.",
+  },
   // A removal is refused for storage only when the server cannot count it; never the
   // invite's words, and nothing for the user to free.
   removal_quota_exceeded: {
@@ -365,10 +370,29 @@ export const UNSNAPSHOTTED_NOTICE_TEXT: Phrase = {
   ru: "Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.",
 };
 
+/**
+ * The same notice for a space that was too large for one key change: only stage 4
+ * lifts that, and nobody can be invited until then.
+ */
+export const UNSNAPSHOTTED_TOO_LARGE_NOTICE_TEXT: Phrase = {
+  en: "A member was removed without a copy of the items: the space is too large for one key change. Devices connected later do not see the older items yet, and nobody can be invited in this version; nothing was deleted.",
+  ru: "Участник удалён без копии элементов: пространство слишком велико для одной смены ключей. Устройства, подключённые позже, пока не увидят старые элементы, а пригласить в него в этой версии нельзя; ничего не удалено.",
+};
+
+/** The standing notice of a space left without snapshots, naming why. */
+export const unsnapshottedNoticeText = (reason: "no_room" | "too_large", locale: TextLocale): string =>
+  (reason === "too_large" ? UNSNAPSHOTTED_TOO_LARGE_NOTICE_TEXT : UNSNAPSHOTTED_NOTICE_TEXT)[locale];
+
 /** A request of the page that the server did not answer in time (`RequestTimeoutError`). */
 export const REQUEST_TIMEOUT_TEXT: Phrase = {
   en: "The server did not answer in time. Try again later.",
   ru: "Сервер не ответил вовремя. Повторите попытку позже.",
+};
+
+/** An answer larger than any the server sends (`ResponseTooLargeError`): a proxy's, not Kamori's. */
+export const RESPONSE_TOO_LARGE_TEXT: Phrase = {
+  en: "The server sent an answer too large to read. Check the network you are on.",
+  ru: "Сервер прислал слишком большой ответ. Проверьте подключение к сети.",
 };
 
 const has = <K extends string>(table: Record<K, Phrase>, code: string): code is K =>
@@ -426,6 +450,7 @@ export function engineErrorText(error: unknown, locale: TextLocale): string {
   if (isEngineError(error)) return engineCodeText(error.code, locale);
   if (error instanceof RotationError) return ROTATION_ERROR_TEXT[error.code][locale];
   if (error instanceof RequestTimeoutError) return REQUEST_TIMEOUT_TEXT[locale];
+  if (error instanceof ResponseTooLargeError) return RESPONSE_TOO_LARGE_TEXT[locale];
   if (error instanceof VaultSupersededError) return RELOAD_TEXT[locale];
   const refusal = httpRefusalOf(error);
   if (refusal) {

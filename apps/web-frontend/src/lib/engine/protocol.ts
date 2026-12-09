@@ -48,9 +48,8 @@ export interface EngineError {
   details?: Record<string, unknown>;
 }
 
-/** How many edits made from a blocked edit the user was shown, and how many there are now. */
+/** How many edits are made from a blocked edit now, which are not the ones the user was shown. */
 export interface EditChangedDetails {
-  shown: number;
   found: number;
 }
 
@@ -188,6 +187,8 @@ export interface HeldEdit {
   reasonCode: string;
   /** How many edits made from it are discarded with it. */
   dependents: number;
+  /** Which: the SHA-256 of their ids, hex. A discard passes it back. */
+  chainDigest: string;
 }
 
 /** A signed snapshot as the server takes it in a key rotation (`RotateSpaceKeyRequest.snapshots`). */
@@ -299,12 +300,12 @@ export interface EngineMethods {
   heldEdits: { args: []; result: HeldEdit[] };
   releaseBlockedEdits: { args: [spaceId: string]; result: null };
   /**
-   * Answers how many edits were lost. Another number of dependants than
-   * `expectedDependents` is `edit_changed`; a repeat with the same `clientOpId`
-   * answers the first count.
+   * Answers how many edits were lost. Other dependants than those of `expectedChain`
+   * (the held edit's `chainDigest`), even as many, are `edit_changed`; a repeat with
+   * the same `clientOpId` answers the first count.
    */
   discardBlockedEdit: {
-    args: [spaceId: string, operationId: string, expectedDependents: number, clientOpId: string];
+    args: [spaceId: string, operationId: string, expectedChain: string, clientOpId: string];
     result: number;
   };
   /** How far the space's log has been received. */

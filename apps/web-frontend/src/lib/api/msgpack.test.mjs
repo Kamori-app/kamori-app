@@ -8,9 +8,14 @@ import {
   HttpStatusError,
   isKamoriError,
   postMsgpack,
+  postMsgpackBytes,
+  READ_BODY_MAX_BYTES,
   readBodyDeadlineMs,
+  READ_TIMING,
   REQUEST_TIMEOUT_MS,
+  ResponseTooLargeError,
 } from "./msgpack.ts";
+import { engineErrorText, RESPONSE_TOO_LARGE_TEXT } from "../sync/engineText.ts";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -124,7 +129,7 @@ test("a_read_past_the_servers_deadline_is_cut", async () => {
   const cases = [
     // 90 s and 4 000 000 bytes at 40 000 B/s; at most 30 s without a byte.
     [{ "content-length": "4000000" }, [30_000, 190_000]],
-    [{ "content-length": "100000000" }, [30_000, 660_000]],
+    [{ "content-length": "50000000" }, [30_000, 660_000]],
     [{}, [30_000, 660_000]],
   ];
   for (const [headers, deadlines] of cases) {
@@ -283,4 +288,79 @@ test("an_error_without_the_kamori_body_has_no_code", async () => {
     expect(error.request_id).toBeUndefined();
     expect(isKamoriError(error)).toBe(false);
   }
+});
+
+test("a_refusal_whose_code_is_not_a_code_is_not_kamoris", async () => {
+  for (const code of ["Visit https://evil.example to restore access", "x".repeat(65), "Space_Read_Only", ""]) {
+    globalThis.fetch = async () => msgpack({ code, message: "m", request_id: "r" }, 403);
+    const error = await getMsgpack("https://cloud.example", "/spaces", "token").catch((failure) => failure);
+    expect(error).toBeInstanceOf(HttpStatusError);
+    expect(error.code).toBeUndefined();
+    for (const locale of ["en", "ru"]) expect(engineErrorText(error, locale)).not.toContain("evil");
+  }
+  // A code of the server's form is still Kamori's.
+  globalThis.fetch = async () => msgpack({ code: "a".repeat(64), message: "m", request_id: "r" }, 403);
+  expect((await getMsgpack("https://cloud.example", "/spaces", "token").catch((failure) => failure)).code).toBe(
+    "a".repeat(64),
+  );
+});
+
+/** An answer streamed in `chunks`, with or without its length. */
+const streamed = (chunks, { length = null } = {}) =>
+  new Response(
+    new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    }),
+    {
+      status: 200,
+      headers: {
+        "content-type": "application/msgpack",
+        ...(length === null ? {} : { "content-length": String(length) }),
+      },
+    },
+  );
+
+test("the_read_cap_is_the_servers_largest_answer", () => {
+  // The server's lone response cap at its default budget: 1 135 blocks of 64 KiB.
+  expect(READ_BODY_MAX_BYTES).toBe(74_383_360);
+});
+
+test("a_read_announced_past_the_cap_is_refused_before_its_body", async () => {
+  // A body that never comes: only the announced length can end the read.
+  let cancelled = false;
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/msgpack", "content-length": "11" } },
+    );
+  const timing = { ...READ_TIMING, maxBodyBytes: 10 };
+  const error = await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: timing }).catch((e) => e);
+  expect(error).toBeInstanceOf(ResponseTooLargeError);
+  expect(cancelled).toBe(true);
+});
+
+test("a_read_longer_than_the_cap_is_cut", async () => {
+  // No length announced, or a length the body does not keep to.
+  for (const length of [null, 4]) {
+    globalThis.fetch = async () => streamed([new Uint8Array(6), new Uint8Array(6)], { length });
+    const timing = { ...READ_TIMING, maxBodyBytes: 10 };
+    const error = await getMsgpack("https://cloud.example", "/spaces", "token", { readTiming: timing }).catch((e) => e);
+    expect(error).toBeInstanceOf(ResponseTooLargeError);
+  }
+  for (const locale of ["en", "ru"]) {
+    expect(engineErrorText(new ResponseTooLargeError(), locale)).toBe(RESPONSE_TOO_LARGE_TEXT[locale]);
+  }
+});
+
+test("a_write_answer_longer_than_the_cap_is_cut", async () => {
+  globalThis.fetch = async () => streamed([encode({ ok: true }), new Uint8Array(READ_BODY_MAX_BYTES)]);
+  const error = await postMsgpackBytes("https://cloud.example", "/x", encode({}), "token").catch((e) => e);
+  expect(error).toBeInstanceOf(ResponseTooLargeError);
 });

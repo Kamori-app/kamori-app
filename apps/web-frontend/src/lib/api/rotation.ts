@@ -32,9 +32,37 @@ const MAX_TIMED_OUT_SENDS = 2;
 export const rotationTimeoutMs = (bodyBytes: number, timing: RotationTiming = ROTATION_TIMING): number =>
   timing.secondMs * Math.min(BASE_TIMEOUT_SECONDS + Math.floor(bodyBytes / BYTES_PER_SECOND), MAX_TIMEOUT_SECONDS);
 
+/**
+ * The bounds of one rotation, as the server enforces them (the core's
+ * `rotation_bounds`): snapshots, their ciphertext together, and the body. Past them the
+ * server answers 400 `rotation_too_large` (or 413 for the body).
+ */
+export interface RotationBounds {
+  snapshots: number;
+  snapshotBytes: number;
+  bodyBytes: number;
+}
+
+export const ROTATION_BOUNDS: RotationBounds = {
+  snapshots: 10_000,
+  snapshotBytes: 25 * 1024 * 1024,
+  bodyBytes: 32 * 1024 * 1024,
+};
+
+/** Whether a rotation with these snapshot ciphertext lengths and body size is past `bounds`. */
+export function exceedsRotationBounds(
+  snapshotLengths: readonly number[],
+  bodyBytes: number,
+  bounds: RotationBounds = ROTATION_BOUNDS,
+): boolean {
+  if (snapshotLengths.length > bounds.snapshots || bodyBytes > bounds.bodyBytes) return true;
+  return snapshotLengths.reduce((total, length) => total + length, 0) > bounds.snapshotBytes;
+}
+
 /** The refusals and outcomes of a rotation that the page says in words (`engineText.ts`). */
 export type RotationErrorCode =
   | "invite_quota_exceeded"
+  | "invite_too_large"
   | "removal_quota_exceeded"
   | "rotation_conflict"
   | "rotation_unconfirmed";
@@ -128,15 +156,28 @@ export async function sendRotationBody<T>(
 /** A rotation body as it goes out. */
 export interface BuiltRotation {
   body: Uint8Array;
+  /** The epoch it rotates to: the server's answer must name it. */
+  newKeyEpoch: number;
+  /** The ciphertext length of each snapshot it carries. */
+  snapshotLengths: readonly number[];
 }
 
+/** Why a removal goes without snapshots (the marker's `reason`). */
+export type UnsnapshottedReason = "no_room" | "too_large";
+
 export interface MembershipRotation<B extends BuiltRotation> {
-  /** A removal is repeated without snapshots when the server has no room for them. */
+  /**
+   * A removal goes without snapshots when the server has no room for them or the body
+   * is past the bounds of one rotation; an invite past those bounds is refused.
+   */
   removal: boolean;
   /** Syncs the space and builds a body under a new rotation id. May refuse (`RotationError`). */
   build(): Promise<B>;
-  /** The same removal without snapshots, every stream left out, under a new rotation id. */
-  withoutSnapshots(built: B): Promise<B>;
+  /**
+   * The same removal without snapshots, every stream left out, under a new rotation id;
+   * the marker names `reason`.
+   */
+  withoutSnapshots(built: B, reason: UnsnapshottedReason): Promise<B>;
   /** Gets a fresh access token; called once, right before the first body goes out. */
   freshToken(): Promise<void>;
   /** Sends the body within the milliseconds given. */
@@ -147,27 +188,52 @@ export interface MembershipRotation<B extends BuiltRotation> {
    */
   confirm(built: B): Promise<boolean>;
   clock?: RotationClock;
+  /** {@link ROTATION_BOUNDS} unless a test makes them smaller. */
+  bounds?: RotationBounds;
 }
 
 const refusedWith = (error: unknown, status: number, code?: string): boolean =>
   error instanceof HttpStatusError && error.status === status && (code === undefined ? !!error.code : error.code === code);
+
+/** The server's refusal of a body that does not fit one rotation. Never a conflict. */
+const refusedAsTooLarge = (error: unknown): boolean =>
+  refusedWith(error, 400, "rotation_too_large") || refusedWith(error, 413, "payload_too_large");
+
+/** The server answered, but for another epoch than the one sent: not taken unchecked. */
+class AnsweredForAnotherEpoch extends Error {
+  constructor() {
+    super("the server answered the key rotation for another epoch");
+    this.name = "AnsweredForAnotherEpoch";
+  }
+}
 
 /**
  * Builds and sends a rotation. A conflict (another device wrote, or the members,
  * devices or streams moved while it was built: 409, or 400 `invalid_request`, which is
  * how the server refuses a stream list that does not cover its log) gets one sync and
  * one new build; a second one is `rotation_conflict`. A removal refused with
- * `removal_too_large` is repeated without snapshots. `quota_exceeded` is said in words
- * and never sent again. When no answer said whether the change was made, `confirm`
+ * `removal_too_large` is repeated without snapshots. A body past the bounds of one
+ * rotation, found before it is sent or by the server's `rotation_too_large`, makes a
+ * removal go without snapshots and an invite `invite_too_large`; it is never a
+ * conflict. `quota_exceeded` is said in words and never sent again. When no answer
+ * said whether the change was made, or the answer names another epoch, `confirm`
  * decides; otherwise `rotation_unconfirmed`. Answers the body the server took.
  */
 export async function runMembershipRotation<B extends BuiltRotation>(rotation: MembershipRotation<B>): Promise<B> {
   const clock = rotation.clock ?? rotationClock();
+  const bounds = rotation.bounds ?? ROTATION_BOUNDS;
   let rebuilt = false;
   let refreshed = false;
   for (;;) {
     let built = await rotation.build();
     let repeatedWithoutSnapshots = false;
+    // Past the bounds nothing would get through: a removal goes without snapshots at
+    // once, an invite is not made.
+    if (exceedsRotationBounds(built.snapshotLengths, built.body.length, bounds)) {
+      if (!rotation.removal) throw new RotationError("invite_too_large");
+      built = await rotation.withoutSnapshots(built, "too_large");
+      repeatedWithoutSnapshots = true;
+    }
     let failure: unknown = null;
     for (;;) {
       if (!refreshed) {
@@ -176,20 +242,34 @@ export async function runMembershipRotation<B extends BuiltRotation>(rotation: M
       }
       try {
         const current = built;
-        await sendRotationBody((timeoutMs) => rotation.send(current, timeoutMs), current.body.length, clock);
+        const answer = await sendRotationBody(
+          (timeoutMs) => rotation.send(current, timeoutMs),
+          current.body.length,
+          clock,
+        );
+        // As on the phone: the answer must name the epoch that was sent.
+        if ((answer as { key_epoch?: unknown } | null)?.key_epoch !== current.newKeyEpoch) {
+          throw new AnsweredForAnotherEpoch();
+        }
         failure = null;
       } catch (error) {
         failure = error;
       }
       if (rotation.removal && !repeatedWithoutSnapshots && refusedWith(failure, 429, "removal_too_large")) {
-        built = await rotation.withoutSnapshots(built);
+        built = await rotation.withoutSnapshots(built, "no_room");
+        repeatedWithoutSnapshots = true;
+        continue;
+      }
+      if (rotation.removal && !repeatedWithoutSnapshots && refusedAsTooLarge(failure)) {
+        built = await rotation.withoutSnapshots(built, "too_large");
         repeatedWithoutSnapshots = true;
         continue;
       }
       break;
     }
     if (failure === null) return built;
-    if (failure instanceof RotationUnconfirmed) {
+    if (!rotation.removal && refusedAsTooLarge(failure)) throw new RotationError("invite_too_large");
+    if (failure instanceof RotationUnconfirmed || failure instanceof AnsweredForAnotherEpoch) {
       // A check that cannot reach the server says nothing either: the rotation stays
       // unconfirmed, never claimed done or not done. A newer page still stops it.
       let taken = false;
@@ -239,11 +319,12 @@ export function ensureInviteRoom(storage: RotationStorage | null, snapshotCharge
 /**
  * Where a removal without snapshots left the space (the core's
  * `space_metadata::Unsnapshotted`): devices that connect later read the log only from
- * `base_space_seq` on.
+ * `base_space_seq` on; `reason` says why no snapshots were sent.
  */
 export interface Unsnapshotted {
   base_space_seq: number;
   key_epoch: number;
+  reason: UnsnapshottedReason;
 }
 
 /** What a rotation does to the marker in the space's metadata. */
@@ -267,7 +348,11 @@ export function unsnapshottedOf(plain: Uint8Array | null): Unsnapshotted | null 
   if (!marker || typeof marker !== "object") return null;
   const base = Number(marker.base_space_seq);
   const epoch = Number(marker.key_epoch);
-  return Number.isSafeInteger(base) && Number.isSafeInteger(epoch) ? { base_space_seq: base, key_epoch: epoch } : null;
+  // Without a reason, or with one this version does not know: no room, as the core reads it.
+  const reason: UnsnapshottedReason = marker.reason === "too_large" ? "too_large" : "no_room";
+  return Number.isSafeInteger(base) && Number.isSafeInteger(epoch)
+    ? { base_space_seq: base, key_epoch: epoch, reason }
+    : null;
 }
 
 /**
@@ -286,6 +371,12 @@ export function withMarker(
   }
   const next: Record<string, unknown> = { ...(fields ?? fallback) };
   if (change === "clear") delete next.unsnapshotted;
-  else next.unsnapshotted = { base_space_seq: change.set.base_space_seq, key_epoch: change.set.key_epoch };
+  else {
+    next.unsnapshotted = {
+      base_space_seq: change.set.base_space_seq,
+      key_epoch: change.set.key_epoch,
+      reason: change.set.reason,
+    };
+  }
   return encode(next);
 }

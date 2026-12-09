@@ -10,6 +10,7 @@
         unsnapshottedOf,
         withMarker,
         type BuiltRotation,
+        type UnsnapshottedReason,
     } from "#lib/api/rotation.ts";
     import { decode, encode } from "@msgpack/msgpack";
     import { normalizeByteArray } from "#lib/binary.ts";
@@ -63,7 +64,7 @@
         inviteRedeemErrorText,
         stopReasonText,
         storageFaultKind,
-        UNSNAPSHOTTED_NOTICE_TEXT,
+        unsnapshottedNoticeText,
         unsentElsewhereText,
         type CatalogStopCode,
     } from "#lib/sync/engineText.ts";
@@ -993,12 +994,13 @@
     };
 
     /**
-     * "Delete edit", confirmed by the user for the edit and the `shown` edits made from
-     * it. Another number of them now is `edit_changed`, and nothing is deleted.
+     * "Delete edit", confirmed by the user for the edit and the edits made from it that
+     * were shown (`chainDigest`). Others now, even as many, are `edit_changed`, and
+     * nothing is deleted.
      */
-    const discardHeldEdit = async (edit: HeldEdit, shown: number, clientOpId: string) => {
+    const discardHeldEdit = async (edit: HeldEdit, clientOpId: string) => {
         try {
-            await engineCall("discardBlockedEdit", [edit.spaceId, edit.operationId, shown, clientOpId]);
+            await engineCall("discardBlockedEdit", [edit.spaceId, edit.operationId, edit.chainDigest, clientOpId]);
         } finally {
             await readStates().catch(() => {});
         }
@@ -1253,7 +1255,7 @@
                 keyEpoch: space.key_epoch,
                 role: space.role,
                 syncedItems: 0,
-                unsnapshotted: unsnapshottedOf(plain) !== null,
+                unsnapshotted: unsnapshottedOf(plain)?.reason ?? null,
             });
             if (key) {
                 remembered.push({
@@ -1987,6 +1989,7 @@
             // Every item went out as a snapshot: a space left without them is whole again.
             const marker = inputs.quarantinedStreams.length === 0 ? "clear" : "keep";
             return seal({
+                snapshotLengths: inputs.snapshots.map((snapshot) => snapshot.ciphertext.length),
                 payload: {
                     rotation_id: crypto.randomUUID(),
                     expected_key_epoch: refreshedCollection.keyEpoch,
@@ -2009,9 +2012,13 @@
                 waitingBefore,
             });
         };
-        // The server had no room for the removal's snapshots: the same removal without
-        // any, every stream left out, and the metadata says so for every device.
-        const withoutSnapshots = async (built: MembershipRotationBody): Promise<MembershipRotationBody> => {
+        // The server had no room for the removal's snapshots, or they are past the bounds
+        // of one key change: the same removal without any, every stream left out, and
+        // the metadata says so, and why, for every device.
+        const withoutSnapshots = async (
+            built: MembershipRotationBody,
+            reason: UnsnapshottedReason,
+        ): Promise<MembershipRotationBody> => {
             const quarantined = [
                 ...new Set([
                     ...built.payload.snapshots.map((snapshot) => snapshot.stream_id),
@@ -2020,6 +2027,7 @@
             ].sort();
             return seal({
                 ...built,
+                snapshotLengths: [],
                 payload: {
                     ...built.payload,
                     rotation_id: crypto.randomUUID(),
@@ -2029,7 +2037,13 @@
                         built.newSpaceKey,
                         withMarker(
                             built.metadata,
-                            { set: { base_space_seq: built.payload.base_space_seq, key_epoch: built.newKeyEpoch } },
+                            {
+                                set: {
+                                    base_space_seq: built.payload.base_space_seq,
+                                    key_epoch: built.newKeyEpoch,
+                                    reason,
+                                },
+                            },
                             { name: built.name },
                         ),
                     )),
@@ -2569,7 +2583,7 @@
                         </p>
                         {#if collection.unsnapshotted}
                             <p class="mt-1 text-xs text-coral" role="status" data-testid="space-unsnapshotted">
-                                {UNSNAPSHOTTED_NOTICE_TEXT[$locale === "ru" ? "ru" : "en"]}
+                                {unsnapshottedNoticeText(collection.unsnapshotted, $locale === "ru" ? "ru" : "en")}
                             </p>
                         {/if}
                         {#if collection.role === "owner"}

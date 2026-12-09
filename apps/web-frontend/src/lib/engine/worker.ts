@@ -95,8 +95,8 @@ const handlers: Handlers = {
     await opened().releaseBlockedEdits(spaceId);
     return null;
   },
-  discardBlockedEdit: (spaceId, operationId, expectedDependents, clientOpId) =>
-    opened().discardBlockedEdit(spaceId, operationId, expectedDependents, clientOpId),
+  discardBlockedEdit: (spaceId, operationId, expectedChain, clientOpId) =>
+    opened().discardBlockedEdit(spaceId, operationId, expectedChain, clientOpId),
   spaceCursor: (spaceId) => opened().spaceCursor(spaceId),
   spaceStorage: (spaceId) => opened().spaceStorage(spaceId),
   rotationInputs: (spaceId, newEpoch, newKey) => opened().rotationInputs(spaceId, newEpoch, newKey),
