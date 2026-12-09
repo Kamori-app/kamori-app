@@ -1202,6 +1202,24 @@ test("rotation_inputs_are_what_the_server_takes", async ({ page }) => {
   }
 });
 
+// A removal without snapshots (C41, C57), then an invite on the same device: the
+// device still knows every item, so the invite stores the snapshots again and
+// leaves nothing quarantined, which clears the marker.
+test("an_invite_after_a_removal_without_snapshots_stores_them_again", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  devicesOfTheSpace(owner);
+  const saved = await save(page, home, "Milk");
+  expect((await sync(page, home)).stopped).toBeNull();
+  // As the page does once the server took the removal: the new key from its base on.
+  expect(await call(page, "registerSpaceKey", home.spaceId, 2, bytes(randomBytes(32)), "1")).toBeNull();
+
+  const inputs = await call<Record<string, unknown>>(page, "rotationInputs", home.spaceId, 3, bytes(randomBytes(32)));
+
+  expect(inputs).toMatchObject({ base: "1", quarantinedStreams: [] });
+  expect((inputs.snapshots as { stream_id: string; key_epoch: number }[]).map(s => [s.stream_id, s.key_epoch]))
+    .toEqual([[saved.itemId, 3]]);
+});
+
 test("space_storage_is_what_the_last_answer_said", async ({ page }) => {
   const { owner, home } = await engineWithASpace(page);
   devicesOfTheSpace(owner);
