@@ -66,8 +66,17 @@ pub fn run() {
             commands::session::logout,
             commands::session::reset_local_cache
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run kamori-desktop");
+        .build(tauri::generate_context!())
+        .expect("failed to run kamori-desktop")
+        .run(|app, event| {
+            // A sign-out the server did not confirm is tried again only while Kamori is
+            // open: its token goes with the process.
+            if let tauri::RunEvent::Exit = event
+                && let Some(state) = app.try_state::<DesktopState>()
+            {
+                state.abort_logout_retries();
+            }
+        });
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock},
+    time::Duration,
 };
 use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tokio::task::JoinHandle;
@@ -298,6 +299,10 @@ pub struct DesktopState {
     /// What the sync cycles of the session have found. Never held across an await.
     pub sync_status: Arc<StdMutex<SyncStatus>>,
     close_behavior: Arc<StdRwLock<CloseBehavior>>,
+    /// The pauses before each new try of a sign-out the server did not confirm.
+    logout_retry_delays: Arc<StdRwLock<Vec<Duration>>>,
+    /// The tasks that try those sign-outs again; aborted when Kamori quits.
+    logout_retries: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     /// A test stops the next update of the spaces here, after the server answered and
     /// before anything is stored: it is told, and the update goes on when it says so.
     #[cfg(test)]
@@ -355,6 +360,15 @@ pub struct CollectionRecord {
     pub unsnapshotted_too_large: bool,
 }
 
+/// When a sign-out the server did not confirm is tried again while Kamori stays open:
+/// after 1, 2 and 5 minutes, 8 minutes in all. The token is kept only in the memory of
+/// that task; nothing of it is stored.
+pub const LOGOUT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
 /// No runner: nobody is signed in in this window.
 pub fn not_signed_in() -> UiError {
     UiError::new("session_ended", "sign in again")
@@ -406,8 +420,48 @@ impl DesktopState {
             pending_browser_login: Arc::new(Mutex::new(None)),
             sync_status: Arc::default(),
             close_behavior: Arc::new(StdRwLock::new(CloseBehavior::Quit)),
+            logout_retry_delays: Arc::new(StdRwLock::new(LOGOUT_RETRY_DELAYS.to_vec())),
+            logout_retries: Arc::default(),
             #[cfg(test)]
             before_space_commit: Arc::default(),
+        }
+    }
+
+    /// The pauses before each new try of a sign-out the server did not confirm.
+    pub fn logout_retry_delays(&self) -> Vec<Duration> {
+        self.logout_retry_delays
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_logout_retry_delays(&self, delays: &[Duration]) {
+        *self
+            .logout_retry_delays
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = delays.to_vec();
+    }
+
+    /// Keeps a task that tries a sign-out again, so that quitting can stop it.
+    pub fn keep_logout_retry(&self, task: JoinHandle<()>) {
+        let mut tasks = self
+            .logout_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+
+    /// Stops every new try of a sign-out: Kamori quits, and the tokens go with it.
+    pub fn abort_logout_retries(&self) {
+        for task in self
+            .logout_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+        {
+            task.abort();
         }
     }
 

@@ -1,7 +1,7 @@
 //! Session and dashboard commands.
 use tauri::State;
 use tracing::warn;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     models::{DashboardSnapshot, LogoutResult, SetAsideView, UiError},
@@ -205,9 +205,18 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         // Kamori's 401: the session is over at the server already.
         Err(error) if error.code == "session_ended" => (false, false),
         // No answer, a failure of the server's own, or a refusal: the session may live
-        // at the server until it expires. The window says so in its own words.
+        // at the server until it expires. The window says so in its own words, and
+        // tries again a few times while Kamori stays open.
         Err(error) => {
             warn!(%error, "the server did not confirm the end of the session");
+            let token = match (refresh_token, access_token) {
+                (Some(token), _) => Some(RetriedToken::Refresh(Zeroizing::new(token))),
+                (None, Some(token)) => Some(RetriedToken::Access(Zeroizing::new(token))),
+                (None, None) => None,
+            };
+            if let Some(token) = token {
+                retry_logout(state, cloud_base_url.clone(), token);
+            }
             (false, true)
         }
     };
@@ -228,6 +237,41 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         server_not_confirmed,
         warning,
     })
+}
+
+/// The token of a sign-out that is tried again: it stays only in the memory of the task.
+enum RetriedToken {
+    Refresh(Zeroizing<String>),
+    Access(Zeroizing<String>),
+}
+
+/// Tries a sign-out the server did not confirm again after each of the state's pauses
+/// ([`crate::state::LOGOUT_RETRY_DELAYS`]), until the server confirms it or answers
+/// Kamori's 401. Nothing of it is stored: quitting Kamori ends it, with the token.
+fn retry_logout(state: &DesktopState, cloud_base_url: String, token: RetriedToken) {
+    let http = state.http().clone();
+    let delays = state.logout_retry_delays();
+    let task = tokio::spawn(async move {
+        for delay in delays {
+            tokio::time::sleep(delay).await;
+            let result = match &token {
+                RetriedToken::Refresh(token) => {
+                    revoke_refresh_session(&http, &cloud_base_url, token).await
+                }
+                RetriedToken::Access(token) => {
+                    revoke_access_session(&http, &cloud_base_url, token).await
+                }
+            };
+            match result {
+                Ok(_) => return,
+                Err(error) if error.code == "session_ended" => return,
+                Err(error) => {
+                    warn!(%error, "the server did not confirm the end of the session again")
+                }
+            }
+        }
+    });
+    state.keep_logout_retry(task);
 }
 
 /// Forgets the remembered spaces, with their keys, and the tokens of the session that

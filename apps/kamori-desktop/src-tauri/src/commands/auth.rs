@@ -5765,6 +5765,74 @@ mod tests {
         );
     }
 
+    // --- A sign-out the server did not confirm is tried again while Kamori is open. ---
+
+    /// A server whose sign-out fails with `503` until a test says otherwise, and a
+    /// window that tries again every 20 ms.
+    async fn unconfirmed_sign_out() -> (SessionServer, DesktopState) {
+        let server = SessionServer::start();
+        let state = server.state();
+        state.set_logout_retry_delays(&[std::time::Duration::from_millis(20); 3]);
+        server.sign_in(&state, "alice", "T0").await;
+        server.fail(
+            "/auth/logout",
+            "503 Service Unavailable",
+            kamori_error("unavailable"),
+        );
+        let result = sign_out(&state).await.unwrap();
+        assert!(result.server_not_confirmed);
+        (server, state)
+    }
+
+    /// Waits for the retries of the test to have run out.
+    async fn after_the_retries() {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_sign_out_is_tried_again_while_kamori_is_open() {
+        let (server, state) = unconfirmed_sign_out().await;
+        server.heal("/auth/logout");
+
+        server.revokes_exactly(&["T0"]).await;
+        // The token was only in memory: the keychain never had it again.
+        assert_eq!(
+            super::super::common::load_refresh_token_secure(&server.base).unwrap(),
+            None
+        );
+        server.assert_signed_out(&state).await;
+    }
+
+    #[tokio::test]
+    async fn the_retries_stop_at_kamoris_answer() {
+        let (server, _state) = unconfirmed_sign_out().await;
+        server.fail("/auth/logout", "401 Unauthorized", ended_answer());
+
+        after_the_retries().await;
+
+        assert_eq!(server.count("/auth/logout"), 2);
+    }
+
+    #[tokio::test]
+    async fn the_retries_end_after_their_schedule() {
+        let (server, _state) = unconfirmed_sign_out().await;
+
+        after_the_retries().await;
+
+        // The sign-out and three tries more.
+        assert_eq!(server.count("/auth/logout"), 4);
+    }
+
+    #[tokio::test]
+    async fn the_retries_stop_when_kamori_quits() {
+        let (server, state) = unconfirmed_sign_out().await;
+
+        state.abort_logout_retries();
+        after_the_retries().await;
+
+        assert_eq!(server.count("/auth/logout"), 1);
+    }
+
     // --- A logout whose refresh token is not in hand. ---
 
     #[tokio::test]
