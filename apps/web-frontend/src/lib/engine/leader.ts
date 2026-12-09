@@ -84,6 +84,11 @@ export interface OwnerOptions {
    */
   onLeading(leading: boolean): void;
   onEvent<E extends "changed" | "status">(event: E, data: EngineEvents[E]): void;
+  /**
+   * The engine's unsent and stuck edits (pending, blocked and waiting for keys), at
+   * each change of the statuses this tab reads as the owner. Only the owner calls it.
+   */
+  onUnsent?(count: number): void;
   timers: Timers;
 }
 
@@ -284,6 +289,7 @@ export class EngineOwner {
           if (seen !== this.#statuses) {
             this.#statuses = seen;
             this.#options.onEvent("status", { statuses });
+            this.#countUnsent(statuses);
           }
         } catch {
           // The engine went away or is closed; its next owner reads them.
@@ -291,6 +297,15 @@ export class EngineOwner {
       } while (refresh.again && this.serving);
       this.#statusRefresh = null;
     })();
+  }
+
+  #countUnsent(statuses: SpaceStatus[]): void {
+    const count = statuses.reduce((sum, status) => sum + status.pending + status.blocked + status.waitingForKeys, 0);
+    try {
+      this.#options.onUnsent?.(count);
+    } catch (error) {
+      reportError(error);
+    }
   }
 
   /** The engine trapped, or its worker failed: a new worker, after a wait that grows with repeats. */

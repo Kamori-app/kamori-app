@@ -64,6 +64,7 @@
         stopReasonText,
         storageFaultKind,
         UNSNAPSHOTTED_NOTICE_TEXT,
+        unsentElsewhereText,
         type CatalogStopCode,
     } from "#lib/sync/engineText.ts";
     import {
@@ -125,6 +126,8 @@
         setAsideRecord,
         type SetAsideRecord,
     } from "#lib/sync/setAside.ts";
+    import { recordUnsent, unsentElsewhere } from "#lib/sync/unsentElsewhere.ts";
+    import { previousCloudBaseUrls } from "#lib/engine/apiOrigin.ts";
     import { locale } from "#lib/i18n.ts";
     import { clearNotifications, notify } from "#lib/stores/notifications.ts";
     import {
@@ -1634,9 +1637,22 @@
         }
         setAsideScope = scope;
         setAside = setAsideRecord(scope);
+        // Edits of this account left unsent under an API address the page used
+        // before: another scope, which this engine does not open. Named at each
+        // sign-in and unlock, and left where they are.
+        void unsentElsewhere(username, cloudBaseUrl, previousCloudBaseUrls())
+            .then((addresses) => {
+                if (!isCurrent()) return;
+                for (const address of addresses) {
+                    notify(unsentElsewhereText(address, $locale), { kind: "warning", source: "Kamori", persistent: true });
+                }
+            })
+            .catch(() => {});
         const client = engineClient({
             scope,
             lifetime: nextEngineLifetime(),
+            // The owner tab marks the account's scope while edits wait in its engine.
+            onUnsent: (count) => recordUnsent(scope, cloudBaseUrl, count),
             bootstrap: (local) => {
                 const device = getActiveWebDevice();
                 return withActiveMasterKey((masterKey) => bootstrapEngine(local, {

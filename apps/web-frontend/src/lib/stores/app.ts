@@ -1,7 +1,7 @@
 import { browser } from "$app/env";
 import { writable } from "svelte/store";
 // One source for the build's API, which the engine worker also checks against.
-import { configuredCloudBaseUrl, storedCloudBaseUrl } from "#lib/engine/apiOrigin.ts";
+import { configuredCloudBaseUrl, rememberPreviousCloudBaseUrl, storedCloudBaseUrl } from "#lib/engine/apiOrigin.ts";
 
 /** In-memory encrypted-space descriptor hydrated from the vault/cloud. */
 export interface SpaceEntry {
@@ -75,9 +75,16 @@ const loadPersistedState = (): AppState => {
 export const appState = writable<AppState>(loadPersistedState());
 
 if (browser) {
+  // The address the page uses now: once it changes (in the settings), the one it
+  // leaves is kept, so that edits left unsent under it can be named (`unsentElsewhere`).
+  let persistedCloudBaseUrl: string | null = null;
   // Account identity, decrypted collection metadata, cursors, counters, and
   // auth state stay memory-only. The encrypted vault remains in IndexedDB.
   appState.subscribe((state) => {
+    if (persistedCloudBaseUrl !== null && persistedCloudBaseUrl !== state.cloudBaseUrl) {
+      rememberPreviousCloudBaseUrl(persistedCloudBaseUrl);
+    }
+    persistedCloudBaseUrl = state.cloudBaseUrl;
     window.localStorage.setItem(
       STORAGE_KEY,
       JSON.stringify({ cloudBaseUrl: state.cloudBaseUrl }),

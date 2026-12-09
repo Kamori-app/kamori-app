@@ -102,6 +102,9 @@ class Locks {
 class Database {
   saves = new Map();
   writes = 0;
+  /** Edits the server refused, and edits that wait for keys, in every space. */
+  blocked = 0;
+  waitingForKeys = 0;
 }
 
 const error = (code, message = code) => ({ code, message });
@@ -196,7 +199,12 @@ class FakeWorker {
           .filter((saved) => !args[0] || saved.spaceId === args[0])
           .map((saved) => ({ spaceId: saved.spaceId, itemId: saved.answer.itemId, title: saved.title }));
       case "spaceStatuses":
-        return [...this.#engine.keys].map((spaceId) => ({ spaceId, pending: db.writes }));
+        return [...this.#engine.keys].map((spaceId) => ({
+          spaceId,
+          pending: db.writes,
+          blocked: db.blocked,
+          waitingForKeys: db.waitingForKeys,
+        }));
       case "syncSpaces":
         return {};
       case "close":
@@ -291,7 +299,7 @@ class World {
   /** A tab signed in to `scope`; its bootstrap opens the engine and registers the space's key. */
   tab({ scope = SCOPE, protocolVersion, lifetime = 1, timers, keysRegistered, bootstrap, accessTokens } = {}) {
     const world = this;
-    const tab = { workers: [], page: new Page(), bootstraps: 0, events: [], channels: [] };
+    const tab = { workers: [], page: new Page(), bootstraps: 0, events: [], channels: [], unsent: [] };
     tab.client = engineClient({
       scope,
       lifetime,
@@ -310,6 +318,7 @@ class World {
       page: { on: (type, listener) => tab.page.on(type, listener), hidden: () => tab.page.hidden },
       storage: world.storage,
       accessTokens: accessTokens ?? (async () => ({ token: "access" })),
+      onUnsent: (count) => tab.unsent.push(count),
       bootstrap: async (engine) => {
         tab.bootstraps += 1;
         await engine.call("open", [{ scope }]);
@@ -343,6 +352,25 @@ describe("the engine client", () => {
     await until(() => second.events.some(([name]) => name === "changed"), "the changed event");
     expect(second.events).toContainEqual(["changed", { spaceIds: [SPACE] }]);
     expect(await second.client.call("listItems", [SPACE])).toEqual([{ spaceId: SPACE, itemId: "item-1", title: "Milk" }]);
+  });
+
+  test("only_the_owner_tab_counts_the_unsent_and_stuck_edits", async () => {
+    const world = new World();
+    const first = world.tab();
+    await until(() => first.client.isLeader, "the first tab's lead");
+    await until(() => first.unsent.length > 0, "the first count");
+    expect(first.unsent).toEqual([0]);
+    const second = world.tab();
+
+    // A save through the follower: the owner reads the statuses and counts it.
+    world.db.blocked = 1;
+    world.db.waitingForKeys = 2;
+    await second.client.call("upsertItem", [SPACE, task("Milk"), "save-1"]);
+    await until(() => first.unsent.length > 1, "the count after the save");
+    expect(first.unsent).toEqual([0, 4]);
+    await until(() => second.events.some(([name]) => name === "status"), "the status event in the follower");
+    // The follower hears of the statuses, but never counts them: one tab writes the mark.
+    expect(second.unsent).toEqual([]);
   });
 
   test("the_catalog_calls_of_a_tab_that_does_not_own_the_engine_are_refused_and_never_forwarded", async () => {

@@ -2,6 +2,7 @@ import { browser } from "$app/env";
 import { decode, encode } from "@msgpack/msgpack";
 import { get } from "svelte/store";
 
+import { accountScope } from "#lib/accountScope.ts";
 import { announceSignOut, RELOAD_TEXT, VaultSupersededError } from "#lib/engine/client.ts";
 import { rememberPendingRemoval, removeEngineFiles } from "#lib/engine/files.ts";
 import { locale } from "#lib/i18n.ts";
@@ -52,30 +53,13 @@ const DATA_RECOVERY_VERIFIER_DOMAIN = new TextEncoder().encode(
   "kamori.client.data-recovery-verifier.v1\0",
 );
 
-const ACCOUNT_SCOPE_DOMAIN = new TextEncoder().encode(
-  "kamori.web-vault.account-scope.v1\0",
-);
-
 const legacyAccountScope = (cloudBaseUrl: string, username: string): string =>
   JSON.stringify([
     cloudBaseUrl.trim().toLowerCase(),
     username.trim().toLowerCase(),
   ]);
 
-export const accountScope = async (
-  cloudBaseUrl: string,
-  username: string,
-): Promise<string> => {
-  const normalizedBaseUrl = new URL(cloudBaseUrl).toString().replace(/\/$/, "");
-  const identity = new TextEncoder().encode(
-    JSON.stringify([normalizedBaseUrl, username.trim().toLowerCase()]),
-  );
-  const input = new Uint8Array(ACCOUNT_SCOPE_DOMAIN.length + identity.length);
-  input.set(ACCOUNT_SCOPE_DOMAIN);
-  input.set(identity, ACCOUNT_SCOPE_DOMAIN.length);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-};
+export { accountScope };
 
 /** Derives the non-decryption credential used to authorize data-kit recovery. */
 export const deriveDataRecoveryVerifier = async (

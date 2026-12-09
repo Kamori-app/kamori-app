@@ -2204,3 +2204,60 @@ test("a_removal_without_room_for_snapshots_removes_the_member_and_deletes_nothin
   await openAppSection(owner.page, "Tasks");
   await expect(heading(owner.page, "Task edited after the removal")).toBeVisible();
 });
+
+// --- Task 17: edits left under a previous API address (W27) ---
+
+test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("previousapi"));
+  const spaceId = await createCollection(page, "Space of two addresses");
+  await openAppSection(page, "Tasks");
+  const markKey = (address: string) => `kamori-web-engine:unsent:${accountScope(address, account.username)}`;
+  const mark = (address: string) => page.evaluate((key) => localStorage.getItem(key), markKey(address));
+  const named = (address: string) => page.getByText(`This browser still has edits of this account that were not sent to the server ${address}.`);
+
+  // The server does not take the edit now: it waits in the outbox, and the tab that
+  // owns the engine marks the account's scope with the API address, nothing more.
+  const refusal = proxy.refuse(appends(spaceId), 503);
+  await createTask(page, "Unsent under this address", { offline: true });
+  await expect.poll(() => pendingCount(page)).toBe(1);
+  await expect.poll(() => mark(apiOrigin)).toBe(JSON.stringify({ origin: apiOrigin }));
+
+  // Before this build, the browser used another API address, which this build
+  // cannot reach (and its policies do not name), and an edit of this account waited
+  // for it there: the page kept that address, and the owner tab of the time left
+  // its mark as above. Nothing here asks the old address for anything.
+  const oldApi = "https://api.old-kamori.example";
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  // Off the app, so that no page of it writes its state over this one.
+  await page.goto("/site.webmanifest");
+  await page.evaluate(({ cloudBaseUrl, key, value }) => {
+    localStorage.setItem("kamori.web-frontend.app-state.v1", JSON.stringify({ cloudBaseUrl }));
+    localStorage.setItem(key, value);
+  }, { cloudBaseUrl: oldApi, key: markKey(oldApi), value: JSON.stringify({ origin: oldApi }) });
+
+  // The page takes the build's address, keeps the old one, and at the sign-in names
+  // it. The current address is not named, though its own edit is unsent too: its
+  // engine sends that one.
+  await page.goto("/app/sign-in");
+  await signIn(page, account);
+  expect(await page.evaluate(() => localStorage.getItem("kamori.web-frontend.app-state.v1"))).toBe(JSON.stringify({ cloudBaseUrl: apiOrigin }));
+  expect(await page.evaluate(() => localStorage.getItem("kamori-web:previous-api"))).toBe(JSON.stringify([oldApi]));
+  await expect(named(oldApi)).toBeVisible();
+  await expect(named(apiOrigin)).toHaveCount(0);
+
+  // The edit under the current address goes out, and its mark goes. The old
+  // address's edits stay where they are, and so do their mark and its notice.
+  refusal.allow();
+  await syncNow(page);
+  await expect.poll(() => pendingCount(page)).toBe(0);
+  await expect.poll(() => mark(apiOrigin)).toBeNull();
+  expect(await mark(oldApi)).toBe(JSON.stringify({ origin: oldApi }));
+  await expect(named(oldApi)).toBeVisible();
+
+  // Unlocking the data again (a reload and a sign-in) names it again.
+  await page.reload();
+  await signIn(page, account);
+  await expect(named(oldApi)).toBeVisible();
+});

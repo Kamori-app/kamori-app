@@ -133,6 +133,16 @@ export const SET_ASIDE_TEXT: Record<TextLocale, { title: string; body: string; d
   },
 };
 
+/**
+ * Edits of this account left unsent in this browser under an earlier API address
+ * (`unsentElsewhere`), named at sign-in and unlock. They stay where they are.
+ */
+export function unsentElsewhereText(address: string, locale: TextLocale): string {
+  return locale === "ru"
+    ? `В этом браузере остались неотправленные правки этого аккаунта для сервера ${address}. Они не удалены; отправить их может только Kamori, работающий с этим сервером.`
+    : `This browser still has edits of this account that were not sent to the server ${address}. They are not deleted; only Kamori working with that server can send them.`;
+}
+
 /** What the engine said at log out about the edits not sent yet. */
 export type UnsentAtLogout = "none" | "some" | "unknown";
 
