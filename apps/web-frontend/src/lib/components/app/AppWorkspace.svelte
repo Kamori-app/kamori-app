@@ -127,7 +127,10 @@
         type SetAsideRecord,
     } from "#lib/sync/setAside.ts";
     import { recordUnsent, unsentElsewhere } from "#lib/sync/unsentElsewhere.ts";
-    import { previousCloudBaseUrls } from "#lib/engine/apiOrigin.ts";
+    import {
+        dismissUnsentElsewhereNotices,
+        showUnsentElsewhereNotices,
+    } from "#lib/sync/unsentElsewhereNotice.ts";
     import { locale } from "#lib/i18n.ts";
     import { clearNotifications, notify } from "#lib/stores/notifications.ts";
     import {
@@ -1639,13 +1642,11 @@
         setAside = setAsideRecord(scope);
         // Edits of this account left unsent under an API address the page used
         // before: another scope, which this engine does not open. Named at each
-        // sign-in and unlock, and left where they are.
-        void unsentElsewhere(username, cloudBaseUrl, previousCloudBaseUrls())
+        // sign-in and unlock, until this workspace ends, and left where they are.
+        void unsentElsewhere(username, cloudBaseUrl)
             .then((addresses) => {
                 if (!isCurrent()) return;
-                for (const address of addresses) {
-                    notify(unsentElsewhereText(address, $locale), { kind: "warning", source: "Kamori", persistent: true });
-                }
+                showUnsentElsewhereNotices(addresses.map((address) => unsentElsewhereText(address, $locale)));
             })
             .catch(() => {});
         const client = engineClient({
@@ -2394,6 +2395,8 @@
 
     onDestroy(() => {
         workspaceDestroyed = true;
+        // They speak of this workspace's account: the next one in this tab must not see them.
+        dismissUnsentElsewhereNotices();
         if (catalogRetry) clearTimeout(catalogRetry);
         if (storageRetry) clearTimeout(storageRetry);
         stopManualSyncRegistration();

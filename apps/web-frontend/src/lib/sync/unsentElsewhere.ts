@@ -2,9 +2,10 @@
 // account's scope hashes the API address with the username, so after the address
 // changes (a build for another API, or the settings) the engine opens another
 // scope, and the old scope's unsent edits stay where they are. The owner tab marks
-// a scope while its engine has unsent or stuck edits; at sign-in and unlock the
-// page names the earlier addresses whose scope of this username is marked. Nothing
-// here moves, sends, hides or deletes those edits.
+// a scope, with the address, while its engine has unsent or stuck edits; at sign-in
+// and unlock the page names the address of each mark that is this username's scope
+// on that address. An address is kept only while edits wait for it: no list of the
+// servers this browser used. Nothing here moves, sends, hides or deletes the edits.
 import { accountScope } from "../accountScope";
 import { normalizeCloudBaseUrl } from "../endpoint";
 
@@ -20,9 +21,16 @@ export interface UnsentStorage {
   removeItem(key: string): void;
 }
 
+/** The part of `localStorage` the lookup uses: it lists the keys. */
+export interface UnsentListing {
+  readonly length: number;
+  key(index: number): string | null;
+  getItem(key: string): string | null;
+}
+
 const SCOPE_PATTERN = /^[0-9a-f]{64}$/;
 
-const browserStorage = (): UnsentStorage | null => {
+const browserStorage = (): Storage | null => {
   try {
     return globalThis.localStorage ?? null;
   } catch {
@@ -73,33 +81,54 @@ const normalized = (address: string): string | null => {
 };
 
 export interface UnsentElsewhereOptions {
-  storage?: UnsentStorage | null;
+  storage?: UnsentListing | null;
   /** The account's scope on an address; {@link accountScope} by default. */
   scopeOf?: (cloudBaseUrl: string, username: string) => Promise<string>;
 }
 
+/** The marks in `storage`: each scope with the address it names, if it can be read. */
+function marks(storage: UnsentListing): { scope: string; origin: string }[] {
+  const found: { scope: string; origin: string }[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index);
+    if (!key?.startsWith(UNSENT_KEY_PREFIX)) continue;
+    const scope = key.slice(UNSENT_KEY_PREFIX.length);
+    if (!SCOPE_PATTERN.test(scope)) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(storage.getItem(key) ?? "null");
+    } catch {
+      continue;
+    }
+    const origin = normalized(String((value as { origin?: unknown } | null)?.origin ?? ""));
+    if (origin) found.push({ scope, origin });
+  }
+  return found;
+}
+
 /**
- * The addresses of `previous` (other than the current one) under which `username`
- * has edits left unsent in this browser: those whose scope of that username is marked.
+ * The API addresses, other than the current one, under which `username` has edits
+ * left unsent in this browser: the addresses of the marks whose scope is that
+ * username's scope on the address the mark names.
  */
 export async function unsentElsewhere(
   username: string,
   currentBaseUrl: string,
-  previous: string[],
   { storage = browserStorage(), scopeOf = accountScope }: UnsentElsewhereOptions = {},
 ): Promise<string[]> {
   if (!storage || !username.trim()) return [];
   const current = normalized(currentBaseUrl);
+  let found: { scope: string; origin: string }[];
+  try {
+    found = marks(storage);
+  } catch {
+    // Storage is blocked: nothing can be named.
+    return [];
+  }
   const named: string[] = [];
-  for (const address of previous.map(normalized)) {
-    if (!address || address === current || named.includes(address)) continue;
-    let marked: boolean;
-    try {
-      marked = storage.getItem(unsentKey(await scopeOf(address, username))) !== null;
-    } catch {
-      continue;
-    }
-    if (marked) named.push(address);
+  for (const { scope, origin } of found) {
+    if (origin === current || named.includes(origin)) continue;
+    if ((await scopeOf(origin, username)) === scope) named.push(origin);
   }
   return named;
 }

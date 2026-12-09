@@ -2225,8 +2225,8 @@ test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
 
   // Before this build, the browser used another API address, which this build
   // cannot reach (and its policies do not name), and an edit of this account waited
-  // for it there: the page kept that address, and the owner tab of the time left
-  // its mark as above. Nothing here asks the old address for anything.
+  // for it there: the owner tab of the time left its mark as above, which alone
+  // keeps that address. Nothing here asks the old address for anything.
   const oldApi = "https://api.old-kamori.example";
   await page.getByRole("button", { name: "Log out" }).click();
   await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
@@ -2237,13 +2237,12 @@ test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
     localStorage.setItem(key, value);
   }, { cloudBaseUrl: oldApi, key: markKey(oldApi), value: JSON.stringify({ origin: oldApi }) });
 
-  // The page takes the build's address, keeps the old one, and at the sign-in names
-  // it. The current address is not named, though its own edit is unsent too: its
-  // engine sends that one.
+  // The page takes the build's address and at the sign-in names the old one, from
+  // the mark. The current address is not named, though its own edit is unsent too:
+  // its engine sends that one.
   await page.goto("/app/sign-in");
   await signIn(page, account);
   expect(await page.evaluate(() => localStorage.getItem("kamori.web-frontend.app-state.v1"))).toBe(JSON.stringify({ cloudBaseUrl: apiOrigin }));
-  expect(await page.evaluate(() => localStorage.getItem("kamori-web:previous-api"))).toBe(JSON.stringify([oldApi]));
   await expect(named(oldApi)).toBeVisible();
   await expect(named(apiOrigin)).toHaveCount(0);
 
@@ -2256,7 +2255,13 @@ test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
   expect(await mark(oldApi)).toBe(JSON.stringify({ origin: oldApi }));
   await expect(named(oldApi)).toBeVisible();
 
-  // Unlocking the data again (a reload and a sign-in) names it again.
+  // The notice speaks of this account only: a log out takes it away, for whoever
+  // signs in next in this tab.
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  await expect(named(oldApi)).toHaveCount(0);
+
+  // The next sign-in of the account, after a reload, names it again.
   await page.reload();
   await signIn(page, account);
   await expect(named(oldApi)).toBeVisible();
