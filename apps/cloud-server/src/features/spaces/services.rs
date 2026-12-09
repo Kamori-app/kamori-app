@@ -14,8 +14,8 @@ use crate::{
         common::{
             AdmittedSession, ApiError, authorize_admitted, authorize_principal, authorize_session,
             bad_request, conflict, database_error, internal_error, quota_exceeded,
-            removal_too_large, space_limit_reached, storage::StorageLimits, unauthorized,
-            with_retry_after,
+            removal_too_large, rotation_too_large, space_limit_reached, storage::StorageLimits,
+            unauthorized, with_retry_after,
         },
         operations::repositories::{begin_read_snapshot, read_access},
         workspaces::repositories::ensure_personal_workspace_for_user,
@@ -38,13 +38,14 @@ use super::{
     repositories,
 };
 
-pub(crate) const ROTATION_SNAPSHOT_MAX_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) use crypto_core_lib::rotation_bounds::{
+    ROTATION_SNAPSHOT_MAX_BYTES, ROTATION_SNAPSHOT_MAX_COUNT,
+};
 /// The largest device key package accepted anywhere. A real package (an
 /// `EncryptedGroupKey`) is about 135 bytes; 8 KiB leaves room for the stage 4
 /// hybrid while keeping a hostile owner's packages small (S3-SEC-15).
 pub(crate) const DEVICE_KEY_PACKAGE_MAX_BYTES: usize = 8 * 1024;
 const DEVICE_KEY_PACKAGE_TOO_LARGE: &str = "device key package is larger than 8 KiB";
-const ROTATION_SNAPSHOT_MAX_COUNT: usize = 10_000;
 const MAX_DATABASE_KEY_EPOCH: u32 = i32::MAX as u32;
 
 pub(crate) async fn create(
@@ -558,14 +559,14 @@ fn validate_rotation_snapshots(
     snapshots: &[crypto_core_lib::operation_envelope::OperationEnvelopeV1],
 ) -> Result<(), ApiError> {
     if snapshots.len() > ROTATION_SNAPSHOT_MAX_COUNT {
-        return Err(bad_request("rotation contains too many snapshots"));
+        return Err(rotation_too_large("rotation contains too many snapshots"));
     }
 
     let total_ciphertext_bytes = snapshots.iter().try_fold(0usize, |total, snapshot| {
         total.checked_add(snapshot.ciphertext.len())
     });
     if total_ciphertext_bytes.is_none_or(|total| total > ROTATION_SNAPSHOT_MAX_BYTES) {
-        return Err(bad_request(
+        return Err(rotation_too_large(
             "rotation snapshots exceed the total size limit",
         ));
     }
@@ -900,6 +901,65 @@ mod tests {
                 ]
             )
             .is_err()
+        );
+    }
+
+    /// The refusal of a rotation past the bounds of one key change, as the clients
+    /// read it: a removal then goes without snapshots, an invite is refused.
+    fn refused_code(result: Result<(), ApiError>) -> (axum::http::StatusCode, String) {
+        let (status, body) = result.expect_err("the rotation is refused");
+        (status, body.0.code)
+    }
+
+    #[test]
+    fn a_rotation_with_too_many_snapshots_is_refused_as_too_large() {
+        let space_id = Uuid::from_u128(1);
+        let snapshots = (0..=ROTATION_SNAPSHOT_MAX_COUNT as u128)
+            .map(|index| {
+                snapshot(
+                    space_id,
+                    Uuid::from_u128(1_000 + index),
+                    Uuid::from_u128(100_000 + index),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(snapshots.len(), 10_001);
+
+        assert_eq!(
+            refused_code(validate_rotation_snapshots(space_id, 2, &snapshots)),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                "rotation_too_large".to_string()
+            )
+        );
+        assert!(validate_rotation_snapshots(space_id, 2, &snapshots[..10_000]).is_ok());
+    }
+
+    #[test]
+    fn a_rotation_over_the_snapshot_bytes_is_refused_as_too_large() {
+        let space_id = Uuid::from_u128(1);
+        let mut large = snapshot(space_id, Uuid::from_u128(6), Uuid::from_u128(7));
+        large.ciphertext = vec![1; ROTATION_SNAPSHOT_MAX_BYTES];
+        let small = snapshot(space_id, Uuid::from_u128(8), Uuid::from_u128(9));
+
+        assert_eq!(
+            refused_code(validate_rotation_snapshots(space_id, 2, &[large, small])),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                "rotation_too_large".to_string()
+            )
+        );
+    }
+
+    /// A malformed snapshot is no bounds refusal: it keeps the general code.
+    #[test]
+    fn an_invalid_snapshot_is_not_refused_as_too_large() {
+        let space_id = Uuid::from_u128(1);
+        let mut invalid = snapshot(space_id, Uuid::from_u128(2), Uuid::from_u128(3));
+        invalid.client_op_id = Uuid::nil();
+        assert_eq!(
+            refused_code(validate_rotation_snapshots(space_id, 2, &[invalid])).1,
+            "invalid_request"
         );
     }
 

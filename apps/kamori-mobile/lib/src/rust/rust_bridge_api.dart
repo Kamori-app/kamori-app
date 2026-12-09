@@ -8,6 +8,11 @@ import 'package:kamori_mobile/src/rust/rust_bridge_mock.dart';
 /// stopped or got a new key meanwhile, or the pass needed a second new token.
 const String kSendAgain = 'send_again:';
 
+/// How the native runtime starts the error of a discard whose chain is not the one the
+/// user confirmed: edits were made from the blocked one, or left the queue, after the
+/// dialog showed their number. Nothing was deleted.
+const String kEditChanged = 'edit_changed:';
+
 /// Platform bridge contract used by Flutter state layer.
 ///
 /// Implementations can be backed by either generated FRB bindings or a local
@@ -101,9 +106,14 @@ abstract class RustBridgeApi {
   Future<void> releaseBlockedEdits({required String spaceId});
 
   /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+  ///
+  /// [shownChain] is the [HeldEdit.chainDigest] of the edits made from it that the
+  /// user confirmed. If the chain is another one now, even as long, nothing is deleted
+  /// and the error starts with [kEditChanged].
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
+    required String shownChain,
   });
 
   /// Sends the saved edits. Runs without the session lease, so that nobody waits for it.

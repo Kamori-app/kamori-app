@@ -125,7 +125,6 @@ struct EngineError {
 
 #[derive(Serialize)]
 struct EditChangedDetails {
-    shown: u32,
     found: u32,
 }
 
@@ -144,7 +143,6 @@ fn engine_error(error: anyhow::Error) -> JsValue {
         "storage_unavailable".to_owned()
     } else if let Some(code) = error_code(&error) {
         details = code.edit_changed.map(|changed| EditChangedDetails {
-            shown: changed.shown,
             found: changed.found,
         });
         code.code
@@ -311,6 +309,7 @@ struct HeldEdit {
     state: String,
     reason_code: String,
     dependents: u32,
+    chain_digest: String,
 }
 
 /// A space the account remembers, as the page's catalog gives it.
@@ -359,12 +358,24 @@ struct SpaceStatus {
     waiting_for_keys: u32,
 }
 
+/// What the server last said about a space's log. Every number is a decimal string.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceStorage {
+    space_used: String,
+    space_soft: String,
+    account_state: String,
+    updated_at_ms: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RotationInputs {
     base: String,
     snapshots: Vec<crate::operation_envelope::OperationEnvelopeV1>,
     quarantined_streams: Vec<Uuid>,
+    /// What the server adds to the log for the snapshots, as a decimal string.
+    snapshot_charge: String,
 }
 
 #[derive(Serialize)]
@@ -829,6 +840,7 @@ impl WebEngine {
                 state: edit.state.code().to_owned(),
                 reason_code: edit.reason_code,
                 dependents: edit.dependents,
+                chain_digest: edit.chain_digest,
             })
             .collect();
         to_js(&held)
@@ -846,15 +858,15 @@ impl WebEngine {
     }
 
     /// Gives up a blocked edit and the edits made from it, and answers how many were
-    /// lost. `expected_dependents` is the number of edits made from it that the user
-    /// was shown: another number is `edit_changed`. A repeat with the same
+    /// lost. `expected_chain` is the `chainDigest` of the held edit the user was shown:
+    /// another chain, even of the same size, is `edit_changed`. A repeat with the same
     /// `client_op_id` answers the first count.
     #[wasm_bindgen(js_name = discardBlockedEdit)]
     pub async fn discard_blocked_edit(
         &self,
         space_id: String,
         operation_id: String,
-        expected_dependents: u32,
+        expected_chain: String,
         client_op_id: String,
     ) -> Result<u32, JsValue> {
         let runner = self.runner()?;
@@ -862,14 +874,24 @@ impl WebEngine {
         let operation_id = uuid(&operation_id, "the edit's id")?;
         let client_op_id = uuid(&client_op_id, "the operation id")?;
         runner
-            .discard_blocked_edit_as(
-                space_id,
-                operation_id,
-                Some(expected_dependents),
-                client_op_id,
-            )
+            .discard_blocked_edit_as(space_id, operation_id, Some(expected_chain), client_op_id)
             .await
             .map_err(engine_error)
+    }
+
+    /// What the server last said about the space's log, or `null` before any answer
+    /// said it. New and changed items are refused at its soft limit.
+    #[wasm_bindgen(js_name = spaceStorage)]
+    pub async fn space_storage(&self, space_id: String) -> Result<JsValue, JsValue> {
+        let runner = self.runner()?;
+        let space_id = uuid(&space_id, "the space id")?;
+        let storage = runner.space_storage(space_id).await.map_err(engine_error)?;
+        to_js(&storage.map(|storage| SpaceStorage {
+            space_used: storage.space_used.to_string(),
+            space_soft: storage.space_soft.to_string(),
+            account_state: storage.account_state,
+            updated_at_ms: storage.updated_at_ms.to_string(),
+        }))
     }
 
     /// How far the space's log has been received.
@@ -901,6 +923,7 @@ impl WebEngine {
             .map_err(engine_error)?;
         to_js(&RotationInputs {
             base: inputs.base.to_string(),
+            snapshot_charge: inputs.snapshot_charge().to_string(),
             snapshots: inputs.snapshots,
             quarantined_streams: inputs.quarantined_streams,
         })

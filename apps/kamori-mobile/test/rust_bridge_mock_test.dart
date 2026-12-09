@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:kamori_mobile/src/models/bridge_models.dart';
+import 'package:kamori_mobile/src/rust/rust_bridge_api.dart';
 import 'package:kamori_mobile/src/rust/rust_bridge_mock.dart';
 
 void main() {
@@ -65,6 +66,7 @@ void main() {
         state: HeldEditState.blocked,
         reasonCode: 'space_read_only',
         dependents: 2,
+        chainDigest: 'chain-a',
       );
       bridge.holdEdit(edit);
 
@@ -77,8 +79,16 @@ void main() {
         throwsStateError,
       );
       expect(await bridge.heldEdits(), [edit]);
+      // Another chain than the one shown, even as long, deletes nothing.
+      await expectLater(
+        bridge.discardBlockedEdit(
+            spaceId: 'gone', operationId: 'op', shownChain: 'chain-b'),
+        throwsA(predicate((error) => '$error'.startsWith(kEditChanged))),
+      );
+      expect(await bridge.heldEdits(), [edit]);
       expect(
-        await bridge.discardBlockedEdit(spaceId: 'gone', operationId: 'op'),
+        await bridge.discardBlockedEdit(
+            spaceId: 'gone', operationId: 'op', shownChain: 'chain-a'),
         3,
       );
       expect(await bridge.heldEdits(), isEmpty);
@@ -95,6 +105,7 @@ void main() {
         state: HeldEditState.blocked,
         reasonCode: 'space_read_only',
         dependents: 0,
+        chainDigest: 'chain',
       );
       bridge.holdEdit(edit);
       await bridge.releaseBlockedEdits(spaceId: space);

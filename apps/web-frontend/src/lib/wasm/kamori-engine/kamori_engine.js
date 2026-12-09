@@ -54,32 +54,34 @@ export class WebEngine {
     }
     /**
      * Gives up a blocked edit and the edits made from it, and answers how many were
-     * lost. `expected_dependents` is the number of edits made from it that the user
-     * was shown: another number is `edit_changed`. A repeat with the same
+     * lost. `expected_chain` is the `chainDigest` of the held edit the user was shown:
+     * another chain, even of the same size, is `edit_changed`. A repeat with the same
      * `client_op_id` answers the first count.
      * @param {string} space_id
      * @param {string} operation_id
-     * @param {number} expected_dependents
+     * @param {string} expected_chain
      * @param {string} client_op_id
      * @returns {Promise<number>}
      */
-    discardBlockedEdit(space_id, operation_id, expected_dependents, client_op_id) {
-        const val4 = +expected_dependents;
-        let ptr0, len0, ptr1, len1, ptr2, len2;
+    discardBlockedEdit(space_id, operation_id, expected_chain, client_op_id) {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
         try {
             ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
             ptr1 = passStringToWasm0(operation_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = passStringToWasm0(client_op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            ptr2 = passStringToWasm0(expected_chain, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(client_op_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
         } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
             if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
             if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.webengine_discardBlockedEdit(this.__wbg_ptr, ptr0, len0, ptr1, len1, val4, ptr2, len2);
+        const ret = wasm.webengine_discardBlockedEdit(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
         return ret;
     }
     /**
@@ -314,6 +316,18 @@ export class WebEngine {
      */
     spaceStatuses() {
         const ret = wasm.webengine_spaceStatuses(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * What the server last said about the space's log, or `null` before any answer
+     * said it. New and changed items are refused at its soft limit.
+     * @param {string} space_id
+     * @returns {Promise<any>}
+     */
+    spaceStorage(space_id) {
+        const ptr0 = passStringToWasm0(space_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webengine_spaceStorage(this.__wbg_ptr, ptr0, len0);
         return ret;
     }
     /**
@@ -1512,12 +1526,12 @@ function __wbg_get_imports() {
             return ret;
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1695, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1730, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_846ad86bc64749bf___convert__closures_____invoke___wasm_bindgen_846ad86bc64749bf___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_846ad86bc64749bf___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 920, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 955, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_846ad86bc64749bf___convert__closures_____invoke_______true_);
             return ret;
         },

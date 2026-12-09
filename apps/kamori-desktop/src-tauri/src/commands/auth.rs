@@ -11,7 +11,7 @@ use crate::{
 };
 use crypto_core_lib::{
     CryptoEngine, EncryptedDeviceBootstrap, EncryptedGroupKey, account_keys,
-    local_bridge_runner::{CloudError, LocalBridgeRunner, send_checked},
+    local_bridge_runner::{CloudError, LocalBridgeRunner, ReadTiming, read_checked, send_checked},
     secret_vault,
 };
 use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
@@ -32,9 +32,9 @@ use super::common::{
     decode_msgpack, decode_msgpack_bytes, encode_msgpack, endpoint, load_account_master_key_secure,
     load_dav_credentials, load_device_secrets, load_or_create_dav_credentials,
     load_or_create_device_secrets, load_refresh_credential_secure, load_session_username_secure,
-    no_account_master_key, revoke_refresh_session, send_sign_in, store_account_master_key_secure,
-    store_refresh_credential_secure, store_session_username_secure, to_ui_error,
-    wrap_recovery_space_key,
+    no_account_master_key, revoke_access_session, revoke_refresh_session, send_sign_in,
+    store_account_master_key_secure, store_refresh_credential_secure,
+    store_session_username_secure, to_ui_error, wrap_recovery_space_key,
 };
 use super::session::end_session;
 use crypto_core_lib::local_bridge_runner::RefreshCredentialStore;
@@ -93,9 +93,14 @@ struct ListRecoveryKeyPackagesResponse {
     packages: Vec<RecoverySpaceKeyPackage>,
 }
 
+/// The decrypted metadata of a space: its name, and the `unsnapshotted` marker
+/// (`crypto_core_lib::space_metadata`) that a removal without snapshots sets. Metadata
+/// without the marker is not degraded.
 #[derive(serde::Deserialize)]
 struct SpaceMetadata {
     name: Option<String>,
+    #[serde(default)]
+    unsnapshotted: Option<crypto_core_lib::space_metadata::Unsnapshotted>,
 }
 
 #[derive(serde::Serialize)]
@@ -130,17 +135,27 @@ struct IssuedSession {
     http: reqwest::Client,
     base: String,
     refresh_token: Option<Zeroizing<String>>,
+    /// Names the session at the server when it has no refresh token.
+    access_token: Option<Zeroizing<String>>,
 }
 
 impl IssuedSession {
-    fn new(http: reqwest::Client, base: impl Into<String>, refresh_token: Option<&str>) -> Self {
-        let refresh_token = refresh_token
-            .filter(|token| !token.trim().is_empty())
-            .map(|token| Zeroizing::new(token.to_string()));
+    fn new(
+        http: reqwest::Client,
+        base: impl Into<String>,
+        refresh_token: Option<&str>,
+        access_token: Option<&str>,
+    ) -> Self {
+        let token = |token: Option<&str>| {
+            token
+                .filter(|token| !token.trim().is_empty())
+                .map(|token| Zeroizing::new(token.to_string()))
+        };
         Self {
             http,
             base: base.into(),
-            refresh_token,
+            refresh_token: token(refresh_token),
+            access_token: token(access_token),
         }
     }
 
@@ -151,25 +166,39 @@ impl IssuedSession {
     /// The session is stored: from here on a sign-out revokes it.
     fn keep(mut self) {
         self.refresh_token = None;
+        self.access_token = None;
     }
 
     /// Revokes the session now, and tells whether the server knew it.
     async fn revoke(mut self) -> Result<bool, UiError> {
-        match self.refresh_token.take() {
-            Some(token) => revoke_refresh_session(&self.http, &self.base, &token).await,
-            None => Ok(false),
-        }
+        let (refresh_token, access_token) = (self.refresh_token.take(), self.access_token.take());
+        revoke_issued(&self.http, &self.base, refresh_token, access_token).await
+    }
+}
+
+/// Revokes a session by its refresh token, or by its access token when it has none.
+async fn revoke_issued(
+    http: &reqwest::Client,
+    base: &str,
+    refresh_token: Option<Zeroizing<String>>,
+    access_token: Option<Zeroizing<String>>,
+) -> Result<bool, UiError> {
+    match (refresh_token, access_token) {
+        (Some(token), _) => revoke_refresh_session(http, base, &token).await,
+        (None, Some(token)) => revoke_access_session(http, base, &token).await,
+        (None, None) => Ok(false),
     }
 }
 
 impl Drop for IssuedSession {
     fn drop(&mut self) {
-        let Some(token) = self.refresh_token.take() else {
+        let (refresh_token, access_token) = (self.refresh_token.take(), self.access_token.take());
+        if refresh_token.is_none() && access_token.is_none() {
             return;
-        };
+        }
         let (http, base) = (self.http.clone(), std::mem::take(&mut self.base));
         let revoke = async move {
-            if let Err(error) = revoke_refresh_session(&http, &base, &token).await {
+            if let Err(error) = revoke_issued(&http, &base, refresh_token, access_token).await {
                 warn!(%error, "a session that no sign-in stored could not be revoked");
             }
         };
@@ -183,17 +212,26 @@ impl Drop for IssuedSession {
 /// An answer that may issue a session.
 trait IssuesSession {
     fn issued_refresh_token(&self) -> Option<&str>;
+    fn issued_access_token(&self) -> Option<&str>;
 }
 
 impl IssuesSession for OpaqueSigninFinishResponse {
     fn issued_refresh_token(&self) -> Option<&str> {
         self.refresh_token.as_deref()
     }
+
+    fn issued_access_token(&self) -> Option<&str> {
+        self.access_token.as_deref()
+    }
 }
 
 impl IssuesSession for BrowserLoginPollResponse {
     fn issued_refresh_token(&self) -> Option<&str> {
         self.refresh_token.as_deref()
+    }
+
+    fn issued_access_token(&self) -> Option<&str> {
+        self.access_token.as_deref()
     }
 }
 
@@ -220,7 +258,12 @@ where
     tokio::spawn(async move {
         let issued = async {
             let answer: T = decode_msgpack(send_sign_in(request).await?).await?;
-            let session = IssuedSession::new(http, base, answer.issued_refresh_token());
+            let session = IssuedSession::new(
+                http,
+                base,
+                answer.issued_refresh_token(),
+                answer.issued_access_token(),
+            );
             Ok::<_, UiError>(Issued { answer, session })
         };
         // When nobody waits any more, the session is dropped here, and so revoked. An
@@ -348,9 +391,14 @@ async fn execute_totp_continuation(
 
 /// Failures carry `CloudError` in the chain on both paths, so callers can tell a
 /// refusal of the server from a temporary failure.
+///
+/// Without a runner the read keeps the runner's rules all the same (`read_checked` of
+/// the core): Kamori's `server_busy` is waited out, and the body gets the server's own
+/// deadline, as `timing` counts it.
 async fn authenticated_get_msgpack<T: serde::de::DeserializeOwned>(
     runner: Option<&LocalBridgeRunner>,
     http: &reqwest::Client,
+    timing: &ReadTiming,
     base: &str,
     access_token: &str,
     path: &str,
@@ -358,13 +406,12 @@ async fn authenticated_get_msgpack<T: serde::de::DeserializeOwned>(
     if let Some(runner) = runner {
         return decode_msgpack_bytes(&runner.cloud_get_msgpack(path).await?).map_err(not_an_answer);
     }
-    let response = send_checked(
+    let read = || {
         http.get(endpoint(base, path))
             .bearer_auth(access_token)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE),
-    )
-    .await?;
-    decode_msgpack(response).await.map_err(not_an_answer)
+            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+    };
+    decode_msgpack_bytes(&read_checked(read, timing).await?).map_err(not_an_answer)
 }
 
 /// What the answer of the server could not be read as, for the callers that tell a
@@ -505,12 +552,20 @@ async fn reconcile_space_records(
     ),
     UiError,
 > {
-    let spaces: ListSpacesResponse =
-        authenticated_get_msgpack(runner, http, base, access_token, "/spaces").await?;
+    let spaces: ListSpacesResponse = authenticated_get_msgpack(
+        runner,
+        http,
+        &ReadTiming::REAL,
+        base,
+        access_token,
+        "/spaces",
+    )
+    .await?;
     let listed = spaces.spaces.iter().map(|space| space.space_id).collect();
     let recovery_packages: ListRecoveryKeyPackagesResponse = authenticated_get_msgpack(
         runner,
         http,
+        &ReadTiming::REAL,
         base,
         access_token,
         "/spaces/recovery-key-packages",
@@ -590,6 +645,13 @@ async fn reconcile_space_records(
         let metadata = secret_vault::decrypt(&key, &space.encrypted_metadata)
             .ok()
             .and_then(|bytes| rmp_serde::from_slice::<SpaceMetadata>(&bytes).ok());
+        let marker = metadata
+            .as_ref()
+            .and_then(|value| value.unsnapshotted.as_ref());
+        let unsnapshotted = marker.is_some();
+        let unsnapshotted_too_large = marker.is_some_and(|marker| {
+            marker.reason == crypto_core_lib::space_metadata::UnsnapshottedReason::TooLarge
+        });
         records.insert(
             space.space_id.to_string(),
             CollectionRecord {
@@ -603,6 +665,8 @@ async fn reconcile_space_records(
                 sync_start_seq: space.history_start_seq.max(space.current_state_start_seq),
                 synced_items: 0,
                 read_only: reads_only(&space.role),
+                unsnapshotted,
+                unsnapshotted_too_large,
             },
         );
     }
@@ -1105,6 +1169,8 @@ async fn start_browser_login(
             decode_msgpack(response).await
         })
         .await?;
+    // Nothing of the answer is opened or shown before it is checked.
+    let response = checked_browser_start(response)?;
     {
         let mut pending = state.pending_browser_login.lock().await;
         // A sign-out has erased the flows of this window; nothing of it comes back.
@@ -1117,6 +1183,66 @@ async fn start_browser_login(
         });
     }
     launch_browser_login(state, &response.verification_uri, launch).await?;
+    Ok(response)
+}
+
+/// The longest a browser sign-in waits for the approval: the server's flow lasts 600 s.
+const BROWSER_LOGIN_MAX_SECONDS: u64 = 15 * 60;
+/// The pace of the polls: the server asks for 2 s.
+const BROWSER_POLL_MIN_SECONDS: u64 = 2;
+const BROWSER_POLL_MAX_SECONDS: u64 = 30;
+/// The server's codes: ten upper-case letters and digits (ten hex digits as it makes them).
+const USER_CODE_LEN: usize = 10;
+
+/// The server's answer to the start of a browser sign-in, as far as it is opened and
+/// shown: a code of its form, the web app's page of this sign-in (`/app` with the code,
+/// over `https`, or `http` on this computer), re-serialised, and a time and a pace
+/// within bounds. Anything else is `browser_login_unreadable`: the system's opener
+/// takes local programs, shares and any registered scheme, and the window shows the
+/// code.
+fn checked_browser_start(
+    mut response: BrowserLoginStartResponse,
+) -> Result<BrowserLoginStartResponse, UiError> {
+    let unreadable = || {
+        UiError::new(
+            "browser_login_unreadable",
+            "the server's answer to the browser sign-in cannot be read",
+        )
+    };
+    let code = &response.user_code;
+    if code.len() != USER_CODE_LEN
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return Err(unreadable());
+    }
+    let page = url::Url::parse(&response.verification_uri).map_err(|_| unreadable())?;
+    let loopback = matches!(
+        page.host(),
+        Some(url::Host::Domain("localhost"))
+            | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+            | Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+    );
+    let scheme_ok = page.scheme() == "https" || (page.scheme() == "http" && loopback);
+    let query: Vec<_> = page.query_pairs().collect();
+    if !scheme_ok
+        || page.host().is_none()
+        || !page.username().is_empty()
+        || page.password().is_some()
+        || page.fragment().is_some()
+        || page.path() != "/app"
+        || query.len() != 1
+        || query[0].0 != "device_code"
+        || query[0].1 != code.as_str()
+    {
+        return Err(unreadable());
+    }
+    response.verification_uri = page.as_str().to_string();
+    response.expires_in_seconds = response.expires_in_seconds.min(BROWSER_LOGIN_MAX_SECONDS);
+    response.poll_interval_seconds = response
+        .poll_interval_seconds
+        .clamp(BROWSER_POLL_MIN_SECONDS, BROWSER_POLL_MAX_SECONDS);
     Ok(response)
 }
 
@@ -1175,10 +1301,19 @@ async fn poll_browser_login(
         .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
         .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
         .body(body);
+    let polled = request_session::<BrowserLoginPollResponse>(state, &attempt, &base, request).await;
     let Issued {
         answer: response,
         session: issued,
-    } = request_session::<BrowserLoginPollResponse>(state, &attempt, &base, request).await?;
+    } = match polled {
+        Ok(issued) => issued,
+        // No answer of the server is no answer about the attempt: it stays, and the
+        // window asks again. A refusal (unknown or expired) ends it, as before.
+        Err(error) if no_answer(&error) => {
+            return Ok(BrowserLoginPollResponse::retry(error.retry_after_seconds));
+        }
+        Err(error) => return Err(error),
+    };
     // A waiting answer issues no session: one it carries anyway is revoked as `issued`
     // is dropped.
     if response.status == "pending" {
@@ -1200,6 +1335,15 @@ async fn poll_browser_login(
     };
     sign_in(state, &mut attempt, session, issued).await?;
     Ok(response)
+}
+
+/// The request got no answer of the server about the attempt: no connection, a
+/// timeout, a 5xx, an answer that is not Kamori's, or the rate limiter.
+fn no_answer(error: &UiError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "offline" | "unavailable" | "rate_limited"
+    )
 }
 
 /// What a browser sign-in needs of an answer that issued a session.
@@ -1344,10 +1488,16 @@ mod tests {
             LocalBridgeRunner::new(LocalBridgeConfig::new(&path, &base, "access")).unwrap();
         let http = cloud_http_client().unwrap();
         for transport in [None, Some(&runner)] {
-            let response: ListSpacesResponse =
-                authenticated_get_msgpack(transport, &http, &base, "access", "/spaces")
-                    .await
-                    .expect("cloud UUID strings and MessagePack binary fields");
+            let response: ListSpacesResponse = authenticated_get_msgpack(
+                transport,
+                &http,
+                &ReadTiming::REAL,
+                &base,
+                "access",
+                "/spaces",
+            )
+            .await
+            .expect("cloud UUID strings and MessagePack binary fields");
             assert_eq!(response.spaces[0].space_id, space_id);
             assert_eq!(
                 response.spaces[0].device_key_packages[0].device_id,
@@ -1796,6 +1946,8 @@ mod tests {
             sync_start_seq: start,
             synced_items: 4,
             read_only: false,
+            unsnapshotted: false,
+            unsnapshotted_too_large: false,
         }
     }
 
@@ -1905,6 +2057,100 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_space_removed_without_snapshots_is_marked_and_old_metadata_is_not() {
+        let f = Fixture::new();
+        let (marked, plain) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut degraded = f.space(
+            marked,
+            3,
+            10,
+            &[21; 32],
+            Some(f.device_package(&[21; 32], 3)),
+        );
+        degraded.encrypted_metadata = secret_vault::encrypt(
+            &[21; 32],
+            &crypto_core_lib::space_metadata::with_marker(
+                &rmp_serde::to_vec_named(&serde_json::json!({"name": "Family"})).unwrap(),
+                crypto_core_lib::space_metadata::MarkerChange::Set(
+                    crypto_core_lib::space_metadata::Unsnapshotted {
+                        base_space_seq: 42,
+                        key_epoch: 3,
+                        reason: crypto_core_lib::space_metadata::UnsnapshottedReason::NoRoom,
+                    },
+                ),
+            ),
+        )
+        .unwrap();
+        // Too large for one key change: the window names that reason.
+        let large = Uuid::new_v4();
+        let mut too_large = f.space(
+            large,
+            3,
+            11,
+            &[23; 32],
+            Some(f.device_package(&[23; 32], 3)),
+        );
+        too_large.encrypted_metadata = secret_vault::encrypt(
+            &[23; 32],
+            &crypto_core_lib::space_metadata::with_marker(
+                &rmp_serde::to_vec_named(&serde_json::json!({"name": "Large"})).unwrap(),
+                crypto_core_lib::space_metadata::MarkerChange::Set(
+                    crypto_core_lib::space_metadata::Unsnapshotted {
+                        base_space_seq: 43,
+                        key_epoch: 3,
+                        reason: crypto_core_lib::space_metadata::UnsnapshottedReason::TooLarge,
+                    },
+                ),
+            ),
+        )
+        .unwrap();
+        let (base, _) = cloud(
+            vec![
+                degraded,
+                too_large,
+                // Metadata written before the marker existed: only a name.
+                f.space(
+                    plain,
+                    2,
+                    30,
+                    &[22; 32],
+                    Some(f.device_package(&[22; 32], 2)),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let records = reconcile_space_records(
+            &cloud_http_client().unwrap(),
+            &base,
+            "access",
+            &f.master,
+            &f.secrets,
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .map(|(records, _)| records)
+        .unwrap();
+        let degraded = &records[&marked.to_string()];
+        assert_eq!(
+            (
+                degraded.name.as_str(),
+                degraded.unsnapshotted,
+                degraded.unsnapshotted_too_large
+            ),
+            ("Family", true, false)
+        );
+        let large = &records[&large.to_string()];
+        assert_eq!(
+            (large.unsnapshotted, large.unsnapshotted_too_large),
+            (true, true)
+        );
+        assert!(!records[&plain.to_string()].unsnapshotted);
+        assert!(!records[&plain.to_string()].unsnapshotted_too_large);
     }
 
     #[tokio::test]
@@ -2488,7 +2734,11 @@ mod tests {
                 let answer = match path {
                     "/auth/logout" => {
                         let body: serde_json::Value = rmp_serde::from_slice(body).unwrap();
-                        let token = body["refresh_token"].as_str().unwrap().to_string();
+                        // Without a refresh token the access token names the session.
+                        let token = match body["refresh_token"].as_str() {
+                            Some(token) => token.to_string(),
+                            None => format!("Bearer {}", bearer.unwrap_or_default()),
+                        };
                         revoking.lock().unwrap().push(token);
                         serde_json::json!({"revoked": true})
                     }
@@ -2707,6 +2957,7 @@ mod tests {
             state.http().clone(),
             session.base,
             Some(session.refresh_token),
+            Some(session.access_token),
         );
         sign_in(state, &mut attempt, session, issued).await
     }
@@ -2945,6 +3196,7 @@ mod tests {
             refresh_token_id: None,
             device_enrollment_token: Some("E0".into()),
             encrypted_master_key_package: rmp_serde::to_vec_named(&package.unwrap()).unwrap(),
+            retry_after_seconds: None,
         }
     }
 
@@ -3058,6 +3310,134 @@ mod tests {
         signout_ends_a_sign_in_whose_request_hangs(Issuing::Browser).await;
     }
 
+    /// What the server answers to the start of a browser sign-in in the tests below.
+    fn browser_start(user_code: &str, verification_uri: &str) -> BrowserLoginStartResponse {
+        BrowserLoginStartResponse {
+            flow_id: Uuid::new_v4(),
+            device_secret: "secret".into(),
+            user_code: user_code.into(),
+            verification_uri: verification_uri.into(),
+            expires_in_seconds: 600,
+            poll_interval_seconds: 2,
+        }
+    }
+
+    /// Starts a browser sign-in against a server that answers `answer`, and returns the
+    /// outcome and what was handed to the system's opener.
+    async fn start_with(
+        answer: &BrowserLoginStartResponse,
+    ) -> (
+        Result<BrowserLoginStartResponse, UiError>,
+        Vec<String>,
+        bool,
+    ) {
+        let server = SessionServer::start();
+        server.answer(
+            "/auth/device-authorization/start",
+            encode_msgpack(answer).unwrap(),
+        );
+        let state = server.state();
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = opened.clone();
+        let started = start_browser_login(&state, move |url| {
+            record.lock().unwrap().push(url.to_string());
+            Ok(())
+        })
+        .await;
+        let pending = state.pending_browser_login.lock().await.is_some();
+        let opened = opened.lock().unwrap().clone();
+        (started, opened, pending)
+    }
+
+    /// The opener of the system takes local programs, shares and any registered scheme:
+    /// only the web app's own page of this sign-in is handed to it.
+    #[tokio::test]
+    async fn a_verification_address_other_than_the_app_page_is_never_opened() {
+        for uri in [
+            "file:///etc/passwd",
+            "smb://evil.example/share",
+            "javascript:alert(1)",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\evil.example\\share",
+            "http://kamori.example/app?device_code=ABCDEF0123",
+            "https://user:pw@kamori.example/app?device_code=ABCDEF0123",
+            "https://kamori.example/other?device_code=ABCDEF0123",
+            "https://kamori.example/app?device_code=FEDCBA3210",
+            "https://kamori.example/app?device_code=ABCDEF0123&next=file:///x",
+            "https://kamori.example/app?device_code=ABCDEF0123#elsewhere",
+            "https://kamori.example/app",
+        ] {
+            let (started, opened, pending) = start_with(&browser_start("ABCDEF0123", uri)).await;
+            assert_code(started, "browser_login_unreadable");
+            assert!(opened.is_empty(), "{uri} was opened");
+            assert!(!pending, "{uri} left a flow");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_page_of_the_sign_in_is_opened_as_parsed() {
+        for (uri, expected) in [
+            (
+                "https://kamori.example/app?device_code=ABCDEF0123",
+                "https://kamori.example/app?device_code=ABCDEF0123",
+            ),
+            (
+                "HTTPS://Kamori.Example:443/app?device_code=ABCDEF0123",
+                "https://kamori.example/app?device_code=ABCDEF0123",
+            ),
+            // A web app on this computer, for development.
+            (
+                "http://127.0.0.1:4173/app?device_code=ABCDEF0123",
+                "http://127.0.0.1:4173/app?device_code=ABCDEF0123",
+            ),
+        ] {
+            let (started, opened, pending) = start_with(&browser_start("ABCDEF0123", uri)).await;
+            assert_eq!(started.unwrap().verification_uri, expected);
+            assert_eq!(opened, [expected]);
+            assert!(pending);
+        }
+    }
+
+    /// The code is shown in the window: only in its own form, never text of the server's.
+    #[tokio::test]
+    async fn a_user_code_not_of_its_form_is_refused() {
+        for code in [
+            "ABCD",
+            "abcdef0123",
+            "ABCDEF01234",
+            "Visit evil",
+            "ABCDEF012\n",
+        ] {
+            let uri = format!("https://kamori.example/app?device_code={code}");
+            let (started, opened, _) = start_with(&browser_start(code, &uri)).await;
+            assert_code(started, "browser_login_unreadable");
+            assert!(opened.is_empty());
+        }
+    }
+
+    /// A server cannot keep the window polling for ever, or every second.
+    #[tokio::test]
+    async fn the_servers_timing_is_clamped() {
+        for ((expires, interval), clamped) in [
+            ((86_400, 0), (900, 2)),
+            ((600, 1), (600, 2)),
+            ((900, 600), (900, 30)),
+            ((300, 5), (300, 5)),
+        ] {
+            let mut answer = browser_start(
+                "ABCDEF0123",
+                "https://kamori.example/app?device_code=ABCDEF0123",
+            );
+            answer.expires_in_seconds = expires;
+            answer.poll_interval_seconds = interval;
+            let started = start_with(&answer).await.0.unwrap();
+            assert_eq!(
+                (started.expires_in_seconds, started.poll_interval_seconds),
+                clamped
+            );
+        }
+    }
+
     /// A browser flow that starts after the sign-out is not one the user still wants.
     #[tokio::test]
     async fn signout_ends_a_browser_login_start_that_hangs() {
@@ -3116,11 +3496,11 @@ mod tests {
     async fn incomplete_browser_login_answer_revokes_the_session() {
         type Change = fn(&mut BrowserLoginPollResponse, Uuid);
         let cases: [(&str, Change, &[&str]); 5] = [
-            // Nothing names the session: `/auth/logout` needs its refresh token.
+            // Its access token names the session.
             (
                 "no refresh token",
                 |answer, _| answer.refresh_token = None,
-                &[],
+                &["Bearer A0"],
             ),
             (
                 "no access token",
@@ -3162,11 +3542,11 @@ mod tests {
     async fn incomplete_password_login_answer_revokes_the_session() {
         type Change = fn(&mut OpaqueSigninFinishResponse);
         let cases: [(&str, Change, &[&str]); 4] = [
-            // Nothing names the session: `/auth/logout` needs its refresh token.
+            // Its access token names the session.
             (
                 "no refresh token",
                 |answer| answer.refresh_token = None,
-                &[],
+                &["Bearer A0"],
             ),
             (
                 "no enrollment",
@@ -3636,7 +4016,7 @@ mod tests {
             totp_continuation_token: Some("continue".into()),
             device_enrollment_token: None,
         };
-        let session = IssuedSession::new(state.http().clone(), &base, None);
+        let session = IssuedSession::new(state.http().clone(), &base, None, None);
         let login = DesktopOpaqueLogin {
             issued: Issued {
                 answer: response,
@@ -3708,11 +4088,10 @@ mod tests {
             flow_id,
             hpke_private_key: Zeroizing::new([42; 32]),
         });
+        // A poll without an answer is no failure of the sign-in: the window asks again.
         let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into());
-        assert_code(
-            within_five_seconds("browser sign-in poll", polled).await,
-            "unavailable",
-        );
+        let polled = within_five_seconds("browser sign-in poll", polled).await;
+        assert_eq!(polled.unwrap().status, "retry");
 
         // Creating a space needs the session's runner, whose requests have the timeouts
         // of `cloud_http_client()` in core. Without one nothing is sent.
@@ -5007,5 +5386,519 @@ mod tests {
         at_once(restore(&state)).await.unwrap_err();
 
         assert_nothing_of_the_session_in_memory(&state).await;
+    }
+
+    // --- A browser sign-in survives server errors; a session without a refresh token
+    // is revoked with its access token. ---
+
+    /// A Kamori error body with `code`.
+    fn kamori_error(code: &str) -> Vec<u8> {
+        rmp_serde::to_vec_named(&serde_json::json!({
+            "code": code, "message": "synthetic", "request_id": "r1",
+        }))
+        .unwrap()
+    }
+
+    /// The attempt of `flow_id` is still there, and the next poll that the server
+    /// approves signs in.
+    async fn approved_after_all(
+        server: &SessionServer,
+        state: &DesktopState,
+        flow_id: Uuid,
+        public_key: &[u8; 32],
+    ) {
+        let pending = state.pending_browser_login.lock().await;
+        assert_eq!(
+            pending.as_ref().map(|pending| pending.flow_id),
+            Some(flow_id)
+        );
+        drop(pending);
+        let path = Issuing::Browser.path();
+        server.heal(path);
+        server.answer(
+            path,
+            encode_msgpack(&browser_answer(flow_id, public_key)).unwrap(),
+        );
+        let polled = poll_browser_login(state, flow_id.to_string(), "secret".into())
+            .await
+            .unwrap();
+        assert_eq!(polled.status, "approved");
+        assert_eq!(state.require_access_token().await.unwrap(), "A0");
+    }
+
+    #[tokio::test]
+    async fn browser_poll_429_keeps_waiting() {
+        // The limiter of the whole server asks for a minute, the one of the attempt for
+        // two seconds. The header rides on the status line of the test server.
+        let cases: [(&'static str, Option<u64>); 3] = [
+            ("429 Too Many Requests\r\nRetry-After: 60", Some(60)),
+            ("429 Too Many Requests\r\nRetry-After: 2", Some(2)),
+            ("429 Too Many Requests", None),
+        ];
+        for (status, retry_after) in cases {
+            let server = SessionServer::start();
+            let state = server.state();
+            let (flow_id, public_key) = browser_flow(&state).await;
+            server.fail(
+                Issuing::Browser.path(),
+                status,
+                kamori_error("rate_limited"),
+            );
+
+            let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into())
+                .await
+                .unwrap();
+
+            assert_eq!(polled.status, "retry", "{status}");
+            assert_eq!(polled.retry_after_seconds, retry_after, "{status}");
+            assert!(state.require_access_token().await.is_err());
+            approved_after_all(&server, &state, flow_id, &public_key).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_poll_503_keeps_waiting() {
+        let cases: [(&'static str, Vec<u8>, Option<u64>); 3] = [
+            (
+                "503 Service Unavailable\r\nRetry-After: 5",
+                kamori_error("server_busy"),
+                Some(5),
+            ),
+            ("502 Bad Gateway", b"<html>proxy</html>".to_vec(), None),
+            (
+                "500 Internal Server Error",
+                kamori_error("internal_error"),
+                None,
+            ),
+        ];
+        for (status, body, retry_after) in cases {
+            let server = SessionServer::start();
+            let state = server.state();
+            let (flow_id, public_key) = browser_flow(&state).await;
+            server.fail(Issuing::Browser.path(), status, body);
+
+            let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into())
+                .await
+                .unwrap();
+
+            assert_eq!(polled.status, "retry", "{status}");
+            assert_eq!(polled.retry_after_seconds, retry_after, "{status}");
+            approved_after_all(&server, &state, flow_id, &public_key).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_poll_refused_connection_keeps_waiting() {
+        let server = SessionServer::start();
+        let state = server.state();
+        let (flow_id, public_key) = browser_flow(&state).await;
+        server.reach.go_away();
+
+        let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into())
+            .await
+            .unwrap();
+
+        assert_eq!(polled.status, "retry");
+        assert_eq!(polled.retry_after_seconds, None);
+        server.reach.come_back();
+        approved_after_all(&server, &state, flow_id, &public_key).await;
+    }
+
+    #[tokio::test]
+    async fn browser_poll_unknown_flow_still_fails() {
+        // The server does not know the attempt, or it has expired; or it refuses it.
+        for (status, code) in [
+            ("401 Unauthorized", "unauthenticated"),
+            ("403 Forbidden", "forbidden"),
+        ] {
+            let server = SessionServer::start();
+            let state = server.state();
+            let (flow_id, _) = browser_flow(&state).await;
+            server.fail(Issuing::Browser.path(), status, kamori_error(code));
+
+            let polled = poll_browser_login(&state, flow_id.to_string(), "secret".into()).await;
+
+            assert_code(polled, code);
+        }
+
+        // An attempt this window did not start is not asked about at all.
+        let server = SessionServer::start();
+        let state = server.state();
+        browser_flow(&state).await;
+        let polled = poll_browser_login(&state, Uuid::new_v4().to_string(), "secret".into()).await;
+        assert!(polled.is_err());
+        assert_eq!(server.count(Issuing::Browser.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_refresh_token_is_revoked_with_its_access_token() {
+        let http = cloud_http_client().unwrap();
+
+        // Revoked at once, when the sign-in fails.
+        let server = SessionServer::start();
+        let issued = IssuedSession::new(http.clone(), &server.base, None, Some("A0"));
+        assert!(issued.revoke().await.unwrap());
+        server.revokes_exactly(&["Bearer A0"]).await;
+
+        // Revoked when it is dropped, as a sign-in that is given up.
+        let server = SessionServer::start();
+        drop(IssuedSession::new(
+            http.clone(),
+            &server.base,
+            None,
+            Some("A1"),
+        ));
+        server.revokes_exactly(&["Bearer A1"]).await;
+
+        // The refresh token names the session when there is one.
+        let server = SessionServer::start();
+        let issued = IssuedSession::new(http.clone(), &server.base, Some("T0"), Some("A0"));
+        assert!(issued.revoke().await.unwrap());
+        server.revokes_exactly(&["T0"]).await;
+
+        // A session that is kept is revoked by neither.
+        let server = SessionServer::start();
+        IssuedSession::new(http.clone(), &server.base, Some("T0"), Some("A0")).keep();
+        IssuedSession::new(http, &server.base, None, Some("A0")).keep();
+        server.revokes_exactly(&[]).await;
+    }
+
+    #[test]
+    fn browser_poll_answer_round_trips_through_msgpack() {
+        // The server's answer has no `retry_after_seconds`.
+        let from_server = encode_msgpack(&serde_json::json!({
+            "status": "pending", "username": null, "access_token": null,
+            "refresh_token": null, "refresh_token_id": null,
+            "device_enrollment_token": null,
+            "encrypted_master_key_package": serde_bytes::ByteBuf::new(),
+        }))
+        .unwrap();
+        let decoded: BrowserLoginPollResponse = decode_msgpack_bytes(&from_server).unwrap();
+        assert_eq!(decoded.status, "pending");
+        assert_eq!(decoded.retry_after_seconds, None);
+
+        let mut retry = decoded;
+        retry.status = "retry".into();
+        retry.retry_after_seconds = Some(30);
+        retry.encrypted_master_key_package = vec![1, 2, 3];
+        let decoded: BrowserLoginPollResponse =
+            decode_msgpack_bytes(&encode_msgpack(&retry).unwrap()).unwrap();
+        assert_eq!(decoded.status, "retry");
+        assert_eq!(decoded.retry_after_seconds, Some(30));
+        assert_eq!(decoded.encrypted_master_key_package, [1, 2, 3]);
+    }
+
+    // --- Reads outside the runner keep the rules of the core's reads. ---
+
+    /// One "second" of the read rules is 50 ms here: headers in 1 s, a body pause of
+    /// at most 1.5 s, a busy server waited out for at least 250 ms.
+    const READ_UNIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+    fn quick_reads() -> ReadTiming {
+        ReadTiming::new(READ_UNIT, || 0.0)
+    }
+
+    type ReadArrivals = std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>;
+
+    /// Answers the n-th request with `replies[n]`, and the last one after that;
+    /// `between` runs between the headers and the body of every answer.
+    fn scripted_reads(
+        replies: Vec<(&'static str, Vec<u8>)>,
+        between: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (String, ReadArrivals) {
+        let arrivals = ReadArrivals::default();
+        let seen = arrivals.clone();
+        let replies = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        let (base, _) = body_server_between(
+            move |_, _, _| {
+                seen.lock().unwrap().push(std::time::Instant::now());
+                let mut replies = replies.lock().unwrap();
+                if replies.len() > 1 {
+                    replies.pop_front().unwrap()
+                } else {
+                    replies.front().unwrap().clone()
+                }
+            },
+            between,
+        );
+        (base, arrivals)
+    }
+
+    fn no_spaces() -> (&'static str, Vec<u8>) {
+        let body = rmp_serde::to_vec_named(&serde_json::json!({"spaces": []})).unwrap();
+        ("200 OK", body)
+    }
+
+    /// `/spaces` read as a sign-in reads it before its runner starts, with a client
+    /// whose own timeout is one second.
+    async fn direct_read(base: &str) -> anyhow::Result<()> {
+        let spaces: ListSpacesResponse =
+            authenticated_get_msgpack(None, &short_client(), &quick_reads(), base, "A0", "/spaces")
+                .await?;
+        assert!(spaces.spaces.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_read_waits_out_a_busy_server() {
+        let busy = ("503 Service Unavailable", kamori_error("server_busy"));
+        let (base, arrivals) = scripted_reads(vec![busy, no_spaces()], |_| {});
+
+        direct_read(&base).await.unwrap();
+
+        let arrivals = arrivals.lock().unwrap();
+        assert_eq!(arrivals.len(), 2);
+        // No `Retry-After`: at least five seconds.
+        assert!(arrivals[1] - arrivals[0] >= READ_UNIT * 5);
+    }
+
+    #[tokio::test]
+    async fn direct_read_gives_up_after_three_busy_answers() {
+        let busy = (
+            "503 Service Unavailable\r\nRetry-After: 5",
+            kamori_error("server_busy"),
+        );
+        let (base, arrivals) = scripted_reads(vec![busy], |_| {});
+
+        let error = direct_read(&base).await.unwrap_err();
+
+        assert_eq!(UiError::from(error).code, "unavailable");
+        assert_eq!(arrivals.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn direct_read_does_not_retry_a_proxy_503() {
+        let proxy = ("503 Service Unavailable", b"<html>proxy</html>".to_vec());
+        let (base, arrivals) = scripted_reads(vec![proxy, no_spaces()], |_| {});
+
+        let error = direct_read(&base).await.unwrap_err();
+
+        assert_eq!(UiError::from(error).code, "unavailable");
+        assert_eq!(arrivals.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_read_gives_a_body_the_servers_deadline() {
+        // The body comes 1.2 s after the headers: past the client's own second, within
+        // the server's deadline.
+        let (base, _) = scripted_reads(vec![no_spaces()], |_| {
+            std::thread::sleep(READ_UNIT * 24);
+        });
+
+        direct_read(&base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_read_cuts_a_stalled_body() {
+        // (Guard.) No byte for longer than the server's idle time.
+        let (base, _) = scripted_reads(vec![no_spaces()], |_| {
+            std::thread::sleep(READ_UNIT * 40);
+        });
+
+        let error = direct_read(&base).await.unwrap_err();
+
+        assert_eq!(UiError::from(error).code, "unavailable");
+    }
+
+    // --- What a sign-out says about the session at the server. ---
+
+    #[tokio::test]
+    async fn logout_401_counts_as_logged_out() {
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        server.fail("/auth/logout", "401 Unauthorized", ended_answer());
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        assert_eq!(result.warning, None);
+        server.assert_signed_out(&state).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_logout_is_not_reported_as_confirmed() {
+        let cases: [(&str, &'static str, Vec<u8>); 4] = [
+            (
+                "5xx",
+                "503 Service Unavailable",
+                kamori_error("unavailable"),
+            ),
+            (
+                "a proxy's 401",
+                "401 Unauthorized",
+                b"<html>login</html>".to_vec(),
+            ),
+            ("403", "403 Forbidden", kamori_error("forbidden")),
+            (
+                "a proxy's page",
+                "502 Bad Gateway",
+                b"<html>proxy</html>".to_vec(),
+            ),
+        ];
+        for (case, status, body) in cases {
+            let server = SessionServer::start();
+            let state = server.state();
+            server.sign_in(&state, "alice", "T0").await;
+            server.fail("/auth/logout", status, body);
+
+            let result = sign_out(&state).await.unwrap();
+
+            assert!(result.server_not_confirmed, "{case}");
+            server.assert_signed_out(&state).await;
+            assert!(state.cache_path().exists(), "{case}: the cache stays");
+        }
+
+        // No connection at all.
+        let server = SessionServer::start();
+        let state = server.state();
+        server.sign_in(&state, "alice", "T0").await;
+        server.reach.go_away();
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(result.server_not_confirmed, "no connection");
+        server.assert_signed_out(&state).await;
+        assert!(
+            state.cache_path().exists(),
+            "no connection: the cache stays"
+        );
+    }
+
+    // --- A sign-out the server did not confirm is tried again while Kamori is open. ---
+
+    /// A server whose sign-out fails with `503` until a test says otherwise, and a
+    /// window that tries again every 20 ms.
+    async fn unconfirmed_sign_out() -> (SessionServer, DesktopState) {
+        let server = SessionServer::start();
+        let state = server.state();
+        state.set_logout_retry_delays(&[std::time::Duration::from_millis(20); 3]);
+        server.sign_in(&state, "alice", "T0").await;
+        server.fail(
+            "/auth/logout",
+            "503 Service Unavailable",
+            kamori_error("unavailable"),
+        );
+        let result = sign_out(&state).await.unwrap();
+        assert!(result.server_not_confirmed);
+        (server, state)
+    }
+
+    /// Waits for the retries of the test to have run out.
+    async fn after_the_retries() {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_sign_out_is_tried_again_while_kamori_is_open() {
+        let (server, state) = unconfirmed_sign_out().await;
+        server.heal("/auth/logout");
+
+        server.revokes_exactly(&["T0"]).await;
+        // The token was only in memory: the keychain never had it again.
+        assert_eq!(
+            super::super::common::load_refresh_token_secure(&server.base).unwrap(),
+            None
+        );
+        server.assert_signed_out(&state).await;
+    }
+
+    #[tokio::test]
+    async fn the_retries_stop_at_kamoris_answer() {
+        let (server, _state) = unconfirmed_sign_out().await;
+        server.fail("/auth/logout", "401 Unauthorized", ended_answer());
+
+        after_the_retries().await;
+
+        assert_eq!(server.count("/auth/logout"), 2);
+    }
+
+    #[tokio::test]
+    async fn the_retries_end_after_their_schedule() {
+        let (server, _state) = unconfirmed_sign_out().await;
+
+        after_the_retries().await;
+
+        // The sign-out and three tries more.
+        assert_eq!(server.count("/auth/logout"), 4);
+    }
+
+    #[tokio::test]
+    async fn the_retries_stop_when_kamori_quits() {
+        let (server, state) = unconfirmed_sign_out().await;
+
+        state.abort_logout_retries();
+        after_the_retries().await;
+
+        assert_eq!(server.count("/auth/logout"), 1);
+    }
+
+    // --- A logout whose refresh token is not in hand. ---
+
+    #[tokio::test]
+    async fn a_logout_whose_refresh_token_cannot_be_read_is_not_confirmed() {
+        use super::super::common::fail_next_refresh_token_call;
+
+        // A window whose restore was given up: the session is only in the keychain,
+        // and the keychain cannot be read. Nothing names the session at the server.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        fail_next_refresh_token_call(&server.base);
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(result.server_not_confirmed);
+        server.revokes_exactly(&[]).await;
+        server.assert_signed_out(&state).await;
+        assert!(state.cache_path().exists(), "the cache stays");
+
+        // The access token in memory ends the session in its place.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        *state.access_token.write().await = Some("A0".into());
+        fail_next_refresh_token_call(&server.base);
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        server.revokes_exactly(&["Bearer A0"]).await;
+        server.assert_signed_out(&state).await;
+
+        // An access token the server refuses: its 401 says nothing about the session
+        // that the unread refresh token may still hold.
+        let server = SessionServer::start();
+        let state = server.signed_in_before().await;
+        *state.access_token.write().await = Some("A9".into());
+        server.expire("A9");
+        fail_next_refresh_token_call(&server.base);
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(result.server_not_confirmed);
+        server.assert_signed_out(&state).await;
+    }
+
+    #[tokio::test]
+    async fn a_logout_without_a_refresh_token_is_revoked_with_the_access_token() {
+        // A session that never had a refresh token: its access token names it.
+        let server = SessionServer::start();
+        let state = server.state();
+        *state.access_token.write().await = Some("A0".into());
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        server.revokes_exactly(&["Bearer A0"]).await;
+
+        // Kamori's 401: the session is over already.
+        let server = SessionServer::start();
+        let state = server.state();
+        *state.access_token.write().await = Some("A9".into());
+        server.expire("A9");
+
+        let result = sign_out(&state).await.unwrap();
+
+        assert!(!result.server_not_confirmed);
+        server.revokes_exactly(&[]).await;
     }
 }

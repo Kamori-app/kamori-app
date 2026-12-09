@@ -19,9 +19,14 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const pending = new Map<string, { resolve: (value?: any) => void; reject: (error: IpcFailure) => void }>();
   const holds = new Set<string>();
   if (startFailure) failures.set("restore_session", startFailure);
-  let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4 }];
+  let collections = [{ id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: false, unsnapshotted_too_large: false }];
   let spaceStates: any[] = [];
   let heldEdits: any[] = [];
+  // The answers of the next browser polls, in order; then `pending`.
+  let pollAnswers: any[] = [];
+  let logoutAnswer: any = { server_session_revoked: false, server_not_confirmed: false };
+  // The page of the browser sign-in, as the desktop has checked it.
+  let startUri = "https://kamori.app/app?device_code=KMR-123";
   await page.exposeFunction("uiIpc", async (call: Call) => {
     calls.push(call);
     if (failures.has(call.command)) throw failure(failures.get(call.command)!);
@@ -31,9 +36,13 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "restore_session": return restored;
       case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
-      case "browser_login_start": return { flow_id: "flow-1", device_secret: "synthetic-secret", user_code: "KMR-123", verification_uri: "https://kamori.app/device", expires_in_seconds: 600, poll_interval_seconds: 1 };
-      case "browser_login_poll": return { status: "pending" };
-      case "logout": restored = false; running = false; return { server_session_revoked: false };
+      case "browser_login_start": return { flow_id: "flow-1", device_secret: "synthetic-secret", user_code: "KMR-123", verification_uri: startUri, expires_in_seconds: 600, poll_interval_seconds: 1 };
+      case "browser_login_poll": {
+        const answer = pollAnswers.shift() ?? { status: "pending" };
+        if (answer.status === "approved") restored = true;
+        return answer;
+      }
+      case "logout": restored = false; running = false; return logoutAnswer;
       case "dashboard_snapshot": return { signed_in: restored, server: { running, bind_addr: "127.0.0.1:8181" }, collections_total: collections.length, synced_items_total: 4, sync_problem: syncProblem };
       case "start_local_server": running = true; return { running, bind_addr: "127.0.0.1:8181" };
       case "stop_local_server": running = false; return { running, bind_addr: "127.0.0.1:8181" };
@@ -44,7 +53,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "discard_edit": {
         const edit = heldEdits.find(one => one.operation_id === call.payload.operationId);
         // As the core: a chain that differs from what the user confirmed stays whole.
-        if (edit && edit.dependents !== call.payload.expectedDependents) {
+        if (edit && edit.chain_digest !== call.payload.expectedChain) {
           throw failure({ code: "edit_changed", message: "the edit changed and was not discarded" });
         }
         heldEdits = heldEdits.filter(one => one !== edit);
@@ -52,7 +61,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       }
       case "list_collections": return collections;
       case "create_collection": {
-        const collection = { id: "space-2", name: call.payload.name, synced_items: 0 };
+        const collection = { id: "space-2", name: call.payload.name, synced_items: 0, unsnapshotted: false, unsnapshotted_too_large: false };
         collections = [...collections, collection]; return collection;
       }
       default: throw new Error(`Unexpected IPC ${call.command}`);
@@ -65,7 +74,11 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const endSession = () => { restored = false; running = false; syncProblem = "session_ended"; };
   const setStates = (next: any[]) => { spaceStates = next; };
   const setHeld = (next: any[]) => { heldEdits = next; };
-  return { calls, failures, holds, pending, endSession, setStates, setHeld };
+  const setCollections = (next: typeof collections) => { collections = next; };
+  const setPolls = (next: any[]) => { pollAnswers = next; };
+  const setLogout = (next: any) => { logoutAnswer = next; };
+  const setStartUri = (next: string) => { startUri = next; };
+  return { calls, failures, holds, pending, endSession, setStates, setHeld, setCollections, setPolls, setLogout, setStartUri };
 }
 
 test("desktop is sign-in-only, blocks blank credentials, and recovers after a rejected sign-in", async ({ page }) => {
@@ -127,6 +140,69 @@ test("restored desktop preserves cached controls through offline sync failure an
     { command: "apply_window_preferences", payload: { closeBehavior: "quit", showTrayIcon: false } },
   ]);
 });
+
+for (const [language, words] of [
+  ["en", "nothing was deleted"],
+  ["ru", "ничего не удалено"],
+] as const) {
+  test(`a space whose member was removed without snapshots says so in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.setCollections([
+      { id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: true, unsnapshotted_too_large: false },
+      { id: "space-3", name: "Whole", synced_items: 1, unsnapshotted: false, unsnapshotted_too_large: false },
+    ]);
+    await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
+    const notices = page.getByTestId("space-unsnapshotted");
+    await expect(notices).toHaveCount(1);
+    await expect(notices).toContainText(words);
+  });
+}
+
+for (const [language, words] of [
+  ["en", "too large for one key change"],
+  ["ru", "слишком велико для одной смены ключей"],
+] as const) {
+  test(`a space too large for one key change says why in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.setCollections([
+      { id: "space-1", name: "Cached personal", synced_items: 4, unsnapshotted: true, unsnapshotted_too_large: true },
+    ]);
+    await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
+    const notice = page.getByTestId("space-unsnapshotted");
+    await expect(notice).toContainText(words);
+    await expect(notice).toContainText(language === "ru" ? "ничего не удалено" : "nothing was deleted");
+  });
+}
+
+for (const [language, words] of [
+  ["en", "This account already owns as many spaces as the server allows, counting those in the trash."],
+  ["ru", "У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине."],
+] as const) {
+  test(`space_limit_reached on a new space has a phrase in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.failures.set("create_collection", { code: "space_limit_reached", message: "the server refused the request: space_limit_reached" });
+    await page.getByRole("button", { name: language === "ru" ? "Пространства" : "Spaces", exact: true }).click();
+    await page.getByPlaceholder(language === "ru" ? "Личное" : "Personal", { exact: true }).fill("Work");
+    await page.getByRole("button", { name: language === "ru" ? "Создать пространство" : "Create space", exact: true }).click();
+    await expect(page.getByText(words, { exact: true })).toBeVisible();
+  });
+}
+
+for (const [language, words] of [
+  ["en", "Sign-in failed: The server's answer to the browser sign-in cannot be read. Nothing was opened. Check the Kamori service address."],
+  ["ru", "Не удалось войти: Ответ сервера на вход через браузер не читается. Ничего не открыто. Проверьте адрес сервиса Kamori."],
+] as const) {
+  test(`a browser sign-in the server answers oddly says so in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    ipc.failures.set("browser_login_start", { code: "browser_login_unreadable", message: "the server's answer to the browser sign-in cannot be read" });
+    await page.getByRole("button", { name: language === "ru" ? "Продолжить в браузере" : "Continue in browser", exact: true }).click();
+    await expect(page.getByText(words, { exact: true })).toBeVisible();
+  });
+}
 
 test("desktop space creation rejects whitespace and sends a trimmed name before refreshing the visible list", async ({ page }) => {
   const ipc = await desktop(page, true);
@@ -347,6 +423,106 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
   });
 }
 
+for (const [language, words] of [
+  ["en", { browser: "Continue in browser", host: "The page opens at approve.example.net:8443: sign in there only if this is your Kamori address.", waiting: "No connection to the server, still waiting for the approval." }],
+  ["ru", { browser: "Продолжить в браузере", host: "Страница открывается на approve.example.net:8443: входите там, только если это ваш адрес Kamori.", waiting: "Нет связи с сервером, продолжаем ждать подтверждения." }],
+] as const) {
+  test(`a browser sign-in names the host of its page next to the code in ${language}`, async ({ page }) => {
+    await page.clock.install();
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    ipc.setStartUri("https://approve.example.net:8443/app?device_code=KMR-123");
+    ipc.setPolls([{ status: "retry", retry_after_seconds: 5 }]);
+    await page.getByRole("button", { name: words.browser, exact: true }).click();
+    await expect(page.getByText(words.host, { exact: false })).toBeVisible();
+    // While the desktop waits without a connection, the host stays next to the code.
+    await page.clock.runFor(1_000);
+    await expect(page.getByText(words.waiting, { exact: false })).toBeVisible();
+    await expect(page.getByText(words.host, { exact: false })).toBeVisible();
+  });
+}
+
+test("browser sign-in keeps waiting through 429, 503 and a dropped connection", async ({ page }) => {
+  await page.clock.install();
+  const ipc = await desktop(page);
+  // The desktop answers `retry` for a poll the server did not answer, with its `Retry-After`.
+  ipc.setPolls([
+    { status: "retry", retry_after_seconds: 60 }, // 429 of the whole server: 30 s at most
+    { status: "retry", retry_after_seconds: 5 }, // 503 server_busy
+    { status: "retry", retry_after_seconds: null }, // a dropped connection: the poll interval
+    { status: "approved" },
+  ]);
+  const polls = () => ipc.calls.filter(c => c.command === "browser_login_poll").length;
+  const waiting = "No connection to the server, still waiting for the approval.";
+  await page.getByRole("button", { name: "Continue in browser", exact: true }).click();
+  await expect(page.getByText("Approve code KMR-123 in the browser.", { exact: false })).toBeVisible();
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(1);
+  // Not a failure: the attempt goes on, and the code to approve stays on the page.
+  await expect(page.getByText(waiting, { exact: false })).toBeVisible();
+  await expect(page.getByText("Approve code KMR-123 in the browser.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Sign-in failed", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Stop signing in", exact: true })).toBeVisible();
+  await page.clock.runFor(29_000);
+  expect(polls()).toBe(1);
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(2);
+  await page.clock.runFor(4_000);
+  expect(polls()).toBe(2);
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(3);
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(4);
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+  await expect(page.getByText("Signed in through your browser.", { exact: true })).toBeVisible();
+  expect(ipc.calls.filter(c => c.command === "browser_login_start")).toHaveLength(1);
+});
+
+test("browser sign-in says it keeps waiting in Russian as well", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+  const ipc = await desktop(page);
+  ipc.setPolls([{ status: "retry", retry_after_seconds: 5 }]);
+  const polls = () => ipc.calls.filter(c => c.command === "browser_login_poll").length;
+  await page.getByRole("button", { name: "Продолжить в браузере", exact: true }).click();
+  await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
+  await page.clock.runFor(1_000);
+  await expect.poll(polls).toBe(1);
+  await expect(page.getByText("Нет связи с сервером, продолжаем ждать подтверждения.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
+  // The next poll that the server answers shows the code alone again.
+  await page.clock.runFor(5_000);
+  await expect.poll(polls).toBe(2);
+  await expect(page.getByText("Нет связи с сервером", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("Подтвердите код KMR-123 в браузере", { exact: false })).toBeVisible();
+});
+
+for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
+  test(`a logout the server did not confirm says so in ${language}`, async ({ page }) => {
+    if (ru) await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page, true);
+    ipc.setLogout({ server_session_revoked: false, server_not_confirmed: true, warning: null });
+    await page.getByRole("button", { name: ru ? "Выйти" : "Log out", exact: true }).click();
+    await expect(page.getByRole("heading", { name: ru ? "Вход" : "Sign in", exact: true })).toBeVisible();
+    await expect(page.getByText(ru
+      ? "Выход выполнен на этом устройстве, но сервер его не подтвердил. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori."
+      : "Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.", { exact: true })).toBeVisible();
+  });
+}
+
+test("a confirmed logout says so, and a local warning is still shown", async ({ page }) => {
+  const ipc = await desktop(page, true);
+  await page.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(page.getByText("Logged out and revoked this server session.", { exact: true })).toBeVisible();
+  await page.locator("form input").nth(0).fill("alice");
+  await page.locator("form input").nth(1).fill("synthetic-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
+  ipc.setLogout({ server_session_revoked: false, server_not_confirmed: true, warning: "Synthetic keychain warning" });
+  await page.getByRole("button", { name: "Log out", exact: true }).click();
+  await expect(page.getByText("Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app. Synthetic keychain warning", { exact: true })).toBeVisible();
+});
+
 test("a restore without a network shows the dashboard and says that there is no network", async ({ page }) => {
   await desktop(page, true, true, undefined, "offline");
   await expect(page.getByRole("heading", { name: "Desktop control center" })).toBeVisible();
@@ -384,9 +560,11 @@ const space = (over: Record<string, unknown> = {}) => ({
   space_id: "space-1", name: "Family", available: true, read_only: false, synced_at_ms: SYNCED_AT,
   stopped: null, pending: 0, blocked: 0, waiting_for_keys: 0, ...over,
 });
+// The chain digest stands for the dependent edits; here it follows their number.
 const heldEdit = (over: Record<string, unknown> = {}) => ({
   space_id: "space-1", space_name: "Family", operation_id: "op-1", title: "Milk", deletes_item: false,
-  state: "blocked", reason_code: "space_read_only", dependents: 0, ...over,
+  state: "blocked", reason_code: "space_read_only", dependents: 0,
+  chain_digest: `chain-${(over.dependents as number | undefined) ?? 0}`, ...over,
 });
 const openStates = async (page: Page, ru = false) => {
   await page.getByRole("button", { name: ru ? "Состояние пространств" : "Space states", exact: true }).click();
@@ -449,6 +627,7 @@ test("every stop reason has its own words in both languages", async ({ page }) =
     access_lost: ["Access to the space was removed", "Доступ к пространству закрыт"], space_trashed: ["The space is in the trash", "Пространство в корзине"],
     missing_key: ["The key of the space is missing", "Нет ключа пространства"], invalid_history: ["The history of the space cannot be verified", "Историю пространства не удаётся проверить"],
     storage: ["Local data could not be read or written", "Не удалось прочитать или записать локальные данные"],
+    read_too_slow: ["The connection is too slow for an entry of this space", "Соединение слишком медленное для записи этого пространства"],
   };
   const ipc = await desktop(page, true, true);
   ipc.setStates(Object.keys(reasons).map(code => space({ space_id: code, name: `Space ${code}`, stopped: code })));
@@ -528,7 +707,7 @@ test("deleting an edit asks first, names the dependent edits and defaults to Can
   await remove.click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete edit", exact: true }).click();
   await expect(page.getByText("No edits are held", { exact: true })).toBeVisible();
-  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedDependents: 2 } }]);
+  expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([{ command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedChain: "chain-2" } }]);
 });
 
 for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
@@ -552,8 +731,8 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
     await expect(dialog.getByRole("button", { name: ru ? "Отмена" : "Cancel", exact: true })).toBeFocused();
     await dialog.getByRole("button", { name: deleteEdit, exact: true }).click();
     await expect(page.getByText(ru ? "Задержанных правок нет" : "No edits are held", { exact: true })).toBeVisible();
-    expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual([1, 2].map(expectedDependents => (
-      { command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedDependents } })));
+    expect(ipc.calls.filter(c => c.command === "discard_edit")).toEqual(["chain-1", "chain-2"].map(expectedChain => (
+      { command: "discard_edit", payload: { spaceId: "space-1", operationId: "op-1", expectedChain } })));
   });
 }
 

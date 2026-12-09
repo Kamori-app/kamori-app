@@ -21,6 +21,40 @@ class AppLocalizations {
       _copy['en']![key] ??
       key;
 
+  /// The phrase keys the app puts into an error in place of text. Only these are put
+  /// into words: a line of raw error text that happens to equal another key (`ok`,
+  /// `retry`) stays as it is.
+  static const errorKeys = <String>{
+    'earlierSessionNotEnded',
+    'logoutNotConfirmed',
+    'spaceLimitReached',
+    'inviteQuotaExceeded',
+    'inviteTooLarge',
+    'rotationRefused',
+    'rotationConflict',
+    'rotationUnconfirmed',
+    'projection.contactsUnavailable',
+    'projection.contactsPermission',
+    'projection.noLocalCalendarSource',
+    'projection.calendarNotLocal',
+    'projection.calendarPaused',
+    'projection.calendarCreateFailed',
+  };
+
+  /// An error as the app keeps it: error keys and raw text, one per line. A line that
+  /// is one of [errorKeys] is put into words, and so is `serverRefused:<code>` with a
+  /// code of Kamori's form; every other line stays as it is.
+  String message(String error) => error.split('\n').map((line) {
+        if (errorKeys.contains(line)) return text(line);
+        final refused = _serverRefused.firstMatch(line);
+        if (refused != null) {
+          return format('serverRefused', {'code': refused[1]!});
+        }
+        return line;
+      }).join('\n');
+
+  static final _serverRefused = RegExp(r'^serverRefused:([a-z0-9_]{1,64})$');
+
   /// Fills `{name}` marks in a text.
   String format(String key, Map<String, Object> values) {
     var result = text(key);
@@ -287,6 +321,26 @@ class AppLocalizations {
       'validEventRange': 'Choose a start and an end later than the start.',
       'saveFailed':
           'The item could not be saved. Review the error above and try again.',
+      'spaceFull':
+          'This space is almost out of room: items cannot be created or changed, only deleted. Deleting does not free any room. The owner of the server can make room by raising the limit; new items can be created in a new space.',
+      'ownerStorageFull':
+          'The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.',
+      'inviteQuotaExceeded':
+          'Nobody can be invited: this space is almost out of room. Every invite writes a copy of all items.',
+      'inviteTooLarge':
+          'Nobody can be invited: this space is too large for a new member to be added in this version. Its items and members are unchanged.',
+      'serverRefused': 'Kamori could not finish this ({code}).',
+      'rotationRefused': 'The server refused the key change.',
+      'rotationConflict':
+          'The space changed during the key change. Try again later.',
+      'rotationUnconfirmed':
+          'The server did not confirm the key change. Sync and try again.',
+      'spaceLimitReached':
+          'This account already owns as many spaces as the server allows, counting those in the trash.',
+      'unsnapshottedNotice':
+          'A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.',
+      'unsnapshottedTooLargeNotice':
+          'A member was removed without a copy of the items: the space is too large for one key change. Devices connected later do not see the older items yet, and nobody can be invited in this version; nothing was deleted.',
       'emptyTasks':
           'No open tasks. Create one with a due time, priority, or DAV reminder metadata.',
       'emptyEvents': 'No events on this date. Tap New item to schedule one.',
@@ -311,6 +365,12 @@ class AppLocalizations {
       'stopReason.invalid_history':
           'The history of the space cannot be verified',
       'stopReason.storage': 'Local data could not be read or written',
+      'stopReason.read_too_slow':
+          'The connection is too slow for an entry of this space; Kamori tries again later',
+      'logoutNotConfirmed':
+          'Signed out on this device, but the server did not confirm it. Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.',
+      'earlierSessionNotEnded':
+          'The server did not confirm the end of an earlier session on this phone. Kamori ends it the next time the app starts and the server answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.',
       'heldEditsTitle': 'Edits not sent',
       'heldEditsEmpty': 'No edits are held',
       'heldEditChange': 'Change',
@@ -340,6 +400,8 @@ class AppLocalizations {
           'One more edit made from it will be deleted too.',
       'deleteEditDependents_other':
           '{n} more edits made from it will be deleted too.',
+      'deleteEditChanged':
+          'Nothing was deleted: the edits made from it changed while you decided. Check what will be deleted now.',
     },
     'ru': {
       'registration':
@@ -568,6 +630,26 @@ class AppLocalizations {
       'validEventRange': 'Выберите начало и окончание позже начала.',
       'saveFailed':
           'Не удалось сохранить элемент. Проверьте ошибку выше и повторите.',
+      'spaceFull':
+          'В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. Удаление место не освобождает. Место освободит владелец сервера, подняв предел; новые элементы можно создавать в новом пространстве.',
+      'ownerStorageFull':
+          'У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.',
+      'inviteQuotaExceeded':
+          'Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов.',
+      'inviteTooLarge':
+          'Пригласить нельзя: пространство слишком велико, чтобы добавить нового участника в этой версии. Его элементы и участники не изменились.',
+      'serverRefused': 'Kamori не удалось выполнить это действие ({code}).',
+      'rotationRefused': 'Сервер отклонил смену ключей.',
+      'rotationConflict':
+          'Пространство изменилось во время смены ключей. Повторите позже.',
+      'rotationUnconfirmed':
+          'Смена ключей не подтверждена сервером. Синхронизируйте и повторите.',
+      'spaceLimitReached':
+          'У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине.',
+      'unsnapshottedNotice':
+          'Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.',
+      'unsnapshottedTooLargeNotice':
+          'Участник удалён без копии элементов: пространство слишком велико для одной смены ключей. Устройства, подключённые позже, пока не увидят старые элементы, а пригласить в него в этой версии нельзя; ничего не удалено.',
       'emptyTasks':
           'Открытых задач нет. Создайте задачу со сроком, приоритетом или напоминанием для DAV.',
       'emptyEvents':
@@ -594,6 +676,12 @@ class AppLocalizations {
       'stopReason.invalid_history': 'Историю пространства не удаётся проверить',
       'stopReason.storage':
           'Не удалось прочитать или записать локальные данные',
+      'stopReason.read_too_slow':
+          'Соединение слишком медленное для записи этого пространства; Kamori повторит попытку позже',
+      'logoutNotConfirmed':
+          'Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.',
+      'earlierSessionNotEnded':
+          'Сервер не подтвердил завершение прежнего сеанса на этом телефоне. Kamori завершит его при следующем запуске приложения, когда сервер ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.',
       'heldEditsTitle': 'Неотправленные правки',
       'heldEditsEmpty': 'Задержанных правок нет',
       'heldEditChange': 'Изменение',
@@ -626,6 +714,8 @@ class AppLocalizations {
           'Вместе с ней будут удалены ещё {n} правки, сделанные на её основе.',
       'deleteEditDependents_many':
           'Вместе с ней будут удалены ещё {n} правок, сделанных на её основе.',
+      'deleteEditChanged':
+          'Ничего не удалено: правки, сделанные на её основе, изменились, пока вы решали. Проверьте, что будет удалено теперь.',
     },
   };
 }

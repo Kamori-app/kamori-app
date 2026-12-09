@@ -43,6 +43,7 @@
     import Modal from "#lib/components/ui/Modal.svelte";
     import LocaleSwitch from "#lib/components/LocaleSwitch.svelte";
     import { locale } from "#lib/i18n.ts";
+    import { engineErrorText } from "#lib/sync/engineText.ts";
     import { notify } from "#lib/stores/notifications.ts";
     import {
         buildDefaultPasskeyLabel,
@@ -1174,7 +1175,8 @@
                     : localized("Ownership transfer declined.", "Передача владения отклонена."),
             );
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            // A refusal is said by its code (`space_limit_reached` among them), never in the server's words.
+            const message = engineErrorText(error, $locale === "ru" ? "ru" : "en");
             setNotice(`${localized("Unable to resolve ownership offer", "Не удалось обработать предложение владения")}: ${message}`);
         } finally {
             clearBusyAction();
@@ -1334,6 +1336,10 @@
         // A cookie-backed session can exist while the local vault is locked.
         // Revoke it on the old origin before switching; an unreachable old
         // origin must not trap the user in a broken configuration.
+        // Unlike an explicit log out (`signOutOfAccount`), every failure here is
+        // swallowed on purpose and nothing is said: this browser leaves the old
+        // server, so a session it did not confirm ending stays there until it
+        // expires, and no pending logout follows it to the new address.
         await cloudApi.logout($appState.cloudBaseUrl, "").catch(() => undefined);
         tokenStore.clear();
         lockWebVault();

@@ -8,8 +8,8 @@
   import LocaleSwitch from './LocaleSwitch.svelte';
 
   const copies = {
-    en: { dashboard: 'Dashboard', collections: 'Spaces', source: 'License', logout: 'Log out', loggedOut: 'Logged out and revoked this server session.', general: (code: string) => `Something went wrong (code ${code}).` },
-    ru: { dashboard: 'Обзор', collections: 'Пространства', source: 'Лицензия', logout: 'Выйти', loggedOut: 'Вы вышли, серверная сессия отозвана.', general: (code: string) => `Что-то пошло не так (код ${code}).` },
+    en: { dashboard: 'Dashboard', collections: 'Spaces', source: 'License', logout: 'Log out', loggedOut: 'Logged out and revoked this server session.', notConfirmed: 'Logged out on this device, but the server did not confirm it. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.', general: (code: string) => `Something went wrong (code ${code}).` },
+    ru: { dashboard: 'Обзор', collections: 'Пространства', source: 'Лицензия', logout: 'Выйти', loggedOut: 'Вы вышли, серверная сессия отозвана.', notConfirmed: 'Выход выполнен на этом устройстве, но сервер его не подтвердил. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.', general: (code: string) => `Что-то пошло не так (код ${code}).` },
   } as const;
   $: copy = copies[$locale];
 
@@ -29,7 +29,9 @@
     licenseError = '';
     try {
       const result = await api.logout();
-      loginNotice.set(result.warning ?? copy.loggedOut);
+      // Signed out on this computer in any case; the notice blocks nothing.
+      const said = [result.server_not_confirmed ? copy.notConfirmed : '', result.warning ?? ''].filter(Boolean);
+      loginNotice.set(said.length ? said.join(' ') : copy.loggedOut);
       navigate('/login');
     } catch (error) {
       licenseError = describeError(error, {}, copy.general);

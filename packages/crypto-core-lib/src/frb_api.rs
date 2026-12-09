@@ -320,15 +320,21 @@ pub async fn mobile_release_blocked_edits(
 }
 
 /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
+///
+/// `shown_chain` is the `chain_digest` of the held edit the user confirmed: the edits
+/// made from it. If the chain is another one now, even of the same size, nothing is
+/// deleted and the error starts with `edit_changed:`: the app reads the edits again
+/// and asks with what it then shows.
 #[flutter_rust_bridge::frb]
 pub async fn mobile_discard_blocked_edit(
     session: crate::frb_generated::RustOpaque<MobileSessionLease>,
     space_id: String,
     operation_id: String,
+    shown_chain: String,
 ) -> Result<u32, String> {
     with_mobile_session(
         session,
-        bridge::mobile_discard_blocked_edit_impl(space_id, operation_id),
+        bridge::mobile_discard_blocked_edit_impl(space_id, operation_id, shown_chain),
     )
     .await?
 }
@@ -531,4 +537,10 @@ mod session_lease_tests {
 #[allow(clippy::disallowed_methods)]
 mod credential_tests {
     include!("frb_api/credential_tests.rs");
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod rotation_flow_tests {
+    include!("frb_api/rotation_flow_tests.rs");
 }

@@ -7,6 +7,7 @@ import { deriveAccountRecoveryKeypair, encryptVaultBytes } from "../../../apps/w
 import { appState } from "../../../apps/web-frontend/src/lib/stores/app";
 import { tokenStore } from "../../../apps/web-frontend/src/lib/auth/tokenStore";
 import { notificationStore } from "../../../apps/web-frontend/src/lib/stores/notifications";
+import { setLocale } from "../../../apps/web-frontend/src/lib/i18n";
 window.inviteUi = {
   async start(space) {
     const masterKey = new Uint8Array(32).fill(7);
@@ -23,5 +24,6 @@ window.inviteUi = {
     return seed;
   },
   mount() { mount(AppWorkspace, { target: document.body, props: { view: "sharing" } }); },
+  locale(value) { setLocale(value); },
 };
 notificationStore.subscribe(value => { window.inviteUi.notifications = value; });

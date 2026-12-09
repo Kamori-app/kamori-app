@@ -151,6 +151,36 @@ void main() {
     expect(bridge.loginCalls, 2);
   });
 
+  test('space_full has a phrase', () {
+    expect(
+      const AppLocalizations(Locale('ru')).text('spaceFull'),
+      'В этом пространстве почти не осталось места: создавать и менять '
+      'элементы нельзя, удалять можно. Удаление место не освобождает. Место '
+      'освободит владелец сервера, подняв предел; новые элементы можно '
+      'создавать в новом пространстве.',
+    );
+    expect(
+      const AppLocalizations(Locale('en')).text('spaceFull'),
+      'This space is almost out of room: items cannot be created or changed, '
+      'only deleted. Deleting does not free any room. The owner of the server '
+      'can make room by raising the limit; new items can be created in a new '
+      'space.',
+    );
+  });
+
+  test('owner_storage_full has a phrase', () {
+    expect(
+      const AppLocalizations(Locale('ru')).text('ownerStorageFull'),
+      'У владельца пространства кончается место: создавать и менять элементы '
+      'нельзя, удалять можно. Сообщите владельцу.',
+    );
+    expect(
+      const AppLocalizations(Locale('en')).text('ownerStorageFull'),
+      'The owner of this space is running out of room: items cannot be '
+      'created or changed, only deleted. Let the owner know.',
+    );
+  });
+
   test('locale resolution supports Russian and falls back to English', () {
     expect(
         AppLocalizations.resolve(const Locale('ru', 'RU')).languageCode, 'ru');

@@ -24,7 +24,7 @@ export const seal_operation_envelope: (a: number, b: number, c: number, d: numbe
 export const unwrap_account_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const webengine_close: (a: number) => any;
 export const webengine_deleteItem: (a: number, b: number, c: number, d: any, e: number, f: number) => any;
-export const webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+export const webengine_discardBlockedEdit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
 export const webengine_heldEdits: (a: number) => any;
 export const webengine_holdEditsOfMissingSpaces: (a: number, b: any) => any;
 export const webengine_itemCounts: (a: number) => any;
@@ -43,6 +43,7 @@ export const webengine_setAsideUnreadable: (a: any) => any;
 export const webengine_signOut: (a: number) => any;
 export const webengine_spaceCursor: (a: number, b: number, c: number) => any;
 export const webengine_spaceStatuses: (a: number) => any;
+export const webengine_spaceStorage: (a: number, b: number, c: number) => any;
 export const webengine_syncSpace: (a: number, b: number, c: number) => any;
 export const webengine_syncSpaces: (a: number) => any;
 export const webengine_unregisterSpaceKey: (a: number, b: number, c: number) => any;

@@ -156,6 +156,42 @@ pub struct NotApproved;
 #[error("the deleted item's contents are not on this device and cannot be restored")]
 pub struct NothingToRestore;
 
+/// A save is refused before anything is written: the space's log is at its soft limit
+/// (counting what waits to be sent), or the owner's account is. Deletions are still
+/// accepted. The text starts with the code, because the phone reads only the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SpaceFull {
+    #[error(
+        "space_full: the space is almost out of room: items cannot be created or changed, only deleted"
+    )]
+    Space,
+    #[error(
+        "owner_storage_full: the space owner's account is almost out of room: items cannot be created or changed, only deleted"
+    )]
+    OwnerAccount,
+}
+
+impl SpaceFull {
+    /// The code of the engine protocol.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Space => "space_full",
+            Self::OwnerAccount => "owner_storage_full",
+        }
+    }
+}
+
+/// What the server last said about a space's log, in an answer of `/operations`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceStorage {
+    pub space_used: u64,
+    pub space_soft: u64,
+    /// The owner's account: `ok`, `soft` or `hard`.
+    pub account_state: String,
+    /// When the answer arrived.
+    pub updated_at_ms: i64,
+}
+
 /// What a first-party client is told about an error of the runner: the code of the
 /// engine protocol, and for [`EditChanged`] its counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +222,8 @@ pub fn error_code(error: &anyhow::Error) -> Option<ErrorCode> {
         plain("not_approved")
     } else if find::<NothingToRestore>(error).is_some() {
         plain("not_restorable")
+    } else if let Some(full) = find::<SpaceFull>(error) {
+        plain(full.code())
     } else if let Some(changed) = find::<EditChanged>(error) {
         Some(ErrorCode {
             code: "edit_changed".to_owned(),
@@ -240,6 +278,27 @@ pub struct RotationInputs {
     pub base: u64,
     pub snapshots: Vec<crate::operation_envelope::OperationEnvelopeV1>,
     pub quarantined_streams: Vec<Uuid>,
+}
+
+impl RotationInputs {
+    /// What the server adds to the space's log for the snapshots: [`snapshot_charge`].
+    pub fn snapshot_charge(&self) -> u64 {
+        snapshot_charge(&self.snapshots)
+    }
+}
+
+/// What the server charges for snapshots, as it counts them: each envelope's nonce,
+/// ciphertext and signature, and its overhead per row. An invite whose snapshots would
+/// take the log past its soft limit is refused.
+pub fn snapshot_charge(snapshots: &[crate::operation_envelope::OperationEnvelopeV1]) -> u64 {
+    let overhead = super::cache::OPERATION_STORAGE_OVERHEAD_BYTES as u64;
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            (snapshot.nonce.len() + snapshot.ciphertext.len() + snapshot.signature.len()) as u64
+                + overhead
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// How many items a space has, and how many deleted branches its trash shows.
@@ -462,10 +521,13 @@ pub enum SyncStopReason {
     InvalidHistory,
     /// The local cache could not be read or written.
     Storage,
+    /// One entry of the log could not be received within the server's time: the link
+    /// is too slow for it. Tried again like any temporary stop; nothing is lost.
+    ReadTooSlow,
 }
 
 impl SyncStopReason {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Offline,
         Self::RateLimited,
         Self::Unavailable,
@@ -476,6 +538,7 @@ impl SyncStopReason {
         Self::MissingKey,
         Self::InvalidHistory,
         Self::Storage,
+        Self::ReadTooSlow,
     ];
 
     /// The stable code the app shows and stores.
@@ -496,6 +559,7 @@ impl SyncStopReason {
             Self::MissingKey => "missing_key",
             Self::InvalidHistory => "invalid_history",
             Self::Storage => "storage",
+            Self::ReadTooSlow => "read_too_slow",
         }
     }
 
@@ -550,15 +614,16 @@ pub struct HeldEdit {
     pub reason_code: String,
     /// How many other edits are discarded together with this one.
     pub dependents: u32,
+    /// Which: the digest a discard passes back, so that only the chain the user saw
+    /// is deleted.
+    pub chain_digest: String,
 }
 
 /// A blocked edit that was not discarded because edits were made from it, or left the
-/// queue, after the user was shown how many would be deleted with it. Nothing changed.
+/// queue, after the user was shown which would be deleted with it. Nothing changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditChanged {
-    /// The number of edits made from it that the user was shown.
-    pub shown: u32,
-    /// The number there is now.
+    /// The number of edits made from it now.
     pub found: u32,
 }
 
@@ -566,8 +631,9 @@ impl std::fmt::Display for EditChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the edit changed and was not discarded: {} edits were made from it, not {}",
-            self.found, self.shown
+            "the edit changed and was not discarded: {} edits made from it now, \
+             not the ones shown",
+            self.found
         )
     }
 }

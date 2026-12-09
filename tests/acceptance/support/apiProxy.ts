@@ -1,11 +1,15 @@
-// A reverse proxy in front of the acceptance stack's API. The web engine runs in
-// a dedicated worker, whose requests `page.route` does not see, so the specs put
-// this proxy between the browser and the API instead. It logs every request,
-// and can hold chosen requests, refuse them, lose their answers, or leave
-// operations out of the log's pages.
+// A forward HTTP proxy for one browser context (`newContext({ proxy: { server } })`),
+// in front of the acceptance stack's API. The web engine runs in a dedicated
+// worker, whose requests `page.route` does not see, so the specs put this proxy
+// between the browser and the API instead. The app keeps the API address of its
+// build, so the page's and the engine worker's Content-Security-Policies are the
+// production ones. The proxy logs every request for the API, and can hold chosen
+// requests, refuse them, lose their answers, leave operations out of the log's
+// pages, or report another usage of a space's log. Everything else the context
+// loads (the web app itself) passes through untouched, outside the log and the rules.
 import { decode, encode } from "@msgpack/msgpack";
-import { createServer, request as forward, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer, request as forward, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { connect, type AddressInfo, type Socket } from "node:net";
 
 /** A request as the proxy saw it. */
 export interface ProxiedRequest {
@@ -69,27 +73,58 @@ const uuidText = (value: unknown): string => {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 };
 
+/** Headers that belong to the hop between the browser and the proxy, not to the request. */
+const HOP_BY_HOP = ["proxy-connection", "proxy-authorization", "proxy-authenticate"];
+const withoutHopHeaders = (headers: IncomingHttpHeaders): IncomingHttpHeaders =>
+  Object.fromEntries(Object.entries(headers).filter(([name]) => !HOP_BY_HOP.includes(name)));
+
 export class ApiProxy {
-  readonly origin: string;
+  /** The proxy's address, for the context's `proxy: { server }`. */
+  readonly server: string;
   readonly log: ProxiedRequest[] = [];
   readonly #server: Server;
+  /** The API, whose requests the proxy logs and rules. */
   readonly #target: URL;
+  readonly #tunnels = new Set<Socket>();
   #rules: Rule[] = [];
   #drops: ((operation: LoggedOperation) => boolean)[] = [];
+  #storage = new Map<string, Record<string, unknown>>();
 
   private constructor(server: Server, target: URL) {
     this.#server = server;
     this.#target = target;
-    this.origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    this.server = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
 
   static async start(target = process.env.KAMORI_ACCEPTANCE_API_URL ?? "http://127.0.0.1:18080"): Promise<ApiProxy> {
     let proxy: ApiProxy | undefined;
     const server = createServer((request, response) => {
-      void proxy!.#handle(request, response).catch((error) => {
+      void proxy!.#route(request, response).catch((error) => {
         if (!response.headersSent) response.writeHead(502);
         response.end(String(error));
       });
+    });
+    // `route.fetch()` runs in Node and reaches the page's origin through the
+    // context's proxy with CONNECT, even for http. A blind tunnel serves it: what
+    // goes through a tunnel is neither logged nor ruled, so a spec that sends API
+    // requests with `context.request` would bypass the rules (none does today).
+    server.on("connect", (request: IncomingMessage, client: Socket, head: Buffer) => {
+      const tunnels = proxy!.#tunnels;
+      const target = new URL(`http://${request.url}`);
+      const upstream = connect(Number(target.port || 80), target.hostname, () => {
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) upstream.write(head);
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+      for (const socket of [client, upstream]) {
+        tunnels.add(socket);
+        socket.on("close", () => tunnels.delete(socket));
+        socket.on("error", () => {
+          client.destroy();
+          upstream.destroy();
+        });
+      }
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     proxy = new ApiProxy(server, new URL(target));
@@ -128,6 +163,15 @@ export class ApiProxy {
     return { allow: () => (this.#drops = this.#drops.filter((other) => other !== drop)) };
   }
 
+  /**
+   * Puts `storage` in place of the usage that the API's answers to reading and
+   * appending to the space's log report (`StorageUsage`), as if the log were that full.
+   */
+  reportStorage(spaceId: string, storage: Record<string, unknown>): { allow(): void } {
+    this.#storage.set(spaceId, storage);
+    return { allow: () => void this.#storage.delete(spaceId) };
+  }
+
   /** Sends the next `times` requests `match` takes to the API, and drops the answer. */
   loseAnswers(match: Match, times = 1): void {
     this.#rules.push({ match, kind: "lose", times });
@@ -140,17 +184,52 @@ export class ApiProxy {
 
   async close(): Promise<void> {
     for (const rule of this.#rules) if (rule.kind === "hold") for (const send of rule.held.splice(0)) send();
+    for (const socket of this.#tunnels) socket.destroy();
     this.#server.closeAllConnections();
     await new Promise<void>((resolve) => this.#server.close(() => resolve()));
   }
 
-  async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  /** A request for the API goes to `#handle`; any other passes through untouched. */
+  async #route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const raw = request.url ?? "/";
+    // A browser sends a proxy the whole address; a request sent to the proxy
+    // itself (origin-form) is taken as one for the API.
+    const url = /^https?:\/\//i.test(raw) ? new URL(raw) : new URL(raw, this.#target);
+    if (url.origin !== this.#target.origin) {
+      this.#passThrough(request, response, url);
+      return;
+    }
+    await this.#handle(request, response, `${url.pathname}${url.search}`);
+  }
+
+  #passThrough(request: IncomingMessage, response: ServerResponse, url: URL): void {
+    const upstream = forward(
+      {
+        host: url.hostname,
+        port: url.port || 80,
+        method: request.method,
+        path: `${url.pathname}${url.search}`,
+        headers: withoutHopHeaders(request.headers),
+      },
+      (answer) => {
+        response.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(response);
+      },
+    );
+    upstream.on("error", () => {
+      if (!response.headersSent) response.writeHead(502);
+      response.end();
+    });
+    request.pipe(upstream);
+  }
+
+  async #handle(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const body = Buffer.concat(chunks);
     const entry: ProxiedRequest = {
       method: request.method ?? "GET",
-      path: request.url ?? "/",
+      path,
       bearer: /^Bearer /i.test(request.headers.authorization ?? ""),
       cookie: Boolean(request.headers.cookie),
       outcome: "pending",
@@ -221,8 +300,8 @@ export class ApiProxy {
           host: this.#target.hostname,
           port: this.#target.port,
           method: request.method,
-          path: request.url,
-          headers: { ...request.headers, host: this.#target.host },
+          path: entry.path,
+          headers: { ...withoutHopHeaders(request.headers), host: this.#target.host },
         },
         (answer) => {
           const chunks: Buffer[] = [];
@@ -241,6 +320,12 @@ export class ApiProxy {
                 delete headers["transfer-encoding"];
                 headers["content-length"] = String(answered.length);
               }
+              const storage = this.#storageFor(entry);
+              if (storage && answer.statusCode === 200) {
+                answered = Buffer.from(encode({ ...(decode(answered) as Record<string, unknown>), storage }));
+                delete headers["transfer-encoding"];
+                headers["content-length"] = String(answered.length);
+              }
               response.writeHead(answer.statusCode ?? 502, headers);
               response.end(answered);
             }
@@ -256,6 +341,18 @@ export class ApiProxy {
       });
       upstream.end(body);
     });
+  }
+
+  /** The usage a `reportStorage` rule puts in the answer to this request, if any. */
+  #storageFor(entry: ProxiedRequest): Record<string, unknown> | undefined {
+    if (entry.method === "GET" && entry.path.startsWith("/operations?")) {
+      const spaceId = new URLSearchParams(entry.path.slice("/operations?".length)).get("space_id");
+      return spaceId ? this.#storage.get(spaceId) : undefined;
+    }
+    if (entry.method === "POST" && entry.path === "/operations" && entry.envelope) {
+      return this.#storage.get(entry.envelope.spaceId);
+    }
+    return undefined;
   }
 
   /** The page without the operations a `dropOperations` rule takes, in the API's encoding. */

@@ -1336,6 +1336,155 @@ async fn an_invite_rotation_with_a_suspended_member_passes() {
     remove_fixture(&pool, workspace, owner).await;
 }
 
+/// A rotation body of the owner's own device and recovery package, with every stream
+/// of the log left out (no snapshots).
+fn rotation_without_snapshots(
+    owner: Uuid,
+    device: Uuid,
+    epoch: u32,
+    base_space_seq: i64,
+    quarantined: Vec<Uuid>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    RotateSpaceKeyRequest {
+        rotation_id: Uuid::new_v4(),
+        expected_key_epoch: epoch - 1,
+        new_key_epoch: epoch,
+        base_space_seq: u64::try_from(base_space_seq).unwrap(),
+        new_encrypted_metadata: vec![u8::try_from(epoch).unwrap()],
+        remaining_device_packages: vec![DeviceKeyPackage {
+            device_id: device,
+            key_epoch: epoch,
+            encrypted_key_package: vec![u8::try_from(epoch).unwrap()],
+        }],
+        remaining_recovery_packages: vec![MemberRecoveryKeyPackage {
+            user_id: owner,
+            key_epoch: epoch,
+            encrypted_key_package: vec![2; 49],
+        }],
+        snapshots: Vec::new(),
+        quarantined_streams: quarantined,
+    }
+    .serialize(
+        &mut rmp_serde::Serializer::new(&mut body)
+            .with_struct_map()
+            .with_human_readable(),
+    )
+    .unwrap();
+    body
+}
+
+/// A rotation without snapshots leaves the older items only in the log below the new
+/// checkpoint, readable with the keys of their epochs. The clients rely on both
+/// staying: the server deletes neither the packages of earlier epochs nor that log.
+#[tokio::test]
+async fn older_epoch_packages_and_the_log_below_the_checkpoint_stay_readable() {
+    let pool = test_pool().await;
+    let api = http(&pool).await;
+    let owner = Uuid::new_v4();
+    let (workspace, base) = operation_fixture(&pool, owner).await;
+    let space = base.space_id;
+    let device = base.author_device_id;
+    let key = SigningKey::from_bytes(&[17; 32]);
+    let next_sequence = || async {
+        sqlx::query_scalar::<_, i64>("SELECT next_sequence FROM security_spaces WHERE id = $1")
+            .bind(space)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let rotate = |epoch: u32, base_space_seq: i64| {
+        let body =
+            rotation_without_snapshots(owner, device, epoch, base_space_seq, vec![base.stream_id]);
+        let api = &api;
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/spaces/{space}/rotate-key"));
+            let (status, code, message) = api.call(owner, request, body).await;
+            assert_eq!(status, StatusCode::OK, "{code} {message}");
+        }
+    };
+
+    // Epoch 1, then two rotations without snapshots, with an edit of epoch 2 between.
+    assert_eq!(api.post(owner, &base).await.0, StatusCode::OK);
+    rotate(2, next_sequence().await).await;
+    let mut edit = authored(&base, device, &key);
+    edit.key_epoch = 2;
+    edit.sign(&key);
+    assert_eq!(api.post(owner, &edit).await.0, StatusCode::OK);
+    let checkpoint = next_sequence().await;
+    rotate(3, checkpoint).await;
+
+    let (current, start): (i32, i64) = sqlx::query_as(
+        "SELECT current_key_epoch, current_state_start_seq FROM security_spaces WHERE id = $1",
+    )
+    .bind(space)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((current, start), (3, checkpoint));
+
+    // The packages of every earlier epoch are still there.
+    let device_epochs: Vec<i32> = sqlx::query_scalar(
+        "SELECT key_epoch FROM security_space_device_keys WHERE space_id = $1 AND device_id = $2 ORDER BY key_epoch",
+    )
+    .bind(space)
+    .bind(device)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(device_epochs.contains(&2), "{device_epochs:?}");
+    assert!(device_epochs.contains(&3), "{device_epochs:?}");
+    let recovery_epochs: Vec<i32> = sqlx::query_scalar(
+        "SELECT key_epoch FROM security_space_recovery_keys WHERE space_id = $1 AND user_id = $2 ORDER BY key_epoch",
+    )
+    .bind(space)
+    .bind(owner)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        recovery_epochs.contains(&2) && recovery_epochs.contains(&3),
+        "{recovery_epochs:?}"
+    );
+
+    // A member reads the log below the checkpoint, from its start.
+    let token = api
+        .state
+        .issue_access_token(owner, &format!("oplog-{owner}"), Uuid::new_v4())
+        .unwrap();
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/operations?space_id={space}&since=0"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ACCEPT, "application/msgpack")
+        .body(Body::empty())
+        .unwrap();
+    let response = api.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    // The API's encoding: ids as text.
+    let page = <super::dto::ListOperationsResponse as serde::Deserialize>::deserialize(
+        &mut rmp_serde::Deserializer::from_read_ref(&bytes).with_human_readable(),
+    )
+    .unwrap();
+    let read: Vec<(u64, u32)> = page
+        .operations
+        .iter()
+        .map(|stored| (stored.space_seq, stored.envelope.key_epoch))
+        .collect();
+    // The checkpoint is the last operation the rotation covered: both items of the
+    // older epochs are at or below it, and every one of them is served.
+    assert_eq!(read, [(1, 1), (2, 2)]);
+    assert!(
+        read.iter()
+            .all(|(seq, _)| i64::try_from(*seq).unwrap() <= checkpoint)
+    );
+    assert_eq!(page.operations[0].envelope, base);
+    remove_fixture(&pool, workspace, owner).await;
+}
+
 #[tokio::test]
 async fn the_owner_can_remove_a_suspended_member() {
     let pool = test_pool().await;

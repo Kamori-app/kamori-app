@@ -1,4 +1,4 @@
-import { deleteMsgpack, getMsgpack, postMsgpack } from "./msgpack";
+import { deleteMsgpack, getMsgpack, postMsgpack, postMsgpackBytes, type MsgpackRequestOptions } from "./msgpack";
 import {
   CSRF_HEADER,
   REFRESH_TRANSPORT_HEADER,
@@ -336,6 +336,11 @@ export interface SpaceMemberSummary {
   role: "owner" | "editor" | "reader";
   key_epoch: number;
   public_key_bundle: Uint8Array;
+  /**
+   * The administrator suspended this member's account. Only the space's owner is
+   * told; everyone else reads `false` (C42). An older server leaves it out.
+   */
+  suspended?: boolean;
 }
 
 export interface MemberRecoveryKeyPackage {
@@ -847,11 +852,11 @@ export const cloudApi = {
       accessToken,
     ),
 
-  listSpaces: (baseUrl: string, accessToken: string) =>
-    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces", accessToken),
+  listSpaces: (baseUrl: string, accessToken: string, options?: MsgpackRequestOptions) =>
+    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces", accessToken, options),
 
-  listTrashedSpaces: (baseUrl: string, accessToken: string) =>
-    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces/trash", accessToken),
+  listTrashedSpaces: (baseUrl: string, accessToken: string, options?: MsgpackRequestOptions) =>
+    getMsgpack<{ spaces: SpaceSummary[] }>(baseUrl, "/spaces/trash", accessToken, options),
 
   moveSpaceToTrash: (baseUrl: string, spaceId: string, accessToken: string) =>
     deleteMsgpack<{ changed: boolean }>(
@@ -860,11 +865,12 @@ export const cloudApi = {
       accessToken,
     ),
 
-  listRecoveryKeyPackages: (baseUrl: string, accessToken: string) =>
+  listRecoveryKeyPackages: (baseUrl: string, accessToken: string, options?: MsgpackRequestOptions) =>
     getMsgpack<{ packages: RecoverySpaceKeyPackage[] }>(
       baseUrl,
       "/spaces/recovery-key-packages",
       accessToken,
+      options,
     ),
 
   restoreSpace: (baseUrl: string, spaceId: string, accessToken: string) =>
@@ -889,37 +895,40 @@ export const cloudApi = {
       accessToken,
     ),
 
+  /**
+   * Removes a member and rotates the key. `body` is the encoded
+   * {@link RevokeSpaceMemberRequest}: a rotation sent again carries the same bytes.
+   */
   revokeSpaceMember: (
     baseUrl: string,
     spaceId: string,
     userId: string,
-    payload: RevokeSpaceMemberRequest,
+    body: Uint8Array,
     accessToken: string,
+    timeoutMs: number,
   ) =>
-    postMsgpack<
-      RevokeSpaceMemberRequest,
-      { revoked: boolean; key_epoch: number }
-    >(
+    postMsgpackBytes<{ revoked: boolean; key_epoch: number }>(
       baseUrl,
       `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}/revoke`,
-      payload,
+      body,
       accessToken,
+      { timeoutMs },
     ),
 
+  /** Rotates the key for an invite. `body` is the encoded {@link RotateSpaceKeyRequest}. */
   rotateSpaceKey: (
     baseUrl: string,
     spaceId: string,
-    payload: RotateSpaceKeyRequest,
+    body: Uint8Array,
     accessToken: string,
+    timeoutMs: number,
   ) =>
-    postMsgpack<
-      RotateSpaceKeyRequest,
-      { rotated: boolean; key_epoch: number }
-    >(
+    postMsgpackBytes<{ rotated: boolean; key_epoch: number }>(
       baseUrl,
       `/spaces/${encodeURIComponent(spaceId)}/rotate-key`,
-      payload,
+      body,
       accessToken,
+      { timeoutMs },
     ),
 
   listWorkspaces: (baseUrl: string, accessToken: string) =>

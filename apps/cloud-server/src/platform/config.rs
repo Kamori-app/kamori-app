@@ -38,8 +38,8 @@ impl BodyTimeouts {
 
     /// The whole-body deadline of a framed response: 90 s plus its time at
     /// 40 000 B/s, at most `max_total`. With the default 660 s cap, the
-    /// largest rotation row (about 26 MiB) must be taken at about 330 kbit/s
-    /// on average.
+    /// largest rotation row (26 216 024 B with its encoding) must be taken at
+    /// about 318 kbit/s on average (26 216 024 B / 660 s ≈ 39 721 B/s).
     pub fn response_deadline(&self, length: u64) -> Duration {
         let transfer = Duration::from_micros(length.saturating_mul(RESPONSE_MICROS_PER_BYTE));
         LARGE_BODY_BASE.saturating_add(transfer).min(self.max_total)
@@ -1136,8 +1136,9 @@ mod tests {
         }
     }
 
-    /// A response is cut when slower than 40 000 B/s on average (about
-    /// 330 kbit/s for a 26 MiB row, with the 660 s cap), after 90 s of grace.
+    /// A response is cut when slower than 40 000 B/s on average, after 90 s of
+    /// grace (about 318 kbit/s for the largest row, 26 216 024 B, with the 660 s
+    /// cap).
     #[test]
     fn a_response_deadline_allows_40_kb_per_second() {
         use super::BodyTimeouts;

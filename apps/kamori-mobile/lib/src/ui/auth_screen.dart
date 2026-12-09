@@ -67,7 +67,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Text(
-                      context.strings.text(state.error!),
+                      context.strings.message(state.error!),
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onErrorContainer,
                       ),

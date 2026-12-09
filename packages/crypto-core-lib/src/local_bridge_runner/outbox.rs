@@ -518,7 +518,7 @@ pub(super) fn discard(
     space_id: Uuid,
     operation_id: Uuid,
     author: Option<Uuid>,
-    shown_dependents: Option<u32>,
+    shown_chain: Option<&str>,
 ) -> Result<Vec<Uuid>> {
     let collection_id = space_id.to_string();
     anyhow::ensure!(
@@ -547,12 +547,15 @@ pub(super) fn discard(
             );
         }
     }
-    // The user confirmed the number of edits that go with this one, and a DAV app may
-    // have added one since.
-    if let Some(shown) = shown_dependents {
-        let found = dependents(tx, &collection_id, operation_id, &chain)?;
-        if found != shown {
-            return Err(EditChanged { shown, found }.into());
+    // The user confirmed the edits that go with this one, and a DAV app may have added
+    // one since, or one may have left: the same number is not the same chain.
+    if let Some(shown) = shown_chain {
+        let found = dependent_ids(tx, &collection_id, operation_id, &chain)?;
+        if chain_digest_of(&found) != shown {
+            return Err(EditChanged {
+                found: u32::try_from(found.len())?,
+            }
+            .into());
         }
     }
     let mut discarded = Vec::new();
@@ -591,15 +594,35 @@ pub(super) fn discard(
     Ok(discarded)
 }
 
-/// How many edits of `chain`, the queued chain of `root`, are lost with it besides
+/// The edits of `chain`, the queued chain of `root`, that are lost with it besides
 /// `root` itself.
-fn dependents(conn: &Connection, collection_id: &str, root: Uuid, chain: &[Uuid]) -> Result<u32> {
-    let mut count = 0;
+fn dependent_ids(
+    conn: &Connection,
+    collection_id: &str,
+    root: Uuid,
+    chain: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let mut dependents = Vec::new();
     for id in chain {
-        let is_dependent = *id != root && !is_confirmed(conn, collection_id, *id)?;
-        count += u32::from(is_dependent);
+        if *id != root && !is_confirmed(conn, collection_id, *id)? {
+            dependents.push(*id);
+        }
     }
-    Ok(count)
+    Ok(dependents)
+}
+
+/// What a user is shown and confirms of the edits lost with a blocked one: the
+/// SHA-256 of their ids (16 bytes each, sorted), in lower-case hex. It names the set,
+/// so another chain of the same size has another digest.
+pub(crate) fn chain_digest_of(ids: &[Uuid]) -> String {
+    use sha2::Digest as _;
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    let mut hasher = sha2::Sha256::new();
+    for id in sorted {
+        hasher.update(id.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// Stage 2A could leave an edit in the queue after the server confirmed it.
@@ -636,7 +659,7 @@ pub(super) fn held_edits(conn: &Connection, author: Option<Uuid>) -> Result<Vec<
             continue;
         }
         let chain = queued_chain(conn, space_id, operation_id)?;
-        let dependents = dependents(conn, &collection_id, operation_id, &chain)?;
+        let dependents = dependent_ids(conn, &collection_id, operation_id, &chain)?;
         let version = load_operation_state(conn, &collection_id, operation_id)?;
         edits.push(HeldEdit {
             space_id,
@@ -648,7 +671,8 @@ pub(super) fn held_edits(conn: &Connection, author: Option<Uuid>) -> Result<Vec<
             },
             state: row.get(2)?,
             reason_code: row.get(3)?,
-            dependents,
+            dependents: u32::try_from(dependents.len())?,
+            chain_digest: chain_digest_of(&dependents),
         });
     }
     Ok(edits)
@@ -1502,7 +1526,7 @@ mod tests {
     }
 
     /// A DAV app can add an edit on top of the blocked one while the user decides. The
-    /// user confirmed the number shown, so a chain that differs is left whole.
+    /// user confirmed the chain shown, so a chain that differs is left whole.
     #[test]
     fn discard_refuses_a_chain_that_changed_since_it_was_shown() {
         let test = TestCache::with_confirmed_item();
@@ -1510,24 +1534,66 @@ mod tests {
         test.edit(ITEM, B, Some(A), Some("b"));
         test.block(A);
         // The user is shown one edit made from A, and meanwhile another one arrives.
+        let shown = chain_digest_of(&[B]);
         test.edit(ITEM, C, Some(B), Some("c"));
         let before = test.everything();
 
         let error = test
             .cache
-            .write(|tx| discard(tx, SPACE, A, None, Some(1)))
+            .write(|tx| discard(tx, SPACE, A, None, Some(&shown)))
             .unwrap_err();
 
         assert_eq!(
             error.downcast_ref::<EditChanged>(),
-            Some(&EditChanged { shown: 1, found: 2 }),
+            Some(&EditChanged { found: 2 }),
             "{error:#}"
         );
         assert_eq!(test.everything(), before);
-        let mut removed = test.write(|tx| discard(tx, SPACE, A, None, Some(2)));
+        let now = chain_digest_of(&[C, B]);
+        let mut removed = test.write(|tx| discard(tx, SPACE, A, None, Some(&now)));
         removed.sort_unstable();
         assert_eq!(removed, [A, B, C]);
         test.remove();
+    }
+
+    /// One edit made from the blocked one leaves (the server delivers it) and a DAV app
+    /// adds another: the number is the same, the chain is not, and nothing is deleted.
+    #[test]
+    fn discard_refuses_another_chain_of_the_same_size() {
+        let test = TestCache::with_confirmed_item();
+        test.edit(ITEM, A, Some(CONFIRMED), Some("a"));
+        test.edit(ITEM, B, Some(A), Some("b"));
+        test.block(A);
+        let shown = chain_digest_of(&[B]);
+        test.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE operation_states SET space_seq = 6 WHERE client_op_id = ?1",
+                [B.to_string()],
+            )?)
+        });
+        test.edit(ITEM, C, Some(B), Some("c"));
+        let before = test.everything();
+
+        let error = test
+            .cache
+            .write(|tx| discard(tx, SPACE, A, None, Some(&shown)))
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<EditChanged>(),
+            Some(&EditChanged { found: 1 }),
+            "{error:#}"
+        );
+        assert_eq!(test.everything(), before);
+        test.remove();
+    }
+
+    /// The digest is of the ids, in no particular order.
+    #[test]
+    fn the_chain_digest_names_the_set_of_ids() {
+        assert_eq!(chain_digest_of(&[B, C]), chain_digest_of(&[C, B]));
+        assert_ne!(chain_digest_of(&[B]), chain_digest_of(&[C]));
+        assert_eq!(chain_digest_of(&[B]).len(), 64);
     }
 
     #[test]

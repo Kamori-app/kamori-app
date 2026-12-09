@@ -277,6 +277,84 @@ test("bestEffortLogoutWithRefresh_says_whether_the_server_ended_the_session", as
   assert.equal(await bestEffortLogoutWithRefresh({ accessToken: null, logout: logout([]), refresh: refresh({}) }), false);
 });
 
+// A 401 means logged out once the refresh, which reads the session's cookie, says
+// it: its Kamori 401 is the end of the session. A 401 to the logout alone (the
+// server's handler does not send one for a cookie logout) is not taken for it: the
+// refresh is asked, and the logout is sent again with the token it gives.
+test("logout_401_counts_as_logged_out", async () => {
+  const sent = [];
+  const over = await bestEffortLogoutWithRefresh({
+    accessToken: "a",
+    logout: async (token) => {
+      sent.push(token);
+      throw kamori401;
+    },
+    refresh: async () => {
+      throw kamori401;
+    },
+  });
+  assert.equal(over, true);
+  assert.deepEqual(sent, ["a"]);
+
+  sent.length = 0;
+  const retried = await bestEffortLogoutWithRefresh({
+    accessToken: "a",
+    logout: async (token) => {
+      sent.push(token);
+      if (token === "a") throw kamori401;
+    },
+    refresh: async () => ({ access_token: "b" }),
+  });
+  assert.equal(retried, true);
+  assert.deepEqual(sent, ["a", "b"]);
+});
+
+// The server refuses a stale CSRF token or a foreign origin with 403 `forbidden`
+// (`validate_cookie_csrf`, `validate_cookie_request_origin`) and revokes nothing.
+test("a_csrf_or_origin_refusal_is_not_a_confirmed_logout", async () => {
+  for (const message of ["csrf token mismatch", "csrf token is required", "origin mismatch"]) {
+    let refreshes = 0;
+    const confirmed = await bestEffortLogoutWithRefresh({
+      accessToken: "a",
+      logout: async () => {
+        throw { status: 403, code: "forbidden", message, request_id: "r" };
+      },
+      refresh: async () => {
+        refreshes += 1;
+        return { access_token: "b" };
+      },
+    });
+    assert.equal(confirmed, false);
+    assert.equal(refreshes, 0);
+  }
+});
+
+// No answer, a 5xx or a proxy's page leaves the session possibly live on the server.
+test("a_failed_logout_is_not_reported_as_confirmed", async () => {
+  const failures = [
+    new TypeError("Failed to fetch"),
+    { name: "RequestTimeoutError" },
+    { status: 503, code: "server_busy", message: "busy", request_id: "r" },
+    { status: 500, code: "internal_error", message: "m", request_id: "r" },
+    { status: 502 },
+  ];
+  for (const failure of failures) {
+    let refreshes = 0;
+    const confirmed = await bestEffortLogoutWithRefresh({
+      accessToken: "a",
+      logout: async () => {
+        throw failure;
+      },
+      refresh: async () => {
+        refreshes += 1;
+        return { access_token: "b" };
+      },
+    });
+    assert.equal(confirmed, false);
+    assert.equal(refreshes, 0);
+  }
+});
+
 test("runWithAccessRefreshRetry_never_uses_a_refreshed_token_of_another_account", async () => {
   const used = [];
   const rotated = [];

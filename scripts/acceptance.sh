@@ -141,6 +141,9 @@ run_suite() {
   export KAMORI_ACCEPTANCE_WEB_URL="http://127.0.0.1:14173"
   export KAMORI_ACCEPTANCE_API_URL="http://127.0.0.1:18080"
   export KAMORI_ACCEPTANCE_ADMIN_URL="http://127.0.0.1:14174"
+  # The specs reach the stack's containers (support/standDatabase.ts) with the
+  # engine chosen here, never by choosing one again.
+  export KAMORI_ACCEPTANCE_CONTAINER_ENGINE="$engine"
   bun run --cwd "$acceptance_dir" "$suite"
 }
 

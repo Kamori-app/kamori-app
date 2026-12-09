@@ -174,14 +174,34 @@ pub(super) async fn revoke_refresh_session(
     let body = encode_msgpack(&LogoutRequest {
         refresh_token: Some(refresh_token.to_string()),
     })?;
+    send_logout(logout_request(http, cloud_base_url).body(body)).await
+}
+
+/// Revokes a session that has no refresh token: its access token names it.
+pub(super) async fn revoke_access_session(
+    http: &reqwest::Client,
+    cloud_base_url: &str,
+    access_token: &str,
+) -> Result<bool, UiError> {
+    let body = encode_msgpack(&LogoutRequest {
+        refresh_token: None,
+    })?;
+    let request = logout_request(http, cloud_base_url)
+        .bearer_auth(access_token)
+        .body(body);
+    send_logout(request).await
+}
+
+fn logout_request(http: &reqwest::Client, cloud_base_url: &str) -> reqwest::RequestBuilder {
+    http.post(endpoint(cloud_base_url, "/auth/logout"))
+        .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
+        .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
+}
+
+/// Tells whether the server knew the session it has ended.
+async fn send_logout(request: reqwest::RequestBuilder) -> Result<bool, UiError> {
     // Signing out waits for this before it erases the local credentials.
-    let response = send(
-        http.post(endpoint(cloud_base_url, "/auth/logout"))
-            .header(reqwest::header::CONTENT_TYPE, MSGPACK_CONTENT_TYPE)
-            .header(reqwest::header::ACCEPT, MSGPACK_CONTENT_TYPE)
-            .body(body),
-    )
-    .await?;
+    let response = send(request).await?;
     Ok(decode_msgpack::<LogoutResponse>(response).await?.revoked)
 }
 
@@ -348,6 +368,17 @@ fn account_master_key_entry(cloud_base_url: &str, username: &str) -> Result<Entr
 #[cfg(test)]
 pub(super) fn fail_next_account_master_key_call(cloud_base_url: &str, username: &str) {
     let entry = account_master_key_entry(cloud_base_url, username).unwrap();
+    let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+    cred.set_error(KeyringError::NoStorageAccess(Box::new(
+        std::io::Error::other("synthetic locked keychain"),
+    )));
+}
+
+/// The next call for the refresh token of `cloud_base_url` fails as a locked keychain
+/// does.
+#[cfg(test)]
+pub(super) fn fail_next_refresh_token_call(cloud_base_url: &str) {
+    let entry = refresh_token_entry(cloud_base_url).unwrap();
     let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
     cred.set_error(KeyringError::NoStorageAccess(Box::new(
         std::io::Error::other("synthetic locked keychain"),

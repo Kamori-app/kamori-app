@@ -95,7 +95,7 @@ impl Server {
                 let headers = String::from_utf8_lossy(&bytes[..end]);
                 let line = headers.lines().next().unwrap().to_string();
                 let body = if length == 0 { serde_json::Value::Null } else { parse_body(&bytes[end..end+length]) };
-                captured.lock().unwrap().push((line.clone(), body));
+                captured.lock().unwrap().push((line.clone(), body.clone()));
                 if let Some(token) = headers.lines().find_map(|s| s.to_ascii_lowercase().strip_prefix("authorization: bearer ").map(str::to_string)) {
                     captured_bearers.lock().unwrap().push((line.clone(), token));
                 }
@@ -103,6 +103,8 @@ impl Server {
                 let authorized = (refresh && !fail_refresh) || line.contains("/auth/signin/") || headers.to_ascii_lowercase().contains("bearer a1") || headers.to_ascii_lowercase().contains("bearer a2");
                 // The real server answers a 401 with a Kamori error body.
                 let payload = if !authorized { serde_json::json!({"code":"unauthenticated", "message":"m", "request_id":"r"}) }
+                    // A real server never hands out the same pair twice: T1 is followed by T2.
+                    else if refresh && body.get("refresh_token").and_then(|token| token.as_str()) == Some("T1") { serde_json::json!({"access_token":"A2", "refresh_token":"T2"}) }
                     else if refresh { serde_json::json!({"access_token":"A1", "refresh_token":"T1"}) }
                     else if let Some((_, payload)) = responses.iter().find(|(part, _)| line.contains(part)) { payload.clone() }
                     else if line.contains("/devices") { serde_json::json!({"devices":[]}) }
@@ -1107,6 +1109,7 @@ async fn native_statuses_are_read_from_the_cache_without_a_network() {
         lease.clone(),
         space.to_string(),
         Uuid::new_v4().to_string(),
+        String::new(),
     )
     .await
     .unwrap_err();
@@ -1136,9 +1139,14 @@ async fn native_provisioning_holds_the_edits_of_a_space_that_left_the_list() {
     let again = mobile_held_edits(lease.clone()).await.unwrap();
     assert_eq!(again.len(), 1);
     assert_eq!(
-        mobile_discard_blocked_edit(lease.clone(), space.to_string(), edit.operation_id.clone())
-            .await
-            .unwrap(),
+        mobile_discard_blocked_edit(
+            lease.clone(),
+            space.to_string(),
+            edit.operation_id.clone(),
+            edit.chain_digest.clone(),
+        )
+        .await
+        .unwrap(),
         1
     );
     finish(lease, &path).await;
@@ -1377,7 +1385,8 @@ async fn native_invite_moves_the_live_runner_to_the_new_key_epoch() {
         .await
         .unwrap();
     assert_eq!(issued.key_epoch, 2);
-    assert_exported_credentials(&lease, &server, &path, "T1").await;
+    // The sync replaced T0, and the rotation took a fresh token before its upload.
+    assert_exported_credentials(&lease, &server, &path, "T2").await;
     mobile_upsert_pim_item(lease.clone(), task(&space.to_string(), "After the invite"))
         .await
         .unwrap();
@@ -2896,6 +2905,7 @@ mod sending_tests {
             lease.clone(),
             cloud.space.clone(),
             Uuid::new_v4().to_string(),
+            String::new(),
         )
         .await;
         assert!(nothing.is_err());
@@ -2904,6 +2914,7 @@ mod sending_tests {
             lease.clone(),
             cloud.space.clone(),
             edit.operation_id.clone(),
+            edit.chain_digest.clone(),
         )
         .await
         .unwrap();
@@ -2911,6 +2922,86 @@ mod sending_tests {
         assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
         let statuses = mobile_space_statuses(lease.clone()).await.unwrap();
         assert_eq!((statuses[0].blocked, statuses[0].pending), (0, 0));
+        assert!(mobile_list_pim_items(lease.clone()).await.unwrap().is_empty());
+        assert_eq!(cloud.count("operation_outbox"), 0);
+        finish(lease, &cloud.path).await;
+    }
+
+    /// The user confirmed the chain that the dialog showed. An edit made from the
+    /// blocked one after that refuses the discard, and nothing is deleted: the app reads
+    /// the edits again and asks with the new number.
+    #[tokio::test]
+    async fn mobile_discard_with_a_changed_chain_is_edit_changed() {
+        let lease = session().await;
+        let cloud = Cloud::start(&lease).await;
+        cloud.state().refusal = Some("space_read_only");
+        let first = soon(mobile_upsert_pim_item(
+            lease.clone(),
+            task(&cloud.space, "Refused"),
+        ))
+        .await
+        .unwrap();
+        soon(mobile_send_pending()).await.unwrap();
+        let held = mobile_held_edits(lease.clone()).await.unwrap();
+        let [edit] = held.as_slice() else {
+            panic!("one root expected: {held:?}");
+        };
+        assert_eq!((edit.state.as_str(), edit.dependents), ("blocked", 0));
+
+        // Shown with no edits made from it; one is made before the user confirms.
+        let mut later = task(&cloud.space, "Made from it later");
+        later.resource_id = Some(first.resource_id.clone());
+        later.projection_id = Some(first.projection_id.clone());
+        later.head_operation_id = Some(first.head_operation_id.clone());
+        soon(mobile_upsert_pim_item(lease.clone(), later))
+            .await
+            .unwrap();
+        let heads = |items: Vec<MobilePimItem>| {
+            let mut heads: Vec<_> = items
+                .into_iter()
+                .map(|item| (item.head_operation_id, item.title))
+                .collect();
+            heads.sort();
+            heads
+        };
+        let items_before = heads(mobile_list_pim_items(lease.clone()).await.unwrap());
+        assert_eq!(items_before.len(), 1);
+        assert_eq!(cloud.count("operation_outbox"), 2);
+
+        let error = mobile_discard_blocked_edit(
+            lease.clone(),
+            cloud.space.clone(),
+            edit.operation_id.clone(),
+            edit.chain_digest.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("edit_changed:"), "{error}");
+
+        // Nothing was deleted, and the list says the new number.
+        assert_eq!(cloud.count("operation_outbox"), 2);
+        assert_eq!(
+            heads(mobile_list_pim_items(lease.clone()).await.unwrap()),
+            items_before
+        );
+        let held = mobile_held_edits(lease.clone()).await.unwrap();
+        let [again] = held.as_slice() else {
+            panic!("one root expected: {held:?}");
+        };
+        assert_eq!(again.operation_id, edit.operation_id);
+        assert_eq!(again.dependents, 1);
+
+        // Confirmed with the new number, the whole chain goes.
+        let lost = mobile_discard_blocked_edit(
+            lease.clone(),
+            cloud.space.clone(),
+            again.operation_id.clone(),
+            again.chain_digest.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lost, 2);
+        assert!(mobile_held_edits(lease.clone()).await.unwrap().is_empty());
         assert!(mobile_list_pim_items(lease.clone()).await.unwrap().is_empty());
         assert_eq!(cloud.count("operation_outbox"), 0);
         finish(lease, &cloud.path).await;
@@ -3268,7 +3359,8 @@ mod sync_result_tests {
             assert!(!result.retry_later, "{reason:?}");
             assert_eq!(result.applied, 4);
         }
-        for reason in [Offline, RateLimited, Unavailable] {
+        // A link too slow for one entry is tried again with the normal pause.
+        for reason in [Offline, RateLimited, Unavailable, ReadTooSlow] {
             let result = sync_result(reports(&[None, Some(reason)])).unwrap();
             assert!(result.retry_later, "{reason:?}");
         }

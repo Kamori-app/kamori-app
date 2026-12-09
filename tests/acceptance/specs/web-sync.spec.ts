@@ -1,13 +1,15 @@
 // The web app's sync through the core engine, against the acceptance stack's
 // API behind a proxy (`support/apiProxy.ts`): the engine runs in a worker, whose
-// requests `page.route` does not see. The pages point at the proxy, which is
-// not in the CSP's `connect-src`, so these contexts bypass the CSP; the smoke
-// spec shows that the engine runs under the real one.
+// requests `page.route` does not see. Each device's browser context sends its
+// requests through its own forward proxy, and the app keeps the API of its build,
+// so the page and the engine worker run under their production policies: a
+// worker policy that did not name the API would fail every test here.
 import { createHash } from "node:crypto";
 
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 import { ApiProxy, appends, logReads, rotations, type ProxiedRequest } from "../support/apiProxy";
+import { suspendAccount } from "../support/standDatabase";
 import {
   createCollection,
   createTask,
@@ -21,6 +23,8 @@ import {
 } from "./helpers";
 
 const webUrl = process.env.KAMORI_ACCEPTANCE_WEB_URL ?? "http://127.0.0.1:14173";
+/** The API the web app was built for, and the one its proxies log and rule. */
+const apiOrigin = new URL(process.env.KAMORI_ACCEPTANCE_API_URL ?? "http://127.0.0.1:18080").origin;
 const inviteCodePattern = /^[A-Z0-9]{4}(?:-[A-Z0-9]{4}){3}$/;
 
 let proxies: ApiProxy[] = [];
@@ -37,19 +41,8 @@ test.afterEach(async () => {
 async function device(browser: Browser): Promise<{ context: BrowserContext; page: Page; proxy: ApiProxy }> {
   const proxy = await ApiProxy.start();
   proxies.push(proxy);
-  const context = await browser.newContext({ baseURL: webUrl, bypassCSP: true });
+  const context = await browser.newContext({ baseURL: webUrl, proxy: { server: proxy.server } });
   contexts.push(context);
-  // Set before the app reads it: the account's scope is bound to the API's URL.
-  await context.addInitScript((origin) => {
-    const key = "kamori.web-frontend.app-state.v1";
-    let stored: Record<string, unknown> = {};
-    try {
-      stored = JSON.parse(localStorage.getItem(key) ?? "{}");
-    } catch {
-      stored = {};
-    }
-    if (stored.cloudBaseUrl !== origin) localStorage.setItem(key, JSON.stringify({ ...stored, cloudBaseUrl: origin }));
-  }, proxy.origin);
   return { context, page: await context.newPage(), proxy };
 }
 
@@ -113,15 +106,19 @@ async function rotate(owner: Page, spaceName: string): Promise<void> {
 
 /**
  * The engine's worker in this tab made the requests: it read the log, and with
- * `sent`, appended to it, both through the proxy. The worker's own resource
- * timing says so; the old page code made these requests from the page.
+ * `sent`, appended to it. The worker's own resource timing names the API (the old
+ * page code made these requests from the page), and this device's proxy logged them.
  */
 async function expectEngineRequests(page: Page, proxy: ApiProxy, sent = false): Promise<void> {
   const worker = page.workers().find((candidate) => candidate.url().includes("/_app/immutable/workers/"));
   expect(worker, "the engine worker runs").toBeTruthy();
   const fetched = await worker!.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
-  expect(fetched.some((name) => name.startsWith(`${proxy.origin}/operations?`))).toBe(true);
-  if (sent) expect(fetched).toContain(`${proxy.origin}/operations`);
+  expect(fetched.some((name) => name.startsWith(`${apiOrigin}/operations?`))).toBe(true);
+  expect(proxy.seen(logReads())).not.toEqual([]);
+  if (sent) {
+    expect(fetched).toContain(`${apiOrigin}/operations`);
+    expect(proxy.seen(appends())).not.toEqual([]);
+  }
 }
 
 const okAppends = (proxy: ApiProxy, spaceId?: string): ProxiedRequest[] =>
@@ -145,6 +142,42 @@ test("trash_lists_and_restores_an_item", async ({ browser }) => {
   await expect.poll(() => okAppends(proxy, spaceId).length).toBe(3);
   await expect.poll(() => pendingCount(page)).toBe(0);
   await expectEngineRequests(page, proxy, true);
+});
+
+test("a_refused_save_keeps_the_form_and_its_text", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  await signupAndSignIn(page, uniqueAccount("spacefull"));
+  const spaceId = await createCollection(page, "Full space");
+  await openAppSection(page, "Tasks");
+  await createTask(page, "Saved before the limit");
+  // The server reports the space's log at its soft limit; the engine learns it on the next read.
+  proxy.reportStorage(spaceId, {
+    space_used_bytes: 900_000,
+    space_soft_limit_bytes: 900_000,
+    space_hard_limit_bytes: 1_000_000,
+    account_state: "ok",
+  });
+  await syncNow(page);
+  const appended = proxy.seen(appends(spaceId)).length;
+
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "New task" });
+  await editor.getByRole("textbox", { name: "Title" }).fill("Typed over the limit");
+  await editor.getByRole("textbox", { name: "Notes" }).fill("Every word of it");
+  await editor.getByRole("button", { name: "Save task" }).click();
+  // The refusal is shown in the form, which keeps everything that was typed.
+  await expect(editor.getByRole("alert")).toContainText("This space is almost out of room");
+  await expect(editor).toBeVisible();
+  await expect(editor.getByRole("textbox", { name: "Title" })).toHaveValue("Typed over the limit");
+  await expect(editor.getByRole("textbox", { name: "Notes" })).toHaveValue("Every word of it");
+  await expect(page.getByRole("heading", { name: "Typed over the limit", exact: true })).toHaveCount(0);
+  expect(await pendingCount(page)).toBe(0);
+  expect(proxy.seen(appends(spaceId)).length).toBe(appended);
+
+  // Deleting is still possible.
+  await editor.getByRole("button", { name: "Cancel" }).click();
+  await deleteTask(page, "Saved before the limit");
+  await expect.poll(() => proxy.seen(appends(spaceId)).length).toBe(appended + 1);
 });
 
 test("a_reader_cannot_save", async ({ browser }) => {
@@ -269,7 +302,7 @@ test("a_logout_the_server_does_not_confirm_blocks_the_restore_until_the_next_sig
   const refusal = proxy.refuse(logout, 503);
   await page.getByRole("button", { name: "Log out" }).click();
   await expect(page.getByRole("region", { name: "Sign in" })).toBeVisible();
-  await expect(page.getByText(/^Logged out on this device\. The server could not be reached/)).toBeVisible();
+  await expect(page.getByText(/^Logged out on this device, but the server did not confirm it\./)).toBeVisible();
   await expect(page.getByText(/the next sign-in here needs your password or your Data Recovery Kit/)).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem("kamori-web-engine:logout-pending"))).not.toBeNull();
 
@@ -713,9 +746,9 @@ test("a_space_joined_in_another_tab_is_registered_by_the_owner", async ({ browse
     const workers = engineWorkers(page);
     expect(workers, "one engine worker per tab").toHaveLength(1);
     const names = await workers[0].evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name));
-    return names.filter((name) => name.startsWith(`${member.proxy.origin}/operations`));
+    return names.filter((name) => name.startsWith(`${apiOrigin}/operations`));
   };
-  expect((await reads(member.page)).some((name) => name.startsWith(`${member.proxy.origin}/operations?space_id=${shared}`))).toBe(true);
+  expect((await reads(member.page)).some((name) => name.startsWith(`${apiOrigin}/operations?space_id=${shared}`))).toBe(true);
   expect(await reads(follower)).toEqual([]);
 });
 
@@ -1009,7 +1042,7 @@ test("deleting_local_data_removes_the_engine_files", async ({ browser }) => {
   await createCollection(page, "Space to delete");
   await openAppSection(page, "Tasks");
   await createTask(page, "Task to delete");
-  const scope = accountScope(proxy.origin, account.username);
+  const scope = accountScope(apiOrigin, account.username);
   // The first tab owns the engine and keeps its cache open in OPFS.
   await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
 
@@ -1030,8 +1063,8 @@ test("the_owner_tab_deletes_every_generation_of_its_account_and_nothing_else", a
   await createCollection(page, "Space of the owner");
   await openAppSection(page, "Tasks");
   await createTask(page, "Task of the owner");
-  const scope = accountScope(proxy.origin, account.username);
-  const otherScope = accountScope(proxy.origin, `${account.username}_other`);
+  const scope = accountScope(apiOrigin, account.username);
+  const otherScope = accountScope(apiOrigin, `${account.username}_other`);
   await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
   // A generation set aside earlier, and another account's engine.
   await seedFile(page, `kamori-web/${scope}/1/x`);
@@ -1052,7 +1085,7 @@ test("a_failed_local_removal_signs_out_and_a_later_start_removes_the_files", asy
   await createCollection(page, "Space of held files");
   await openAppSection(page, "Tasks");
   await createTask(page, "Task of held files");
-  const scope = accountScope(proxy.origin, account.username);
+  const scope = accountScope(apiOrigin, account.username);
   await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
 
   // Another page of this browser holds a file in the account's directory open, and
@@ -1102,7 +1135,7 @@ test("signing_in_again_keeps_the_files_of_a_scope_left_pending", async ({ browse
   const { page, proxy } = await device(browser);
   const account = await signupAndSignIn(page, uniqueAccount("pendingagain"));
   await createCollection(page, "Space signed in again");
-  const scope = accountScope(proxy.origin, account.username);
+  const scope = accountScope(apiOrigin, account.username);
   await expect.poll(async () => (await engineFiles(page, scope))?.length ?? 0).toBeGreaterThan(0);
 
   // An earlier deletion of this username left its files pending; the username is
@@ -1290,11 +1323,46 @@ async function openMembers(page: Page, spaceName: string): Promise<void> {
     .click();
 }
 
+/**
+ * How long a member who has just joined may take to show up on the owner's open
+ * members page: one 30 s cycle of its reads, and 15 s for the read and the page.
+ */
+const MEMBER_CYCLE_MS = 45_000;
+
 /** The owner removes `username` from the space whose members page is open, and confirms. */
 async function removeMember(owner: Page, username: string): Promise<void> {
   owner.once("dialog", (dialog) => void dialog.accept());
   await owner.getByText(username, { exact: false }).locator("..").getByRole("button", { name: "Remove access" }).click();
 }
+
+test("a_suspended_member_is_marked_and_can_be_removed", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const owner = await device(browser);
+  const member = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("suspendowner"));
+  const spaceId = await createCollection(owner.page, "Space with a suspended member");
+  const memberAccount = await signupAndSignIn(member.page, uniqueAccount("suspendmember"));
+  await invite(owner.page, member.page, "Space with a suspended member", "editor");
+  // The member shows up on the owner's open panel by itself, without a press on Sync:
+  // the panel reads its list when it opens and on every cycle (`MEMBER_CYCLE_MS`).
+  await openMembers(owner.page, "Space with a suspended member");
+  const row = owner.page.getByText(memberAccount.username, { exact: false }).locator("..");
+  await expect(row.getByRole("button", { name: "Remove access" })).toBeVisible({ timeout: MEMBER_CYCLE_MS });
+  await expect(row.getByText("suspended", { exact: true })).toHaveCount(0);
+
+  // The operator suspends the member; the owner's next catalog marks them.
+  suspendAccount(memberAccount.username);
+  await syncNow(owner.page);
+  await openMembers(owner.page, "Space with a suspended member");
+  await expect(row.getByText("suspended", { exact: true })).toBeVisible({ timeout: 30_000 });
+
+  // The owner removes them all the same, and the key is rotated without them.
+  await removeMember(owner.page, memberAccount.username);
+  await expect(owner.page.getByText(`${memberAccount.username} was removed and the space key was rotated.`)).toBeVisible({ timeout: 30_000 });
+  await expect(owner.page.getByRole("button", { name: "Remove access" })).toHaveCount(0);
+  const revokes = owner.proxy.seen((request) => rotations(spaceId)(request) && /\/revoke$/.test(request.path));
+  expect(revokes.map((request) => request.outcome)).toEqual([200]);
+});
 
 /** Switches the app's language with the switch in its header. */
 async function chooseLanguage(page: Page, language: "EN" | "RU"): Promise<void> {
@@ -1654,7 +1722,15 @@ for (const language of ["EN", "RU"] as const) {
 
     // The server refuses its old key, so the edit waits for keys; the owner tab says so once.
     await expect(page.getByText(language === "RU" ? "Код приглашения создан." : "Invite code generated.")).toBeVisible();
-    await expect.poll(() => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 409]);
+    // The refresh that gives the rotation a fresh token replaces the session, and with
+    // it the token the engine holds: the engine's next request may get one 401, after
+    // which it asks this page for the current token and sends the same edit again. A
+    // 401 carries no edit, so only the other answers count; it never comes twice.
+    // When stage 3Б tells the engine the new token at the rotation (the page's
+    // `onAccessTokenRotated`), there is no 401 and this goes back to exactly [200, 409].
+    const outcomes = () => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome);
+    await expect.poll(() => outcomes().filter((outcome) => outcome !== 401)).toEqual([200, 409]);
+    expect(outcomes().filter((outcome) => outcome === 401).length).toBeLessThanOrEqual(1);
     const notice = page.getByText(language === "RU" ? WAITING_RU : WAITING_EN, { exact: true });
     await expect(notice).toHaveCount(1);
     expect(await pendingCount(page)).toBe(0);
@@ -1945,12 +2021,8 @@ test("storage_unavailable_shows_the_message_and_no_data_screen", async ({ browse
   // engine stand covers it.) Served by the page's own origin, so `route` sees it.
   const proxy = await ApiProxy.start();
   proxies.push(proxy);
-  const context = await browser.newContext({ baseURL: webUrl, bypassCSP: true, serviceWorkers: "block" });
+  const context = await browser.newContext({ baseURL: webUrl, proxy: { server: proxy.server }, serviceWorkers: "block" });
   contexts.push(context);
-  await context.addInitScript((origin) => {
-    const key = "kamori.web-frontend.app-state.v1";
-    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key) ?? "{}"), cloudBaseUrl: origin }));
-  }, proxy.origin);
   let stubbed = 0;
   await context.route(/\/_app\/immutable\/workers\/worker-[^/]+\.js$/, async (route) => {
     const response = await route.fetch();
@@ -2074,4 +2146,150 @@ test("the_owner_redeeming_their_own_invite_is_told_they_own_the_space", async ({
   await expect(
     page.getByText("Не удалось принять приглашение: Вы владелец этого пространства. Его коды приглашения — для других людей.", { exact: true }),
   ).toBeVisible();
+});
+
+// --- Task 13: key rotation on clients ---
+
+test("a_rotation_whose_answer_is_lost_is_retried_and_succeeds", async ({ browser }) => {
+  test.setTimeout(60_000);
+  const owner = await device(browser);
+  await signupAndSignIn(owner.page, uniqueAccount("lostanswer"));
+  const spaceId = await createCollection(owner.page, "Space whose rotation answer is lost");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task carried by the rotation");
+  await streamsOf(owner.proxy, spaceId, 1);
+
+  // The API takes the rotation, and the browser sees the connection fail.
+  owner.proxy.loseAnswers(rotations(spaceId), 1);
+  await openMembers(owner.page, "Space whose rotation answer is lost");
+  await owner.page.getByRole("button", { name: "Generate Invite Code" }).click();
+  // The same body goes out again at least 5 s later, and the server answers it.
+  await expect(owner.page.getByText("Invite code generated.")).toBeVisible({ timeout: 30_000 });
+  await expect(owner.page.getByText(inviteCodePattern, { exact: true })).toBeVisible();
+  const sent = owner.proxy.seen(rotations(spaceId));
+  expect(sent.map((request) => request.outcome)).toEqual(["lost", 200]);
+  // One rotation: the same epoch, base and items both times.
+  expect(sent[1].rotation).toEqual(sent[0].rotation);
+  expect(sent[0].rotation?.newKeyEpoch).toBe(2);
+});
+
+test("a_removal_without_room_for_snapshots_removes_the_member_and_deletes_nothing", async ({ browser }) => {
+  test.setTimeout(150_000);
+  const owner = await device(browser);
+  const member = await device(browser);
+  const ownerAccount = await signupAndSignIn(owner.page, uniqueAccount("roomlessowner"));
+  const spaceId = await createCollection(owner.page, "Space without room");
+  await openAppSection(owner.page, "Tasks");
+  await createTask(owner.page, "Task kept by the owner");
+  const [stream] = await streamsOf(owner.proxy, spaceId, 1);
+  const memberAccount = await signupAndSignIn(member.page, uniqueAccount("roomlessmember"));
+  await invite(owner.page, member.page, "Space without room", "editor");
+
+  // The server has no room for the removal's snapshots; without them it takes it.
+  const revokes = (request: ProxiedRequest) => rotations(spaceId)(request) && /\/revoke$/.test(request.path);
+  owner.proxy.refuse((request) => revokes(request) && (request.rotation?.snapshotStreams.length ?? 0) > 0, 429, "removal_too_large");
+  await openMembers(owner.page, "Space without room");
+  // The member shows up on the open panel by itself, within one cycle (`MEMBER_CYCLE_MS`).
+  await expect(
+    owner.page.getByText(memberAccount.username, { exact: false }).locator("..").getByRole("button", { name: "Remove access" }),
+  ).toBeVisible({ timeout: MEMBER_CYCLE_MS });
+  await removeMember(owner.page, memberAccount.username);
+  await expect(owner.page.getByText(`${memberAccount.username} was removed and the space key was rotated.`)).toBeVisible({ timeout: 30_000 });
+  const sent = owner.proxy.seen(revokes);
+  expect(sent.map((request) => request.outcome)).toEqual([429, 200]);
+  expect(sent[0].rotation?.snapshotStreams).toEqual([stream]);
+  expect(sent[1].rotation?.snapshotStreams).toEqual([]);
+  expect(sent[1].rotation?.quarantinedStreams).toEqual([stream]);
+  expect(sent[1].rotation?.newKeyEpoch).toBe(sent[0].rotation?.newKeyEpoch);
+  // The member is gone from the list of members.
+  await expect(owner.page.getByRole("button", { name: "Remove access" })).toHaveCount(0);
+
+  // The device that was online through it reads and edits its items, and says why.
+  const notice = (page: Page) => page.locator(`[data-space-id="${spaceId}"]`).getByTestId("space-unsnapshotted");
+  await syncNow(owner.page);
+  await openAppSection(owner.page, "Spaces");
+  await expect(notice(owner.page)).toContainText("nothing was deleted");
+  await openAppSection(owner.page, "Tasks");
+  await editTask(owner.page, "Task kept by the owner", "Task edited after the removal");
+  await syncNow(owner.page);
+  expect(await pendingCount(owner.page)).toBe(0);
+
+  // A device that starts after it shows the notice, and the first device keeps everything.
+  const later = await device(browser);
+  await signIn(later.page, ownerAccount);
+  await syncNow(later.page);
+  await openAppSection(later.page, "Spaces");
+  await expect(notice(later.page)).toContainText("nothing was deleted");
+  await syncNow(owner.page);
+  await openAppSection(owner.page, "Tasks");
+  await expect(heading(owner.page, "Task edited after the removal")).toBeVisible();
+});
+
+// --- Task 17: edits left under a previous API address (W27) ---
+
+test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
+  const { page, proxy } = await device(browser);
+  const account = await signupAndSignIn(page, uniqueAccount("previousapi"));
+  const spaceId = await createCollection(page, "Space of two addresses");
+  await openAppSection(page, "Tasks");
+  const markKey = (address: string) => `kamori-web-engine:unsent:${accountScope(address, account.username)}`;
+  const mark = (address: string) => page.evaluate((key) => localStorage.getItem(key), markKey(address));
+  const named = (address: string) => page.getByText(`This browser still has edits of this account that were not sent to the server ${address}.`);
+
+  // The server does not take the edit now: it waits in the outbox, and the tab that
+  // owns the engine marks the account's scope with the API address, nothing more.
+  const refusal = proxy.refuse(appends(spaceId), 503);
+  await createTask(page, "Unsent under this address", { offline: true });
+  await expect.poll(() => pendingCount(page)).toBe(1);
+  await expect.poll(() => mark(apiOrigin)).toBe(JSON.stringify({ origin: apiOrigin }));
+
+  // Before this build, the browser used another API address, which this build
+  // cannot reach (and its policies do not name), and an edit of this account waited
+  // for it there: the owner tab of the time left its mark as above, which alone
+  // keeps that address. Nothing here asks the old address for anything.
+  const oldApi = "https://api.old-kamori.example";
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  // Off the app, so that no page of it writes its state over this one.
+  await page.goto("/site.webmanifest");
+  await page.evaluate(({ cloudBaseUrl, key, value }) => {
+    localStorage.setItem("kamori.web-frontend.app-state.v1", JSON.stringify({ cloudBaseUrl }));
+    localStorage.setItem(key, value);
+  }, { cloudBaseUrl: oldApi, key: markKey(oldApi), value: JSON.stringify({ origin: oldApi }) });
+
+  // The page takes the build's address and at the sign-in names the old one, from
+  // the mark. The current address is not named, though its own edit is unsent too:
+  // its engine sends that one.
+  await page.goto("/app/sign-in");
+  await signIn(page, account);
+  expect(await page.evaluate(() => localStorage.getItem("kamori.web-frontend.app-state.v1"))).toBe(JSON.stringify({ cloudBaseUrl: apiOrigin }));
+  await expect(named(oldApi)).toBeVisible();
+  await expect(named(apiOrigin)).toHaveCount(0);
+
+  // The edit under the current address goes out, and its mark goes. The old
+  // address's edits stay where they are, and so do their mark and its notice. That
+  // notice stays until it is dismissed and covers the header's "Sync now", so the
+  // sync is started from the Today page's own button. Stage 3Б item "a notice never
+  // covers a header control" moves the notices below the header; then this test, and
+  // this_version_asks_to_reload_when_a_newer_one_upgrades_the_vault, use the header's
+  // button again.
+  refusal.allow();
+  await openAppSection(page, "Today");
+  await page.getByRole("button", { name: "Sync Now", exact: true }).click();
+  await expect(page.getByText(/Sync completed:/)).toBeVisible();
+  await expect.poll(() => pendingCount(page)).toBe(0);
+  await expect.poll(() => mark(apiOrigin)).toBeNull();
+  expect(await mark(oldApi)).toBe(JSON.stringify({ origin: oldApi }));
+  await expect(named(oldApi)).toBeVisible();
+
+  // The notice speaks of this account only: a log out takes it away, for whoever
+  // signs in next in this tab.
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
+  await expect(named(oldApi)).toHaveCount(0);
+
+  // The next sign-in of the account, after a reload, names it again.
+  await page.reload();
+  await signIn(page, account);
+  await expect(named(oldApi)).toBeVisible();
 });

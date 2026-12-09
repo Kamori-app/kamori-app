@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, RwLock, watch};
 use tracing::warn;
 use uuid::Uuid;
 
+use super::reads::{self, BUSY_ATTEMPTS, ReadTiming, ServerBusy};
 use crate::operation_envelope::OperationEnvelopeV1;
 
 const MSGPACK_CONTENT_TYPE: &str = "application/msgpack";
@@ -110,6 +111,16 @@ impl CloudError {
     }
 }
 
+/// Whether `code` can be one of Kamori's error codes: `^[a-z0-9_]{1,64}$`. A body
+/// whose code is anything else (free text, say) is not Kamori's, so no text of a
+/// server ever reaches a screen as a code.
+pub(crate) fn is_kamori_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 /// The body every Kamori error carries. All three fields are required, so a
 /// proxy's body that merely resembles it is not taken for one.
 #[derive(Deserialize)]
@@ -153,30 +164,68 @@ fn refused_connection(_error: &reqwest::Error) -> bool {
 pub(crate) async fn check_response(
     response: reqwest::Response,
 ) -> Result<reqwest::Response, CloudError> {
+    check_answer(response).await.map_err(|(error, _)| error)
+}
+
+/// The same, and whether the failure is Kamori's `server_busy`, which a read may wait
+/// out. For every other caller it stays [`CloudError::Unavailable`]: a 503 is the
+/// server's own failure, whatever its body says.
+pub(crate) async fn check_answer(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, (CloudError, Option<ServerBusy>)> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let retry_after = retry_after_of(&response);
+        let body = read_error_body(response).await;
+        let error = body.and_then(|body| rmp_serde::from_slice::<ServerErrorBody>(&body).ok());
+        let busy = error
+            .filter(|error| error.code == "server_busy")
+            .map(|_| ServerBusy { retry_after });
+        return Err((CloudError::Unavailable, busy));
+    }
     if !status.is_client_error() {
-        return Err(CloudError::Unavailable);
+        return Err((CloudError::Unavailable, None));
     }
     let Some(body) = read_error_body(response).await else {
-        return Err(CloudError::Unavailable);
+        return Err((CloudError::Unavailable, None));
     };
     let Ok(error) = rmp_serde::from_slice::<ServerErrorBody>(&body) else {
-        return Err(CloudError::Unavailable);
+        return Err((CloudError::Unavailable, None));
     };
+    if !is_kamori_code(&error.code) {
+        return Err((CloudError::Unavailable, None));
+    }
     if status == StatusCode::UNAUTHORIZED {
-        return Err(CloudError::SessionEnded);
+        return Err((CloudError::SessionEnded, None));
     }
     if status == StatusCode::TOO_MANY_REQUESTS && error.code == "rate_limited" {
-        return Err(CloudError::RateLimited);
+        return Err((CloudError::RateLimited, None));
     }
-    Err(CloudError::Refused {
+    let refused = CloudError::Refused {
         status: status.as_u16(),
         code: error.code,
-    })
+    };
+    Err((refused, None))
 }
+
+/// The `Retry-After` of an answer in seconds, if it has one in that form.
+fn retry_after_of(response: &reqwest::Response) -> Option<u32> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+/// How long the server asked to wait before the request is sent again: the
+/// `Retry-After` of a refused answer, in seconds. It is in the chain of a failure of
+/// [`send_checked`] whose answer had one; reach it with `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the server asks to wait {0} s")]
+pub struct RetryAfter(pub u32);
 
 /// The body of an error answer, unless it could not be read or is over
 /// [`MAX_ERROR_BODY_BYTES`]: then it is no Kamori error.
@@ -237,9 +286,38 @@ pub async fn send_checked(request: reqwest::RequestBuilder) -> anyhow::Result<re
         .await
         .map_err(|error| request_failure(error, "request"))?;
     let status = response.status();
-    check_response(response)
-        .await
-        .map_err(|error| with_operation(error, &status.to_string()))
+    let retry_after = retry_after_of(&response);
+    check_response(response).await.map_err(|error| {
+        let text = format!("{status}: {error}");
+        let failure = anyhow::Error::from(error);
+        match retry_after {
+            Some(seconds) => failure.context(RetryAfter(seconds)).context(text),
+            None => failure.context(text),
+        }
+    })
+}
+
+/// A `GET` for a caller that has no runner, under the rules of a read ([`reads`]):
+/// Kamori's `server_busy` is waited out, at most [`BUSY_ATTEMPTS`] sends, and the body
+/// is given the server's own deadline. Failures are typed as those of [`send_checked`].
+pub async fn read_checked(
+    build_request: impl Fn() -> reqwest::RequestBuilder,
+    timing: &ReadTiming,
+) -> Result<Vec<u8>> {
+    let mut attempt = 1;
+    loop {
+        let request = with_request_policy(build_request());
+        let response = reads::send_read(request, timing, "request").await?;
+        let status = response.status();
+        match check_answer(response).await {
+            Ok(response) => return reads::read_body(response, timing).await,
+            Err((_, Some(busy))) if attempt < BUSY_ATTEMPTS => {
+                super::rt::sleep(timing.busy_pause(busy.retry_after)).await;
+                attempt += 1;
+            }
+            Err((error, _)) => return Err(with_operation(error, &status.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +338,27 @@ pub(crate) struct CloudSpaceDevice {
 pub(crate) struct CloudOperationsPage {
     pub(crate) operations: Vec<CloudStoredOperation>,
     pub(crate) next_cursor: u64,
+    pub(crate) storage: Option<CloudStorageUsage>,
+}
+
+/// What an answer of `/operations` says about the space's log: its usage, its soft
+/// limit and the state of its owner's account. Only the owner is told the account's
+/// numbers; the client reads none of them, so their absence and nil read alike. An
+/// answer without any usage (an older server) says nothing about it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct CloudStorageUsage {
+    pub(crate) space_used_bytes: u64,
+    pub(crate) space_soft_limit_bytes: u64,
+    /// `ok`, `soft` or `hard`. Text, so that a state a newer server adds is no reason
+    /// to refuse the whole answer: anything but `ok` stops new edits.
+    pub(crate) account_state: String,
+}
+
+/// The server has an edit at `space_seq`, and says this about the log now.
+#[derive(Debug, Clone)]
+pub(crate) struct CloudAppended {
+    pub(crate) space_seq: u64,
+    pub(crate) storage: Option<CloudStorageUsage>,
 }
 
 #[derive(Clone)]
@@ -277,6 +376,8 @@ pub(crate) struct CloudSyncClient {
     #[cfg(test)]
     pub(crate) stop_before_rotation: Arc<std::sync::atomic::AtomicBool>,
     http: Client,
+    /// The rules of every `GET`.
+    read_timing: ReadTiming,
     rotation_attempt_source: Arc<CredentialRotationAttemptSource>,
     rotation_sink: Arc<CredentialRotationSink>,
     /// Replaces the token refresh when set.
@@ -325,6 +426,7 @@ impl CloudSyncClient {
             #[cfg(test)]
             stop_before_rotation: Arc::default(),
             http,
+            read_timing: ReadTiming::REAL,
             rotation_attempt_source,
             rotation_sink,
             access_token_source: None,
@@ -343,6 +445,11 @@ impl CloudSyncClient {
             .timeout(timeout)
             .build()
             .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_timing(&mut self, timing: ReadTiming) {
+        self.read_timing = timing;
     }
 
     #[cfg(test)]
@@ -409,18 +516,21 @@ impl CloudSyncClient {
         )
     }
 
+    /// One page of the log of a space after `since`, of at most `limit` operations.
+    /// A body that is cut carries [`reads::ReadCut`].
     pub(crate) async fn fetch_operations(
         &self,
         space_id: Uuid,
         since: u64,
+        limit: u32,
     ) -> Result<CloudOperationsPage> {
         let mut url = Url::parse(&self.endpoint("/operations")).context("build operations URL")?;
         url.query_pairs_mut()
             .append_pair("space_id", &space_id.to_string())
             .append_pair("since", &since.to_string())
-            .append_pair("limit", "1000");
-        let response = self
-            .send_with_access_retry(
+            .append_pair("limit", &limit.to_string());
+        let body = self
+            .read(
                 move |access_token| {
                     self.http
                         .get(url.clone())
@@ -430,11 +540,11 @@ impl CloudSyncClient {
                 "cloud operations fetch",
             )
             .await?;
-        let response: CloudListOperationsResponse =
-            self.unless_stopped(decode_msgpack(response)).await??;
+        let response: CloudListOperationsResponse = decode_msgpack_bytes(&body)?;
         Ok(CloudOperationsPage {
             operations: response.operations,
             next_cursor: response.next_cursor,
+            storage: response.storage,
         })
     }
 
@@ -443,8 +553,8 @@ impl CloudSyncClient {
         space_id: Uuid,
     ) -> Result<Vec<CloudSpaceDevice>> {
         let url = self.endpoint(&format!("/spaces/{space_id}/devices"));
-        let response = self
-            .send_with_access_retry(
+        let body = self
+            .read(
                 move |access_token| {
                     self.http
                         .get(&url)
@@ -454,12 +564,14 @@ impl CloudSyncClient {
                 "cloud space device directory fetch",
             )
             .await?;
-        let response: CloudListSpaceDevicesResponse =
-            self.unless_stopped(decode_msgpack(response)).await??;
+        let response: CloudListSpaceDevicesResponse = decode_msgpack_bytes(&body)?;
         Ok(response.devices)
     }
 
-    pub(crate) async fn append_operation(&self, envelope: &OperationEnvelopeV1) -> Result<u64> {
+    pub(crate) async fn append_operation(
+        &self,
+        envelope: &OperationEnvelopeV1,
+    ) -> Result<CloudAppended> {
         let url = self.endpoint("/operations");
         let body = Bytes::from(encode_msgpack(&CloudAppendOperationRequest { envelope })?);
         let response = self
@@ -473,6 +585,7 @@ impl CloudSyncClient {
                         .body(body.clone())
                 },
                 "cloud operation append",
+                None,
             )
             .await?;
         let payload: CloudAppendOperationResponse =
@@ -482,7 +595,10 @@ impl CloudSyncClient {
             return Err(anyhow::Error::from(CloudError::Unavailable)
                 .context("cloud operation append: the answer confirms nothing"));
         }
-        Ok(payload.space_seq)
+        Ok(CloudAppended {
+            space_seq: payload.space_seq,
+            storage: payload.storage,
+        })
     }
 
     pub(crate) async fn current_refresh_token(&self) -> Option<String> {
@@ -505,8 +621,8 @@ impl CloudSyncClient {
 
     pub(crate) async fn get_msgpack(&self, path: &str) -> Result<Vec<u8>> {
         let url = self.endpoint(path);
-        let response = self
-            .send_with_access_retry(
+        let body = self
+            .read(
                 move |access_token| {
                     self.http
                         .get(&url)
@@ -516,7 +632,22 @@ impl CloudSyncClient {
                 "authenticated MessagePack GET",
             )
             .await?;
-        self.unless_stopped(read_answer(response)).await?
+        check_map(&body)?;
+        Ok(body)
+    }
+
+    /// A `GET` under the rules of [`reads`]: `server_busy` waited out, and the body
+    /// given the server's deadline.
+    async fn read<F>(&self, build_request: F, operation: &str) -> Result<Vec<u8>>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        let timing = self.read_timing;
+        let response = self
+            .send_with_access_retry(build_request, operation, Some(&timing))
+            .await?;
+        self.unless_stopped(reads::read_body(response, &timing))
+            .await?
     }
 
     pub(crate) async fn post_msgpack(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
@@ -533,27 +664,47 @@ impl CloudSyncClient {
                         .body(body.clone())
                 },
                 "authenticated MessagePack POST",
+                None,
             )
             .await?;
         self.unless_stopped(read_answer(response)).await?
     }
 
+    /// Sends a request with the current access token, and once more with a new one if
+    /// the server ended the session. A read (`read` given) has its own deadlines and
+    /// waits out `server_busy`, at most [`BUSY_ATTEMPTS`] sends per token.
     async fn send_with_access_retry<F>(
         &self,
         build_request: F,
         operation: &str,
+        read: Option<&ReadTiming>,
     ) -> Result<reqwest::Response>
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
         let send = async |access_token: &str| -> Result<_> {
-            let request = build_request(access_token);
-            let answer = async {
-                let response = with_request_policy(request).send().await;
-                let response = response.map_err(|error| request_failure(error, operation))?;
-                Ok(check_response(response).await)
-            };
-            self.unless_stopped(answer).await?
+            let mut attempt = 1;
+            loop {
+                let request = with_request_policy(build_request(access_token));
+                let answer = async {
+                    let response = match read {
+                        Some(timing) => reads::send_read(request, timing, operation).await?,
+                        None => request
+                            .send()
+                            .await
+                            .map_err(|error| request_failure(error, operation))?,
+                    };
+                    anyhow::Ok(check_answer(response).await)
+                };
+                match (self.unless_stopped(answer).await??, read) {
+                    (Err((_, Some(busy))), Some(timing)) if attempt < BUSY_ATTEMPTS => {
+                        let pause = timing.busy_pause(busy.retry_after);
+                        self.unless_stopped(super::rt::sleep(pause)).await?;
+                        attempt += 1;
+                    }
+                    (answer, _) => return Ok(answer.map_err(|(error, _)| error)),
+                }
+            }
         };
         let mut access_token = self.tokens.read().await.access_token.clone();
         // The page's first token may have expired already, so a 401 to it asks again.
@@ -750,12 +901,16 @@ struct CloudAppendOperationResponse {
     #[allow(dead_code)]
     duplicate: bool,
     space_seq: u64,
+    #[serde(default)]
+    storage: Option<CloudStorageUsage>,
 }
 
 #[derive(Deserialize)]
 struct CloudListOperationsResponse {
     operations: Vec<CloudStoredOperation>,
     next_cursor: u64,
+    #[serde(default)]
+    storage: Option<CloudStorageUsage>,
 }
 
 #[derive(Deserialize)]
@@ -812,12 +967,17 @@ async fn read_body(response: reqwest::Response) -> Result<Vec<u8>> {
 /// decode it later or ignore it, so a portal's page must be refused here.
 async fn read_answer(response: reqwest::Response) -> Result<Vec<u8>> {
     let bytes = read_body(response).await?;
+    check_map(&bytes)?;
+    Ok(bytes)
+}
+
+fn check_map(bytes: &[u8]) -> Result<()> {
     type Answer = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
-    rmp_serde::from_slice::<Answer>(&bytes).map_err(|error| {
+    rmp_serde::from_slice::<Answer>(bytes).map_err(|error| {
         anyhow::Error::from(CloudError::Unavailable)
             .context(format!("the answer is not a MessagePack map: {error}"))
     })?;
-    Ok(bytes)
+    Ok(())
 }
 
 /// A success status whose body is not what Kamori sends (a captive portal's page,
@@ -825,7 +985,12 @@ async fn read_answer(response: reqwest::Response) -> Result<Vec<u8>> {
 /// The decoder's own text can quote the body, so it stays in the chain.
 pub(crate) async fn decode_msgpack<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let bytes = read_body(response).await?;
-    let mut deserializer = rmp_serde::Deserializer::new(bytes.as_slice()).with_human_readable();
+    decode_msgpack_bytes(&bytes)
+}
+
+/// [`decode_msgpack`] for a body that was read already.
+pub(crate) fn decode_msgpack_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let mut deserializer = rmp_serde::Deserializer::new(bytes).with_human_readable();
     T::deserialize(&mut deserializer).map_err(|error| {
         let kind = CloudError::Unavailable;
         let text = format!("decode msgpack payload: {kind}");
@@ -1070,16 +1235,28 @@ pub(crate) mod test_server {
     };
 
     pub(crate) struct Request {
+        // Read by the rotation tests of the FRB surface.
+        #[cfg_attr(not(feature = "frb"), allow(dead_code))]
+        pub(crate) method: String,
         pub(crate) path: String,
         pub(crate) bearer: Option<String>,
         pub(crate) body: Vec<u8>,
     }
 
+    #[derive(Clone)]
     pub(crate) struct Reply {
         pub(crate) status: u16,
         pub(crate) content_type: &'static str,
         pub(crate) body: Vec<u8>,
         pub(crate) delay: Duration,
+        pub(crate) headers: Vec<(&'static str, String)>,
+        /// The body goes out in pieces of this many bytes, this long apart.
+        pub(crate) pace: Option<(usize, Duration)>,
+        /// Only this many bytes of the body are sent before the connection closes,
+        /// although the head announces all of them.
+        pub(crate) cut_at: Option<usize>,
+        /// The head names no length: the body ends when the connection closes.
+        pub(crate) unframed: bool,
     }
 
     impl Reply {
@@ -1089,7 +1266,31 @@ pub(crate) mod test_server {
                 content_type,
                 body,
                 delay: Duration::ZERO,
+                headers: Vec::new(),
+                pace: None,
+                cut_at: None,
+                unframed: false,
             }
+        }
+
+        pub(crate) fn unframed(mut self) -> Self {
+            self.unframed = true;
+            self
+        }
+
+        pub(crate) fn paced(mut self, piece: usize, every: Duration) -> Self {
+            self.pace = Some((piece.max(1), every));
+            self
+        }
+
+        pub(crate) fn cut_at(mut self, bytes: usize) -> Self {
+            self.cut_at = Some(bytes);
+            self
+        }
+
+        pub(crate) fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+            self.headers.push((name, value.into()));
+            self
         }
 
         pub(crate) fn msgpack(status: u16, value: &serde_json::Value) -> Self {
@@ -1231,6 +1432,7 @@ pub(crate) mod test_server {
                 }
             }
             let request = Request {
+                method: method.to_owned(),
                 path: path.to_owned(),
                 bearer: header("authorization")
                     .and_then(|value| value.strip_prefix("Bearer ").map(str::to_owned)),
@@ -1241,14 +1443,46 @@ pub(crate) mod test_server {
             recorded.lock().unwrap().push((method.to_owned(), route));
             let reply = handler(&request);
             std::thread::sleep(reply.delay);
-            let head = format!(
-                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
-                reply.status,
-                reply.content_type,
-                reply.body.len()
-            );
-            if stream.write_all(head.as_bytes()).is_err() || stream.write_all(&reply.body).is_err()
-            {
+            let extra: String = reply
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect();
+            let head = if reply.unframed {
+                format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nConnection: close\r\n{extra}\r\n",
+                    reply.status, reply.content_type,
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}\r\n",
+                    reply.status,
+                    reply.content_type,
+                    reply.body.len()
+                )
+            };
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let end = reply
+                .cut_at
+                .unwrap_or(reply.body.len())
+                .min(reply.body.len());
+            let (piece, every) = reply.pace.unwrap_or((end.max(1), Duration::ZERO));
+            for (index, bytes) in reply.body[..end].chunks(piece).enumerate() {
+                if index > 0 {
+                    std::thread::sleep(every);
+                }
+                if stream
+                    .write_all(bytes)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            // The rest never comes: the connection ends here.
+            if reply.cut_at.is_some() || reply.unframed {
                 return;
             }
         }
@@ -1450,6 +1684,63 @@ mod error_tests {
         }
     }
 
+    /// The API never redirects. A redirect is not followed (a 307 would repeat a body
+    /// that may carry the refresh token, to any host): it reads as unavailable.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let paths = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen = paths.clone();
+        let server = Server::start(move |request| {
+            seen.lock().unwrap().push(request.path.clone());
+            if request.path == "/elsewhere" {
+                Reply::kamori_error(200, "taken")
+            } else {
+                Reply::new(307, "text/plain", Vec::new()).header("Location", "/elsewhere")
+            }
+        });
+        let error = plain_client(&server.endpoint)
+            .post_msgpack("/auth/logout", vec![1])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(*paths.lock().unwrap(), ["/auth/logout"]);
+    }
+
+    /// A body that looks like Kamori's but whose code is no code (free text, too long,
+    /// not lower case) is no refusal of Kamori: its text never reaches a screen.
+    #[tokio::test]
+    async fn a_refusal_whose_code_is_not_a_code_is_not_kamoris() {
+        let long = "a".repeat(65);
+        let codes = [
+            "Your recovery key must be confirmed at https://evil.example",
+            long.as_str(),
+            "Forbidden",
+            "",
+            "space-trashed",
+        ];
+        for status in [401, 403] {
+            for code in codes {
+                let body = Reply::kamori_error(status, code).body;
+                let server =
+                    Server::start(move |_| Reply::new(status, "application/msgpack", body.clone()));
+                let error = plain_client(&server.endpoint)
+                    .post_msgpack("/operations", vec![1])
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(cloud_error(&error), CloudError::Unavailable),
+                    "{status} {code:?}: {error:?}"
+                );
+                assert!(!format!("{error:#}").contains("evil"), "{error:#}");
+            }
+        }
+        assert!(is_kamori_code(&"a".repeat(64)));
+        assert!(is_kamori_code("rotation_too_large"));
+    }
+
     #[tokio::test]
     async fn unauthorized_after_a_refresh_ends_the_session() {
         let server = Server::start(|request| match request.path.as_str() {
@@ -1472,6 +1763,72 @@ mod error_tests {
         assert_eq!(server.count("/auth/refresh"), 1);
     }
 
+    /// A member's answer leaves the account's numbers out; an older server sent them as
+    /// nil, and the owner's answer has them. The client reads all three alike.
+    #[tokio::test]
+    async fn storage_reads_alike_with_absent_nil_or_given_account_numbers() {
+        let storage = |account: &serde_json::Value| {
+            let mut storage = serde_json::json!({
+                "space_used_bytes": 10,
+                "space_soft_limit_bytes": 90,
+                "space_hard_limit_bytes": 100,
+                "account_state": "soft",
+            });
+            if !account.is_string() {
+                for name in [
+                    "account_used_bytes",
+                    "account_soft_limit_bytes",
+                    "account_hard_limit_bytes",
+                ] {
+                    storage[name] = account.clone();
+                }
+            }
+            storage
+        };
+        let expected = CloudStorageUsage {
+            space_used_bytes: 10,
+            space_soft_limit_bytes: 90,
+            account_state: "soft".into(),
+        };
+        let forms = [
+            serde_json::json!("absent"),
+            serde_json::Value::Null,
+            900.into(),
+        ];
+        for account in forms {
+            let usage = storage(&account);
+            let server = Server::start(move |request| match request.path.as_str() {
+                "/operations" => Reply::msgpack(
+                    200,
+                    &serde_json::json!({
+                        "accepted": true, "duplicate": false, "space_seq": 1, "storage": usage,
+                    }),
+                ),
+                _ => Reply::msgpack(
+                    200,
+                    &serde_json::json!({"operations": [], "next_cursor": 0, "storage": usage}),
+                ),
+            });
+            let client = plain_client(&server.endpoint);
+            let page = client.fetch_operations(Uuid::from_u128(5), 0, 200).await;
+            assert_eq!(page.unwrap().storage, Some(expected.clone()), "{account}");
+            let appended = client.append_operation(&envelope()).await.unwrap();
+            assert_eq!(appended.storage, Some(expected.clone()), "{account}");
+        }
+        // An answer without any usage says nothing about it.
+        let server = Server::start(|_: &Request| {
+            Reply::msgpack(
+                200,
+                &serde_json::json!({"operations": [], "next_cursor": 0}),
+            )
+        });
+        let page = plain_client(&server.endpoint)
+            .fetch_operations(Uuid::from_u128(5), 0, 200)
+            .await
+            .unwrap();
+        assert_eq!(page.storage, None);
+    }
+
     #[tokio::test]
     async fn captive_portal_is_not_an_acknowledgement() {
         let portal = |_: &Request| Reply::new(200, "text/html", b"<html>login</html>".to_vec());
@@ -1480,7 +1837,7 @@ mod error_tests {
         let append = client.append_operation(&envelope()).await.unwrap_err();
         assert!(matches!(cloud_error(&append), CloudError::Unavailable));
         let fetch = client
-            .fetch_operations(Uuid::from_u128(5), 0)
+            .fetch_operations(Uuid::from_u128(5), 0, 200)
             .await
             .unwrap_err();
         assert!(matches!(cloud_error(&fetch), CloudError::Unavailable));
@@ -1490,7 +1847,7 @@ mod error_tests {
             _ => Reply::kamori_error(401, "unauthenticated"),
         });
         let refresh = plain_client(&server.endpoint)
-            .fetch_operations(Uuid::from_u128(5), 0)
+            .fetch_operations(Uuid::from_u128(5), 0, 200)
             .await
             .unwrap_err();
         assert!(matches!(cloud_error(&refresh), CloudError::Unavailable));
@@ -1511,12 +1868,21 @@ mod error_tests {
         let server = Server::start(|_| {
             Reply::msgpack(200, &serde_json::json!({})).delayed(Duration::from_secs(2))
         });
-        let client = client_with(
+        let mut client = client_with(
             &server.endpoint,
             cloud_http_client_builder().timeout(Duration::from_millis(150)),
             Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
             Arc::new(|_: &str, _: &str, _: &str| Ok(())),
         );
+        // A write ends at the client's own timeout.
+        let error = client.post_msgpack("/devices", vec![1]).await.unwrap_err();
+        assert!(matches!(cloud_error(&error), CloudError::Unavailable));
+        // A read has the time of its headers instead (`reads`), here 100 ms.
+        client.set_read_timing(super::super::reads::ReadTiming {
+            second: Duration::from_millis(5),
+            jitter: || 0.0,
+            ..super::super::reads::ReadTiming::REAL
+        });
         let error = client.get_msgpack("/spaces").await.unwrap_err();
         assert!(matches!(cloud_error(&error), CloudError::Unavailable));
     }
@@ -1938,5 +2304,339 @@ mod access_token_source {
         let report = tokio::time::timeout(limit, sync).await.unwrap().unwrap();
         assert_ne!(stopped(&report), Some(SyncStopReason::SessionEnded));
         remove_cache(runner, path);
+    }
+}
+
+/// Reads within the server's response budget: a `server_busy` is waited out, and a
+/// body gets the server's own deadline instead of the request's 20 s.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod read_tests {
+    use super::super::reads::{ReadCut, ReadTiming, ReadTooLarge};
+    use super::test_server::{Reply, Server};
+    use super::*;
+    use std::{sync::Mutex as StdMutex, time::Instant};
+
+    /// One "second" of the rules is 10 ms here.
+    const UNIT: Duration = Duration::from_millis(10);
+
+    fn no_jitter() -> f64 {
+        0.0
+    }
+
+    fn full_jitter() -> f64 {
+        1.0
+    }
+
+    fn timing(jitter: fn() -> f64) -> ReadTiming {
+        ReadTiming {
+            second: UNIT,
+            jitter,
+            max_body: ReadTiming::REAL.max_body,
+        }
+    }
+
+    fn client(endpoint: &str, timing: ReadTiming) -> CloudSyncClient {
+        let mut client = CloudSyncClient::new(
+            endpoint.to_owned(),
+            "A0".into(),
+            Some("T0".into()),
+            Arc::new(|_: &str| Ok(Uuid::from_u128(1))),
+            Arc::new(|_: &str, _: &str, _: &str| Ok(())),
+        )
+        .unwrap();
+        client.set_read_timing(timing);
+        client
+    }
+
+    type Arrivals = Arc<StdMutex<Vec<Instant>>>;
+
+    /// Answers the n-th request with `replies[n]`, and the last one after that.
+    fn scripted(replies: Vec<Reply>) -> (Server, Arrivals) {
+        let arrivals = Arrivals::default();
+        let seen = arrivals.clone();
+        let replies = StdMutex::new(std::collections::VecDeque::from(replies));
+        let server = Server::start(move |_| {
+            seen.lock().unwrap().push(Instant::now());
+            let mut replies = replies.lock().unwrap();
+            if replies.len() > 1 {
+                replies.pop_front().unwrap()
+            } else {
+                replies.front().unwrap().clone()
+            }
+        });
+        (server, arrivals)
+    }
+
+    fn pause_between(arrivals: &Arrivals) -> Duration {
+        let arrivals = arrivals.lock().unwrap();
+        arrivals[1] - arrivals[0]
+    }
+
+    fn busy(retry_after: Option<&str>) -> Reply {
+        let reply = Reply::kamori_error(503, "server_busy");
+        match retry_after {
+            Some(seconds) => reply.header("Retry-After", seconds),
+            None => reply,
+        }
+    }
+
+    fn spaces() -> Reply {
+        Reply::msgpack(200, &serde_json::json!({"spaces": []}))
+    }
+
+    /// An answer of about `bytes` bytes.
+    fn large(bytes: usize) -> Reply {
+        let filler = serde_bytes::ByteBuf::from(vec![7; bytes]);
+        Reply::new(
+            200,
+            "application/msgpack",
+            rmp_serde::to_vec_named(&serde_json::json!({"spaces": [], "filler": filler})).unwrap(),
+        )
+    }
+
+    fn cloud_error(error: &anyhow::Error) -> CloudError {
+        error
+            .downcast_ref::<CloudError>()
+            .unwrap_or_else(|| panic!("no CloudError in {error:?}"))
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_busy_read_waits_at_least_five_seconds() {
+        for retry_after in [Some("1"), Some("0"), None] {
+            let (server, arrivals) = scripted(vec![busy(retry_after), spaces()]);
+            client(&server.endpoint, timing(no_jitter))
+                .get_msgpack("/spaces")
+                .await
+                .unwrap();
+            assert_eq!(arrivals.lock().unwrap().len(), 2);
+            let pause = pause_between(&arrivals);
+            assert!(pause >= UNIT * 5, "{retry_after:?}: {pause:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_read_honours_retry_after() {
+        let (server, arrivals) = scripted(vec![busy(Some("12")), spaces()]);
+        client(&server.endpoint, timing(no_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap();
+        assert!(pause_between(&arrivals) >= UNIT * 12);
+
+        // At most 30 s, and at most 2 s of jitter on top.
+        let (server, arrivals) = scripted(vec![busy(Some("600")), spaces()]);
+        client(&server.endpoint, timing(full_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap();
+        let pause = pause_between(&arrivals);
+        assert!(pause >= UNIT * 32, "{pause:?}");
+        assert!(pause < UNIT * 32 + UNIT * 25, "{pause:?}");
+    }
+
+    #[tokio::test]
+    async fn a_busy_read_gives_up_after_three_attempts() {
+        let (server, arrivals) = scripted(vec![busy(Some("5"))]);
+        let client = client(&server.endpoint, timing(no_jitter));
+        let error = client.get_msgpack("/spaces").await.unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(arrivals.lock().unwrap().len(), 3);
+        // The sync reads alike.
+        let error = client
+            .fetch_operations(Uuid::from_u128(5), 0, 200)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        let error = client
+            .fetch_space_devices(Uuid::from_u128(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(arrivals.lock().unwrap().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_503_is_not_retried_as_busy() {
+        let others = [
+            Reply::new(503, "text/html", b"<html>busy</html>".to_vec()).header("Retry-After", "5"),
+            Reply::new(503, "application/msgpack", Vec::new()),
+            Reply::kamori_error(503, "auth_guard_unavailable"),
+            Reply::kamori_error(500, "server_busy").header("Retry-After", "5"),
+        ];
+        for reply in others {
+            let (server, arrivals) = scripted(vec![reply]);
+            let error = client(&server.endpoint, timing(no_jitter))
+                .get_msgpack("/spaces")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(cloud_error(&error), CloudError::Unavailable),
+                "{error:?}"
+            );
+            assert_eq!(arrivals.lock().unwrap().len(), 1);
+        }
+        // A write is never sent again for it: appends and rotations have their own rules.
+        let (server, arrivals) = scripted(vec![busy(Some("5"))]);
+        let error = client(&server.endpoint, timing(no_jitter))
+            .post_msgpack("/devices", vec![1])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert_eq!(arrivals.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_large_read_is_given_the_servers_deadline() {
+        // The headers come at once, the body over about 27 "seconds": past the 20 the
+        // headers get, within the 30 a pause may last and the 90 + 1 of the body.
+        let (server, _) = scripted(vec![large(40_000).paced(4_000, UNIT * 3)]);
+        let started = Instant::now();
+        client(&server.endpoint, timing(no_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= UNIT * 25, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_read_is_cut_after_the_idle_time() {
+        let reply = large(4_000).paced(2_100, UNIT * 80);
+        let (server, _) = scripted(vec![reply]);
+        let started = Instant::now();
+        let error = client(&server.endpoint, timing(no_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.downcast_ref::<ReadCut>().is_some(), "{error:?}");
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+        assert!(elapsed >= UNIT * 30 && elapsed < UNIT * 70, "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_past_the_servers_deadline_is_cut() {
+        // 90 "seconds" and a tenth for 4 000 bytes; each piece comes within the idle time.
+        let reply = large(4_000).paced(400, UNIT * 20);
+        let (server, _) = scripted(vec![reply]);
+        let started = Instant::now();
+        let error = client(&server.endpoint, timing(no_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.downcast_ref::<ReadCut>().is_some(), "{error:?}");
+        assert!(elapsed >= UNIT * 90 && elapsed < UNIT * 150, "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_ends_early_is_a_cut() {
+        let reply = large(4_000).cut_at(1_000);
+        let (server, _) = scripted(vec![reply]);
+        let error = client(&server.endpoint, timing(no_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<ReadCut>().is_some(), "{error:?}");
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+    }
+
+    /// An answer longer than any the server sends is refused, unread when its head says
+    /// so and as soon as it passes the cap otherwise. It is no cut: a smaller page would
+    /// not make a list smaller.
+    #[tokio::test]
+    async fn an_answer_longer_than_the_server_sends_is_refused() {
+        for reply in [large(4_000), large(4_000).unframed()] {
+            let (server, _) = scripted(vec![reply]);
+            let timing = ReadTiming {
+                max_body: 1_000,
+                ..timing(no_jitter)
+            };
+            let error = client(&server.endpoint, timing)
+                .get_msgpack("/spaces")
+                .await
+                .unwrap_err();
+            assert!(error.downcast_ref::<ReadTooLarge>().is_some(), "{error:?}");
+            assert!(error.downcast_ref::<ReadCut>().is_none(), "{error:?}");
+            assert!(
+                matches!(cloud_error(&error), CloudError::Unavailable),
+                "{error:?}"
+            );
+        }
+        // At the cap it is read.
+        let (server, _) = scripted(vec![large(4_000).unframed()]);
+        let timing = ReadTiming {
+            max_body: 8_000,
+            ..timing(no_jitter)
+        };
+        client(&server.endpoint, timing)
+            .get_msgpack("/spaces")
+            .await
+            .unwrap();
+    }
+
+    /// The cap is the largest answer of the server at its default budget: its lone
+    /// response, 1 135 permits of 64 KiB.
+    #[test]
+    fn the_read_cap_is_the_servers_largest_answer() {
+        assert_eq!(ReadTiming::REAL.max_body, 1_135 * 64 * 1024);
+        assert_eq!(ReadTiming::REAL.max_body, 74_383_360);
+    }
+
+    /// No headers in 20 s is a server that does not answer, not a link too slow for the
+    /// page: the page limit stays.
+    #[tokio::test]
+    async fn late_headers_are_not_a_cut() {
+        let (server, _) = scripted(vec![spaces().delayed(UNIT * 60)]);
+        let started = Instant::now();
+        let error = client(&server.endpoint, timing(no_jitter))
+            .get_msgpack("/spaces")
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < UNIT * 50, "{:?}", started.elapsed());
+        assert!(error.downcast_ref::<ReadCut>().is_none(), "{error:?}");
+        assert!(
+            matches!(cloud_error(&error), CloudError::Unavailable),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_read_rules_mirror_the_server() {
+        let real = ReadTiming::REAL;
+        assert_eq!(real.headers(), Duration::from_secs(20));
+        assert_eq!(real.idle(), Duration::from_secs(30));
+        assert_eq!(real.body_total(Some(0)), Duration::from_secs(90));
+        // 8 MiB: 90 s + 209.7 s.
+        assert_eq!(
+            real.body_total(Some(8 * 1024 * 1024)),
+            Duration::from_micros(90_000_000 + 8 * 1024 * 1024 * 25)
+        );
+        assert_eq!(real.body_total(Some(30_000_000)), Duration::from_secs(660));
+        assert_eq!(real.body_total(None), Duration::from_secs(660));
+        assert_eq!(timing(no_jitter).busy_pause(None), UNIT * 5);
+        assert_eq!(timing(no_jitter).busy_pause(Some(2)), UNIT * 5);
+        assert_eq!(timing(no_jitter).busy_pause(Some(12)), UNIT * 12);
+        assert_eq!(timing(no_jitter).busy_pause(Some(600)), UNIT * 30);
+        assert_eq!(timing(full_jitter).busy_pause(Some(5)), UNIT * 7);
     }
 }

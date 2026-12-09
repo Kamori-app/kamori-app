@@ -285,6 +285,9 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
                 history_start_seq: sync_start,
                 current_state_start_seq: sync_start,
                 collection_key: key,
+                // The metadata is sealed with a key this device does not have.
+                unsnapshotted: false,
+                unsnapshotted_too_large: false,
             });
             runtime_keys.insert(id.clone(), (key_epoch, key));
             sync_starts.insert(id, sync_start);
@@ -335,6 +338,13 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             current_access_token = new_access_token;
         }
         let name = space_name(&key);
+        let marker = secret_vault::decrypt(&key, &space.encrypted_metadata)
+            .ok()
+            .and_then(|bytes| crate::space_metadata::unsnapshotted(&bytes));
+        let unsnapshotted = marker.is_some();
+        let unsnapshotted_too_large = marker.is_some_and(|marker| {
+            marker.reason == crate::space_metadata::UnsnapshottedReason::TooLarge
+        });
         runtime_keys.insert(space.space_id.to_string(), (space.key_epoch, key));
         sync_starts.insert(
             space.space_id.to_string(),
@@ -348,6 +358,8 @@ pub(super) async fn mobile_provision_device_and_spaces_impl(
             history_start_seq: space.history_start_seq,
             current_state_start_seq: space.current_state_start_seq,
             collection_key: key,
+            unsnapshotted,
+            unsnapshotted_too_large,
         });
     }
     // A runner built now would miss what is not in the statics yet.
@@ -460,6 +472,8 @@ pub(super) async fn mobile_create_collection_impl(
         history_start_seq: 0,
         current_state_start_seq: 0,
         collection_key: key,
+        unsnapshotted: false,
+        unsnapshotted_too_large: false,
     })
 }
 

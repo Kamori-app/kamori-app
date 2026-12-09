@@ -2,7 +2,8 @@
 // codes of the engine protocol, the reasons a space stopped syncing, and the
 // server's reasons for refusing an edit. The meaning follows the desktop app's
 // dictionary. An unknown code gets the general phrase with the code.
-import { HttpStatusError, RequestTimeoutError } from "../api/msgpack";
+import { HttpStatusError, RequestTimeoutError, ResponseTooLargeError } from "../api/msgpack";
+import { RotationError, type RotationErrorCode } from "../api/rotation";
 import { RELOAD_TEXT, VaultSupersededError } from "../engine/client";
 import type { EngineError, EngineErrorCode } from "../engine/protocol";
 
@@ -25,7 +26,8 @@ export type StopReasonCode =
   | "space_trashed"
   | "missing_key"
   | "invalid_history"
-  | "storage";
+  | "storage"
+  | "read_too_slow";
 
 /** The reason a space stopped, as its state says it. */
 export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
@@ -39,6 +41,10 @@ export const STOP_REASON_TEXT: Record<StopReasonCode, Phrase> = {
   missing_key: { en: "The key of the space is missing", ru: "Нет ключа пространства" },
   invalid_history: { en: "The history of the space cannot be verified", ru: "Историю пространства не удаётся проверить" },
   storage: { en: "Local data could not be read or written", ru: "Не удалось прочитать или записать локальные данные" },
+  read_too_slow: {
+    en: "The connection is too slow for an entry of this space; Kamori tries again later",
+    ru: "Соединение слишком медленное для записи этого пространства; Kamori повторит попытку позже",
+  },
 };
 
 /** Why the page's catalog could not describe one space; the engine's stops are above. */
@@ -127,6 +133,16 @@ export const SET_ASIDE_TEXT: Record<TextLocale, { title: string; body: string; d
   },
 };
 
+/**
+ * Edits of this account left unsent in this browser under an earlier API address
+ * (`unsentElsewhere`), named at sign-in and unlock. They stay where they are.
+ */
+export function unsentElsewhereText(address: string, locale: TextLocale): string {
+  return locale === "ru"
+    ? `В этом браузере остались неотправленные правки этого аккаунта для сервера ${address}. Они не удалены; отправить их может только Kamori, работающий с этим сервером.`
+    : `This browser still has edits of this account that were not sent to the server ${address}. They are not deleted; only Kamori working with that server can send them.`;
+}
+
 /** What the engine said at log out about the edits not sent yet. */
 export type UnsentAtLogout = "none" | "some" | "unknown";
 
@@ -134,12 +150,16 @@ export type UnsentAtLogout = "none" | "some" | "unknown";
  * What a log out says, in parts: whether the server confirmed it (without that, the
  * page has signed out on this device and logs out on the server when it answers),
  * that this browser no longer unlocks the data by itself, and what stays unsent.
+ * Without the confirmation the session may still be live on the server (no
+ * connection, or a failure of the server's own): a privacy fact the user is told.
+ * Its expiry slides with every use, so it is never said to end by itself: the user
+ * is told where to end it (Settings → Devices & sessions).
  */
 export const LOGOUT_TEXT: Record<"confirmed" | "pending" | "nextSignIn" | "unsent" | "maybeUnsent", Phrase> = {
   confirmed: { en: "Logged out.", ru: "Вы вышли из аккаунта." },
   pending: {
-    en: "Logged out on this device. The server could not be reached: Kamori ends the session there when this device is online again.",
-    ru: "Вы вышли из аккаунта на этом устройстве. Сервер недоступен: Kamori завершит на нём сеанс, когда устройство снова будет в сети.",
+    en: "Logged out on this device, but the server did not confirm it. Kamori ends the session on the server when it answers. If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.",
+    ru: "Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере, когда тот ответит. Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.",
   },
   nextSignIn: {
     en: "This browser no longer unlocks your data by itself: the next sign-in here needs your password or your Data Recovery Kit.",
@@ -184,6 +204,10 @@ export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
   storage: {
     en: "Kamori could not read or write the data on this device.",
     ru: "Kamori не удалось прочитать или записать данные на этом устройстве.",
+  },
+  read_too_slow: {
+    en: "The connection is too slow to receive an entry of this space. Nothing was lost; try again on a faster connection.",
+    ru: "Соединение слишком медленное, чтобы получить запись этого пространства. Ничего не потеряно; повторите попытку при более быстром соединении.",
   },
   cache_unreadable: {
     en: "The local copy of your data could not be read. Reload the page: Kamori sets it aside and loads the data from the server again.",
@@ -232,6 +256,20 @@ export const ENGINE_ERROR_TEXT: Record<EngineErrorCode, Phrase> = {
     en: "Kamori could not finish this because of an internal error.",
     ru: "Kamori не удалось выполнить это действие из-за внутренней ошибки.",
   },
+  space_full: {
+    en:
+      "This space is almost out of room: items cannot be created or changed, only deleted. " +
+      "Deleting does not free any room. The owner of the server can make room by raising the limit; " +
+      "new items can be created in a new space.",
+    ru:
+      "В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. " +
+      "Удаление место не освобождает. Место освободит владелец сервера, подняв предел; " +
+      "новые элементы можно создавать в новом пространстве.",
+  },
+  owner_storage_full: {
+    en: "The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.",
+    ru: "У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.",
+  },
 };
 
 /** The server's reasons for refusing an edit, as a held edit says them. */
@@ -269,6 +307,11 @@ export const SERVER_CODE_TEXT: Record<string, Phrase> = {
     ru: "Сервер уже хранит другое изменение с таким же номером.",
   },
   quota_exceeded: { en: "A limit was reached.", ru: "Достигнут лимит." },
+  // Creating a space or taking one over from its owner, never sent again by itself.
+  space_limit_reached: {
+    en: "This account already owns as many spaces as the server allows, counting those in the trash.",
+    ru: "У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине.",
+  },
   not_found: {
     en: "The server could not find this. Sync and try again.",
     ru: "Сервер не нашёл это. Синхронизируйте и повторите попытку.",
@@ -290,10 +333,66 @@ export const SERVER_CODE_TEXT: Record<string, Phrase> = {
   },
 };
 
+/** The refusals and outcomes of a key rotation for an invite or a removal (`RotationError`). */
+export const ROTATION_ERROR_TEXT: Record<RotationErrorCode, Phrase> = {
+  invite_quota_exceeded: {
+    en: "Nobody can be invited: this space is almost out of room. Every invite writes a copy of all items.",
+    ru: "Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов.",
+  },
+  // Past the bounds of one key change: neither waiting nor deleting items helps.
+  invite_too_large: {
+    en: "Nobody can be invited: this space is too large for a new member to be added in this version. Its items and members are unchanged.",
+    ru: "Пригласить нельзя: пространство слишком велико, чтобы добавить нового участника в этой версии. Его элементы и участники не изменились.",
+  },
+  // A removal is refused for storage only when the server cannot count it; never the
+  // invite's words, and nothing for the user to free.
+  removal_quota_exceeded: {
+    en: "The member was not removed: the server could not check this space's storage. Nothing changed; try again later.",
+    ru: "Участник не удалён: сервер не смог проверить место пространства. Ничего не изменилось; повторите позже.",
+  },
+  rotation_conflict: {
+    en: "The space changed during the key change. Try again later.",
+    ru: "Пространство изменилось во время смены ключей. Повторите позже.",
+  },
+  // Neither "it happened" nor "it did not": the server did not say.
+  rotation_unconfirmed: {
+    en: "The server did not confirm the key change. Sync and try again.",
+    ru: "Смена ключей не подтверждена сервером. Синхронизируйте и повторите.",
+  },
+};
+
+/**
+ * A space whose member was removed without copies of its items (the `unsnapshotted`
+ * marker of its metadata). Shown for as long as the marker is there.
+ */
+export const UNSNAPSHOTTED_NOTICE_TEXT: Phrase = {
+  en: "A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.",
+  ru: "Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.",
+};
+
+/**
+ * The same notice for a space that was too large for one key change: only stage 4
+ * lifts that, and nobody can be invited until then.
+ */
+export const UNSNAPSHOTTED_TOO_LARGE_NOTICE_TEXT: Phrase = {
+  en: "A member was removed without a copy of the items: the space is too large for one key change. Devices connected later do not see the older items yet, and nobody can be invited in this version; nothing was deleted.",
+  ru: "Участник удалён без копии элементов: пространство слишком велико для одной смены ключей. Устройства, подключённые позже, пока не увидят старые элементы, а пригласить в него в этой версии нельзя; ничего не удалено.",
+};
+
+/** The standing notice of a space left without snapshots, naming why. */
+export const unsnapshottedNoticeText = (reason: "no_room" | "too_large", locale: TextLocale): string =>
+  (reason === "too_large" ? UNSNAPSHOTTED_TOO_LARGE_NOTICE_TEXT : UNSNAPSHOTTED_NOTICE_TEXT)[locale];
+
 /** A request of the page that the server did not answer in time (`RequestTimeoutError`). */
 export const REQUEST_TIMEOUT_TEXT: Phrase = {
   en: "The server did not answer in time. Try again later.",
   ru: "Сервер не ответил вовремя. Повторите попытку позже.",
+};
+
+/** An answer larger than any the server sends (`ResponseTooLargeError`): a proxy's, not Kamori's. */
+export const RESPONSE_TOO_LARGE_TEXT: Phrase = {
+  en: "The server sent an answer too large to read. Check the network you are on.",
+  ru: "Сервер прислал слишком большой ответ. Проверьте подключение к сети.",
 };
 
 const has = <K extends string>(table: Record<K, Phrase>, code: string): code is K =>
@@ -349,7 +448,9 @@ const httpRefusalOf = (error: unknown): { status: number; code: string | null } 
  */
 export function engineErrorText(error: unknown, locale: TextLocale): string {
   if (isEngineError(error)) return engineCodeText(error.code, locale);
+  if (error instanceof RotationError) return ROTATION_ERROR_TEXT[error.code][locale];
   if (error instanceof RequestTimeoutError) return REQUEST_TIMEOUT_TEXT[locale];
+  if (error instanceof ResponseTooLargeError) return RESPONSE_TOO_LARGE_TEXT[locale];
   if (error instanceof VaultSupersededError) return RELOAD_TEXT[locale];
   const refusal = httpRefusalOf(error);
   if (refusal) {

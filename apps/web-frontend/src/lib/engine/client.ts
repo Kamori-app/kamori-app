@@ -95,6 +95,11 @@ export interface EngineClientOptions {
    * `account_changed`, never handed over, and this client then stops.
    */
   accessTokens(rejected: string | null): Promise<AccessTokenAnswer>;
+  /**
+   * The engine's unsent and stuck edits, while this tab owns it, at each change of
+   * the statuses: the page marks the account's scope with them (`recordUnsent`).
+   */
+  onUnsent?(count: number): void;
   createWorker?(): EngineWorker;
   openChannel?(name: string): TabChannel;
   page?: PageLifecycle;
@@ -368,6 +373,7 @@ class TabEngineClient implements EngineClient {
         this.#emit(event, data);
         this.#post({ kind: "event", event, data } as never);
       },
+      onUnsent: options.onUnsent,
       timers: this.#timers,
     });
     this.#channel.addEventListener("message", (event) => this.#receive(event.data));

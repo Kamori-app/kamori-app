@@ -9,8 +9,11 @@ mod crypto;
 pub mod native_http;
 pub mod operation_envelope;
 pub mod pim;
+pub mod read_bounds;
 pub mod recovery;
+pub mod rotation_bounds;
 pub mod secret_vault;
+pub mod space_metadata;
 
 pub use crypto::{
     CipherAlgorithm, CryptoEngine, CryptoError, EncryptedDeviceBootstrap, EncryptedGroupKey,

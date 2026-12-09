@@ -191,6 +191,8 @@ class MobileSyncRuntimeSnapshot {
                 'historyStartSeq': entry.historyStartSeq,
                 'currentStateStartSeq': entry.currentStateStartSeq,
                 'role': entry.role,
+                'unsnapshotted': entry.unsnapshotted,
+                'unsnapshottedTooLarge': entry.unsnapshottedTooLarge,
               },
             )
             .toList(growable: false),
@@ -230,6 +232,8 @@ class MobileSyncRuntimeSnapshot {
             (raw['historyStartSeq'] as int?) ??
             0,
         role: (raw['role'] as String?) ?? 'owner',
+        unsnapshotted: (raw['unsnapshotted'] as bool?) ?? false,
+        unsnapshottedTooLarge: (raw['unsnapshottedTooLarge'] as bool?) ?? false,
       );
     }).toList(growable: false);
     return MobileSyncRuntimeSnapshot(

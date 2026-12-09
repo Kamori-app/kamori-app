@@ -1,16 +1,19 @@
 import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decode, encode } from "@msgpack/msgpack";
+import { cspDirectives, cspHeader } from "../../../apps/web-frontend/csp.config.js";
 
 // The web engine stand: the real engine WASM module in the web app's real
 // engine worker, served from `localhost` (a secure context, so OPFS works).
-// No CSP here: the first run under the real CSP is the acceptance smoke.
+// The worker script carries the production worker CSP for the stand's own
+// address (`csp.config.js`), as the frontend server sends it; the stand page
+// itself has no CSP (the acceptance smoke runs the app under the real one).
 //
 // Every test has a profile of its own on disk. WebKit gives an ephemeral
 // context no private file system (as Safari does in a private window), so the
@@ -40,7 +43,9 @@ const coreVersion = /^version\s*=\s*"([^"]+)"/m.exec(
 let server: ReturnType<typeof createServer>;
 let origin: string;
 let served: string[];
-type StandFile = { type: string; body: string | Buffer };
+// `csp` replaces the policy of the file; `null` serves it without one. Without
+// `csp`, the engine worker carries the production worker CSP for the stand.
+type StandFile = { type: string; body: string | Buffer; csp?: string | null };
 // A test may replace a file for itself; `beforeEach` clears the replacements.
 let replaced: Record<string, StandFile>;
 let engineWorker: string;
@@ -52,6 +57,8 @@ let cloud: {
   devices: { device_id: string; signing_public_key: Uint8Array }[];
   operations: StoredOperation[];
   accepted: string;
+  // What every answer of `GET /operations` says about the space's log.
+  storage?: Record<string, unknown>;
   answer?: (request: IncomingMessage, response: ServerResponse, url: URL) => boolean;
 };
 // Every request the stand got, with what it carried.
@@ -101,7 +108,10 @@ async function serveCloud(request: IncomingMessage, response: ServerResponse, ur
     const space = url.searchParams.get("space_id");
     const since = Number(url.searchParams.get("since") ?? 0);
     const operations = cloud.operations.filter(stored => stored.envelope.space_id === space && stored.space_seq > since);
-    answer(response, { operations, next_cursor: operations.at(-1)?.space_seq ?? since });
+    answer(response, {
+      operations, next_cursor: operations.at(-1)?.space_seq ?? since,
+      ...(cloud.storage ? { storage: cloud.storage } : {}),
+    });
     return true;
   }
   if (request.method === "POST") {
@@ -145,7 +155,11 @@ test.beforeAll(async () => {
       if (await serveCloud(request, response, url)) return;
       const file = replaced[url.pathname] ?? files[url.pathname];
       if (!file || request.method !== "GET") { fail(response, 404, "not_found", `The stand has no ${request.method} ${url.pathname}`); return; }
-      response.writeHead(200, { "content-type": file.type, "cache-control": "no-store" });
+      const csp = file.csp === undefined && url.pathname === "/engine-worker.js" ? workerCsp(origin) : file.csp;
+      response.writeHead(200, {
+        "content-type": file.type, "cache-control": "no-store",
+        ...(csp ? { "content-security-policy": csp } : {}),
+      });
       response.end(file.body);
     } catch (error) {
       fail(response, 500, "internal_error", String(error));
@@ -168,6 +182,9 @@ test.afterAll(async () => {
   await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 });
 
+/** The production policy of an engine worker whose API is `api`. */
+const workerCsp = (api: string) => cspHeader(cspDirectives(api).worker);
+
 // --- Talking to the stand page --------------------------------------------------
 
 type EngineError = { code: string; message: string; details?: Record<string, unknown> };
@@ -175,6 +192,8 @@ type Outcome = { ok: true; value: unknown } | { ok: false; error: EngineError };
 type Then = "terminate" | "reload";
 
 const bytes = (data: Uint8Array) => ({ $bytes: Array.from(data) });
+/** The 16 bytes of a UUID, as the core hashes it. */
+const uuidBytes = (id: string) => Buffer.from(id.replaceAll("-", ""), "hex");
 
 function outcome(page: Page, method: string, args: unknown[] = [], then?: Then): Promise<Outcome> {
   return page.evaluate(
@@ -282,6 +301,82 @@ test("the engine worker loads the engine module", async ({ page }) => {
   expect(await call(page, "version")).toBe(coreVersion);
   expect(served).toContain("/kamori_engine_bg.wasm");
   expect(served).not.toContain("/crypto_core_lib_bg.wasm");
+});
+
+// --- The worker's Content-Security-Policy -----------------------------------------
+
+type Violation = { directive: string; blocked: string };
+type Fetched = { type: "stand:fetched"; outcome: string; violations: Violation[] };
+
+/** The stand's hook: the worker fetches `url`, and says how it went and what its policy refused. */
+async function workerFetch(page: Page, url: string): Promise<Fetched> {
+  await post(page, { type: "stand:fetch", url });
+  let fetched: Fetched | undefined;
+  await expect.poll(async () => {
+    fetched = (await notices(page)).find((notice): notice is Fetched => notice.type === "stand:fetched");
+    return Boolean(fetched);
+  }).toBe(true);
+  return fetched!;
+}
+
+/** A server on another origin that answers every page, CORS open: only a policy stops a worker. */
+async function foreignServer() {
+  const reached: string[] = [];
+  const foreign = createServer((request, response) => {
+    reached.push(request.url!);
+    response.writeHead(200, { "access-control-allow-origin": "*", "content-type": "text/plain" });
+    response.end("answered");
+  });
+  await new Promise<void>(resolve => foreign.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(foreign.address() as AddressInfo).port}/probe`;
+  return {
+    url, reached,
+    close: () => new Promise<void>(resolve => { foreign.closeAllConnections(); foreign.close(() => resolve()); }),
+  };
+}
+
+test("the engine runs under the production worker CSP", async ({ page, request }) => {
+  const header = (await request.get(`${origin}/engine-worker.js`)).headers()["content-security-policy"];
+  expect(header).toBe(`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ${origin}`);
+  expect(header).toBe(workerCsp(origin));
+
+  const owner = account();
+  const home = space();
+  cloud.devices = [{ device_id: owner.device.deviceId, signing_public_key: owner.device.signingPublicKey }];
+  await page.goto(origin);
+  await open(page, owner);
+  await register(page, home);
+  await save(page, home, "Saved under the policy");
+  expect((await sync(page, home)).stopped).toBeNull();
+  expect(cloud.operations).toHaveLength(1);
+  expect(await titles(page, home)).toEqual(["Saved under the policy"]);
+  expect(served).toContain("/kamori_engine_bg.wasm");
+  // The engine did all of it without a single refusal of the policy.
+  const probe = await workerFetch(page, `${origin}/stand-probe`);
+  expect(probe.outcome).toBe("status 404");
+  expect(probe.violations).toEqual([]);
+});
+
+test("the worker CSP refuses a foreign fetch", async ({ page }) => {
+  const foreign = await foreignServer();
+  try {
+    await page.goto(origin);
+    expect(await call(page, "version")).toBe(coreVersion);
+    const refused = await workerFetch(page, foreign.url);
+    expect(refused.outcome).toMatch(/^refused/);
+    expect(refused.violations).toEqual([
+      { directive: "connect-src", blocked: expect.stringContaining(new URL(foreign.url).host) },
+    ]);
+    expect(foreign.reached).toEqual([]);
+
+    // The same worker without the policy reaches the server: the policy refused it.
+    replaced["/engine-worker.js"] = { type: "text/javascript", body: engineWorker, csp: null };
+    await page.evaluate(() => (globalThis as any).stand.restart());
+    expect((await workerFetch(page, foreign.url)).outcome).toBe("status 200");
+    expect(foreign.reached).toEqual(["/probe"]);
+  } finally {
+    await foreign.close();
+  }
 });
 
 test("an engine module that fails to load is a worker error", async ({ page }) => {
@@ -722,11 +817,15 @@ test("html_404_is_unavailable", async ({ page }) => {
 test("offline_is_reported_only_when_the_browser_is_offline", async ({ page, context, browserName }) => {
   const owner = account();
   const home = space();
+  // Nothing answers, but the browser has a network: the server is unavailable. The
+  // worker's policy is the one of a build for that API, so the request is sent.
+  const closed = `http://localhost:${await closedPort()}`;
+  replaced["/engine-worker.js"] = { type: "text/javascript", body: engineWorker, csp: workerCsp(closed) };
   await page.goto(origin);
-  // Nothing answers, but the browser has a network: the server is unavailable.
-  await call(page, "open", { ...openOptions(owner), cloudBaseUrl: `http://localhost:${await closedPort()}` });
+  await call(page, "open", { ...openOptions(owner), cloudBaseUrl: closed });
   await register(page, home);
   expect((await sync(page, home)).stopped?.reason).toBe("unavailable");
+  expect((await workerFetch(page, `${origin}/stand-probe`)).violations).toEqual([]);
   await call(page, "close");
 
   if (browserName === "firefox") {
@@ -1022,9 +1121,11 @@ test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
     spaceId: home.spaceId, available: true, syncedAtMs: expect.stringMatching(/^\d+$/), stopped: null,
     pending: 0, blocked: 2, waitingForKeys: 0,
   }]);
+  // The chain a discard confirms: the SHA-256 of the dependent edits' ids.
+  const chainDigest = createHash("sha256").update(uuidBytes(child.operationId)).digest("hex");
   const held = [{
     spaceId: home.spaceId, operationId: root.operationId, title: "Milk", deletesItem: false,
-    state: "blocked", reasonCode: "space_read_only", dependents: 1,
+    state: "blocked", reasonCode: "space_read_only", dependents: 1, chainDigest,
   }];
   expect(await call(page, "heldEdits")).toEqual(held);
   expect(await call(page, "spaceCursor", home.spaceId)).toBe("0");
@@ -1036,12 +1137,13 @@ test("statuses_and_held_edits_have_the_documented_shape", async ({ page }) => {
   expect(await call(page, "heldEdits")).toEqual(held);
 
   // The user was shown no edit made from it, but there is one.
-  const shownNone = await refusal(page, "discardBlockedEdit", home.spaceId, root.operationId, 0, randomUUID());
-  expect(shownNone).toMatchObject({ code: "edit_changed", details: { shown: 0, found: 1 } });
+  const none = createHash("sha256").digest("hex");
+  const shownNone = await refusal(page, "discardBlockedEdit", home.spaceId, root.operationId, none, randomUUID());
+  expect(shownNone).toMatchObject({ code: "edit_changed", details: { found: 1 } });
   const discard = randomUUID();
-  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, 1, discard)).toBe(2);
+  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, chainDigest, discard)).toBe(2);
   // A repeat answers the first count.
-  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, 1, discard)).toBe(2);
+  expect(await call(page, "discardBlockedEdit", home.spaceId, root.operationId, chainDigest, discard)).toBe(2);
   expect(await call(page, "heldEdits")).toEqual([]);
   expect(await titles(page, home)).toEqual([]);
   expect(child.operationId).not.toBe(root.operationId);
@@ -1087,10 +1189,50 @@ test("rotation_inputs_are_what_the_server_takes", async ({ page }) => {
       signature: expect.any(Object),
     }],
     quarantinedStreams: [],
+    snapshotCharge: expect.stringMatching(/^\d+$/),
   });
+  // What the server will charge: nonce, ciphertext and signature, and 192 per row.
+  // Bytes arrive as an array-like object, whatever the browser hands over.
+  const [sealed] = inputs.snapshots as Record<string, object>[];
+  const size = (value: object) => Object.keys(value).length;
+  const charged = size(sealed.nonce) + size(sealed.ciphertext) + size(sealed.signature) + 192;
+  expect(inputs.snapshotCharge).toBe(String(charged));
   for (const removed of ["buildRotationSnapshots", "quarantinedStreamIds"]) {
     expect((await refusal(page, removed, home.spaceId)).code).toBe("protocol_mismatch");
   }
+});
+
+// A removal without snapshots (C41, C57), then an invite on the same device: the
+// device still knows every item, so the invite stores the snapshots again and
+// leaves nothing quarantined, which clears the marker.
+test("an_invite_after_a_removal_without_snapshots_stores_them_again", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  devicesOfTheSpace(owner);
+  const saved = await save(page, home, "Milk");
+  expect((await sync(page, home)).stopped).toBeNull();
+  // As the page does once the server took the removal: the new key from its base on.
+  expect(await call(page, "registerSpaceKey", home.spaceId, 2, bytes(randomBytes(32)), "1")).toBeNull();
+
+  const inputs = await call<Record<string, unknown>>(page, "rotationInputs", home.spaceId, 3, bytes(randomBytes(32)));
+
+  expect(inputs).toMatchObject({ base: "1", quarantinedStreams: [] });
+  expect((inputs.snapshots as { stream_id: string; key_epoch: number }[]).map(s => [s.stream_id, s.key_epoch]))
+    .toEqual([[saved.itemId, 3]]);
+});
+
+test("space_storage_is_what_the_last_answer_said", async ({ page }) => {
+  const { owner, home } = await engineWithASpace(page);
+  devicesOfTheSpace(owner);
+  // Nothing is known before the server said anything about the space.
+  expect(await call(page, "spaceStorage", home.spaceId)).toBeNull();
+  cloud.storage = { space_used_bytes: 900, space_soft_limit_bytes: 1000, account_state: "soft" };
+
+  expect((await sync(page, home)).stopped).toBeNull();
+
+  expect(await call(page, "spaceStorage", home.spaceId)).toEqual({
+    spaceUsed: "900", spaceSoft: "1000", accountState: "soft", updatedAtMs: expect.stringMatching(/^\d+$/),
+  });
+  expect((await refusal(page, "spaceStorage", "not-a-space")).code).toBe("internal");
 });
 
 test("a_branch_can_be_deleted_alone", async ({ page }) => {

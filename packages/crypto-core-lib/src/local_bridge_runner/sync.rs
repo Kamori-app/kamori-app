@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     CloudError, HeldEdit, LocalBridgeRunner, LocalBridgeState, MaybeSend, SpaceStatus,
-    SpaceSyncReport, SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox,
+    SpaceSyncReport, SyncStop, SyncStopReason, apply, cache, cloud, now_unix_ms, outbox, reads,
     sync_scope,
 };
 use crate::operation_envelope::OperationEnvelopeV1;
@@ -177,15 +177,16 @@ impl LocalBridgeRunner {
     /// Gives up a blocked edit of this device and the edits made from it. Returns how
     /// many were lost.
     ///
-    /// With `shown_dependents`, the number of edits made from it that the user confirmed,
-    /// a different number refuses with [`super::EditChanged`] and changes nothing.
+    /// With `shown_chain`, the digest of the edits made from it that the user confirmed
+    /// ([`super::HeldEdit::chain_digest`]), another chain refuses with
+    /// [`super::EditChanged`] and changes nothing.
     pub async fn discard_blocked_edit(
         &self,
         space_id: Uuid,
         operation_id: Uuid,
-        shown_dependents: Option<u32>,
+        shown_chain: Option<String>,
     ) -> Result<u32> {
-        self.discard(space_id, operation_id, shown_dependents, None)
+        self.discard(space_id, operation_id, shown_chain, None)
             .await
     }
 
@@ -196,7 +197,7 @@ impl LocalBridgeRunner {
         &self,
         space_id: Uuid,
         operation_id: Uuid,
-        shown_dependents: Option<u32>,
+        shown_chain: Option<String>,
         client_op_id: Uuid,
     ) -> Result<u32> {
         let earlier = self
@@ -208,7 +209,7 @@ impl LocalBridgeRunner {
         if let Some(discarded) = earlier {
             return Ok(discarded);
         }
-        self.discard(space_id, operation_id, shown_dependents, Some(client_op_id))
+        self.discard(space_id, operation_id, shown_chain, Some(client_op_id))
             .await
     }
 
@@ -216,7 +217,7 @@ impl LocalBridgeRunner {
         &self,
         space_id: Uuid,
         operation_id: Uuid,
-        shown_dependents: Option<u32>,
+        shown_chain: Option<String>,
         client_op_id: Option<Uuid>,
     ) -> Result<u32> {
         let author = self.own_device_id().await.context("no device identity")?;
@@ -231,8 +232,13 @@ impl LocalBridgeRunner {
                 {
                     return Ok(discarded);
                 }
-                let discarded =
-                    outbox::discard(tx, space_id, operation_id, Some(author), shown_dependents)?;
+                let discarded = outbox::discard(
+                    tx,
+                    space_id,
+                    operation_id,
+                    Some(author),
+                    shown_chain.as_deref(),
+                )?;
                 let discarded = u32::try_from(discarded.len())?;
                 if let Some(client_op_id) = client_op_id {
                     outbox::remember_discard(tx, space_id, client_op_id, operation_id, discarded)?;
@@ -451,13 +457,18 @@ impl LocalBridgeState {
         let directory = std::sync::Arc::new(directory);
         let cursor = self.load_last_seq(&sync_scope(space_id)).await;
         let mut cursor = cursor.map_err(stop)?;
+        let mut cuts = 0;
         loop {
-            let page = self.cloud.fetch_operations(space_id, cursor).await;
-            let page = page.map_err(stop)?;
+            let Some(page) = self.fetch_page(space_id, cursor, &mut cuts).await? else {
+                continue;
+            };
             let last_page = page.operations.is_empty() || page.next_cursor <= cursor;
             let (directory, now_ms) = (directory.clone(), self.clock.now_ms());
             let outcome = self
                 .write_cache(move |tx| {
+                    if let Some(usage) = &page.storage {
+                        cache::store_space_storage(tx, space_id, usage, now_ms)?;
+                    }
                     let outcome = apply::apply_page(tx, space_id, &keys, &directory, &page)?;
                     if last_page && outcome.stopped.is_none() {
                         let newest = keys.last_key_value().context("space has no keys")?;
@@ -476,6 +487,73 @@ impl LocalBridgeState {
             }
             cursor = outcome.cursor;
             keys = self.space_keys(space_id).await?;
+        }
+    }
+
+    /// One page of the log, or none when a cut read is to be tried again with a smaller
+    /// page. A cut halves the space's page for the rest of the run, at most
+    /// [`reads::CUT_RETRIES_PER_PASS`] times in a pass; then the pass stops as after any
+    /// temporary failure. A page that brought operations doubles it again, up to
+    /// [`reads::PAGE_LIMIT`]; an empty one says nothing about the link. Each space keeps
+    /// its own page, so that a slow space neither shrinks the others' nor is grown back
+    /// by them. A cut page of one operation cannot be made smaller: it is
+    /// [`SyncStopReason::ReadTooSlow`]. Nothing is written for a cut read.
+    async fn fetch_page(
+        &self,
+        space_id: Uuid,
+        cursor: u64,
+        cuts: &mut u32,
+    ) -> Result<Option<cloud::CloudOperationsPage>, SyncStop> {
+        let limit = self.page_limit(space_id);
+        match self.cloud.fetch_operations(space_id, cursor, limit).await {
+            Ok(page) => {
+                if !page.operations.is_empty() {
+                    self.set_page_limit(space_id, limit.saturating_mul(2));
+                }
+                Ok(Some(page))
+            }
+            Err(error) if error.downcast_ref::<reads::ReadCut>().is_some() => {
+                if limit <= 1 {
+                    return Err(SyncStop {
+                        reason: SyncStopReason::ReadTooSlow,
+                        message: format!("one operation of the log did not come through: {error}"),
+                    });
+                }
+                self.set_page_limit(space_id, limit / 2);
+                *cuts += 1;
+                if *cuts > reads::CUT_RETRIES_PER_PASS {
+                    return Err(stop(error));
+                }
+                warn!(%space_id, limit, "a page of the log was cut; asking for a smaller one");
+                Ok(None)
+            }
+            Err(error) => Err(stop(error)),
+        }
+    }
+
+    fn page_limit(&self, space_id: Uuid) -> u32 {
+        let limits = self
+            .page_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limits
+            .get(&space_id)
+            .copied()
+            .unwrap_or(reads::PAGE_LIMIT)
+            .clamp(1, reads::PAGE_LIMIT)
+    }
+
+    /// Keeps `limit` for the space; the full page needs no entry.
+    fn set_page_limit(&self, space_id: Uuid, limit: u32) {
+        let limit = limit.clamp(1, reads::PAGE_LIMIT);
+        let mut limits = self
+            .page_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if limit == reads::PAGE_LIMIT {
+            limits.remove(&space_id);
+        } else {
+            limits.insert(space_id, limit);
         }
     }
 
@@ -557,9 +635,13 @@ impl LocalBridgeState {
     ) -> Result<bool> {
         let (space_id, operation_id) = (edit.space_id, edit.client_op_id);
         let error = match self.cloud.append_operation(&edit).await {
-            Ok(space_seq) => {
+            Ok(appended) => {
+                let now_ms = self.clock.now_ms();
                 self.write_cache(move |tx| {
-                    outbox::confirm(tx, space_id, operation_id, space_seq)?;
+                    if let Some(usage) = &appended.storage {
+                        cache::store_space_storage(tx, space_id, usage, now_ms)?;
+                    }
+                    outbox::confirm(tx, space_id, operation_id, appended.space_seq)?;
                     match retried {
                         Some(reason) => outbox::release_reason(tx, space_id, reason),
                         None => Ok(()),

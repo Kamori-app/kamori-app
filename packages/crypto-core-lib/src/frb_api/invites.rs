@@ -2,7 +2,10 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{CipherAlgorithm, CryptoEngine, EncryptedPayload, secret_vault};
+use crate::{
+    CipherAlgorithm, CryptoEngine, EncryptedPayload, secret_vault,
+    space_metadata::{self, MarkerChange, Unsnapshotted, UnsnapshottedReason},
+};
 
 use super::{
     state::{
@@ -10,15 +13,16 @@ use super::{
         MOBILE_DEVICE_SECRETS, MOBILE_REFRESH_TOKEN,
     },
     transport::{
-        encode_msgpack, get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh, ui_error,
+        RotationClock, RotationFailure, RotationTiming, encode_msgpack,
+        get_msgpack_with_auth_refresh, post_msgpack_with_auth_refresh, post_rotation,
+        refreshed_access_token, ui_error,
     },
     types::{
         MobileCreateInviteCodeRequest, MobileCreateInviteCodeResponse, MobileDeviceKeyPackage,
         MobileIssuedInviteCode, MobileListSpaceDevicesResponse, MobileListSpaceMembersResponse,
         MobileListSpacesResponse, MobileMemberRecoveryKeyPackage, MobilePutDeviceKeyPackageRequest,
         MobilePutRecoveryKeyPackageRequest, MobileRedeemInviteCodeRequest,
-        MobileRedeemInviteCodeResponse, MobileRedeemedInvite, MobileRotateSpaceKeyRequest,
-        MobileRotateSpaceKeyResponse, MobileStoredResponse,
+        MobileRedeemInviteCodeResponse, MobileRedeemedInvite, MobileRotateSpaceKeyRequest, MobileStoredResponse,
     },
 };
 
@@ -130,24 +134,219 @@ pub(super) async fn mobile_create_invite_code_impl(
     collection_key: [u8; 32],
     ttl_minutes: u32,
 ) -> Result<MobileIssuedInviteCode, String> {
+    create_invite_code(collection_id, collection_key, ttl_minutes, RotationTiming::REAL).await
+}
+
+pub(super) async fn create_invite_code(
+    collection_id: String,
+    collection_key: [u8; 32],
+    ttl_minutes: u32,
+    timing: RotationTiming,
+) -> Result<MobileIssuedInviteCode, String> {
     let _runtime_lease = super::state::MOBILE_RUNTIME_LEASE.lock().await;
     if !(15..=7 * 24 * 60).contains(&ttl_minutes) {
         return Err("ttl_minutes must be between 15 and 10080".to_string());
     }
+    let rotated = rotate_for_membership_change(
+        &collection_id,
+        collection_key,
+        MembershipChange::Invite,
+        timing,
+    )
+    .await?;
 
-    let space_id = Uuid::parse_str(&collection_id)
-        .map_err(|error| format!("invalid collection id: {error}"))?;
-    let (expected_key_epoch, registered_key) = MOBILE_COLLECTION_KEYS
-        .lock()
+    let invite_code = generate_invite_code();
+    let invite_code_hash = hash_invite_code(&invite_code)?;
+    let created: MobileCreateInviteCodeResponse = post_current_session(
+        "/invite-codes",
+        &MobileCreateInviteCodeRequest {
+            space_id: rotated.space_id,
+            rotation_id: rotated.rotation_id,
+            role: "editor".to_string(),
+            invite_code_hash: invite_code_hash.to_vec(),
+            encrypted_key_package: wrap_collection_key_with_invite_code(
+                rotated.space_key,
+                &invite_code,
+            )?,
+            encrypted_note: None,
+            ttl_minutes,
+        },
+    )
+    .await?;
+    let _ = created.id;
+    Ok(MobileIssuedInviteCode {
+        code: invite_code,
+        ttl_minutes,
+        key_epoch: rotated.key_epoch,
+        current_state_start_seq: rotated.base_space_seq,
+        collection_key: rotated.space_key,
+    })
+}
+
+/// Removes a member from a space this device owns and rotates its key. No client
+/// offers it yet: the web app removes members on its own (`AppWorkspace.svelte`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn remove_space_member(
+    collection_id: String,
+    collection_key: [u8; 32],
+    user_id: Uuid,
+    timing: RotationTiming,
+) -> Result<RotatedSpace, String> {
+    let _runtime_lease = super::state::MOBILE_RUNTIME_LEASE.lock().await;
+    rotate_for_membership_change(
+        &collection_id,
+        collection_key,
+        MembershipChange::Remove(user_id),
+        timing,
+    )
+    .await
+}
+
+/// What a key rotation is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MembershipChange {
+    /// A new member will redeem the new key.
+    Invite,
+    /// This member loses the space.
+    Remove(Uuid),
+}
+
+/// A rotation the server took, with the key this device now uses.
+#[derive(Clone, Debug)]
+pub(super) struct RotatedSpace {
+    pub(super) space_id: Uuid,
+    pub(super) rotation_id: Uuid,
+    pub(super) key_epoch: u32,
+    pub(super) base_space_seq: u64,
+    pub(super) space_key: [u8; 32],
+}
+
+/// The refusals of a rotation that the apps say in words. The code comes first, as in
+/// every error the apps tell apart.
+pub(super) const INVITE_QUOTA_EXCEEDED: &str = "invite_quota_exceeded: nobody can be invited: \
+     this space is almost out of room, and every invite writes a copy of all items";
+pub(super) const REMOVAL_QUOTA_EXCEEDED: &str = "removal_quota_exceeded: the member was not \
+     removed: the server could not check this space's storage. Nothing changed; try again later";
+/// The space is past the bounds of one key change (10 000 items, deleted ones
+/// included, or 25 MiB of copies). Neither "try later" nor "delete items": neither helps.
+pub(super) const INVITE_TOO_LARGE: &str = "invite_too_large: nobody can be invited: this \
+     space is too large for a new member to be added in this version. Its items and members \
+     are unchanged";
+pub(super) const ROTATION_CONFLICT: &str =
+    "rotation_conflict: the space changed during the key change. Try again later";
+pub(super) const ROTATION_UNCONFIRMED: &str =
+    "rotation_unconfirmed: the server did not confirm the key change. Sync and try again";
+
+/// Refuses an invite before anything is built when the server last said the space or
+/// its owner's account is at the soft limit, or, with `snapshots`, when the log would
+/// pass it with them, as the server would.
+async fn ensure_invite_room(
+    runner: &crate::local_bridge_runner::LocalBridgeRunner,
+    space_id: Uuid,
+    snapshots: &[crate::operation_envelope::OperationEnvelopeV1],
+) -> Result<(), String> {
+    let Some(storage) = runner
+        .space_storage(space_id)
         .await
-        .get(&collection_id)
-        .copied()
-        .ok_or_else(|| "security-space key is not registered".to_string())?;
-    if registered_key != collection_key {
-        return Err("the supplied security-space key is stale".to_string());
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let full = storage.account_state != "ok"
+        || storage.space_used >= storage.space_soft
+        || storage
+            .space_used
+            .saturating_add(crate::local_bridge_runner::snapshot_charge(snapshots)) > storage.space_soft;
+    if full {
+        return Err(INVITE_QUOTA_EXCEEDED.to_string());
+    }
+    Ok(())
+}
+
+/// One rotation body, as it goes out.
+struct Prepared {
+    request: MobileRotateSpaceKeyRequest,
+    /// Decrypted metadata as it was before the rotation.
+    metadata: Vec<u8>,
+    space_key: [u8; 32],
+}
+
+/// The server's refusal of a rotation that does not fit one key change: past its
+/// bounds (`rotation_too_large`) or over the route's body size (`payload_too_large`).
+fn refused_as_too_large(status: u16, code: &str) -> bool {
+    matches!((status, code), (400, "rotation_too_large") | (413, "payload_too_large"))
+}
+
+impl Prepared {
+    /// Whether the body is past the bounds of one key change, as the server counts it.
+    fn past(&self, bounds: crate::rotation_bounds::RotationBounds) -> Result<bool, String> {
+        let body_len = encode_msgpack(&self.request)?.len();
+        let lens = self.request.snapshots.iter().map(|snapshot| snapshot.ciphertext.len());
+        Ok(bounds.exceeded(lens, body_len))
     }
 
-    let runner = super::bridge::mobile_runner().await?;
+    /// The same removal without any snapshot, under a new rotation id: every stream of
+    /// the log is reported as left out, and the metadata says so and why.
+    fn without_snapshots(&self, reason: UnsnapshottedReason) -> Result<Self, String> {
+        let request = &self.request;
+        let mut quarantined_streams = request
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.stream_id)
+            .chain(request.quarantined_streams.iter().copied())
+            .collect::<Vec<_>>();
+        quarantined_streams.sort_unstable();
+        quarantined_streams.dedup();
+        let marker = MarkerChange::Set(Unsnapshotted {
+            base_space_seq: request.base_space_seq,
+            key_epoch: request.new_key_epoch,
+            reason,
+        });
+        let new_encrypted_metadata = secret_vault::encrypt(
+            &self.space_key,
+            &space_metadata::with_marker(&self.metadata, marker),
+        )
+        .map_err(|error| format!("failed to encrypt space metadata: {error}"))?;
+        Ok(Self {
+            request: MobileRotateSpaceKeyRequest {
+                rotation_id: Uuid::new_v4(),
+                new_encrypted_metadata,
+                snapshots: Vec::new(),
+                quarantined_streams,
+                ..request.clone()
+            },
+            metadata: self.metadata.clone(),
+            space_key: self.space_key,
+        })
+    }
+}
+
+/// This phone's key of the space's current epoch, from its own device package, if
+/// the server lists one that opens.
+async fn this_device_key(space: &super::types::MobileSpaceSummary) -> Option<[u8; 32]> {
+    let device = MOBILE_DEVICE_SECRETS.lock().await.clone()?;
+    let device_id = Uuid::parse_str(&device.device_id).ok()?;
+    let package = space
+        .device_key_packages
+        .iter()
+        .find(|package| package.device_id == device_id && package.key_epoch == space.key_epoch)?;
+    let encrypted: crate::EncryptedGroupKey =
+        rmp_serde::from_slice(&package.encrypted_key_package).ok()?;
+    CryptoEngine::decrypt_group_key_from_peer(&encrypted, &device.hpke_private_key).ok()
+}
+
+/// Syncs the space and builds a rotation from what this device then knows.
+///
+/// `known` is the epoch and key the rotation starts from. When another device of the
+/// owner changed the key meanwhile, this phone takes the new epoch's key from its own
+/// device package, syncs once more and builds on it; without such a package the space
+/// changed in a way it cannot follow yet, which is a conflict.
+async fn prepare_rotation(
+    runner: &crate::local_bridge_runner::LocalBridgeRunner,
+    space_id: Uuid,
+    known: &mut (u32, [u8; 32]),
+    change: MembershipChange,
+) -> Result<Prepared, String> {
     let report = runner.sync_space(space_id).await;
     super::bridge::persist_runner_refresh_token().await?;
     if let Some(stop) = report.stopped {
@@ -164,10 +363,6 @@ pub(super) async fn mobile_create_invite_code_impl(
     if unsent {
         return Err("some edits of this space have not been sent yet; sync and retry".to_string());
     }
-    let base_space_seq = runner
-        .space_cursor(space_id)
-        .await
-        .map_err(|error| error.to_string())?;
     let spaces: MobileListSpacesResponse = get_current_session("/spaces").await?;
     let space = spaces
         .spaces
@@ -175,16 +370,49 @@ pub(super) async fn mobile_create_invite_code_impl(
         .find(|space| space.space_id == space_id)
         .ok_or_else(|| "security space is no longer accessible".to_string())?;
     if space.role != "owner" {
-        return Err("only the space owner can create membership invites".to_string());
+        return Err("only the space owner can change its members".to_string());
     }
-    if space.key_epoch != expected_key_epoch {
-        return Err("security-space key epoch changed; provision keys again".to_string());
+    if space.key_epoch != known.0 {
+        if space.key_epoch < known.0 {
+            return Err(ROTATION_CONFLICT.to_string());
+        }
+        let key = this_device_key(&space)
+            .await
+            .ok_or_else(|| ROTATION_CONFLICT.to_string())?;
+        super::bridge::install_collection_key(
+            space_id.to_string(),
+            space.key_epoch,
+            space.history_start_seq.max(space.current_state_start_seq),
+            key,
+        )
+        .await?;
+        *known = (space.key_epoch, key);
+        let report = runner.sync_space(space_id).await;
+        super::bridge::persist_runner_refresh_token().await?;
+        if let Some(stop) = report.stopped {
+            return Err(stop.message);
+        }
+    }
+    let (expected_key_epoch, collection_key) = *known;
+    if change == MembershipChange::Invite {
+        // Nothing is built for an invite the server would refuse anyway.
+        ensure_invite_room(runner, space_id, &[]).await?;
     }
 
     let members: MobileListSpaceMembersResponse =
         get_current_session(&format!("/spaces/{space_id}/members")).await?;
     let devices: MobileListSpaceDevicesResponse =
         get_current_session(&format!("/spaces/{space_id}/devices")).await?;
+    let leaving = match change {
+        MembershipChange::Invite => None,
+        MembershipChange::Remove(user_id) => {
+            let member = members.members.iter().find(|member| member.user_id == user_id);
+            if member.is_none_or(|member| member.role == "owner") {
+                return Err("the member is no longer active in this space".to_string());
+            }
+            Some(user_id)
+        }
+    };
     let new_key_epoch = expected_key_epoch
         .checked_add(1)
         .ok_or_else(|| "security-space key epoch overflow".to_string())?;
@@ -192,7 +420,7 @@ pub(super) async fn mobile_create_invite_code_impl(
     let remaining_device_packages = devices
         .devices
         .into_iter()
-        .filter(|device| device.active)
+        .filter(|device| device.active && Some(device.user_id) != leaving)
         .map(|device| {
             let public_key: [u8; 32] = device
                 .hpke_public_key
@@ -219,6 +447,7 @@ pub(super) async fn mobile_create_invite_code_impl(
     let remaining_recovery_packages = members
         .members
         .into_iter()
+        .filter(|member| Some(member.user_id) != leaving)
         .map(|member| {
             let bundle: AccountPublicKeyBundleV2 =
                 rmp_serde::from_slice(&member.public_key_bundle)
@@ -244,74 +473,226 @@ pub(super) async fn mobile_create_invite_code_impl(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let snapshots = runner
-        .build_rotation_snapshots(
-            space_id,
-            new_key_epoch,
-            new_space_key,
-            base_space_seq,
-        )
+    // The base, the snapshots and the items left out come from one read of the cache.
+    let inputs = runner
+        .rotation_inputs(space_id, new_key_epoch, new_space_key)
         .await
         .map_err(|error| error.to_string())?;
-    let quarantined_streams = runner
-        .quarantined_stream_ids(space_id, base_space_seq)
-        .await
-        .map_err(|error| error.to_string())?;
+    if change == MembershipChange::Invite {
+        ensure_invite_room(runner, space_id, &inputs.snapshots).await?;
+    }
     let metadata = secret_vault::decrypt(&collection_key, &space.encrypted_metadata)
         .map_err(|error| format!("failed to decrypt space metadata: {error}"))?;
-    let rotation_id = Uuid::new_v4();
-    let rotated: MobileRotateSpaceKeyResponse = post_current_session(
-        &format!("/spaces/{space_id}/rotate-key"),
-        &MobileRotateSpaceKeyRequest {
-            rotation_id,
+    let marker = if inputs.quarantined_streams.is_empty() {
+        MarkerChange::Clear
+    } else {
+        MarkerChange::Keep
+    };
+    let new_encrypted_metadata =
+        secret_vault::encrypt(&new_space_key, &space_metadata::with_marker(&metadata, marker))
+            .map_err(|error| format!("failed to encrypt space metadata: {error}"))?;
+    Ok(Prepared {
+        request: MobileRotateSpaceKeyRequest {
+            rotation_id: Uuid::new_v4(),
             expected_key_epoch,
             new_key_epoch,
-            base_space_seq,
-            new_encrypted_metadata: secret_vault::encrypt(&new_space_key, &metadata)
-                .map_err(|error| format!("failed to encrypt space metadata: {error}"))?,
+            base_space_seq: inputs.base,
+            new_encrypted_metadata,
             remaining_device_packages,
             remaining_recovery_packages,
-            snapshots,
-            quarantined_streams,
+            snapshots: inputs.snapshots,
+            quarantined_streams: inputs.quarantined_streams,
         },
-    )
-    .await?;
-    if !rotated.rotated || rotated.key_epoch != new_key_epoch {
-        return Err("server returned an invalid key-rotation result".to_string());
+        metadata,
+        space_key: new_space_key,
+    })
+}
+/// Rotates a space's key for a new or a leaving member.
+///
+/// The body is sent by [`post_rotation`] with a fresh access token. A conflict (another
+/// device wrote or changed the key, or the space's members, devices or streams moved
+/// while it was built) is answered by one sync and one new build under a new rotation
+/// id, on the epoch the server then has. A removal the
+/// server has no room for, or one past the bounds of one key change, goes without
+/// snapshots, also under a new rotation id; an invite past those bounds is refused.
+/// When no answer said whether the change was made, the space's epoch is read once:
+/// the new key counts only when it opens the metadata the server now holds.
+async fn rotate_for_membership_change(
+    collection_id: &str,
+    collection_key: [u8; 32],
+    change: MembershipChange,
+    timing: RotationTiming,
+) -> Result<RotatedSpace, String> {
+    let space_id = Uuid::parse_str(collection_id)
+        .map_err(|error| format!("invalid collection id: {error}"))?;
+    let (expected_key_epoch, registered_key) = MOBILE_COLLECTION_KEYS
+        .lock()
+        .await
+        .get(collection_id)
+        .copied()
+        .ok_or_else(|| "security-space key is not registered".to_string())?;
+    if registered_key != collection_key {
+        return Err("the supplied security-space key is stale".to_string());
     }
-    super::bridge::install_collection_key(
-        collection_id,
-        new_key_epoch,
-        base_space_seq,
-        new_space_key,
-    )
-    .await?;
+    let clock = RotationClock::start(timing);
+    let runner = super::bridge::mobile_runner().await?;
+    let path = match change {
+        MembershipChange::Invite => format!("/spaces/{space_id}/rotate-key"),
+        MembershipChange::Remove(user_id) => {
+            format!("/spaces/{space_id}/members/{user_id}/revoke")
+        }
+    };
+    let mut access_token: Option<String> = None;
+    let mut rebuilt = false;
+    let mut known = (expected_key_epoch, collection_key);
+    loop {
+        let mut prepared = prepare_rotation(&runner, space_id, &mut known, change).await?;
+        let mut repeated_without_snapshots = false;
+        // Past the bounds of one key change nothing would get through: a removal goes
+        // without snapshots at once, an invite is not made.
+        if prepared.past(clock.timing.bounds)? {
+            match change {
+                MembershipChange::Invite => return Err(INVITE_TOO_LARGE.to_string()),
+                MembershipChange::Remove(_) => {
+                    prepared = prepared.without_snapshots(UnsnapshottedReason::TooLarge)?;
+                    repeated_without_snapshots = true;
+                }
+            }
+        }
+        let outcome = loop {
+            let token = match access_token.as_mut() {
+                Some(token) => token,
+                // Once, right before the first body goes out: a token about to expire
+                // would cost a whole upload.
+                None => access_token.insert(refreshed_access_token(&cloud_base_url().await?).await?),
+            };
+            let outcome = submit(&prepared, &path, token, &clock).await;
+            match &outcome {
+                Err(RotationFailure::Refused { status: 429, code })
+                    if code == "removal_too_large"
+                        && matches!(change, MembershipChange::Remove(_))
+                        && !repeated_without_snapshots =>
+                {
+                    prepared = prepared.without_snapshots(UnsnapshottedReason::NoRoom)?;
+                    repeated_without_snapshots = true;
+                }
+                Err(RotationFailure::Refused { status, code })
+                    if refused_as_too_large(*status, code)
+                        && matches!(change, MembershipChange::Remove(_))
+                        && !repeated_without_snapshots =>
+                {
+                    prepared = prepared.without_snapshots(UnsnapshottedReason::TooLarge)?;
+                    repeated_without_snapshots = true;
+                }
+                _ => break outcome,
+            }
+        };
+        match outcome {
+            Ok(()) => return finish_rotation(collection_id, space_id, &prepared).await,
+            // Never a conflict: a new build would be just as large.
+            Err(RotationFailure::Refused { status, code })
+                if change == MembershipChange::Invite && refused_as_too_large(status, &code) =>
+            {
+                return Err(INVITE_TOO_LARGE.to_string());
+            }
+            Err(RotationFailure::Refused { status, code })
+                if status == 409 || (status == 400 && code == "invalid_request") =>
+            {
+                if rebuilt {
+                    return Err(ROTATION_CONFLICT.to_string());
+                }
+                rebuilt = true;
+            }
+            Err(RotationFailure::Refused { status: 429, code }) if code == "quota_exceeded" => {
+                return Err(match change {
+                    MembershipChange::Invite => INVITE_QUOTA_EXCEEDED,
+                    MembershipChange::Remove(_) => REMOVAL_QUOTA_EXCEEDED,
+                }
+                .to_string());
+            }
+            Err(RotationFailure::Refused { status, code }) => {
+                // `code` is Kamori's (`^[a-z0-9_]{1,64}$`); the server's text is never kept.
+                return Err(format!(
+                    "rotation_refused: {code}: the server refused the key change ({status})"
+                ));
+            }
+            Err(RotationFailure::Failed(error)) => return Err(error),
+            Err(RotationFailure::Unconfirmed) => {
+                if rotation_is_on_the_server(space_id, &prepared).await {
+                    return finish_rotation(collection_id, space_id, &prepared).await;
+                }
+                return Err(ROTATION_UNCONFIRMED.to_string());
+            }
+        }
+    }
+}
 
-    let invite_code = generate_invite_code();
-    let invite_code_hash = hash_invite_code(&invite_code)?;
-    let created: MobileCreateInviteCodeResponse = post_current_session(
-        "/invite-codes",
-        &MobileCreateInviteCodeRequest {
-            space_id,
-            rotation_id,
-            role: "editor".to_string(),
-            invite_code_hash: invite_code_hash.to_vec(),
-            encrypted_key_package: wrap_collection_key_with_invite_code(
-                new_space_key,
-                &invite_code,
-            )?,
-            encrypted_note: None,
-            ttl_minutes,
-        },
+async fn cloud_base_url() -> Result<String, String> {
+    MOBILE_BRIDGE_RUNTIME
+        .lock()
+        .await
+        .last_config
+        .as_ref()
+        .map(|config| config.cloud_base_url.clone())
+        .ok_or_else(|| "mobile sync has not been configured yet".to_string())
+}
+
+/// Sends one body and checks that the answer names the new epoch.
+async fn submit(
+    prepared: &Prepared,
+    path: &str,
+    access_token: &mut String,
+    clock: &RotationClock,
+) -> Result<(), RotationFailure> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        key_epoch: u32,
+    }
+    let body = encode_msgpack(&prepared.request).map_err(RotationFailure::Failed)?;
+    let base = cloud_base_url().await.map_err(RotationFailure::Failed)?;
+    let answer: Answer = post_rotation(&base, access_token, path, body, clock).await?;
+    if answer.key_epoch != prepared.request.new_key_epoch {
+        return Err(RotationFailure::Failed(
+            "server returned an invalid key-rotation result".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the server holds this rotation although no answer said so: the space is at
+/// its epoch, and its metadata opens with its key. Another device's rotation to the
+/// same epoch has another key.
+async fn rotation_is_on_the_server(space_id: Uuid, prepared: &Prepared) -> bool {
+    let Ok(spaces) = get_current_session::<MobileListSpacesResponse>("/spaces").await else {
+        return false;
+    };
+    spaces.spaces.into_iter().any(|space| {
+        space.space_id == space_id
+            && space.key_epoch == prepared.request.new_key_epoch
+            && secret_vault::decrypt(&prepared.space_key, &space.encrypted_metadata).is_ok()
+    })
+}
+
+/// The new key reads the log from the rotation's base on.
+async fn finish_rotation(
+    collection_id: &str,
+    space_id: Uuid,
+    prepared: &Prepared,
+) -> Result<RotatedSpace, String> {
+    let request = &prepared.request;
+    super::bridge::install_collection_key(
+        collection_id.to_string(),
+        request.new_key_epoch,
+        request.base_space_seq,
+        prepared.space_key,
     )
     .await?;
-    let _ = created.id;
-    Ok(MobileIssuedInviteCode {
-        code: invite_code,
-        ttl_minutes,
-        key_epoch: new_key_epoch,
-        current_state_start_seq: base_space_seq,
-        collection_key: new_space_key,
+    Ok(RotatedSpace {
+        space_id,
+        rotation_id: request.rotation_id,
+        key_epoch: request.new_key_epoch,
+        base_space_seq: request.base_space_seq,
+        space_key: prepared.space_key,
     })
 }
 

@@ -1,4 +1,4 @@
-use crypto_core_lib::local_bridge_runner::CloudError;
+use crypto_core_lib::local_bridge_runner::{CloudError, RetryAfter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -39,7 +39,13 @@ pub struct BrowserLoginStartResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserLoginPollResponse {
+    /// `pending` or `approved` from the server; `retry` from the desktop when the poll got
+    /// no answer of the server (no connection, a timeout, a 5xx or a 429): the attempt
+    /// stays, and the window polls again after `retry_after_seconds` or its interval.
     pub status: String,
+    /// What the server asked to wait, for `retry`. The server never sends it.
+    #[serde(default)]
+    pub retry_after_seconds: Option<u64>,
     pub username: Option<String>,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
@@ -47,6 +53,22 @@ pub struct BrowserLoginPollResponse {
     pub device_enrollment_token: Option<String>,
     #[serde(with = "serde_bytes")]
     pub encrypted_master_key_package: Vec<u8>,
+}
+
+impl BrowserLoginPollResponse {
+    /// The poll got no answer of the server: the window asks again later.
+    pub fn retry(retry_after_seconds: Option<u64>) -> Self {
+        Self {
+            status: "retry".to_owned(),
+            username: None,
+            access_token: None,
+            refresh_token: None,
+            refresh_token_id: None,
+            device_enrollment_token: None,
+            encrypted_master_key_package: Vec::new(),
+            retry_after_seconds,
+        }
+    }
 }
 
 /// Local server runtime status for dashboard UI.
@@ -78,6 +100,11 @@ pub struct CollectionSummary {
     pub id: String,
     pub name: String,
     pub synced_items: u64,
+    /// A member was removed without copies of the items: the window says so for as
+    /// long as the space's metadata carries the marker.
+    pub unsnapshotted: bool,
+    /// The marker's reason: too large for one key change, not out of room.
+    pub unsnapshotted_too_large: bool,
 }
 
 /// Combined snapshot for dashboard cards.
@@ -127,11 +154,18 @@ pub struct HeldEditView {
     /// Why the server refused the edit, as its own code.
     pub reason_code: String,
     pub dependents: u32,
+    /// Which edits: the SHA-256 of their ids, hex. A discard passes it back.
+    pub chain_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogoutResult {
     pub server_session_revoked: bool,
+    /// The server did not confirm the end of the session (no connection, a timeout, a
+    /// 5xx or a 403): it may live there until it expires. Kamori's 401 is a confirmation,
+    /// since the session is over already. The window says so in its own words.
+    pub server_not_confirmed: bool,
+    /// What could not be done on this computer, in English.
     pub warning: Option<String>,
 }
 
@@ -141,6 +175,10 @@ pub struct LogoutResult {
 pub struct UiError {
     pub code: String,
     pub message: String,
+    /// The `Retry-After` of the refused answer, in seconds. Not for the window: a
+    /// command that waits and asks again passes it on in its own answer.
+    #[serde(skip)]
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl UiError {
@@ -148,6 +186,7 @@ impl UiError {
         Self {
             code: code.into(),
             message: message.into(),
+            retry_after_seconds: None,
         }
     }
 }
@@ -184,7 +223,11 @@ impl UiError {
 impl From<anyhow::Error> for UiError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(cloud) = error.downcast_ref::<CloudError>() {
-            return Self::new(cloud.code(), format!("{error:#}"));
+            let mut failure = Self::new(cloud.code(), format!("{error:#}"));
+            failure.retry_after_seconds = error
+                .downcast_ref::<RetryAfter>()
+                .map(|RetryAfter(seconds)| u64::from(*seconds));
+            return failure;
         }
         if let Some(transport) = error
             .chain()

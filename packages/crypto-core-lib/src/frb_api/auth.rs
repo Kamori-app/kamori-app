@@ -18,6 +18,9 @@ use super::{
     },
 };
 use crate::account_keys;
+use crate::local_bridge_runner::cloud::{
+    CloudError, check_response, decode_msgpack as decode_msgpack_typed,
+};
 
 async fn execute_mobile_opaque_login_round(
     cloud_base_url: &str,
@@ -295,10 +298,75 @@ pub(super) async fn mobile_revoke_refresh_session_impl(
         })?)
         .send()
         .await
-        .map_err(|error| error.to_string())?
-        .error_for_status()
         .map_err(|error| error.to_string())?;
-    Ok(decode_msgpack::<MobileLogoutResponse>(response)
-        .await?
+    let status = response.status();
+    // Kamori's 401: the session is over already, so the sign-out is complete. Anything
+    // else that is no answer (no connection, a 5xx, a proxy's page) leaves the session
+    // possibly live on the server: the caller keeps it queued and says so.
+    let response = match check_response(response).await {
+        Ok(response) => response,
+        Err(CloudError::SessionEnded) => return Ok(false),
+        Err(error) => return Err(format!("{status}: {error}")),
+    };
+    Ok(decode_msgpack_typed::<MobileLogoutResponse>(response)
+        .await
+        .map_err(|error| error.to_string())?
         .revoked)
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::mobile_revoke_refresh_session_impl;
+    use crate::local_bridge_runner::cloud::test_server::{Reply, Server};
+
+    async fn lease() -> crate::frb_generated::RustOpaque<super::super::MobileSessionLease> {
+        let lease = super::super::mobile_new_session_lease();
+        super::super::mobile_acquire_session_lease(lease.clone()).await;
+        lease
+    }
+
+    async fn sign_out(reply: Reply) -> Result<bool, String> {
+        let server = Server::start(move |_| reply.clone());
+        mobile_revoke_refresh_session_impl(server.endpoint.clone(), "T9".into()).await
+    }
+
+    /// Kamori's 401 says the session is over already: there is nothing left to end.
+    #[tokio::test]
+    async fn logout_401_counts_as_logged_out() {
+        let _lease = lease().await;
+        assert_eq!(
+            sign_out(Reply::kamori_error(401, "unauthenticated")).await,
+            Ok(false)
+        );
+        let revoked = Reply::msgpack(200, &serde_json::json!({"revoked": true}));
+        assert_eq!(sign_out(revoked).await, Ok(true));
+    }
+
+    /// Without the server's answer the session may still be live there: the app signs
+    /// out on the phone and says that the server did not confirm it.
+    #[tokio::test]
+    async fn a_failed_logout_is_not_reported_as_confirmed() {
+        let _lease = lease().await;
+        let failures = [
+            Reply::kamori_error(503, "server_busy").header("Retry-After", "5"),
+            Reply::kamori_error(500, "internal"),
+            Reply::new(502, "text/html", b"<html>bad gateway</html>".to_vec()),
+            // A proxy's 401 is not the server's.
+            Reply::new(401, "text/html", b"<html>sign in to the wifi</html>".to_vec()),
+            Reply::new(200, "text/html", b"<html>portal</html>".to_vec()),
+        ];
+        for reply in failures {
+            let status = reply.status;
+            assert!(sign_out(reply).await.is_err(), "{status}");
+        }
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        assert!(
+            mobile_revoke_refresh_session_impl(closed, "T9".into())
+                .await
+                .is_err()
+        );
+    }
 }

@@ -23,6 +23,9 @@ ARG VITE_KAMORI_WEB_APP_URL=https://app.kamori.app/app
 ENV VITE_KAMORI_API_BASE_URL=$VITE_KAMORI_API_BASE_URL
 ENV VITE_KAMORI_WEB_APP_URL=$VITE_KAMORI_WEB_APP_URL
 RUN bun run --filter web-frontend build
+# The server sends the scripts' policies only from this file: an image without it
+# would serve the engine and service workers with none.
+RUN test -s apps/web-frontend/build/worker-csp.json
 
 FROM node:24-alpine AS runtime
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 ORIGIN=https://app.kamori.app

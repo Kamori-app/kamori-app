@@ -56,6 +56,42 @@ final cancelPeriodicSyncProvider = Provider<Future<void> Function()>((ref) {
 /// Injectable clock provider to make time-dependent code deterministic in tests.
 final nowProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 
+/// The form of Kamori's error codes; anything else is never shown.
+final _kamoriCode = RegExp(r'^[a-z0-9_]{1,64}$');
+
+/// The phrase key of a key-rotation refusal the core names by its code, if any. A
+/// rotation that was not confirmed is never said to have happened or not. A refusal
+/// of the server's is `serverRefused:<code>`, its code only, and only in Kamori's
+/// form; the server's text is never shown.
+String? rotationRefusalKey(String error) {
+  final refused = RegExp(r'rotation_refused: ([^:]*):').firstMatch(error);
+  return switch (error) {
+    final text when text.contains('invite_quota_exceeded:') =>
+      'inviteQuotaExceeded',
+    final text when text.contains('invite_too_large:') => 'inviteTooLarge',
+    final text when text.contains('rotation_conflict:') => 'rotationConflict',
+    final text when text.contains('rotation_unconfirmed:') =>
+      'rotationUnconfirmed',
+    _ when refused != null => _kamoriCode.hasMatch(refused.group(1)!)
+        ? 'serverRefused:${refused.group(1)}'
+        : 'rotationRefused',
+    _ => null,
+  };
+}
+
+/// What became of a confirmed discard of a blocked edit.
+enum DiscardOutcome {
+  /// The edit and the edits made from it are gone.
+  discarded,
+
+  /// The chain is not the one the user confirmed. Nothing was deleted, and the edits
+  /// were read again: the screen asks with the new number.
+  changed,
+
+  /// The discard failed, or its answer did not arrive; the error says why.
+  failed,
+}
+
 enum PimSaveResult {
   saved,
   failed,
@@ -63,6 +99,12 @@ enum PimSaveResult {
   /// The event got a new start, but its stored end cannot be read and the draft has
   /// none. Nothing was written.
   eventEndRequired,
+
+  /// The space's log is at its soft limit: nothing was written. Deletions go on.
+  spaceFull,
+
+  /// The account of the space's owner is at its soft limit: nothing was written.
+  ownerStorageFull,
 }
 
 /// Root state provider for bridge UI/state actions.
@@ -158,13 +200,13 @@ class BridgeController extends Notifier<BridgeState> {
   Future<void> _restorePersistedSessionUnlocked() async {
     try {
       try {
-        await _retryPendingRevocation();
+        await _retryPendingRevocations();
       } catch (error) {
         // A queued logout belongs to an earlier session. Keep it queued without
         // making the current account's offline cache depend on network access.
-        state = state.copyWith(
-          error: 'Server session revocation will retry when online: $error',
-        );
+        // The phrase says what happens next; the raw error is only logged.
+        debugPrint('the queued session revocation failed again: $error');
+        state = state.copyWith(error: 'earlierSessionNotEnded');
       }
       final snapshot = await _syncRuntimeStorage.read();
       if (snapshot == null) {
@@ -284,6 +326,13 @@ class BridgeController extends Notifier<BridgeState> {
     }
 
     state = state.copyWith(isBusy: true, clearError: true);
+    // Earlier sessions the server did not confirm the end of get another try first.
+    // A failure keeps them queued and does not hold up the sign-in.
+    try {
+      await _retryPendingRevocations();
+    } catch (error) {
+      debugPrint('a queued session revocation failed again: $error');
+    }
     LoginResult? login;
     try {
       // Before the password is spent: a file without its key cannot be used.
@@ -405,7 +454,13 @@ class BridgeController extends Notifier<BridgeState> {
             cloudBaseUrl: state.cloudBaseUrl,
             refreshToken: refreshToken,
           );
-          await _refreshTokenStorage.deleteQueuedRevocation();
+          // This session ended: the earlier ones the server did not confirm get
+          // another try. A failure leaves them queued; nothing more is said.
+          try {
+            await _retryPendingRevocations();
+          } catch (error) {
+            debugPrint('a queued session revocation failed again: $error');
+          }
         } catch (error) {
           // Sending may have replaced the stored token. The attempt to revoke it has
           // ended sending, so this one is the last.
@@ -416,8 +471,9 @@ class BridgeController extends Notifier<BridgeState> {
             cloudBaseUrl: state.cloudBaseUrl,
             refreshToken: current ?? refreshToken,
           );
-          serverWarning =
-              'Signed out locally. Server session revocation will retry when online.';
+          // No answer or a failure of the server's own (Kamori's 401 is a
+          // confirmed logout): the session may still be live on the server.
+          serverWarning = 'logoutNotConfirmed';
         }
       }
       await _clearRefreshTokenState();
@@ -447,14 +503,24 @@ class BridgeController extends Notifier<BridgeState> {
     }
   }
 
-  Future<void> _retryPendingRevocation() async {
-    final pending = await _refreshTokenStorage.readQueuedRevocation();
-    if (pending == null || pending.refreshToken.trim().isEmpty) return;
-    await _rustBridge.revokeRefreshSession(
-      cloudBaseUrl: pending.cloudBaseUrl,
-      refreshToken: pending.refreshToken,
-    );
-    await _refreshTokenStorage.deleteQueuedRevocation();
+  /// Asks the server again to end each queued session. One leaves the queue only
+  /// when the server confirmed its end (Kamori's 401 included); the others stay, and
+  /// the first failure is thrown once every one was tried.
+  Future<void> _retryPendingRevocations() async {
+    Object? failure;
+    for (final pending in await _refreshTokenStorage.readQueuedRevocations()) {
+      try {
+        await _rustBridge.revokeRefreshSession(
+          cloudBaseUrl: pending.cloudBaseUrl,
+          refreshToken: pending.refreshToken,
+        );
+        await _refreshTokenStorage.deleteQueuedRevocation(
+            refreshToken: pending.refreshToken);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
   }
 
   /// Triggers immediate manual sync.
@@ -530,29 +596,39 @@ class BridgeController extends Notifier<BridgeState> {
   }
 
   /// Deletes a blocked edit from this phone, with the edits made from it.
-  Future<void> discardBlockedEdit(HeldEdit edit) =>
+  Future<DiscardOutcome> discardBlockedEdit(HeldEdit edit) =>
       _withSession(() => _discardBlockedEditUnlocked(edit));
 
-  Future<void> _discardBlockedEditUnlocked(HeldEdit edit) async {
+  Future<DiscardOutcome> _discardBlockedEditUnlocked(HeldEdit edit) async {
     state = state.copyWith(clearError: true);
+    var outcome = DiscardOutcome.discarded;
     try {
       await _rustBridge.discardBlockedEdit(
         spaceId: edit.spaceId,
         operationId: edit.operationId,
+        shownChain: edit.chainDigest,
       );
     } catch (error) {
-      if (!ref.mounted) return;
-      state = state.copyWith(error: 'Failed to delete the edit: $error');
+      if (!ref.mounted) return DiscardOutcome.failed;
+      if ('$error'.contains(kEditChanged)) {
+        // Nothing was deleted. The list read below has the new number, and the
+        // screen asks with it; the error is not shown.
+        outcome = DiscardOutcome.changed;
+      } else {
+        outcome = DiscardOutcome.failed;
+        state = state.copyWith(error: 'Failed to delete the edit: $error');
+      }
     }
     // The items change with the deleted edits, also after an error.
     try {
       await _reloadPimItems();
       await _projectSystemCopies(state.pimItems);
     } catch (error) {
-      if (!ref.mounted) return;
+      if (!ref.mounted) return outcome;
       state = state.copyWith(error: 'Failed to load organizer items: $error');
     }
     await _reloadSpaceStates();
+    return outcome;
   }
 
   void clearError() {
@@ -589,10 +665,18 @@ class BridgeController extends Notifier<BridgeState> {
       await _projectSystemCopies(items);
       return PimSaveResult.saved;
     } catch (error) {
-      // The editor has its own message for this one.
-      if ('$error'.contains('event_end_required:')) {
+      // The editor has its own message for these, and keeps what was typed.
+      final refusal = switch ('$error') {
+        final text when text.contains('event_end_required:') =>
+          PimSaveResult.eventEndRequired,
+        final text when text.contains('owner_storage_full:') =>
+          PimSaveResult.ownerStorageFull,
+        final text when text.contains('space_full:') => PimSaveResult.spaceFull,
+        _ => null,
+      };
+      if (refusal != null) {
         state = state.copyWith(isBusy: false);
-        return PimSaveResult.eventEndRequired;
+        return refusal;
       }
       state =
           state.copyWith(isBusy: false, error: 'Failed to save item: $error');
@@ -669,7 +753,9 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
-        error: 'Failed to create encrypted space: $error',
+        error: '$error'.contains('space_limit_reached')
+            ? 'spaceLimitReached'
+            : 'Failed to create encrypted space: $error',
       );
     }
   }
@@ -757,6 +843,16 @@ class BridgeController extends Notifier<BridgeState> {
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       await _hydrateRefreshTokenIntoRuntime();
+      // The core may hold a newer key than this list: another device rotated it, and
+      // a rebuild took it. Provisioning brings the list to the core's key first.
+      await _ensureProvisioningSecrets();
+      collection = state.collections
+          .where((item) => item.id == collectionId)
+          .firstOrNull;
+      if (collection == null) {
+        state = state.copyWith(isBusy: false, error: 'Collection not found.');
+        return null;
+      }
       final issued = await _rustBridge.createInviteCode(
         collectionId: collection.id,
         collectionKey: collection.cmk,
@@ -778,6 +874,8 @@ class BridgeController extends Notifier<BridgeState> {
                     historyStartSeq: item.historyStartSeq,
                     currentStateStartSeq: issued.currentStateStartSeq,
                     role: item.role,
+                    unsnapshotted: item.unsnapshotted,
+                    unsnapshottedTooLarge: item.unsnapshottedTooLarge,
                   )
                 : item,
           )
@@ -789,7 +887,8 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       state = state.copyWith(
         isBusy: false,
-        error: 'Failed to create invite code: $error',
+        error: rotationRefusalKey('$error') ??
+            'Failed to create invite code: $error',
       );
       return null;
     }
@@ -825,6 +924,8 @@ class BridgeController extends Notifier<BridgeState> {
           historyStartSeq: redeemed.historyStartSeq,
           currentStateStartSeq: redeemed.currentStateStartSeq,
           role: redeemed.role,
+          unsnapshotted: current[existingIndex].unsnapshotted,
+          unsnapshottedTooLarge: current[existingIndex].unsnapshottedTooLarge,
         );
       } else {
         current.add(
@@ -1215,6 +1316,8 @@ class BridgeController extends Notifier<BridgeState> {
         historyStartSeq: collection.historyStartSeq,
         currentStateStartSeq: collection.currentStateStartSeq,
         role: collection.role,
+        unsnapshotted: collection.unsnapshotted,
+        unsnapshottedTooLarge: collection.unsnapshottedTooLarge,
       );
     }).toList(growable: false);
   }
@@ -1401,7 +1504,6 @@ class BridgeController extends Notifier<BridgeState> {
           cloudBaseUrl: state.cloudBaseUrl,
           refreshToken: refreshToken,
         );
-        await _refreshTokenStorage.deleteQueuedRevocation();
       } catch (_) {
         try {
           await _refreshTokenStorage.queueRevocation(

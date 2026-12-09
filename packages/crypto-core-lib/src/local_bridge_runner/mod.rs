@@ -11,6 +11,7 @@ mod durability_tests;
 #[cfg(feature = "local-bridge")]
 mod listener;
 mod outbox;
+pub(crate) mod reads;
 pub(crate) mod rt;
 pub(crate) mod sqlite;
 mod sync;
@@ -26,16 +27,18 @@ mod web_api_tests;
 pub(crate) use cache::confirm_unreadable;
 pub use cache::{SetAside, reset_unreadable_cache, web_cache_key, web_cache_salt};
 pub use cloud::{
-    AccessTokenFuture, AccessTokenSource, CloudError, cloud_http_client, send_checked,
+    AccessTokenFuture, AccessTokenSource, CloudError, RetryAfter, cloud_http_client, read_checked,
+    send_checked,
 };
 pub use outbox::HoldState;
+pub use reads::ReadTiming;
 pub use rt::MaybeSend;
 pub use types::{
     BranchChanged, CacheKey, CacheOpenError, DavResourceKind, DeletedPimItem, EditChanged,
     ErrorCode, HeldEdit, ItemCount, KeyNotRegistered, LocalBridgeConfig, LocalDeviceIdentity,
     LocalResource, MaterializedPimBranch, MissingSpaceKey, NotApproved, NothingToRestore, PimItem,
-    RotationInputs, SavedEdit, SpaceRecord, SpaceStatus, SpaceSyncReport, SyncStop, SyncStopReason,
-    UpsertOutcome, error_code,
+    RotationInputs, SavedEdit, SpaceFull, SpaceRecord, SpaceStatus, SpaceStorage, SpaceSyncReport,
+    SyncStop, SyncStopReason, UpsertOutcome, error_code, snapshot_charge,
 };
 
 use rt::now_unix_ms;
@@ -266,6 +269,7 @@ impl LocalBridgeRunner {
                 device_identity: RwLock::new(device_identity),
                 outbox_flush_lock: Mutex::new(()),
                 sync_cycle_lock: Mutex::new(()),
+                page_limits: std::sync::Mutex::default(),
                 passes: Arc::new(RwLock::new(())),
                 #[cfg(feature = "local-bridge")]
                 background: std::sync::Mutex::default(),
@@ -718,6 +722,14 @@ impl LocalBridgeRunner {
             .await
     }
 
+    /// What the server last said about the space's log, or `None` before any answer
+    /// said it. New and changed items are refused at its soft limit ([`SpaceFull`]).
+    pub async fn space_storage(&self, space_id: Uuid) -> Result<Option<SpaceStorage>> {
+        self.state
+            .read_cache(move |conn| cache::load_space_storage(conn, space_id))
+            .await
+    }
+
     /// The items and the deleted branches of every space in [`Self::space_statuses`].
     pub async fn item_counts(&self) -> Result<Vec<ItemCount>> {
         let spaces: Vec<Uuid> = self
@@ -1072,6 +1084,10 @@ pub(crate) struct LocalBridgeState {
     device_identity: RwLock<Option<LocalDeviceIdentity>>,
     outbox_flush_lock: Mutex<()>,
     sync_cycle_lock: Mutex<()>,
+    /// How many operations a page of each space's log is asked for, when it is less
+    /// than [`reads::PAGE_LIMIT`]: smaller after a cut read of that space, growing back
+    /// after each page of it that brought operations. Kept for the runner's life.
+    page_limits: std::sync::Mutex<HashMap<Uuid, u32>>,
     /// Held for reading by everything that sends, and for writing to wait for its end.
     passes: Arc<RwLock<()>>,
     #[cfg(feature = "local-bridge")]
@@ -1218,6 +1234,7 @@ impl LocalBridgeState {
             {
                 return Ok(saved);
             }
+            cache::ensure_room(tx, space_id)?;
             let current_head =
                 cache::load_resource_head(tx, &collection_id, &projection_resource_id)?;
             if let Some(expected_head) = expected_head_operation_id
@@ -1551,6 +1568,7 @@ impl LocalBridgeState {
                     }
                     None => {}
                 }
+                cache::ensure_room(tx, space_id)?;
                 let (head, head_kind) =
                     validated_dav_head(tx, &collection_id, &resource_id, kind)?.unzip();
                 let head_kind = head_kind.flatten();

@@ -23,8 +23,8 @@
     export let available: string[] = [];
     /** Puts the space's blocked edits back in the queue and syncs the space. */
     export let retry: (spaceId: string) => Promise<void>;
-    /** Deletes the edit and the `shown` edits made from it; `edit_changed` if there are others now. */
-    export let discard: (edit: HeldEdit, shown: number, clientOpId: string) => Promise<void>;
+    /** Deletes the edit and the edits made from it that were shown; `edit_changed` if there are others now. */
+    export let discard: (edit: HeldEdit, clientOpId: string) => Promise<void>;
     /** The held edits as the engine has them now. */
     export let readAgain: () => Promise<HeldEdit[]>;
 
@@ -134,11 +134,11 @@
     const confirmDelete = async () => {
         const edit = toDelete;
         if (!edit) return;
-        const attempt = `discard:${edit.spaceId}:${edit.operationId}:${edit.dependents}`;
+        const attempt = `discard:${edit.spaceId}:${edit.operationId}:${edit.chainDigest}`;
         closeConfirmation();
         await run(async () => {
             try {
-                await discard(edit, edit.dependents, attempts.idFor(attempt));
+                await discard(edit, attempts.idFor(attempt));
                 attempts.settled(attempt);
             } catch (error) {
                 // Edits were made from it meanwhile: nothing was deleted, and the user

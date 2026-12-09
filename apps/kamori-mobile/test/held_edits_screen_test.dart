@@ -23,7 +23,11 @@ class _StubController extends BridgeController {
   final BridgeState initial;
   final List<String> retried = [];
   final List<String> discarded = [];
+  final List<int> shown = [];
   Completer<void>? hold;
+
+  /// The edits as the core reads them after its next discard says the chain changed.
+  List<HeldEdit>? changedTo;
 
   @override
   BridgeState build() => initial;
@@ -35,9 +39,16 @@ class _StubController extends BridgeController {
   }
 
   @override
-  Future<void> discardBlockedEdit(HeldEdit edit) async {
+  Future<DiscardOutcome> discardBlockedEdit(HeldEdit edit) async {
     discarded.add(edit.operationId);
+    shown.add(edit.dependents);
     await hold?.future;
+    if (changedTo case final edits?) {
+      changedTo = null;
+      state = state.copyWith(heldEdits: edits);
+      return DiscardOutcome.changed;
+    }
+    return DiscardOutcome.discarded;
   }
 }
 
@@ -77,17 +88,26 @@ HeldEdit _edit({
       state: state,
       reasonCode: reason,
       dependents: dependents,
+      chainDigest: 'chain-$dependents',
     );
 
 BridgeState _state({
   List<SpaceStatus> statuses = const [],
   List<HeldEdit> held = const [],
   String? error,
+  bool unsnapshotted = false,
+  bool tooLarge = false,
 }) =>
     BridgeState.initial().copyWith(
       isAuthenticated: true,
       collections: [
-        CollectionEntry(id: _space, name: 'Family', cmk: List.filled(32, 1)),
+        CollectionEntry(
+          id: _space,
+          name: 'Family',
+          cmk: List.filled(32, 1),
+          unsnapshotted: unsnapshotted,
+          unsnapshottedTooLarge: tooLarge,
+        ),
       ],
       spaceStatuses: statuses,
       heldEdits: held,
@@ -142,6 +162,53 @@ Future<void> _dashboard(
 }
 
 void main() {
+  for (final (language, marked) in [
+    ('ru', true),
+    ('en', true),
+    ('en', false),
+  ]) {
+    testWidgets(
+        'a space removed without snapshots shows its notice '
+        '($language, marked: $marked)', (tester) async {
+      tester.view.physicalSize = const Size(900, 4000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await _pump(
+          tester, _state(unsnapshotted: marked), const DashboardScreen(),
+          language: language);
+      final notice = find.byKey(const Key('unsnapshotted-$_space'));
+      if (!marked) {
+        expect(notice, findsNothing);
+        return;
+      }
+      expect(notice, findsOneWidget);
+      expect(
+        tester.widget<Text>(notice).data,
+        language == 'ru'
+            ? contains('ничего не удалено')
+            : contains('nothing was deleted'),
+      );
+    });
+  }
+
+  for (final language in ['ru', 'en']) {
+    testWidgets(
+        'the notice names a space too large for one key change '
+        '($language)', (tester) async {
+      tester.view.physicalSize = const Size(900, 4000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await _pump(tester, _state(unsnapshotted: true, tooLarge: true),
+          const DashboardScreen(),
+          language: language);
+      final notice = find.byKey(const Key('unsnapshotted-$_space'));
+      expect(
+        tester.widget<Text>(notice).data,
+        AppLocalizations(Locale(language)).text('unsnapshottedTooLargeNotice'),
+      );
+    });
+  }
+
   group('dashboard row of a space', () {
     final synced = DateTime(2026, 3, 3, 14, 5);
     final cases = <({
@@ -461,6 +528,87 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(TextButton, 'Delete'));
       await tester.pumpAndSettle();
+      expect(controller.discarded, [_operation]);
+    });
+
+    for (final language in ['en', 'ru']) {
+      testWidgets(
+          language == 'en'
+              ? 'discard asks again when the chain changed'
+              : 'the repeated question is in Russian', (tester) async {
+        final en = language == 'en';
+        final controller = await _pump(
+          tester,
+          _state(statuses: [_status(blocked: 1)], held: [_edit()]),
+          const HeldEditsScreen(spaceId: _space),
+          language: language,
+        );
+        // Meanwhile an edit was made from it: the core deletes nothing.
+        controller.changedTo = [_edit(dependents: 1)];
+        await tester.tap(find.text(en ? 'Delete edit' : 'Удалить правку'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining(en ? 'more edit' : 'ещё'), findsNothing);
+        await tester
+            .tap(find.widgetWithText(TextButton, en ? 'Delete' : 'Удалить'));
+        await tester.pumpAndSettle();
+
+        // Asked again, with the new number and why.
+        expect(controller.discarded, [_operation]);
+        expect(controller.shown, [0]);
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(
+          find.textContaining(en
+              ? 'Nothing was deleted: the edits made from it changed'
+              : 'Ничего не удалено: правки, сделанные на её основе, изменились'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining(
+              en ? 'One more edit made from it' : 'ещё 1 правка'),
+          findsOneWidget,
+        );
+        // Cancel stays the default, and cancelling deletes nothing more.
+        final cancel =
+            find.widgetWithText(FilledButton, en ? 'Cancel' : 'Отмена');
+        expect(tester.widget<FilledButton>(cancel).autofocus, isTrue);
+        await tester.tap(cancel);
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(controller.discarded, [_operation]);
+      });
+    }
+
+    testWidgets('a second confirmation passes the new count', (tester) async {
+      final controller = await _pump(
+        tester,
+        _state(statuses: [_status(blocked: 1)], held: [_edit()]),
+        const HeldEditsScreen(spaceId: _space),
+      );
+      controller.changedTo = [_edit(dependents: 3)];
+      await tester.tap(find.text('Delete edit'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+      await tester.pumpAndSettle();
+      expect(controller.discarded, [_operation, _operation]);
+      expect(controller.shown, [0, 3]);
+      expect(find.byType(AlertDialog), findsNothing);
+    });
+
+    testWidgets('an edit that is gone after the change is not asked about',
+        (tester) async {
+      final controller = await _pump(
+        tester,
+        _state(statuses: [_status(blocked: 1)], held: [_edit()]),
+        const HeldEditsScreen(spaceId: _space),
+      );
+      controller.changedTo = const [];
+      await tester.tap(find.text('Delete edit'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
       expect(controller.discarded, [_operation]);
     });
 

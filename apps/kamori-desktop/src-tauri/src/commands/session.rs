@@ -1,6 +1,7 @@
 //! Session and dashboard commands.
 use tauri::State;
-use zeroize::Zeroize;
+use tracing::warn;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     models::{DashboardSnapshot, LogoutResult, SetAsideView, UiError},
@@ -10,8 +11,8 @@ use crate::{
 use super::bridge::{forget_tokens, retire_bridge};
 use super::common::{
     cache_files_exist, clear_refresh_token_secure, clear_session_username_secure,
-    keep_cache_key_aside, load_refresh_token_secure, revoke_refresh_session, stored_cache_key,
-    to_ui_error,
+    keep_cache_key_aside, load_refresh_token_secure, revoke_access_session, revoke_refresh_session,
+    stored_cache_key, to_ui_error,
 };
 use crypto_core_lib::local_bridge_runner::{
     LocalBridgeConfig, LocalBridgeRunner, reset_unreadable_cache,
@@ -136,9 +137,24 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         Some(runner) => runner.current_refresh_token().await,
         None => state.refresh_token().await,
     };
-    // A restore that was given up may not have got as far as the state.
-    let refresh_token =
-        refresh_token.or_else(|| load_refresh_token_secure(&cloud_base_url).ok().flatten());
+    // A restore that was given up may not have got as far as the state. A keychain
+    // that cannot be read is no session that never had a refresh token.
+    let (refresh_token, refresh_token_unread) = match refresh_token {
+        Some(token) => (Some(token), false),
+        None => match load_refresh_token_secure(&cloud_base_url) {
+            Ok(token) => (token, false),
+            Err(error) => {
+                warn!(%error, "the refresh token to revoke could not be read");
+                (None, true)
+            }
+        },
+    };
+    // Names the session at the server when its refresh token is not in hand.
+    let access_token = match &retired {
+        Some(runner) => Some(runner.current_access_token().await),
+        None => state.access_token.read().await.clone(),
+    }
+    .filter(|token| !token.trim().is_empty());
     forget_tokens(state).await;
     drop(bridge);
     // Before the request, which may take 20 s: Kamori quit meanwhile must find neither
@@ -155,11 +171,27 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
             Err(warning) => local_warnings.push(warning),
         },
     }
-    let server_result = match refresh_token.as_deref() {
-        Some(refresh_token) => {
+    let server_result = match (refresh_token.as_deref(), access_token.as_deref()) {
+        (Some(refresh_token), _) => {
             revoke_refresh_session(state.http(), &cloud_base_url, refresh_token).await
         }
-        None => Ok(false),
+        (None, Some(access_token)) => {
+            let revoked = revoke_access_session(state.http(), &cloud_base_url, access_token).await;
+            match revoked {
+                // The access token was refused (expired, say): that says nothing of the
+                // session the unread refresh token may still hold.
+                Err(error) if refresh_token_unread && error.code == "session_ended" => {
+                    Err(UiError::new("unavailable", error.message))
+                }
+                other => other,
+            }
+        }
+        (None, None) if refresh_token_unread => Err(UiError::new(
+            "keychain_unavailable",
+            "the refresh token to revoke could not be read",
+        )),
+        // No session at all: nothing to end at the server.
+        (None, None) => Ok(false),
     };
     state.forget_session_in_memory().await;
     if let Some(mut pending) = state.pending_totp_login.lock().await.take() {
@@ -168,19 +200,27 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
         pending.export_key.zeroize();
     }
     *state.pending_browser_login.lock().await = None;
-    let (server_session_revoked, server_warning) = match server_result {
-        Ok(revoked) => (revoked, None),
-        Err(error) => (
-            false,
-            Some(format!(
-                "Local data was locked, but the server session could not be revoked: {error}"
-            )),
-        ),
+    let (server_session_revoked, server_not_confirmed) = match server_result {
+        Ok(revoked) => (revoked, false),
+        // Kamori's 401: the session is over at the server already.
+        Err(error) if error.code == "session_ended" => (false, false),
+        // No answer, a failure of the server's own, or a refusal: the session may live
+        // at the server until it expires. The window says so in its own words, and
+        // tries again a few times while Kamori stays open.
+        Err(error) => {
+            warn!(%error, "the server did not confirm the end of the session");
+            let token = match (refresh_token, access_token) {
+                (Some(token), _) => Some(RetriedToken::Refresh(Zeroizing::new(token))),
+                (None, Some(token)) => Some(RetriedToken::Access(Zeroizing::new(token))),
+                (None, None) => None,
+            };
+            if let Some(token) = token {
+                retry_logout(state, cloud_base_url.clone(), token);
+            }
+            (false, true)
+        }
     };
     let mut warnings = local_warnings;
-    if let Some(server) = server_warning {
-        warnings.push(server);
-    }
     if let Some(keychain) = keychain_warning {
         warnings.push(format!(
             "Signed out, but the refresh token could not be removed from the keychain: {keychain}"
@@ -194,8 +234,44 @@ pub(super) async fn end_session(state: &DesktopState) -> Result<LogoutResult, St
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     Ok(LogoutResult {
         server_session_revoked,
+        server_not_confirmed,
         warning,
     })
+}
+
+/// The token of a sign-out that is tried again: it stays only in the memory of the task.
+enum RetriedToken {
+    Refresh(Zeroizing<String>),
+    Access(Zeroizing<String>),
+}
+
+/// Tries a sign-out the server did not confirm again after each of the state's pauses
+/// ([`crate::state::LOGOUT_RETRY_DELAYS`]), until the server confirms it or answers
+/// Kamori's 401. Nothing of it is stored: quitting Kamori ends it, with the token.
+fn retry_logout(state: &DesktopState, cloud_base_url: String, token: RetriedToken) {
+    let http = state.http().clone();
+    let delays = state.logout_retry_delays();
+    let task = tokio::spawn(async move {
+        for delay in delays {
+            tokio::time::sleep(delay).await;
+            let result = match &token {
+                RetriedToken::Refresh(token) => {
+                    revoke_refresh_session(&http, &cloud_base_url, token).await
+                }
+                RetriedToken::Access(token) => {
+                    revoke_access_session(&http, &cloud_base_url, token).await
+                }
+            };
+            match result {
+                Ok(_) => return,
+                Err(error) if error.code == "session_ended" => return,
+                Err(error) => {
+                    warn!(%error, "the server did not confirm the end of the session again")
+                }
+            }
+        }
+    });
+    state.keep_logout_retry(task);
 }
 
 /// Forgets the remembered spaces, with their keys, and the tokens of the session that

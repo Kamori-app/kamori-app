@@ -17,6 +17,8 @@ export type EngineErrorCode =
   | "missing_key"
   | "invalid_history"
   | "storage"
+  // One entry of the log did not come through in the server's time, even alone.
+  | "read_too_slow"
   // The engine's own.
   | "cache_unreadable"
   | "storage_unavailable"
@@ -32,6 +34,11 @@ export type EngineErrorCode =
   | "handover_failed"
   // The page asked the engine to open for another API than its build's (`apiOrigin.ts`).
   | "api_origin_refused"
+  // A new or changed item was refused before anything was written: the space's log
+  // is at its soft limit, counting the edits that wait to be sent. Deletions go on.
+  | "space_full"
+  // The same, because the owner's account is at its soft limit.
+  | "owner_storage_full"
   | "internal";
 
 export interface EngineError {
@@ -41,9 +48,8 @@ export interface EngineError {
   details?: Record<string, unknown>;
 }
 
-/** How many edits made from a blocked edit the user was shown, and how many there are now. */
+/** How many edits are made from a blocked edit now, which are not the ones the user was shown. */
 export interface EditChangedDetails {
-  shown: number;
   found: number;
 }
 
@@ -181,6 +187,8 @@ export interface HeldEdit {
   reasonCode: string;
   /** How many edits made from it are discarded with it. */
   dependents: number;
+  /** Which: the SHA-256 of their ids, hex. A discard passes it back. */
+  chainDigest: string;
 }
 
 /** A signed snapshot as the server takes it in a key rotation (`RotateSpaceKeyRequest.snapshots`). */
@@ -202,6 +210,8 @@ export interface RotationInputs {
   base: string;
   snapshots: OperationEnvelope[];
   quarantinedStreams: string[];
+  /** What the server adds to the log for the snapshots, in bytes, as a decimal string. */
+  snapshotCharge: string;
 }
 
 export interface SpaceStatus {
@@ -212,6 +222,17 @@ export interface SpaceStatus {
   pending: number;
   blocked: number;
   waitingForKeys: number;
+}
+
+/**
+ * What the server last said about a space's log (`spaceStorage`). `accountState` is
+ * the owner's account: `ok`, `soft` or `hard`.
+ */
+export interface SpaceStorage {
+  spaceUsed: string;
+  spaceSoft: string;
+  accountState: string;
+  updatedAtMs: string;
 }
 
 /** A space the cache remembers, as the page may see it: no key. */
@@ -279,16 +300,21 @@ export interface EngineMethods {
   heldEdits: { args: []; result: HeldEdit[] };
   releaseBlockedEdits: { args: [spaceId: string]; result: null };
   /**
-   * Answers how many edits were lost. Another number of dependants than
-   * `expectedDependents` is `edit_changed`; a repeat with the same `clientOpId`
-   * answers the first count.
+   * Answers how many edits were lost. Other dependants than those of `expectedChain`
+   * (the held edit's `chainDigest`), even as many, are `edit_changed`; a repeat with
+   * the same `clientOpId` answers the first count.
    */
   discardBlockedEdit: {
-    args: [spaceId: string, operationId: string, expectedDependents: number, clientOpId: string];
+    args: [spaceId: string, operationId: string, expectedChain: string, clientOpId: string];
     result: number;
   };
   /** How far the space's log has been received. */
   spaceCursor: { args: [spaceId: string]; result: string };
+  /**
+   * What the server last said about the space's log, or `null` before any answer said
+   * it. New and changed items are refused at its soft limit (`space_full`).
+   */
+  spaceStorage: { args: [spaceId: string]; result: SpaceStorage | null };
   /**
    * What a key rotation sends, from one read of the cache: how far the log has been
    * received (`base`), a signed snapshot under the new key for each item known in
@@ -422,6 +448,7 @@ export const FORWARDED_METHODS = [
   "releaseBlockedEdits",
   "discardBlockedEdit",
   "spaceCursor",
+  "spaceStorage",
 ] as const satisfies readonly EngineMethod[];
 
 export type ForwardedMethod = (typeof FORWARDED_METHODS)[number];

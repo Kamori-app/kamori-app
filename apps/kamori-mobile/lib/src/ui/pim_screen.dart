@@ -157,7 +157,7 @@ class _PimScreenState extends ConsumerState<PimScreen> {
           if (state.error case final error?)
             MaterialBanner(
               // A projection refusal arrives as a key; other errors keep text.
-              content: Text(context.strings.text(error)),
+              content: Text(context.strings.message(error)),
               actions: [
                 TextButton(
                   onPressed:
@@ -184,12 +184,11 @@ class _PimScreenState extends ConsumerState<PimScreen> {
                             .read(bridgeControllerProvider.notifier)
                             .deletePimItem(rows[index].item),
                         onTaskChanged: rows[index].item.kind == PimItemKind.task
-                            ? (value) => ref
-                                .read(bridgeControllerProvider.notifier)
-                                .savePimItem(PimDraft.fromItem(
+                            ? (value) => _setCompleted(
+                                  context,
                                   rows[index].item,
-                                  completed: value,
-                                ))
+                                  value,
+                                )
                             : null,
                       ),
                     ),
@@ -251,6 +250,26 @@ class _PimScreenState extends ConsumerState<PimScreen> {
       return leftValue.toLowerCase().compareTo(rightValue.toLowerCase());
     }
     return left.title.toLowerCase().compareTo(right.title.toLowerCase());
+  }
+
+  /// A refusal over a storage limit has no editor to show it in, so it is said here.
+  Future<void> _setCompleted(
+    BuildContext context,
+    PimItem item,
+    bool completed,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final strings = context.strings;
+    final result = await ref
+        .read(bridgeControllerProvider.notifier)
+        .savePimItem(PimDraft.fromItem(item, completed: completed));
+    final key = switch (result) {
+      PimSaveResult.spaceFull => 'spaceFull',
+      PimSaveResult.ownerStorageFull => 'ownerStorageFull',
+      _ => null,
+    };
+    if (key == null) return;
+    messenger.showSnackBar(SnackBar(content: Text(strings.text(key))));
   }
 
   Future<void> _openEditor(BuildContext context, {PimItem? existing}) async {
@@ -1023,11 +1042,12 @@ class _PimEditorSheetState extends State<_PimEditorSheet> {
     } else {
       setState(() {
         _saving = false;
-        _error = context.strings.text(
-          result == PimSaveResult.eventEndRequired
-              ? 'validEventRange'
-              : 'saveFailed',
-        );
+        _error = context.strings.text(switch (result) {
+          PimSaveResult.eventEndRequired => 'validEventRange',
+          PimSaveResult.spaceFull => 'spaceFull',
+          PimSaveResult.ownerStorageFull => 'ownerStorageFull',
+          _ => 'saveFailed',
+        });
       });
     }
   }

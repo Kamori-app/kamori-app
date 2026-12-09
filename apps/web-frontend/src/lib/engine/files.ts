@@ -1,6 +1,7 @@
 // The engine's files of an account: its cache in the origin's private file
 // system (OPFS), in `kamori-web/<scope>/<generation>`, beside the file naming
 // the current generation. Only an explicit "delete local data" removes them.
+import { clearUnsent } from "../sync/unsentElsewhere";
 import { engineChannelName } from "./protocol";
 
 /** The engine's directory in OPFS (`ROOT` in the core's `web_api.rs`). */
@@ -13,8 +14,17 @@ const REMOVE_RETRY_MS = 100;
 
 const notFound = (error: unknown) => (error as DOMException | null)?.name === "NotFoundError";
 
-/** Removes `kamori-web/<scope>` with every generation in it; nothing to remove is no error. */
+/**
+ * Removes `kamori-web/<scope>` with every generation in it; nothing to remove is no
+ * error. Once the files are gone, so is the scope's mark of unsent edits (`clearUnsent`):
+ * no edit is left for the page to name. A removal that fails keeps it.
+ */
 async function removeDirectory(storage: StorageManager, scope: string): Promise<void> {
+  await removeScopeDirectory(storage, scope);
+  clearUnsent(scope);
+}
+
+async function removeScopeDirectory(storage: StorageManager, scope: string): Promise<void> {
   let root: FileSystemDirectoryHandle;
   try {
     root = await (await storage.getDirectory()).getDirectoryHandle(ENGINE_ROOT);

@@ -1,6 +1,6 @@
 use super::{
     DavIfMatch, DavPutRequest, DavResourceKind, DavWriteError, LocalBridgeState, LocalResource,
-    PutResult, UpsertOutcome, now_unix_ms, types::DavChange,
+    PutResult, SpaceFull, UpsertOutcome, now_unix_ms, types::DavChange,
 };
 use anyhow::{Context, Result, anyhow};
 use axum::{
@@ -453,6 +453,9 @@ async fn handle_put(
         Err(error) if matches!(error.downcast_ref(), Some(DavWriteError::Stopped)) => {
             return Ok(stopped_response());
         }
+        Err(error) if error.downcast_ref::<SpaceFull>().is_some() => {
+            return Ok(space_full_response());
+        }
         Err(error) => return Err(error),
     };
     state.send_in_background();
@@ -533,6 +536,16 @@ fn read_only_response() -> Response {
     (
         StatusCode::FORBIDDEN,
         "this account may only read this space",
+    )
+        .into_response()
+}
+
+/// The space's log, or its owner's account, is at its soft limit: items cannot be
+/// created or changed, only deleted.
+fn space_full_response() -> Response {
+    (
+        StatusCode::INSUFFICIENT_STORAGE,
+        "this space or its owner's account is almost out of room: items cannot be created or changed, only deleted",
     )
         .into_response()
 }

@@ -334,6 +334,8 @@ mod tests {
         assert_eq!(permits_for(largest), 401);
         let cap = lone_response_bytes(96 << 20, largest, 40 << 20);
         assert_eq!(cap, 1_135 * PERMIT_BYTES);
+        // The clients hold no more of one answer than this.
+        assert_eq!(cap, crypto_core_lib::read_bounds::READ_BODY_MAX_BYTES);
         assert!(permits_for(cap) + permits_for(largest) <= (96_u64 << 20) / PERMIT_BYTES);
         assert_eq!(
             lone_response_bytes(27 << 20, largest, 160 << 10),

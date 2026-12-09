@@ -23,11 +23,13 @@ const ENGINE_CODES = [
   "access_lost", "space_trashed", "missing_key", "invalid_history", "storage",
   "cache_unreadable", "storage_unavailable", "account_changed", "protocol_mismatch",
   "not_approved", "branch_changed", "edit_changed", "not_restorable", "engine_restarted",
-  "handover_failed", "api_origin_refused", "internal",
+  "handover_failed", "api_origin_refused", "internal", "space_full", "owner_storage_full",
+  "read_too_slow",
 ];
 const STOP_REASONS = [
   "offline", "rate_limited", "unavailable", "session_ended", "access_refused",
   "access_lost", "space_trashed", "missing_key", "invalid_history", "storage",
+  "read_too_slow",
 ];
 
 describe("the phrases of the engine's codes", () => {
@@ -67,6 +69,28 @@ describe("the phrases of the engine's codes", () => {
       .toBe("Kamori's data is busy in another tab. Try again in a moment.");
     expect(engineErrorText({ code: "storage_unavailable", message: "x" }, "ru"))
       .toBe("Данные Kamori заняты другой вкладкой. Повторите попытку через минуту.");
+  });
+
+  test("space_full_has_a_phrase", () => {
+    expect(engineErrorText({ code: "space_full", message: "x" }, "ru")).toBe(
+      "В этом пространстве почти не осталось места: создавать и менять элементы нельзя, удалять можно. " +
+        "Удаление место не освобождает. Место освободит владелец сервера, подняв предел; " +
+        "новые элементы можно создавать в новом пространстве.",
+    );
+    expect(engineErrorText({ code: "space_full", message: "x" }, "en")).toBe(
+      "This space is almost out of room: items cannot be created or changed, only deleted. " +
+        "Deleting does not free any room. The owner of the server can make room by raising the limit; " +
+        "new items can be created in a new space.",
+    );
+  });
+
+  test("owner_storage_full_has_a_phrase", () => {
+    expect(engineErrorText({ code: "owner_storage_full", message: "x" }, "ru")).toBe(
+      "У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.",
+    );
+    expect(engineErrorText({ code: "owner_storage_full", message: "x" }, "en")).toBe(
+      "The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.",
+    );
   });
 
   test("every_stop_reason_has_its_own_phrase", () => {
@@ -188,8 +212,17 @@ describe("what a log out says", () => {
   });
 
   test("a_log_out_the_server_did_not_confirm_says_so", () => {
-    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device. The server could not be reached");
-    expect(logoutText(false, "none", "ru")).toStartWith("Вы вышли из аккаунта на этом устройстве. Сервер недоступен");
+    // Offline or a failure of the server's own: never said to be confirmed.
+    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device, but the server did not confirm it.");
+    expect(logoutText(false, "none", "ru")).toStartWith("Выход выполнен на этом устройстве, но сервер его не подтвердил.");
+    // The expiry of a session slides with every use: it is never said to end by itself.
+    expect(logoutText(false, "none", "en")).toContain("If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.");
+    expect(logoutText(false, "none", "ru")).toContain("Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.");
+    // The page sends the logout again (pendingLogout.ts), and says so first.
+    expect(logoutText(false, "none", "en")).toStartWith("Logged out on this device, but the server did not confirm it. Kamori ends the session on the server when it answers. If nobody uses");
+    expect(logoutText(false, "none", "ru")).toStartWith("Выход выполнен на этом устройстве, но сервер его не подтвердил. Kamori завершит сеанс на сервере, когда тот ответит. Если сеансом");
+    expect(logoutText(false, "none", "en")).not.toContain("closes by itself");
+    expect(logoutText(false, "none", "ru")).not.toContain("закроется сам");
     expect(logoutText(false, "none", "en")).not.toContain("Logged out.");
   });
 

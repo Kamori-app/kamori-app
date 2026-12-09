@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
+import { encode } from "@msgpack/msgpack";
+
+import { cloudApi } from "../api/cloud.ts";
+import { HttpStatusError } from "../api/msgpack.ts";
 import { keepUntouched } from "../pim.ts";
 import {
   RegisteredKeys,
@@ -13,10 +17,12 @@ import {
   editCutOffByEnd,
   editNotSavedText,
   engineErrorText,
+  fetchCatalogLists,
   replaceSpaces,
   saveAttempt,
   saveEdit,
   saveThenShow,
+  syncWithCatalog,
   trashEntry,
   viewItem,
 } from "./engineSync.ts";
@@ -600,5 +606,146 @@ describe("an edit the end of a session stops", () => {
       en: "An edit may not have been saved because the session ended. Check it after you sign in again.",
       ru: "Изменение могло не сохраниться, потому что сеанс завершился. Проверьте его после повторного входа.",
     });
+  });
+});
+
+describe("the catalog of a pass", () => {
+  const busyError = () => new HttpStatusError("busy", 503, { code: "server_busy", request_id: "r" });
+
+  /** A pass whose catalog fails with `error`; records whether the engine synced. */
+  async function passWithout(error, { leader = true, evenAsFollower = false, ends = false } = {}) {
+    const synced = [];
+    const outcome = await syncWithCatalog({
+      fetchCatalog: async () => {
+        throw error;
+      },
+      endsThePass: () => ends,
+      engine: () => ({ isLeader: leader }),
+      applyCatalog: async () => {
+        throw new Error("there is no catalog to give");
+      },
+      syncSpaces: async () => {
+        synced.push("syncSpaces");
+        return { [SPACE_A]: { applied: "3" } };
+      },
+      evenAsFollower,
+    }).catch((failure) => ({ thrown: failure }));
+    return { synced, outcome };
+  }
+
+  // Ledger 223: an account's other reads can hold the server's budget, and the list of
+  // spaces is refused while they do. The spaces the engine knows go on all the same.
+  test("a_failed_spaces_refresh_keeps_syncing_remembered_spaces", async () => {
+    const error = busyError();
+    const { synced, outcome } = await passWithout(error);
+    expect(synced).toEqual(["syncSpaces"]);
+    expect(outcome.reports).toEqual({ [SPACE_A]: { applied: "3" } });
+    expect(outcome.catalogFailed).toBe(true);
+    expect(outcome.error).toBe(error);
+    // A follower leaves it to the owner tab, unless it was asked to sync.
+    expect((await passWithout(error, { leader: false })).synced).toEqual([]);
+    expect((await passWithout(error, { leader: false, evenAsFollower: true })).synced).toEqual(["syncSpaces"]);
+    // The end of the workspace or of the session is no such failure.
+    const ended = await passWithout(error, { ends: true });
+    expect(ended.synced).toEqual([]);
+    expect(ended.outcome.thrown).toBe(error);
+  });
+
+  test("a_catalog_is_given_to_the_engine_before_it_syncs", async () => {
+    const calls = [];
+    const outcome = await syncWithCatalog({
+      fetchCatalog: async () => ({ spaces: [space(SPACE_A)], listedIds: [SPACE_A] }),
+      endsThePass: () => false,
+      engine: () => ({ isLeader: true }),
+      applyCatalog: async (_engine, catalog) => {
+        calls.push(`apply ${catalog.listedIds.join()}`);
+        return true;
+      },
+      syncSpaces: async () => {
+        calls.push("syncSpaces");
+        return {};
+      },
+    });
+    expect(calls).toEqual([`apply ${SPACE_A}`, "syncSpaces"]);
+    expect(outcome.catalogFailed).toBe(false);
+    // A catalog that was not given (fetched across a change of spaces) syncs nothing.
+    const skipped = await syncWithCatalog({
+      fetchCatalog: async () => null,
+      endsThePass: () => false,
+      engine: () => ({ isLeader: true }),
+      applyCatalog: async () => true,
+      syncSpaces: async () => {
+        throw new Error("not synced");
+      },
+    });
+    expect(skipped.reports).toEqual({});
+  });
+
+  /** A server for the three lists; `/spaces` is busy `busyTimes` times first. */
+  function listServer({ busyTimes = 0, delayMs = 0 } = {}) {
+    const seen = { requests: [], inFlight: 0, most: 0 };
+    let busy = busyTimes;
+    globalThis.fetch = async (url) => {
+      const path = new URL(String(url)).pathname;
+      seen.requests.push(path);
+      // `/spaces` and `/spaces/trash` take a place of the session's read budget.
+      const budgeted = path === "/spaces" || path === "/spaces/trash";
+      if (budgeted) seen.most = Math.max(seen.most, ++seen.inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (path === "/spaces" && busy > 0) {
+          busy -= 1;
+          return new Response(encode({ code: "server_busy", message: "busy", request_id: "r" }), {
+            status: 503,
+            headers: { "content-type": "application/msgpack", "retry-after": "5" },
+          });
+        }
+        const body = path === "/spaces/recovery-key-packages" ? { packages: [] } : { spaces: [] };
+        return new Response(encode(body), { status: 200, headers: { "content-type": "application/msgpack" } });
+      } finally {
+        if (budgeted) seen.inFlight -= 1;
+      }
+    };
+    return seen;
+  }
+
+  const fast = { secondMs: 1, jitter: () => 0 };
+  const lists = (options) => ({
+    spaces: () => cloudApi.listSpaces("https://cloud.example", "token", options),
+    recoveryPackages: () => cloudApi.listRecoveryKeyPackages("https://cloud.example", "token", options),
+    trash: () => cloudApi.listTrashedSpaces("https://cloud.example", "token", options),
+  });
+
+  test("the_catalog_refresh_waits_out_a_busy_server", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const seen = listServer({ busyTimes: 2 });
+      const fetched = await fetchCatalogLists(lists({ readTiming: fast }));
+      expect(fetched).toEqual({ spaces: { spaces: [] }, recoveryPackages: { packages: [] }, trash: { spaces: [] } });
+      expect(seen.requests).toEqual(["/spaces", "/spaces", "/spaces", "/spaces/recovery-key-packages", "/spaces/trash"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  // The server keeps four budgeted reads of a session, shared by every tab and the
+  // engine; a refresh of the catalog takes one at a time, and the page's other list
+  // (a rotation's check) at most one more.
+  test("the_page_never_runs_more_than_two_budgeted_reads", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const seen = listServer({ delayMs: 15 });
+      await Promise.all([
+        fetchCatalogLists(lists({ readTiming: fast })),
+        cloudApi.listSpaces("https://cloud.example", "token", { readTiming: fast }),
+      ]);
+      expect(seen.requests.filter((path) => path === "/spaces")).toHaveLength(2);
+      expect(seen.most).toBeLessThanOrEqual(2);
+      const alone = listServer({ delayMs: 15 });
+      await fetchCatalogLists(lists({ readTiming: fast }));
+      expect(alone.most).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

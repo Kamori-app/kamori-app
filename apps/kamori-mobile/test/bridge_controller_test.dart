@@ -172,6 +172,10 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int syncCalls = 0;
   int revokeCalls = 0;
   bool failRevocation = false;
+
+  /// Sessions the server does not confirm the end of, whatever [failRevocation] says.
+  final Set<String> failRevocationFor = <String>{};
+  final List<String> revokedTokens = <String>[];
   Future<void> Function()? beforeRevoke;
   int createCollectionCalls = 0;
   bool failProvisioning = false;
@@ -253,7 +257,10 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   }) async {
     revokeCalls += 1;
     await beforeRevoke?.call();
-    if (failRevocation) throw StateError('offline');
+    if (failRevocation || failRevocationFor.contains(refreshToken)) {
+      throw StateError('offline');
+    }
+    revokedTokens.add(refreshToken);
     return true;
   }
 
@@ -314,7 +321,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int statusReads = 0;
   Object? statusFailure;
   final List<String> released = [];
-  final List<({String space, String operation})> discarded = [];
+  final List<({String space, String operation, String shown})> discarded = [];
   Object? discardFailure;
   void Function()? onDiscard;
 
@@ -337,8 +344,9 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
+    required String shownChain,
   }) async {
-    discarded.add((space: spaceId, operation: operationId));
+    discarded.add((space: spaceId, operation: operationId, shown: shownChain));
     onDiscard?.call();
     if (discardFailure case final failure?) throw failure;
     return 1;
@@ -398,6 +406,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   @override
   Future<CollectionEntry> createCollection({required String name}) async {
     createCollectionCalls += 1;
+    if (createCollectionError case final error?) throw error;
     final collection = CollectionEntry(
       id: '00000000-0000-4000-8000-${createCollectionCalls.toString().padLeft(12, '0')}',
       name: name,
@@ -437,8 +446,17 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     required List<int> collectionKey,
     required int ttlMinutes,
   }) async {
+    inviteKeys.add((collectionKey, provisionCalls));
+    if (inviteError case final error?) throw error;
     return issuedInviteCode;
   }
+
+  /// The key each invite was asked with, and how many provisionings preceded it.
+  final List<(List<int>, int)> inviteKeys = [];
+
+  /// Thrown by the next invites and space creations, as the core's error text.
+  Object? inviteError;
+  Object? createCollectionError;
 
   @override
   Future<RedeemedInvite> redeemInviteCode({required String inviteCode}) async {
@@ -623,7 +641,7 @@ class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
 
 class _FakeRefreshTokenStorage implements RefreshTokenStorage {
   final Map<String, RefreshCredential> _tokens = <String, RefreshCredential>{};
-  PendingRefreshRevocation? _pending;
+  List<PendingRefreshRevocation> _pending = const [];
   Future<void> Function()? afterCredentialRead;
   bool failWrites = false;
   bool failQueue = false;
@@ -665,16 +683,24 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
     required String refreshToken,
   }) async {
     if (failQueue) throw StateError('secure storage is unavailable');
-    _pending = PendingRefreshRevocation(cloudBaseUrl, refreshToken);
+    _pending = withQueuedRevocation(
+        _pending, PendingRefreshRevocation(cloudBaseUrl, refreshToken));
   }
 
   @override
-  Future<PendingRefreshRevocation?> readQueuedRevocation() async => _pending;
+  Future<List<PendingRefreshRevocation>> readQueuedRevocations() async =>
+      _pending;
 
   @override
-  Future<void> deleteQueuedRevocation() async {
-    _pending = null;
+  Future<void> deleteQueuedRevocation({required String refreshToken}) async {
+    _pending = [
+      for (final entry in _pending)
+        if (entry.refreshToken != refreshToken) entry
+    ];
   }
+
+  /// The sessions queued, oldest first.
+  List<String> get queued => [for (final entry in _pending) entry.refreshToken];
 }
 
 class _FakeSystemProjectionService implements SystemProjectionService {
@@ -1165,6 +1191,20 @@ void main() {
       expect(bridge.sendCalls, 2);
     });
 
+    test('a save over the soft limit is refused with its own result', () async {
+      // FRB delivers the Rust error as text, possibly with words before it.
+      bridge.upsertError = StateError('rust: space_full: the space is full');
+      expect(await save('Edit'), PimSaveResult.spaceFull);
+      bridge.upsertError =
+          StateError('rust: owner_storage_full: the account is full');
+      expect(await save('Edit'), PimSaveResult.ownerStorageFull);
+      await settle();
+      expect(bridge.sendCalls, 0);
+      // The editor says it; no raw error over the screen.
+      expect(container.read(bridgeControllerProvider).error, isNull);
+      expect(container.read(bridgeControllerProvider).isBusy, isFalse);
+    });
+
     test('a failed save sends nothing', () async {
       bridge.upsertError = StateError('refused');
       expect(await save('Edit'), PimSaveResult.failed);
@@ -1245,6 +1285,7 @@ void main() {
             state: HeldEditState.blocked,
             reasonCode: 'space_read_only',
             dependents: 0,
+            chainDigest: 'chain',
           ),
         ];
       };
@@ -1320,6 +1361,7 @@ void main() {
             state: HeldEditState.blocked,
             reasonCode: 'space_read_only',
             dependents: 0,
+            chainDigest: 'chain',
           ),
         ];
       };
@@ -1346,8 +1388,7 @@ void main() {
       // The native side waits for the rotation before it asks the server.
       bridge.beforeRevoke = () async => bridge.rotate();
       await controller.logout();
-      final queued = await tokens.readQueuedRevocation();
-      expect(queued?.refreshToken, 'T1');
+      expect(tokens.queued, ['T1']);
       expect(await stored(), isNull);
       answer.complete();
       await settle();
@@ -1438,6 +1479,108 @@ void main() {
 
       expect(container.read(bridgeControllerProvider).isAuthenticated, isTrue);
       expect(bridge.provisionCalls, 1);
+    });
+
+    group('the queue of sign-outs the server did not confirm', () {
+      late _FakeRustBridgeApi bridge;
+      late _FakeRefreshTokenStorage tokens;
+      late ProviderContainer container;
+      BridgeController controller() =>
+          container.read(bridgeControllerProvider.notifier);
+
+      setUp(() async {
+        bridge = _FakeRustBridgeApi();
+        tokens = _FakeRefreshTokenStorage();
+        await tokens.queueRevocation(
+            cloudBaseUrl: 'https://old.example', refreshToken: 'old-session');
+        container =
+            createContainer(bridge: bridge, refreshTokenStorage: tokens);
+        addTearDown(container.dispose);
+      });
+
+      test('is sent again before a sign-in', () async {
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        expect(bridge.revokedTokens, ['old-session']);
+        expect(tokens.queued, isEmpty);
+        expect(
+            container.read(bridgeControllerProvider).isAuthenticated, isTrue);
+      });
+
+      test('does not keep a sign-in from going on', () async {
+        bridge.failRevocationFor.add('old-session');
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        expect(
+            container.read(bridgeControllerProvider).isAuthenticated, isTrue);
+        expect(tokens.queued, ['old-session']);
+      });
+
+      test('a failed sign-out is added, never put in place of it', () async {
+        bridge.failRevocationFor.add('old-session');
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+        final current =
+            await tokens.read(cloudBaseUrl: 'https://api.kamori.app');
+        bridge.failRevocation = true;
+
+        await controller().logout();
+
+        expect(tokens.queued, ['old-session', current]);
+      });
+
+      test('a sign-out the server confirms sends the queue again', () async {
+        bridge.failRevocationFor.add('old-session');
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+        bridge.failRevocationFor.clear();
+
+        await controller().logout();
+
+        expect(bridge.revokedTokens, hasLength(2));
+        expect(bridge.revokedTokens, contains('old-session'));
+        expect(tokens.queued, isEmpty);
+      });
+
+      test('an entry goes only when its own end is confirmed', () async {
+        await tokens.queueRevocation(
+            cloudBaseUrl: 'https://old.example', refreshToken: 'other-session');
+        bridge.failRevocationFor.add('old-session');
+
+        await controller().restorePersistedSession();
+
+        expect(bridge.revokedTokens, ['other-session']);
+        expect(tokens.queued, ['old-session']);
+      });
+
+      test('a failed first sign-in that ends its session keeps the queue',
+          () async {
+        bridge
+          ..failProvisioning = true
+          ..failRevocationFor.add('old-session');
+
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        expect(
+            container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+        expect(tokens.queued, ['old-session']);
+      });
+    });
+
+    test('the queue holds each session once, and the newest eight', () {
+      var queue = const <PendingRefreshRevocation>[];
+      for (var n = 1; n <= 10; n += 1) {
+        queue = withQueuedRevocation(
+            queue, PendingRefreshRevocation('https://a.example', 's$n'));
+      }
+      queue = withQueuedRevocation(
+          queue, const PendingRefreshRevocation('https://a.example', 's10'));
+      expect([for (final entry in queue) entry.refreshToken],
+          ['s3', 's4', 's5', 's6', 's7', 's8', 's9', 's10']);
+      expect(maxQueuedRevocations, 8);
     });
 
     test('failed provisioning revokes the session but keeps device keys',
@@ -1888,15 +2031,129 @@ void main() {
         expect(state.backgroundSyncEnabled, isFalse);
         expect(scheduleCalls, backgroundEnabled ? 1 : 0);
         expect(state.pimItems.single.title, 'Offline task');
-        expect(
-            (await tokens.readQueuedRevocation())?.refreshToken, 'old-session');
-        expect(state.error, contains('revocation'));
+        expect(tokens.queued, ['old-session']);
+        // The notice is a phrase key on its own line, never the raw error.
+        expect(state.error!.split('\n').first, 'earlierSessionNotEnded');
+        expect(state.error, isNot(contains('offline')));
         expect(state.error, contains('account reconciliation'));
         if (backgroundEnabled) {
           expect(state.error, contains('scheduler unavailable'));
         }
       });
     }
+
+    // A sign-out the server did not confirm was queued; at the next start the server
+    // does not answer again. The phone says so in words, never with the raw error.
+    test('a queued revocation that fails again at start is said in words',
+        () async {
+      final bridge = _FakeRustBridgeApi()..failRevocation = true;
+      final tokens = _FakeRefreshTokenStorage();
+      await tokens.queueRevocation(
+          cloudBaseUrl: 'https://old.example', refreshToken: 'old-session');
+      final container =
+          createContainer(bridge: bridge, refreshTokenStorage: tokens);
+      addTearDown(container.dispose);
+
+      await container
+          .read(bridgeControllerProvider.notifier)
+          .restorePersistedSession();
+
+      final error = container.read(bridgeControllerProvider).error;
+      expect(error, 'earlierSessionNotEnded');
+      expect(tokens.queued, ['old-session']);
+      const en = AppLocalizations(Locale('en'));
+      const ru = AppLocalizations(Locale('ru'));
+      expect(
+        en.text('earlierSessionNotEnded'),
+        startsWith('The server did not confirm the end of an earlier session '
+            'on this phone. Kamori ends it the next time the app starts and '
+            'the server answers.'),
+      );
+      expect(
+        ru.text('earlierSessionNotEnded'),
+        startsWith('Сервер не подтвердил завершение прежнего сеанса на этом '
+            'телефоне. Kamori завершит его при следующем запуске приложения, '
+            'когда сервер ответит.'),
+      );
+      // The same way to close it now as the notice of a sign-out.
+      for (final strings in [en, ru]) {
+        final tail = strings.text('logoutNotConfirmed').split('. ').last;
+        expect(strings.text('earlierSessionNotEnded'), endsWith(tail));
+      }
+    });
+
+    test('a joined error shows each phrase in words', () {
+      for (final (language, phrase) in [
+        ('en', 'The server did not confirm the end of an earlier session'),
+        ('ru', 'Сервер не подтвердил завершение прежнего сеанса'),
+      ]) {
+        final strings = AppLocalizations(Locale(language));
+        final shown = strings.message(
+            'earlierSessionNotEnded\nOffline data is available; retry: x');
+        expect(shown, startsWith(phrase));
+        expect(shown, endsWith('\nOffline data is available; retry: x'));
+        expect(shown, isNot(contains('earlierSessionNotEnded')));
+      }
+    });
+
+    // Raw error text and phrase keys share one string. Only the keys the app puts
+    // there as errors are put into words; a raw line that equals another key stays.
+    test('only error keys are put into words', () {
+      const en = AppLocalizations(Locale('en'));
+      expect(en.text('ok'), isNot('ok'));
+      expect(en.message('ok'), 'ok');
+      expect(en.message('Failed: x\nok\nretry'), 'Failed: x\nok\nretry');
+      expect(
+        en.message('logoutNotConfirmed'),
+        en.text('logoutNotConfirmed'),
+      );
+      expect(
+        en.message('rotationConflict\nFailed: y\ndelete'),
+        '${en.text('rotationConflict')}\nFailed: y\ndelete',
+      );
+    });
+
+    // A refusal named by the server's code: the code, in its form, and never text.
+    test('a refusal code is put into words with the general phrase', () {
+      for (final (language, phrase) in [
+        ('en', 'Kamori could not finish this (forbidden).'),
+        ('ru', 'Kamori не удалось выполнить это действие (forbidden).'),
+      ]) {
+        final strings = AppLocalizations(Locale(language));
+        expect(strings.message('serverRefused:forbidden'), phrase);
+      }
+      const en = AppLocalizations(Locale('en'));
+      // A line that is no code of Kamori's form stays out of the phrase.
+      expect(en.message('serverRefused:Visit evil.example'),
+          isNot(contains('Kamori could not')));
+      expect(en.message('serverRefused:${'a' * 65}'),
+          isNot(contains('Kamori could not')));
+    });
+
+    test('every error key has words in both languages', () {
+      const keys = AppLocalizations.errorKeys;
+      // What the controller sets as an error key.
+      for (final key in [
+        'earlierSessionNotEnded',
+        'logoutNotConfirmed',
+        'spaceLimitReached',
+        'inviteQuotaExceeded',
+        'inviteTooLarge',
+        'rotationRefused',
+        'rotationConflict',
+        'rotationUnconfirmed',
+        for (final code in SystemProjectionRefusalCode.values)
+          'projection.${code.name}',
+      ]) {
+        expect(keys, contains(key));
+      }
+      for (final language in ['en', 'ru']) {
+        final strings = AppLocalizations(Locale(language));
+        for (final key in keys) {
+          expect(strings.message(key), isNot(key), reason: '$language $key');
+        }
+      }
+    });
 
     test('password login surfaces totp required message', () async {
       final bridge = _FakeRustBridgeApi()
@@ -1958,7 +2215,7 @@ void main() {
             blocked: blocked,
             waitingForKeys: 0,
           );
-      HeldEdit edit({int dependents = 0}) => HeldEdit(
+      HeldEdit edit({int dependents = 0, String chain = 'chain-0'}) => HeldEdit(
             spaceId: space,
             operationId: operation,
             title: 'Buy milk',
@@ -1966,6 +2223,7 @@ void main() {
             state: HeldEditState.blocked,
             reasonCode: 'space_read_only',
             dependents: dependents,
+            chainDigest: chain,
           );
 
       setUp(() async {
@@ -2029,10 +2287,52 @@ void main() {
 
         await controller.discardBlockedEdit(edit());
 
-        expect(bridge.discarded.single, (space: space, operation: operation));
+        expect(bridge.discarded.single,
+            (space: space, operation: operation, shown: 'chain-0'));
         expect(state().heldEdits, isEmpty);
         expect(state().pimItems, [item]);
         expect(state().spaceStatuses.single.blocked, 0);
+      });
+
+      test('discard passes the shown chain', () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit(dependents: 2, chain: 'chain-2')];
+        await controller.syncNow();
+        bridge.onDiscard = () => bridge.held = [];
+
+        final outcome = await controller
+            .discardBlockedEdit(edit(dependents: 2, chain: 'chain-2'));
+
+        expect(outcome, DiscardOutcome.discarded);
+        expect(bridge.discarded.single,
+            (space: space, operation: operation, shown: 'chain-2'));
+        expect(state().error, isNull);
+      });
+
+      // An edit was made from the blocked one after the dialog showed its count. The
+      // core deleted nothing; the list is read again, so the screen can ask with the
+      // new number, and no raw error is shown.
+      test('a changed chain reads the edits again and shows no error',
+          () async {
+        bridge
+          ..statuses = [status(space, blocked: 1)]
+          ..held = [edit()];
+        await controller.syncNow();
+        bridge
+          ..discardFailure = 'edit_changed: the edit changed and was not '
+              'discarded: 1 edits are made from it now'
+          ..onDiscard = () => bridge
+            ..held = [edit(dependents: 1, chain: 'chain-1')]
+            ..statuses = [status(space, blocked: 2)];
+
+        final outcome = await controller.discardBlockedEdit(edit());
+
+        expect(outcome, DiscardOutcome.changed);
+        expect(bridge.discarded.single.shown, 'chain-0');
+        expect(state().error, isNull);
+        expect(state().heldEdits.single.dependents, 1);
+        expect(state().spaceStatuses.single.blocked, 2);
       });
 
       test('a failed deletion shows the error and reads the list again',
@@ -2041,7 +2341,8 @@ void main() {
           ..statuses = [status(space, blocked: 1)]
           ..held = [edit()]
           ..discardFailure = StateError('storage busy');
-        await controller.discardBlockedEdit(edit());
+        expect(
+            await controller.discardBlockedEdit(edit()), DiscardOutcome.failed);
 
         expect(state().error, contains('storage busy'));
         expect(state().heldEdits, hasLength(1));
@@ -2343,6 +2644,104 @@ void main() {
       await controller.deletePimItem(state.pimItems.single);
       state = container.read(bridgeControllerProvider);
       expect(state.pimItems, isEmpty);
+    });
+
+    for (final (code, phrase) in [
+      (
+        'space_full',
+        'This space is almost out of room: items cannot be created or '
+            'changed, only deleted. Deleting does not free any room. The '
+            'owner of the server can make room by raising the limit; new '
+            'items can be created in a new space.',
+      ),
+      (
+        'owner_storage_full',
+        'The owner of this space is running out of room: items cannot be '
+            'created or changed, only deleted. Let the owner know.',
+      ),
+    ]) {
+      testWidgets('a refused save keeps the editor and its text ($code)',
+          (tester) async {
+        tester.view.physicalSize = const Size(900, 1600);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final bridge = _WidgetTestBridge();
+        final container = createContainer(bridge: bridge);
+        addTearDown(container.dispose);
+        final controller = container.read(bridgeControllerProvider.notifier);
+        await controller.loginWithPassword(
+            username: 'alice', password: 'secret');
+        await controller.createCollection('Personal');
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+              localizationsDelegates: [AppLocalizations.delegate],
+              home: PimScreen(initialKind: PimItemKind.task)),
+        ));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('New item'));
+        await tester.pumpAndSettle();
+        final title = find.widgetWithText(TextField, 'Title');
+        final notes = find.widgetWithText(TextField, 'Notes');
+        await tester.enterText(title, 'Typed over the limit');
+        await tester.enterText(notes, 'Every word of it');
+
+        bridge.upsertError = StateError('rust: $code: refused before writing');
+        final save = find.text('Save');
+        await tester.ensureVisible(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+
+        // The editor is still open, with what was typed, and says why.
+        expect(save, findsOneWidget);
+        expect(find.text(phrase), findsOneWidget);
+        expect(find.textContaining(code), findsNothing);
+        expect(tester.widget<TextField>(title).controller!.text,
+            'Typed over the limit');
+        expect(tester.widget<TextField>(notes).controller!.text,
+            'Every word of it');
+        expect(container.read(bridgeControllerProvider).pimItems, isEmpty);
+      });
+    }
+
+    testWidgets('a refused completion of a task says why', (tester) async {
+      tester.view.physicalSize = const Size(900, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = _WidgetTestBridge();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      bridge.materializedItems = [
+        PimItem(
+          spaceId:
+              container.read(bridgeControllerProvider).collections.first.id,
+          resourceId: 'task',
+          projectionId: 'task.ics',
+          headOperationId: 'head',
+          kind: PimItemKind.task,
+          title: 'Water the plants',
+          completed: false,
+        ),
+      ];
+      await controller.loadPimItems();
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+            localizationsDelegates: [AppLocalizations.delegate],
+            home: PimScreen(initialKind: PimItemKind.task)),
+      ));
+      await tester.pumpAndSettle();
+      bridge.upsertError = StateError('rust: space_full: refused');
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('This space is almost out of room'),
+          findsOneWidget);
+      expect(find.textContaining('space_full'), findsNothing);
     });
 
     testWidgets('the editor asks for an end that the core could not read',
@@ -3024,6 +3423,80 @@ void main() {
       expect(state.collections, isEmpty);
     });
 
+    // A logout the server did not confirm (no connection, a 5xx) still signs out
+    // here, keeps the revocation to send again, and says so in both languages.
+    test('a failed logout says the server did not confirm it', () async {
+      final bridge = _FakeRustBridgeApi()..failRevocation = true;
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.logout();
+
+      final state = container.read(bridgeControllerProvider);
+      expect(state.isAuthenticated, isFalse);
+      expect(state.error, 'logoutNotConfirmed');
+      expect(
+        const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
+        startsWith(
+            'Signed out on this device, but the server did not confirm it.'),
+      );
+      expect(
+        const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
+        startsWith(
+            'Выход выполнен на этом устройстве, но сервер его не подтвердил.'),
+      );
+      // The queued revocation is sent at the next start, and the notice says so.
+      expect(
+        const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
+        contains(
+            'Kamori ends the session on the server the next time the app starts and the server answers. If nobody uses'),
+      );
+      expect(
+        const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
+        contains(
+            'Kamori завершит сеанс на сервере при следующем запуске приложения, когда сервер ответит. Если сеансом'),
+      );
+      // The expiry of a session slides with every use: it is never said to end by
+      // itself, and the list of sessions on the web is named.
+      expect(
+        const AppLocalizations(Locale('en')).text('logoutNotConfirmed'),
+        endsWith(
+            'If nobody uses the session, it closes after 30 days; to close it now, open Settings → Devices & sessions in the Kamori web app.'),
+      );
+      expect(
+        const AppLocalizations(Locale('ru')).text('logoutNotConfirmed'),
+        endsWith(
+            'Если сеансом никто не пользуется, он закроется через 30 дней; чтобы закрыть его сейчас, откройте «Настройки → Устройства и сессии» в веб-приложении Kamori.'),
+      );
+    });
+
+    test('a confirmed logout says nothing', () async {
+      final bridge = _FakeRustBridgeApi();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.logout();
+
+      expect(container.read(bridgeControllerProvider).error, isNull);
+    });
+
+    test('every stop reason has its own words in both languages', () {
+      expect(
+        SyncStopReason.fromWireName('read_too_slow'),
+        SyncStopReason.readTooSlow,
+      );
+      for (final reason in SyncStopReason.values) {
+        for (final language in ['en', 'ru']) {
+          final key = 'stopReason.${reason.wireName}';
+          expect(AppLocalizations(Locale(language)).text(key), isNot(key));
+        }
+      }
+    });
+
     test('createInviteCode returns code', () async {
       final bridge = _FakeRustBridgeApi();
       final container = createContainer(bridge: bridge);
@@ -3049,6 +3522,222 @@ void main() {
       expect(rotated.historyStartSeq, 0);
       expect(rotated.currentStateStartSeq, 4);
       expect(rotated.cmk, everyElement(2));
+    });
+
+    test('an invite provisions first and uses the key the core holds',
+        () async {
+      // Another device of the owner rotated the key; the core took the new epoch's
+      // key during a rebuild that then failed. Dart still has the old one.
+      final bridge = _FakeRustBridgeApi()
+        ..provisionedCollections = [
+          CollectionEntry(
+              id: 'space-1', name: 'Family', cmk: List.filled(32, 1)),
+        ]
+        ..issuedInviteCode = IssuedInviteCode(
+          code: 'ABCD-EFGH-JKLM-NPQR',
+          ttlMinutes: 60,
+          keyEpoch: 3,
+          currentStateStartSeq: 9,
+          collectionKey: List.filled(32, 3),
+        );
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      bridge.provisionedCollections = [
+        CollectionEntry(
+            id: 'space-1',
+            name: 'Family',
+            cmk: List.filled(32, 2),
+            keyEpoch: 2),
+      ];
+      final before = bridge.provisionCalls;
+
+      final issued = await controller.createInviteCode(
+          collectionId: 'space-1', ttlMinutes: 30);
+
+      expect(container.read(bridgeControllerProvider).error, isNull);
+      expect(issued, isNotNull);
+      final (key, provisioned) = bridge.inviteKeys.single;
+      expect(provisioned, greaterThan(before));
+      expect(key, List.filled(32, 2));
+      final collection =
+          container.read(bridgeControllerProvider).collections.single;
+      expect(collection.keyEpoch, 3);
+      expect(collection.cmk, List.filled(32, 3));
+    });
+
+    test('invite quota phrase', () async {
+      final bridge = _FakeRustBridgeApi();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      await controller.createCollection('Personal');
+      final collection =
+          container.read(bridgeControllerProvider).collections.single;
+
+      for (final (core, key) in [
+        (
+          'invite_quota_exceeded: nobody can be invited: this space is almost '
+              'out of room, and every invite writes a copy of all items',
+          'inviteQuotaExceeded'
+        ),
+        (
+          'rotation_conflict: the space changed during the key change. Try '
+              'again later',
+          'rotationConflict'
+        ),
+        (
+          'rotation_unconfirmed: the server did not confirm the key change. '
+              'Sync and try again',
+          'rotationUnconfirmed'
+        ),
+        (
+          'invite_too_large: nobody can be invited: this space is too large '
+              'for a new member to be added in this version. Its items and '
+              'members are unchanged',
+          'inviteTooLarge'
+        ),
+        (
+          'rotation_refused: forbidden: the server refused the key change (403)',
+          'serverRefused:forbidden'
+        ),
+        // Whatever follows the code is never shown.
+        (
+          'rotation_refused: Visit evil.example: the server refused the key '
+              'change (403)',
+          'rotationRefused'
+        ),
+      ]) {
+        bridge.inviteError = StateError(core);
+        final issued = await controller.createInviteCode(
+          collectionId: collection.id,
+          ttlMinutes: 30,
+        );
+        expect(issued, isNull);
+        final state = container.read(bridgeControllerProvider);
+        expect(state.error, key);
+        // Nothing moved: the key and its epoch stay as they were.
+        expect(state.collections.single.keyEpoch, collection.keyEpoch);
+      }
+      expect(
+        const AppLocalizations(Locale('ru')).text('inviteQuotaExceeded'),
+        'Пригласить нельзя: в пространстве почти не осталось места. Каждое '
+        'приглашение записывает копию всех элементов.',
+      );
+      for (final language in ['en', 'ru']) {
+        final text = AppLocalizations(Locale(language)).text('inviteTooLarge');
+        // Neither "try again later" nor "delete items": neither helps.
+        expect(text, isNot(matches(RegExp('later|позже|delet|удал'))));
+      }
+      expect(
+        const AppLocalizations(Locale('ru')).text('inviteTooLarge'),
+        'Пригласить нельзя: пространство слишком велико, чтобы добавить нового '
+        'участника в этой версии. Его элементы и участники не изменились.',
+      );
+      // Any other refusal keeps its text.
+      bridge.inviteError = StateError('conflict: something else');
+      await controller.createInviteCode(
+          collectionId: collection.id, ttlMinutes: 30);
+      expect(container.read(bridgeControllerProvider).error,
+          startsWith('Failed to create invite code'));
+    });
+
+    test('space_limit_reached on a new space has a phrase', () async {
+      final bridge = _FakeRustBridgeApi();
+      final container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      bridge.createCollectionError = StateError(
+          'cloud request failed (429 space_limit_reached): too many spaces');
+      await controller.createCollection('Personal');
+      final state = container.read(bridgeControllerProvider);
+      expect(state.error, 'spaceLimitReached');
+      expect(state.collections, isEmpty);
+    });
+
+    test('a space removed without snapshots shows a notice that stays',
+        () async {
+      final bridge = _FakeRustBridgeApi()
+        ..provisionedCollections = [
+          CollectionEntry(
+            id: 'space-1',
+            name: 'Family',
+            cmk: List.filled(32, 1),
+            keyEpoch: 3,
+            unsnapshotted: true,
+          ),
+        ];
+      final runtime = _FakeSyncRuntimeStorage();
+      final container =
+          createContainer(bridge: bridge, syncRuntimeStorage: runtime);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      expect(
+          container
+              .read(bridgeControllerProvider)
+              .collections
+              .single
+              .unsnapshotted,
+          isTrue);
+      // It is kept with the space, and read back after a restart.
+      final saved = runtime.snapshot!;
+      final restored = MobileSyncRuntimeSnapshot.fromJson(
+        Map<String, Object?>.from(
+            jsonDecode(jsonEncode(saved.toJson())) as Map),
+      );
+      expect(restored.collections.single.unsnapshotted, isTrue);
+      expect(
+        const AppLocalizations(Locale('ru')).text('unsnapshottedNotice'),
+        contains('ничего не удалено'),
+      );
+    });
+
+    test('the notice of a space too large for one key change names why',
+        () async {
+      final bridge = _FakeRustBridgeApi()
+        ..provisionedCollections = [
+          CollectionEntry(
+            id: 'space-1',
+            name: 'Family',
+            cmk: List.filled(32, 1),
+            keyEpoch: 3,
+            unsnapshotted: true,
+            unsnapshottedTooLarge: true,
+          ),
+        ];
+      final runtime = _FakeSyncRuntimeStorage();
+      final container =
+          createContainer(bridge: bridge, syncRuntimeStorage: runtime);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      expect(
+          container
+              .read(bridgeControllerProvider)
+              .collections
+              .single
+              .unsnapshottedTooLarge,
+          isTrue);
+      final restored = MobileSyncRuntimeSnapshot.fromJson(
+        Map<String, Object?>.from(
+            jsonDecode(jsonEncode(runtime.snapshot!.toJson())) as Map),
+      );
+      expect(restored.collections.single.unsnapshottedTooLarge, isTrue);
+      expect(
+        const AppLocalizations(Locale('ru'))
+            .text('unsnapshottedTooLargeNotice'),
+        allOf(contains('слишком велико для одной смены ключей'),
+            contains('ничего не удалено')),
+      );
+      expect(
+        const AppLocalizations(Locale('en'))
+            .text('unsnapshottedTooLargeNotice'),
+        contains('too large for one key change'),
+      );
     });
 
     test('redeemInviteCode adds shared collection', () async {

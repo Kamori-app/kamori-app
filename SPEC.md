@@ -125,6 +125,68 @@ previously decrypted; Kamori does not claim retroactive erasure. Ownership
 transfer requires explicit offer and acceptance. Spaces enter a 30-day trash
 before purge, and account deletion cannot orphan shared assets.
 
+A rotation for an invite is refused with 429 `quota_exceeded` when its
+snapshots would take the space or the owner's account past the soft log limit
+(§10); the client checks the limit before it builds the snapshots and again
+before it sends them, so nothing is uploaded. A member removal never fails for
+storage. When its snapshots do not fit (§10), the server answers 429
+`removal_too_large` and the client at once repeats the removal without
+snapshots, as a new body with a new rotation id that lists every stream of the
+log as quarantined. Such a removal sets a marker (`unsnapshotted`: the base
+sequence and the key epoch) in the space's encrypted metadata, every client
+shows a standing notice for the space, and the next rotation that quarantines
+nothing clears it. Until stage 4, a device that starts or returns after such a
+removal does not read the space's earlier records and cannot rotate its keys,
+and account recovery reads only the current epoch; nothing is deleted on the
+server (`docs/CAVEATS.md`, C41 and C57). The marker names its reason:
+`no_room` (the server had no room for the snapshots; the operator lifts it by
+raising a limit) or `too_large` (past the bounds of one rotation, below; only
+stage 4 lifts it), and the notice says which.
+
+Key rotation bounds (invites and removals alike):
+
+- One rotation carries at most 10,000 snapshots and at most 25 MiB of
+  snapshot ciphertext; the route's body limit is 32 MiB. Past the first two
+  the server answers 400 `rotation_too_large`, past the body limit 413
+  `payload_too_large`; neither is a conflict. The clients check the same
+  bounds before they send (`crypto_core_lib::rotation_bounds`): a removal past
+  them goes without snapshots at once (the marker's reason `too_large`), and an
+  invite is refused with its own phrase ("this space is too large for a new
+  member to be added in this version"). The same answer from the server does
+  the same. Such a space stays that way until the staged rotation protocol of
+  stage 4 (`docs/ROADMAP.md`, Post-MVP 2; `docs/CAVEATS.md`, C41).
+- The client refreshes its access token right before the first send. Each
+  attempt may take 90 s plus one second per 125,000 bytes of body, at most
+  10 minutes; this assumes an upload link of at least 1 Mbit/s. The whole
+  operation takes at most 15 minutes.
+- The client sends the same bytes with the same `rotation_id` again: once
+  after its own timeout or a 408; after a dropped connection, a 5xx,
+  `server_busy` or `rate_limited`, after `Retry-After` and at least 5 s. It
+  sends the body at most three times. `quota_exceeded` and the other 4xx
+  answers are not sent again.
+- A 409 (another device wrote, or the epoch moved) or a 400 `invalid_request`
+  (the stream list no longer covers the log) gets one sync and one rebuild
+  with new snapshots and a new rotation id; a second one is shown as "the
+  space changed during the key change".
+- When no answer settles the outcome, or the answer names another epoch than
+  the one sent, the client reads `/spaces` and checks the epoch (it does not
+  sync). The rotation counts as done only if the space is at the new epoch and
+  its metadata opens with the new key; otherwise the client shows "not
+  confirmed" and registers no new key.
+- The server checks the access token and the session once, at admission,
+  before the body: a token that expires during a long upload does not refuse
+  it. After the body it re-checks the session, its device and the account
+  block, and membership in the transaction (C53).
+- The server reads the body within 90 s plus `Content-Length` at
+  125,000 bytes per second (at most 660 s by default) and with no pause over
+  30 s. It processes at most two rotations per process
+  (`KAMORI_MAX_CONCURRENT_ROTATIONS`) and one per session, waits up to 10 s for
+  a slot, and bounds the work after the body to 60 s (`lock_timeout` 5 s,
+  `statement_timeout` 30 s). Past any of these it answers 503 `server_busy`
+  with `Retry-After: 5` and rolls back. On a developer machine a rotation at
+  both limits takes 0.83 s of server work; stage 7 repeats the measurement on
+  the real server.
+
 ## 5. Encrypted operation transport
 
 The canonical envelope v1 contains random `space_id`, `stream_id`, and
@@ -534,6 +596,27 @@ Default configurable beta limits are 5 GB stored ciphertext per owner,
 and 1,000 active accounts. At limits, nonessential blob work is rejected while
 auth, operation sync, recovery, deletion, and administration remain available.
 Global nonessential and emergency egress breakers default to 16 TB and 19 TB.
+
+The operation log has its own limits, separate from the blob quota. Each space
+and each owner account has a hard limit (by default 250,000,000 bytes per space
+and 1,000,000,000 bytes per account, both configurable) and a soft limit of 90%
+of it, rounded down. Snapshots count toward usage. The server enforces only the
+hard limits: an append past either gets 429 `quota_exceeded`. Clients enforce
+the soft limit. Once a space's usage plus its unsent edits reaches the soft
+limit, or the owner's account is not `ok`, they refuse to create, edit or
+restore an item there before anything is written, and the typed text stays in
+the form; deletion stays allowed. The desktop DAV bridge answers such a `PUT`
+with 507. Every member sees the space's usage and both of its limits; only the
+owner gets the account's numbers, and a member sees only the owner account's
+state, `ok`, `soft` or `hard`.
+
+Deleting items does not free log space: there is no history cleanup before
+stage 4. Until then there are two ways out: the operator raises the limit, or
+the owner deletes the space, and its usage returns to the account when the
+space is purged after 30 days in the trash. A key rotation for an invite is
+refused past the soft limit; a member removal never fails for storage (§4). An
+operator resets a counter that drifted from the log with
+`cloud-server storage recount [--space <id>]`.
 
 Telemetry, crash reporting, and marketing consent are independent and always
 opt-in. The server's built-in metrics use aggregate low-cardinality labels and
