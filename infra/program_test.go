@@ -442,3 +442,28 @@ func TestProgramRejectsTeardownModesOutsideTheRetirePhase(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveProgramKeepsTheKeptResourcesForRevival(t *testing.T) {
+	for _, phase := range []string{"replace", "protect"} {
+		config := fullTestConfig("active")
+		config["kamori:hostProvisioningPhase"] = phase
+		active := runProgramWithMocks(t, config)
+		paused := runProgramWithMocks(t, fullTestConfig("paused"))
+		if _, ok := active["hcloud:index/server:Server::db-primary"]; !ok {
+			t.Fatalf("active/%s declares no database server", phase)
+		}
+		for _, key := range keptResourceKeys() {
+			before, ok := paused[key]
+			after, found := active[key]
+			if !ok || !found {
+				t.Fatalf("%s missing in active/%s or paused", key, phase)
+			}
+			if got, want := resourceOptionsOf(after), resourceOptionsOf(before); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s options differ between paused and active/%s:\n got %+v\nwant %+v", key, phase, got, want)
+			}
+			if !after.inputs.DeepEquals(before.inputs) {
+				t.Errorf("%s inputs differ between paused and active/%s", key, phase)
+			}
+		}
+	}
+}
