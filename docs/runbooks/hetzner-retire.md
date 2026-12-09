@@ -404,6 +404,8 @@ Add to the PR:
 - the final `22 unchanged`
 - the DR bucket's object count
 
+**Go:** the PR holds all four. **Stop:** none; this step only records.
+
 ## 9. GitHub: disable the workflows, merge, protect `production`
 
 From now on a run from a branch that still says `paused` would try to create
@@ -415,7 +417,8 @@ gh workflow disable "Deploy cloud server"
 gh workflow list --all | grep -E 'Hosted infrastructure|Deploy cloud server'
 ```
 
-**Go:** both show `disabled_manually`.
+**Go:** both show `disabled_manually`. **Stop:** either still shows `active`;
+do not merge until both are disabled.
 
 Merge the PR in the web UI. Then check that `main` carries `retired`:
 
@@ -423,6 +426,9 @@ Merge the PR in the web UI. Then check that `main` carries `retired`:
 git fetch origin
 git show origin/main:infra/Pulumi.production.yaml | grep deploymentMode   # go: kamori:deploymentMode: retired
 ```
+
+**Stop:** `main` shows any other mode. Do not delete the Hetzner project
+until `main` says `retired`.
 
 Protect the `production` Environment. In the web UI, open **Settings →
 Environments → production**:
@@ -469,6 +475,8 @@ In Porkbun, open **Account → API Access** and delete the key that Pulumi used
 the domain, unless something else uses it.
 
 **Go:** the key is no longer listed. The retired program reads no Porkbun key.
+**Stop:** the key is still listed after the delete. Step 14 checks that
+nothing still needs it.
 
 ## 12. Revoke the three dormant B2 keys
 
@@ -499,7 +507,8 @@ gh variable list --env production
 ```
 
 **Go:** `BETA_OPS_HOST` is gone; `BETA_APP_ONE_HOST`, `BETA_APP_TWO_HOST` and
-`BETA_SSH_HOST_CA_PUBLIC_KEY` remain.
+`BETA_SSH_HOST_CA_PUBLIC_KEY` remain. **Stop:** `BETA_OPS_HOST` is still
+listed, or one of the other three is missing.
 
 ## 14. Last preview and end of session
 
@@ -515,6 +524,11 @@ set -e AWS_SECRET_ACCESS_KEY PULUMI_CONFIG_PASSPHRASE AWS_ACCESS_KEY_ID
 functions -e acme_delegation_check
 rm $step_b_log
 ```
+
+**Go:** mode `retired` and `Resources: 22 unchanged`. **Stop:** any change,
+or an error about a missing config value or a credential. Either would mean
+the retired program still reads something that was revoked; bring the output
+to review.
 
 Then close the shell.
 
