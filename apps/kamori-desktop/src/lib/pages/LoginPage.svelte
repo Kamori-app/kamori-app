@@ -25,9 +25,9 @@
             loggingIn: "Signing in…", login: "Sign in", browserBusy: "Opening browser…", browser: "Continue in browser", stop: "Stop signing in",
             passkey: "The trusted Kamori web origin handles passkeys. A new device needs your password once before browser-only sign-in can restore its keys.",
             usernameRequired: "Enter your username to continue.", passwordRequired: "Enter your password to continue.",
-            signedPassword: "Signed in with password.", approve: (code: string) => `Approve code ${code} in the browser. Keep this window open.`,
+            signedPassword: "Signed in with password.", approve: (code: string, host: string) => `Approve code ${code} in the browser. Keep this window open. The page opens at ${host}: sign in there only if this is your Kamori address.`,
             signedBrowser: "Signed in through your browser.", expired: "Browser authorization expired. Start again.", failed: "Sign-in failed",
-            stillWaiting: (code: string) => `No connection to the server, still waiting for the approval. Approve code ${code} in the browser. Keep this window open.`,
+            stillWaiting: (code: string, host: string) => `No connection to the server, still waiting for the approval. Approve code ${code} in the browser. Keep this window open. The page opens at ${host}: sign in there only if this is your Kamori address.`,
             general: (code: string) => `Something went wrong (code ${code}).`,
             errors: {
                 totp_required: "Enter the code from your authenticator app and sign in again.",
@@ -58,9 +58,9 @@
             loggingIn: "Входим…", login: "Войти", browserBusy: "Открываем браузер…", browser: "Продолжить в браузере", stop: "Остановить вход",
             passkey: "Passkey обрабатывается на доверенном веб-домене Kamori. На новом устройстве пароль нужен один раз, чтобы затем восстанавливать ключи через браузер.",
             usernameRequired: "Введите имя пользователя.", passwordRequired: "Введите пароль.",
-            signedPassword: "Вход по паролю выполнен.", approve: (code: string) => `Подтвердите код ${code} в браузере и не закрывайте это окно.`,
+            signedPassword: "Вход по паролю выполнен.", approve: (code: string, host: string) => `Подтвердите код ${code} в браузере и не закрывайте это окно. Страница открывается на ${host}: входите там, только если это ваш адрес Kamori.`,
             signedBrowser: "Вход через браузер выполнен.", expired: "Время подтверждения истекло. Начните заново.", failed: "Не удалось войти",
-            stillWaiting: (code: string) => `Нет связи с сервером, продолжаем ждать подтверждения. Подтвердите код ${code} в браузере и не закрывайте это окно.`,
+            stillWaiting: (code: string, host: string) => `Нет связи с сервером, продолжаем ждать подтверждения. Подтвердите код ${code} в браузере и не закрывайте это окно. Страница открывается на ${host}: входите там, только если это ваш адрес Kamori.`,
             general: (code: string) => `Что-то пошло не так (код ${code}).`,
             errors: {
                 totp_required: "Введите код из приложения-аутентификатора и войдите снова.",
@@ -218,9 +218,11 @@
 
             const start = await api.browserLoginStart();
             if (!current()) return;
-            loginNotice.set(
-                copy.approve(start.user_code),
-            );
+            // The host of the page the browser opened, as the desktop checked and
+            // re-serialised it (an international name in its ASCII form, with a port
+            // that is not the scheme's own): the user can see where it lives.
+            const host = new URL(start.verification_uri).host;
+            loginNotice.set(copy.approve(start.user_code, host));
             const deadline = Date.now() + start.expires_in_seconds * 1000;
             const interval = Math.max(start.poll_interval_seconds, 1);
             let wait = interval;
@@ -242,10 +244,10 @@
                 if (result.status === "retry") {
                     // The server did not answer (no connection, 429, 5xx): the attempt
                     // goes on until its deadline, at the pace the server asked for.
-                    loginNotice.set(copy.stillWaiting(start.user_code));
+                    loginNotice.set(copy.stillWaiting(start.user_code, host));
                     wait = Math.min(Math.max(result.retry_after_seconds ?? 0, interval), 30);
                 } else {
-                    loginNotice.set(copy.approve(start.user_code));
+                    loginNotice.set(copy.approve(start.user_code, host));
                     wait = interval;
                 }
             }

@@ -25,6 +25,8 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   // The answers of the next browser polls, in order; then `pending`.
   let pollAnswers: any[] = [];
   let logoutAnswer: any = { server_session_revoked: false, server_not_confirmed: false };
+  // The page of the browser sign-in, as the desktop has checked it.
+  let startUri = "https://kamori.app/app?device_code=KMR-123";
   await page.exposeFunction("uiIpc", async (call: Call) => {
     calls.push(call);
     if (failures.has(call.command)) throw failure(failures.get(call.command)!);
@@ -34,7 +36,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
       case "restore_session": return restored;
       case "reset_local_cache": return { suffix: ".unreadable-1764930000000", key_not_kept: false };
       case "password_login": restored = true; return { totp_verified: true };
-      case "browser_login_start": return { flow_id: "flow-1", device_secret: "synthetic-secret", user_code: "KMR-123", verification_uri: "https://kamori.app/device", expires_in_seconds: 600, poll_interval_seconds: 1 };
+      case "browser_login_start": return { flow_id: "flow-1", device_secret: "synthetic-secret", user_code: "KMR-123", verification_uri: startUri, expires_in_seconds: 600, poll_interval_seconds: 1 };
       case "browser_login_poll": {
         const answer = pollAnswers.shift() ?? { status: "pending" };
         if (answer.status === "approved") restored = true;
@@ -75,7 +77,8 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   const setCollections = (next: typeof collections) => { collections = next; };
   const setPolls = (next: any[]) => { pollAnswers = next; };
   const setLogout = (next: any) => { logoutAnswer = next; };
-  return { calls, failures, holds, pending, endSession, setStates, setHeld, setCollections, setPolls, setLogout };
+  const setStartUri = (next: string) => { startUri = next; };
+  return { calls, failures, holds, pending, endSession, setStates, setHeld, setCollections, setPolls, setLogout, setStartUri };
 }
 
 test("desktop is sign-in-only, blocks blank credentials, and recovers after a rejected sign-in", async ({ page }) => {
@@ -417,6 +420,25 @@ for (const [language, ru] of [["English", false], ["Russian", true]] as const) {
     const polls = ipc.calls.filter(c => c.command === "browser_login_poll").length;
     await page.waitForTimeout(1_500);
     expect(ipc.calls.filter(c => c.command === "browser_login_poll").length).toBe(polls);
+  });
+}
+
+for (const [language, words] of [
+  ["en", { browser: "Continue in browser", host: "The page opens at approve.example.net:8443: sign in there only if this is your Kamori address.", waiting: "No connection to the server, still waiting for the approval." }],
+  ["ru", { browser: "Продолжить в браузере", host: "Страница открывается на approve.example.net:8443: входите там, только если это ваш адрес Kamori.", waiting: "Нет связи с сервером, продолжаем ждать подтверждения." }],
+] as const) {
+  test(`a browser sign-in names the host of its page next to the code in ${language}`, async ({ page }) => {
+    await page.clock.install();
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    ipc.setStartUri("https://approve.example.net:8443/app?device_code=KMR-123");
+    ipc.setPolls([{ status: "retry", retry_after_seconds: 5 }]);
+    await page.getByRole("button", { name: words.browser, exact: true }).click();
+    await expect(page.getByText(words.host, { exact: false })).toBeVisible();
+    // While the desktop waits without a connection, the host stays next to the code.
+    await page.clock.runFor(1_000);
+    await expect(page.getByText(words.waiting, { exact: false })).toBeVisible();
+    await expect(page.getByText(words.host, { exact: false })).toBeVisible();
   });
 }
 
