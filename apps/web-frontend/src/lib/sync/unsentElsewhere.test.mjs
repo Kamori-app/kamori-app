@@ -74,6 +74,15 @@ describe("edits left unsent under another API address", () => {
     expect(await unsentElsewhere(USERNAME, BUILD_API, { storage: forged })).toEqual([]);
   });
 
+  test("at_most_three_addresses_are_named", async () => {
+    const storage = new Storage();
+    const addresses = [1, 2, 3, 4, 5].map((n) => `https://api${n}.kamori.example`);
+    for (const address of addresses) recordUnsent(await accountScope(address, USERNAME), address, 1, storage);
+    const named = await unsentElsewhere(USERNAME, BUILD_API, { storage });
+    expect(named.length).toBe(3);
+    for (const address of named) expect(addresses).toContain(address);
+  });
+
   test("the_current_api_is_not_named", async () => {
     const storage = new Storage();
     recordUnsent(await accountScope(BUILD_API, USERNAME), BUILD_API, 3, storage);

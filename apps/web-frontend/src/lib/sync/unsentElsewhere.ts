@@ -106,10 +106,14 @@ function marks(storage: UnsentListing): { scope: string; origin: string }[] {
   return found;
 }
 
+/** The most addresses named at once: one notice each. */
+export const MAX_NAMED_ADDRESSES = 3;
+
 /**
  * The API addresses, other than the current one, under which `username` has edits
  * left unsent in this browser: the addresses of the marks whose scope is that
- * username's scope on the address the mark names.
+ * username's scope on the address the mark names. At most
+ * {@link MAX_NAMED_ADDRESSES} of them.
  */
 export async function unsentElsewhere(
   username: string,
@@ -127,6 +131,7 @@ export async function unsentElsewhere(
   }
   const named: string[] = [];
   for (const { scope, origin } of found) {
+    if (named.length === MAX_NAMED_ADDRESSES) break;
     if (origin === current || named.includes(origin)) continue;
     if ((await scopeOf(origin, username)) === scope) named.push(origin);
   }
