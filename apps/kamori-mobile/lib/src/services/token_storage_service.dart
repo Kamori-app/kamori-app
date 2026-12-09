@@ -77,6 +77,9 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
 
   static const String _refreshTokenKeyPrefix = 'kamori.refresh_token.';
   static const String _revocationKey = 'kamori.pending_revocations.v2';
+  /// The single sign-out that builds before the queue kept: read once, added to
+  /// the queue, then removed, so its session still gets ended.
+  static const String _oldRevocationKey = 'kamori.pending_revocation.v1';
   static const IOSOptions _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
@@ -176,7 +179,55 @@ class SecureRefreshTokenStorage implements RefreshTokenStorage {
   }
 
   @override
-  Future<List<PendingRefreshRevocation>> readQueuedRevocations() async {
+  Future<List<PendingRefreshRevocation>> readQueuedRevocations() async =>
+      _withOldEntry(await _readQueue());
+
+  /// Moves the entry under the old key to the head of [queue]: it is older than
+  /// every queued one. The queue is written before the old key is removed, so the
+  /// token is never in neither place.
+  Future<List<PendingRefreshRevocation>> _withOldEntry(
+      List<PendingRefreshRevocation> queue) async {
+    final encoded = await _storage.read(
+      key: _oldRevocationKey,
+      aOptions: kSecureAndroidOptions,
+      iOptions: _iosOptions,
+    );
+    if (encoded == null) return queue;
+    var next = queue;
+    final value = _decodeOrNull(encoded);
+    if (value is Map &&
+        value['cloudBaseUrl'] is String &&
+        value['refreshToken'] is String &&
+        (value['refreshToken'] as String).isNotEmpty) {
+      final entry = PendingRefreshRevocation(
+        value['cloudBaseUrl'] as String,
+        value['refreshToken'] as String,
+      );
+      if (!queue.any((one) => one.refreshToken == entry.refreshToken)) {
+        next = [entry, ...queue];
+        if (next.length > maxQueuedRevocations) {
+          next = next.sublist(next.length - maxQueuedRevocations);
+        }
+        await _writeQueue(next);
+      }
+    }
+    await _storage.delete(
+      key: _oldRevocationKey,
+      aOptions: kSecureAndroidOptions,
+      iOptions: _iosOptions,
+    );
+    return next;
+  }
+
+  static Object? _decodeOrNull(String encoded) {
+    try {
+      return jsonDecode(encoded);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<List<PendingRefreshRevocation>> _readQueue() async {
     final encoded = await _storage.read(
       key: _revocationKey,
       aOptions: kSecureAndroidOptions,
