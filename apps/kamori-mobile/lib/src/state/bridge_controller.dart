@@ -200,7 +200,7 @@ class BridgeController extends Notifier<BridgeState> {
   Future<void> _restorePersistedSessionUnlocked() async {
     try {
       try {
-        await _retryPendingRevocation();
+        await _retryPendingRevocations();
       } catch (error) {
         // A queued logout belongs to an earlier session. Keep it queued without
         // making the current account's offline cache depend on network access.
@@ -326,6 +326,13 @@ class BridgeController extends Notifier<BridgeState> {
     }
 
     state = state.copyWith(isBusy: true, clearError: true);
+    // Earlier sessions the server did not confirm the end of get another try first.
+    // A failure keeps them queued and does not hold up the sign-in.
+    try {
+      await _retryPendingRevocations();
+    } catch (error) {
+      debugPrint('a queued session revocation failed again: $error');
+    }
     LoginResult? login;
     try {
       // Before the password is spent: a file without its key cannot be used.
@@ -447,7 +454,13 @@ class BridgeController extends Notifier<BridgeState> {
             cloudBaseUrl: state.cloudBaseUrl,
             refreshToken: refreshToken,
           );
-          await _refreshTokenStorage.deleteQueuedRevocation();
+          // This session ended: the earlier ones the server did not confirm get
+          // another try. A failure leaves them queued; nothing more is said.
+          try {
+            await _retryPendingRevocations();
+          } catch (error) {
+            debugPrint('a queued session revocation failed again: $error');
+          }
         } catch (error) {
           // Sending may have replaced the stored token. The attempt to revoke it has
           // ended sending, so this one is the last.
@@ -490,14 +503,24 @@ class BridgeController extends Notifier<BridgeState> {
     }
   }
 
-  Future<void> _retryPendingRevocation() async {
-    final pending = await _refreshTokenStorage.readQueuedRevocation();
-    if (pending == null || pending.refreshToken.trim().isEmpty) return;
-    await _rustBridge.revokeRefreshSession(
-      cloudBaseUrl: pending.cloudBaseUrl,
-      refreshToken: pending.refreshToken,
-    );
-    await _refreshTokenStorage.deleteQueuedRevocation();
+  /// Asks the server again to end each queued session. One leaves the queue only
+  /// when the server confirmed its end (Kamori's 401 included); the others stay, and
+  /// the first failure is thrown once every one was tried.
+  Future<void> _retryPendingRevocations() async {
+    Object? failure;
+    for (final pending in await _refreshTokenStorage.readQueuedRevocations()) {
+      try {
+        await _rustBridge.revokeRefreshSession(
+          cloudBaseUrl: pending.cloudBaseUrl,
+          refreshToken: pending.refreshToken,
+        );
+        await _refreshTokenStorage.deleteQueuedRevocation(
+            refreshToken: pending.refreshToken);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
   }
 
   /// Triggers immediate manual sync.
@@ -1481,7 +1504,6 @@ class BridgeController extends Notifier<BridgeState> {
           cloudBaseUrl: state.cloudBaseUrl,
           refreshToken: refreshToken,
         );
-        await _refreshTokenStorage.deleteQueuedRevocation();
       } catch (_) {
         try {
           await _refreshTokenStorage.queueRevocation(

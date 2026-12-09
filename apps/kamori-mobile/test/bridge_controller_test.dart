@@ -172,6 +172,10 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int syncCalls = 0;
   int revokeCalls = 0;
   bool failRevocation = false;
+
+  /// Sessions the server does not confirm the end of, whatever [failRevocation] says.
+  final Set<String> failRevocationFor = <String>{};
+  final List<String> revokedTokens = <String>[];
   Future<void> Function()? beforeRevoke;
   int createCollectionCalls = 0;
   bool failProvisioning = false;
@@ -253,7 +257,10 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   }) async {
     revokeCalls += 1;
     await beforeRevoke?.call();
-    if (failRevocation) throw StateError('offline');
+    if (failRevocation || failRevocationFor.contains(refreshToken)) {
+      throw StateError('offline');
+    }
+    revokedTokens.add(refreshToken);
     return true;
   }
 
@@ -634,7 +641,7 @@ class _FakeLocalCacheKeyStorage implements LocalCacheKeyStorage {
 
 class _FakeRefreshTokenStorage implements RefreshTokenStorage {
   final Map<String, RefreshCredential> _tokens = <String, RefreshCredential>{};
-  PendingRefreshRevocation? _pending;
+  List<PendingRefreshRevocation> _pending = const [];
   Future<void> Function()? afterCredentialRead;
   bool failWrites = false;
   bool failQueue = false;
@@ -676,16 +683,24 @@ class _FakeRefreshTokenStorage implements RefreshTokenStorage {
     required String refreshToken,
   }) async {
     if (failQueue) throw StateError('secure storage is unavailable');
-    _pending = PendingRefreshRevocation(cloudBaseUrl, refreshToken);
+    _pending = withQueuedRevocation(
+        _pending, PendingRefreshRevocation(cloudBaseUrl, refreshToken));
   }
 
   @override
-  Future<PendingRefreshRevocation?> readQueuedRevocation() async => _pending;
+  Future<List<PendingRefreshRevocation>> readQueuedRevocations() async =>
+      _pending;
 
   @override
-  Future<void> deleteQueuedRevocation() async {
-    _pending = null;
+  Future<void> deleteQueuedRevocation({required String refreshToken}) async {
+    _pending = [
+      for (final entry in _pending)
+        if (entry.refreshToken != refreshToken) entry
+    ];
   }
+
+  /// The sessions queued, oldest first.
+  List<String> get queued => [for (final entry in _pending) entry.refreshToken];
 }
 
 class _FakeSystemProjectionService implements SystemProjectionService {
@@ -1373,8 +1388,7 @@ void main() {
       // The native side waits for the rotation before it asks the server.
       bridge.beforeRevoke = () async => bridge.rotate();
       await controller.logout();
-      final queued = await tokens.readQueuedRevocation();
-      expect(queued?.refreshToken, 'T1');
+      expect(tokens.queued, ['T1']);
       expect(await stored(), isNull);
       answer.complete();
       await settle();
@@ -1465,6 +1479,108 @@ void main() {
 
       expect(container.read(bridgeControllerProvider).isAuthenticated, isTrue);
       expect(bridge.provisionCalls, 1);
+    });
+
+    group('the queue of sign-outs the server did not confirm', () {
+      late _FakeRustBridgeApi bridge;
+      late _FakeRefreshTokenStorage tokens;
+      late ProviderContainer container;
+      BridgeController controller() =>
+          container.read(bridgeControllerProvider.notifier);
+
+      setUp(() async {
+        bridge = _FakeRustBridgeApi();
+        tokens = _FakeRefreshTokenStorage();
+        await tokens.queueRevocation(
+            cloudBaseUrl: 'https://old.example', refreshToken: 'old-session');
+        container =
+            createContainer(bridge: bridge, refreshTokenStorage: tokens);
+        addTearDown(container.dispose);
+      });
+
+      test('is sent again before a sign-in', () async {
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        expect(bridge.revokedTokens, ['old-session']);
+        expect(tokens.queued, isEmpty);
+        expect(
+            container.read(bridgeControllerProvider).isAuthenticated, isTrue);
+      });
+
+      test('does not keep a sign-in from going on', () async {
+        bridge.failRevocationFor.add('old-session');
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        expect(
+            container.read(bridgeControllerProvider).isAuthenticated, isTrue);
+        expect(tokens.queued, ['old-session']);
+      });
+
+      test('a failed sign-out is added, never put in place of it', () async {
+        bridge.failRevocationFor.add('old-session');
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+        final current =
+            await tokens.read(cloudBaseUrl: 'https://api.kamori.app');
+        bridge.failRevocation = true;
+
+        await controller().logout();
+
+        expect(tokens.queued, ['old-session', current]);
+      });
+
+      test('a sign-out the server confirms sends the queue again', () async {
+        bridge.failRevocationFor.add('old-session');
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+        bridge.failRevocationFor.clear();
+
+        await controller().logout();
+
+        expect(bridge.revokedTokens, hasLength(2));
+        expect(bridge.revokedTokens, contains('old-session'));
+        expect(tokens.queued, isEmpty);
+      });
+
+      test('an entry goes only when its own end is confirmed', () async {
+        await tokens.queueRevocation(
+            cloudBaseUrl: 'https://old.example', refreshToken: 'other-session');
+        bridge.failRevocationFor.add('old-session');
+
+        await controller().restorePersistedSession();
+
+        expect(bridge.revokedTokens, ['other-session']);
+        expect(tokens.queued, ['old-session']);
+      });
+
+      test('a failed first sign-in that ends its session keeps the queue',
+          () async {
+        bridge
+          ..failProvisioning = true
+          ..failRevocationFor.add('old-session');
+
+        await controller()
+            .loginWithPassword(username: 'alice', password: 'secret');
+
+        expect(
+            container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+        expect(tokens.queued, ['old-session']);
+      });
+    });
+
+    test('the queue holds each session once, and the newest eight', () {
+      var queue = const <PendingRefreshRevocation>[];
+      for (var n = 1; n <= 10; n += 1) {
+        queue = withQueuedRevocation(
+            queue, PendingRefreshRevocation('https://a.example', 's$n'));
+      }
+      queue = withQueuedRevocation(
+          queue, const PendingRefreshRevocation('https://a.example', 's10'));
+      expect([for (final entry in queue) entry.refreshToken],
+          ['s3', 's4', 's5', 's6', 's7', 's8', 's9', 's10']);
+      expect(maxQueuedRevocations, 8);
     });
 
     test('failed provisioning revokes the session but keeps device keys',
@@ -1915,8 +2031,7 @@ void main() {
         expect(state.backgroundSyncEnabled, isFalse);
         expect(scheduleCalls, backgroundEnabled ? 1 : 0);
         expect(state.pimItems.single.title, 'Offline task');
-        expect(
-            (await tokens.readQueuedRevocation())?.refreshToken, 'old-session');
+        expect(tokens.queued, ['old-session']);
         // The notice is a phrase key on its own line, never the raw error.
         expect(state.error!.split('\n').first, 'earlierSessionNotEnded');
         expect(state.error, isNot(contains('offline')));
@@ -1945,8 +2060,7 @@ void main() {
 
       final error = container.read(bridgeControllerProvider).error;
       expect(error, 'earlierSessionNotEnded');
-      expect(
-          (await tokens.readQueuedRevocation())?.refreshToken, 'old-session');
+      expect(tokens.queued, ['old-session']);
       const en = AppLocalizations(Locale('en'));
       const ru = AppLocalizations(Locale('ru'));
       expect(
