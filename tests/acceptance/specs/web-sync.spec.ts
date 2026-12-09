@@ -1337,6 +1337,9 @@ test("a_suspended_member_is_marked_and_can_be_removed", async ({ browser }) => {
   const spaceId = await createCollection(owner.page, "Space with a suspended member");
   const memberAccount = await signupAndSignIn(member.page, uniqueAccount("suspendmember"));
   await invite(owner.page, member.page, "Space with a suspended member", "editor");
+  // The owner's members list comes with its catalog, which its automatic cycle fetches
+  // only every few minutes: "Sync now" fetches it with the member who has just joined.
+  await syncNow(owner.page);
   await openMembers(owner.page, "Space with a suspended member");
   const row = owner.page.getByText(memberAccount.username, { exact: false }).locator("..");
   await expect(row.getByRole("button", { name: "Remove access" })).toBeVisible();
@@ -1714,7 +1717,13 @@ for (const language of ["EN", "RU"] as const) {
 
     // The server refuses its old key, so the edit waits for keys; the owner tab says so once.
     await expect(page.getByText(language === "RU" ? "Код приглашения создан." : "Invite code generated.")).toBeVisible();
-    await expect.poll(() => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome)).toEqual([200, 409]);
+    // The refresh that gives the rotation a fresh token replaces the session, and with
+    // it the token the engine holds: the engine's next request may get one 401, after
+    // which it asks this page for the current token and sends the same edit again. A
+    // 401 carries no edit, so only the other answers count; it never comes twice.
+    const outcomes = () => proxy.seen(appendsOf(spaceId, stream)).map((request) => request.outcome);
+    await expect.poll(() => outcomes().filter((outcome) => outcome !== 401)).toEqual([200, 409]);
+    expect(outcomes().filter((outcome) => outcome === 401).length).toBeLessThanOrEqual(1);
     const notice = page.getByText(language === "RU" ? WAITING_RU : WAITING_EN, { exact: true });
     await expect(notice).toHaveCount(1);
     expect(await pendingCount(page)).toBe(0);
@@ -2168,6 +2177,8 @@ test("a_removal_without_room_for_snapshots_removes_the_member_and_deletes_nothin
   const [stream] = await streamsOf(owner.proxy, spaceId, 1);
   const memberAccount = await signupAndSignIn(member.page, uniqueAccount("roomlessmember"));
   await invite(owner.page, member.page, "Space without room", "editor");
+  // The owner's members list comes with its catalog: "Sync now" fetches it with the new member.
+  await syncNow(owner.page);
 
   // The server has no room for the removal's snapshots; without them it takes it.
   const revokes = (request: ProxiedRequest) => rotations(spaceId)(request) && /\/revoke$/.test(request.path);
@@ -2247,9 +2258,13 @@ test("edits_left_under_a_previous_api_are_reported", async ({ browser }) => {
   await expect(named(apiOrigin)).toHaveCount(0);
 
   // The edit under the current address goes out, and its mark goes. The old
-  // address's edits stay where they are, and so do their mark and its notice.
+  // address's edits stay where they are, and so do their mark and its notice. That
+  // notice stays until it is dismissed and covers the header's "Sync now", so the
+  // sync is started from the Today page's own button.
   refusal.allow();
-  await syncNow(page);
+  await openAppSection(page, "Today");
+  await page.getByRole("button", { name: "Sync Now", exact: true }).click();
+  await expect(page.getByText(/Sync completed:/)).toBeVisible();
   await expect.poll(() => pendingCount(page)).toBe(0);
   await expect.poll(() => mark(apiOrigin)).toBeNull();
   expect(await mark(oldApi)).toBe(JSON.stringify({ origin: oldApi }));
