@@ -1,5 +1,11 @@
 # Kamori hosted infrastructure
 
+> **Retired since December 2026.** The production stack runs with
+> `deploymentMode=retired`: it declares no Hetzner resource, no Porkbun record
+> and no provider, only the generated passwords and PKI that the B2 backups
+> need. The rest of this file describes the topology for a revival. See
+> [Retiring the hosted deployment](#retiring-the-hosted-deployment).
+
 This Pulumi Go project declares the public-beta Hetzner topology and its
 S3-compatible storage integration. It does not deploy from a developer machine
 by default. GitHub Actions is the deployment entrypoint.
@@ -282,6 +288,38 @@ To resume, set `deploymentMode=active` and
 `hostProvisioningPhase=protect` and apply the protection-only update. Refresh
 the protected GitHub deployment variables from the new stack outputs before
 deploying an application release.
+
+## Retiring the hosted deployment
+
+Two more modes remove everything Kamori has on Hetzner. Both require
+`hostProvisioningPhase=retire`, so the infrastructure workflow never delivers
+host configuration while they are set.
+
+1. `retiring` keeps every resource but lifts Pulumi `protect` and Hetzner
+   delete protection from the network, the ACME zone, the managed certificate,
+   the 12 Porkbun delegation records, the DR bucket and the database volume. It
+   also removes `retainOnDelete` from the volume and sets `forceDestroy` on the
+   bucket. It deletes nothing. Without it, Pulumi would refuse the deletes, and
+   the retained volume would only leave the state and stay billed.
+2. `retired` declares none of the hcloud and Object Storage resources, the
+   delegation records or the three providers, and reads none of their
+   credentials. Pulumi deletes them. The records take their content from the
+   zone, so they are deleted before it; a delegation that outlived the zone
+   could be taken over. Run this update with `--refresh=false`: a refresh drops
+   `forceDestroy` from the bucket's state, and a non-empty bucket would then
+   fail to delete.
+
+Both modes keep the 3 `random` passwords and the 18 `tls` resources with their
+names. `pgbackrest-cipher-pass` decrypts the PostgreSQL backups in B2.
+`Pulumi.production.yaml` commits `retired`; `retiring` is set only in the
+operator's working copy for the first update. The exact commands, the expected
+preview counts and the credential revocation are in the
+[Hetzner retirement runbook](../docs/runbooks/hetzner-retire.md).
+
+While retired, a preview shows 22 unchanged resources. From about 2027-08-21
+on, it shows 3 `tls` replacements: the PostgreSQL leaf certificates enter early
+renewal. That is expected. A revival sets `paused` again, which creates the 22
+Hetzner and Porkbun resources and the 3 providers under the same names.
 
 ## Parameterized provider maintenance
 

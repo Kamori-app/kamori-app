@@ -199,6 +199,15 @@ the OPAQUE setup recovery copy or the Pulumi passphrase.
 
 ## 3. Add provider and application secrets
 
+While the stack is `retired` (since December 2026; see
+`docs/runbooks/hetzner-retire.md`), the program reads none of the provider,
+B2 runtime or application values below. The retirement deletes the Hetzner
+project with its token and S3 pair, and revokes the Porkbun key and the B2
+keys `kamori-production`, `kamori-production-postgres` and
+`kamori-production-replication`. Their `secure:` values in
+`Pulumi.production.yaml` are then dead ciphertext. A revival creates new
+credentials as described here.
+
 Run every command in this section from `infra`. Commands without `--secret`
 store public topology metadata in `Pulumi.production.yaml`. Commands with
 `--secret` open a hidden value prompt and store only ciphertext. Placeholder
@@ -1008,6 +1017,8 @@ running containers and the next job refreshes it before pulling images.
   destination. App and database nodes have no public IP addresses.
 - **Boundary:** do not put a username or port in the value; the workflow pins
   user `deploy`, TCP `2022`, and the certified host alias independently.
+- **While retired:** deleted, because the released address may belong to
+  someone else. Set it again from `opsPublicIPv4` on revival.
 
 ### Release Environment boundary
 
