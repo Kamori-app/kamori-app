@@ -197,8 +197,10 @@ const statusError = async (response: Response): Promise<HttpStatusError> => {
   const fallback = `Request failed with status ${response.status}`;
   const contentType = response.headers.get("content-type") ?? "";
   try {
+    // Every kind of body is read once, and never past 64 KiB: a proxy's page may not end.
+    const bytes = await readBody(response, ERROR_BODY_MAX_BYTES);
     if (contentType.includes(MSGPACK_CONTENT_TYPE)) {
-      const payload = decode(await readBody(response, ERROR_BODY_MAX_BYTES));
+      const payload = decode(bytes);
       if (isKamoriError(payload)) {
         const { code, message, request_id } = payload as Record<string, string>;
         return new HttpStatusError(message, response.status, { code, request_id });
@@ -206,12 +208,13 @@ const statusError = async (response: Response): Promise<HttpStatusError> => {
       const message = (payload as { message?: unknown } | null)?.message;
       return new HttpStatusError(typeof message === "string" ? message : fallback, response.status);
     }
+    const text = new TextDecoder().decode(bytes);
     if (contentType.includes("application/json")) {
-      const payload = (await response.json()) as { message?: unknown } | null;
+      const payload = JSON.parse(text) as { message?: unknown } | null;
       const message = payload?.message;
       return new HttpStatusError(typeof message === "string" ? message : fallback, response.status);
     }
-    return new HttpStatusError((await response.text()) || fallback, response.status);
+    return new HttpStatusError(text || fallback, response.status);
   } catch {
     // An unreadable body still has its status; a timeout is told by the caller.
     return new HttpStatusError(fallback, response.status);

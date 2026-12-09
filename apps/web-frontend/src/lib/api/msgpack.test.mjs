@@ -364,3 +364,29 @@ test("a_write_answer_longer_than_the_cap_is_cut", async () => {
   const error = await postMsgpackBytes("https://cloud.example", "/x", encode({}), "token").catch((e) => e);
   expect(error).toBeInstanceOf(ResponseTooLargeError);
 });
+
+test("an_error_body_past_64_kib_is_not_read_on", async () => {
+  for (const contentType of ["text/html", "application/json", "application/msgpack"]) {
+    let cancelled = false;
+    let sent = 0;
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            // An endless page of a proxy.
+            sent += 16 * 1024;
+            controller.enqueue(new TextEncoder().encode("x".repeat(16 * 1024)));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 502, headers: { "content-type": contentType } },
+      );
+    const error = await postMsgpack("https://cloud.example", "/x", {}, "token").catch((e) => e);
+    expect(error).toBeInstanceOf(HttpStatusError);
+    expect(error.message).toBe("Request failed with status 502");
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThan(256 * 1024);
+  }
+});
