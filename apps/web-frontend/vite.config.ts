@@ -7,7 +7,8 @@ import { cspDirectives, cspHeader } from './csp.config.js';
 
 /**
  * Writes `build/worker-csp.json`, the policies the frontend server sends with
- * the engine worker scripts (`worker`) and the service worker (`page`). It runs
+ * the scripts under `/_app/immutable/`, the engine worker's among them (`worker`),
+ * and with the service worker (`serviceWorker`). It runs
  * after SvelteKit's adapter, which empties `build/` first, so it is listed after
  * `sveltekit()` and runs at the end of the build (`buildApp`, order `post`).
  */
@@ -21,7 +22,7 @@ function workerCsp(directives: ReturnType<typeof cspDirectives>): Plugin {
         mkdirSync('build', { recursive: true });
         writeFileSync('build/worker-csp.json', `${JSON.stringify({
           worker: cspHeader(directives.worker),
-          page: cspHeader(directives.page),
+          serviceWorker: cspHeader(directives.serviceWorker),
         }, null, 2)}\n`);
       },
     },

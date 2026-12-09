@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import { cspDirectives, cspHeader } from "../../../apps/web-frontend/csp.config.js";
+
 import {
   createCollection,
   createContact,
@@ -163,4 +165,41 @@ test("@smoke infrastructure and encrypted offline PIM round-trip", async ({
   await expect(
     page.getByText("Offline acceptance task", { exact: true }),
   ).toBeVisible();
+});
+
+test("@smoke the engine worker is served with a CSP", async ({ page, request }) => {
+  const apiUrl =
+    process.env.KAMORI_ACCEPTANCE_API_URL ?? "http://127.0.0.1:18080";
+  const adminUrl =
+    process.env.KAMORI_ACCEPTANCE_ADMIN_URL ?? "http://127.0.0.1:14174";
+  await signupAndSignIn(page, uniqueAccount("workercsp"));
+  await expect
+    .poll(() => page.workers().some((worker) => worker.url().includes("/_app/immutable/workers/")))
+    .toBe(true);
+  const engineWorker = page
+    .workers()
+    .find((worker) => worker.url().includes("/_app/immutable/workers/"))!;
+
+  // The worker script carries the narrow policy of a build for this API, and the
+  // service worker its own, narrower one.
+  const policies = cspDirectives(apiUrl);
+  const script = await request.get(engineWorker.url());
+  expect(script.status()).toBe(200);
+  expect(script.headers()["content-security-policy"]).toBe(cspHeader(policies.worker));
+  expect(script.headers()["content-security-policy"]).not.toContain("api.github.com");
+  const serviceWorker = await request.get("/service-worker.js");
+  expect(serviceWorker.headers()["content-security-policy"]).toBe(cspHeader(policies.serviceWorker));
+
+  // The running worker is under it: a fetch to another origin is refused by
+  // `connect-src`, and the worker still reaches the API.
+  const outcome = await engineWorker.evaluate(async ({ foreign, api }) => {
+    const refused = new Promise<string>((resolve) => {
+      self.addEventListener("securitypolicyviolation", (event) => resolve((event as SecurityPolicyViolationEvent).effectiveDirective), { once: true });
+      setTimeout(() => resolve("no violation"), 5_000);
+    });
+    const foreignFetch = await fetch(foreign).then(() => "answered", () => "refused");
+    const apiFetch = await fetch(`${api}/health/ready`).then((response) => `status ${response.status}`, (error) => String(error));
+    return { foreignFetch, violation: await refused, apiFetch };
+  }, { foreign: `${adminUrl}/`, api: apiUrl });
+  expect(outcome).toEqual({ foreignFetch: "refused", violation: "connect-src", apiFetch: "status 200" });
 });

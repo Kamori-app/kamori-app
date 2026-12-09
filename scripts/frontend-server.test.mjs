@@ -3,11 +3,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readdir, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
-import { request } from 'node:http';
+import http, { request } from 'node:http';
 import { resolve } from 'node:path';
+import { cspDirectives, cspHeader } from '../apps/web-frontend/csp.config.js';
 
 const root = resolve(import.meta.dirname, '..');
 async function start(app, origin, extra = {}) {
@@ -78,6 +80,137 @@ for (const app of ['web-frontend', 'admin-frontend']) {
     }
   });
 }
+
+// The API the web build was made for, as `apps/web-frontend/vite.config.ts` reads it.
+const buildApi = process.env.VITE_KAMORI_API_BASE_URL ?? 'https://api.kamori.app';
+const builtFiles = async (app, directory) =>
+  (await readdir(resolve(root, 'apps', app, 'build/client', directory))).filter(name => name.endsWith('.js') || name.endsWith('.wasm'));
+
+test('engine worker scripts carry the worker CSP', async () => {
+  const workers = await builtFiles('web-frontend', '_app/immutable/workers');
+  assert.ok(workers.some(name => name.endsWith('.js')), 'the build has an engine worker script');
+  const [entry] = await builtFiles('web-frontend', '_app/immutable/entry');
+  const server = await start('web-frontend', 'http://localhost:19473');
+  try {
+    assert.ok(server.port, server.output());
+    const expected = cspHeader(cspDirectives(buildApi).worker);
+    assert.equal(expected, `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ${new URL(buildApi).origin}`);
+    for (const name of workers) {
+      for (const encoding of ['identity', 'br', 'gzip']) {
+        const response = await send(server.port, `/_app/immutable/workers/${name}`, { 'accept-encoding': encoding });
+        assert.equal(response.status, 200, name);
+        assert.equal(response.headers['content-security-policy'], expected, `${name} (${encoding})`);
+        assert.doesNotMatch(response.headers['content-security-policy'], /api\.github\.com/);
+      }
+      // An escaped path serves the same script, with the same policy.
+      const escaped = await send(server.port, `/_app/immutable/%77orkers/${name}?v=1`);
+      assert.equal(escaped.status, 200, `escaped ${name}`);
+      assert.equal(escaped.headers['content-security-policy'], expected, `escaped ${name}`);
+    }
+    // Every other script under /_app/immutable/ carries it too: a page ignores a
+    // script's policy, and a worker started from any of them runs under it.
+    for (const path of [`/_app/immutable/entry/${entry}`, `/_app/%69mmutable/entry/${entry}`]) {
+      const other = await send(server.port, path);
+      assert.equal(other.status, 200, path);
+      assert.equal(other.headers['content-security-policy'], expected, path);
+    }
+    // The pages keep their own policy, with SvelteKit's nonce.
+    const page = await send(server.port, '/app/sign-in');
+    assert.match(page.headers['content-security-policy'], /script-src 'self' 'wasm-unsafe-eval' 'nonce-/);
+  } finally { await server.stop(); }
+});
+
+test('the service worker carries its own CSP', async () => {
+  const server = await start('web-frontend', 'http://localhost:19473');
+  try {
+    assert.ok(server.port, server.output());
+    const expected = cspHeader(cspDirectives(buildApi).serviceWorker);
+    assert.equal(expected, "default-src 'none'; script-src 'self'; connect-src 'self'");
+    for (const path of ['/service-worker.js', '/service-%77orker.js']) {
+      const response = await send(server.port, path);
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers['content-security-policy'], expected, path);
+    }
+  } finally { await server.stop(); }
+});
+
+// The service worker under its own policy, in every engine the web app supports:
+// it registers, passes navigations through to the server, and serves the app
+// from its cache once the server is gone.
+const { chromium, firefox, webkit } = await import(resolve(root, 'tests/acceptance/node_modules/@playwright/test/index.mjs'));
+const freePort = async () => {
+  const probe = http.createServer();
+  await new Promise(done => probe.listen(0, '127.0.0.1', done));
+  const { port } = probe.address();
+  await new Promise(done => probe.close(done));
+  return port;
+};
+for (const [name, engine] of [['chromium', chromium], ['firefox', firefox], ['webkit', webkit]]) {
+  test(`the service worker works under its own CSP in ${name}`, { timeout: 60_000 }, async () => {
+    const port = await freePort();
+    const origin = `http://localhost:${port}`;
+    const server = await start('web-frontend', origin, { PORT: String(port) });
+    const browser = await engine.launch();
+    try {
+      assert.equal(server.port, String(port), server.output());
+      const context = await browser.newContext();
+      // A service worker that cannot do its work fails the test, it does not hang it.
+      context.setDefaultTimeout(15_000);
+      const page = await context.newPage();
+      await page.goto(`${origin}/app`);
+      assert.equal(await page.evaluate(() => Promise.race([
+        (async () => {
+          await navigator.serviceWorker.ready;
+          if (!navigator.serviceWorker.controller) {
+            await new Promise(done => navigator.serviceWorker.addEventListener('controllerchange', done, { once: true }));
+          }
+          return Boolean(navigator.serviceWorker.controller);
+        })(),
+        new Promise(done => setTimeout(() => done(false), 15_000)),
+      ])), true, 'the service worker controls the page');
+      // A navigation goes through the service worker to the server, which caches
+      // the shell (the first load came before it). Only the server's answer for
+      // the second address names it.
+      assert.equal((await page.goto(`${origin}/app`)).status(), 200);
+      const passed = await page.goto(`${origin}/app/sign-in?lang=ru&space=through-the-worker`);
+      assert.equal(passed.status(), 200);
+      assert.match(await passed.text(), /space=through-the-worker/);
+      await page.getByRole('region', { name: /Sign in|Вход|Войти/ }).waitFor();
+      if (name === 'chromium') {
+        // Chromium lets the test into the service worker: its policy is in force.
+        const [serviceWorker] = context.serviceWorkers();
+        assert.ok(serviceWorker, 'the service worker is listed');
+        assert.equal(await serviceWorker.evaluate(() => fetch('https://api.github.com/').then(() => 'answered', () => 'refused')), 'refused');
+      }
+      // The server is gone: the service worker serves the app shell from its
+      // cache, for an address it never cached, with the scripts it runs.
+      await server.stop();
+      const offline = await page.goto(`${origin}/app/tasks?offline=1`);
+      assert.equal(offline.status(), 200);
+      await page.getByRole('region', { name: /Sign in|Вход|Войти/ }).waitFor();
+      await context.close();
+    } finally {
+      await browser.close();
+      if (server.child.exitCode === null) await server.stop();
+    }
+  });
+}
+
+test('admin-frontend starts without worker-csp.json', async () => {
+  assert.equal(existsSync(resolve(root, 'apps/admin-frontend/build/worker-csp.json')), false);
+  const server = await start('admin-frontend', 'http://localhost:19474');
+  try {
+    assert.ok(server.port, server.output());
+    assert.equal((await send(server.port, '/')).status, 200);
+    // Admin has neither: its 404 answers carry no policy of the server's (the web
+    // app's start with `default-src 'none'`; admin's own page policy does not).
+    for (const path of ['/_app/immutable/workers/worker.js', '/service-worker.js']) {
+      const response = await send(server.port, path);
+      assert.equal(response.status, 404, path);
+      assert.doesNotMatch(response.headers['content-security-policy'] ?? '', /wasm-unsafe-eval|default-src 'none'/, path);
+    }
+  } finally { await server.stop(); }
+});
 
 // A temporary real Kit endpoint consumes bodies and exposes client address so
 // lifecycle/body-limit contracts can be tested without adding production routes.
@@ -153,6 +286,11 @@ test('custom launcher retains adapter body limits, proxy address and request dra
       assert.equal(await interrupted, 'ECONNRESET');
       await stopping; assert.match(stalled.output(), /shutdown:SIGTERM/);
     } finally { if (stalled.child.exitCode === null) await stalled.stop(); }
-
+    // A policy file the server cannot read stops it before it listens.
+    await writeFile(resolve(fixture, 'build/worker-csp.json'), '{"worker":"default-src \'none\'"}');
+    const unreadable = await start(fixture, 'http://localhost:19473');
+    if (unreadable.port) { await unreadable.stop(); assert.fail('Started with a worker-csp.json without "serviceWorker"'); }
+    const [code] = await unreadable.exited;
+    assert.notEqual(code, 0); assert.match(unreadable.output(), /Invalid build\/worker-csp\.json/);
   } finally { await rm(fixture, { recursive: true, force: true }); }
 });
