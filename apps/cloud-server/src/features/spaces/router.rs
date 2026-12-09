@@ -12,7 +12,8 @@ use super::handlers;
 
 /// Largest body of a key rotation or member removal; the request guard
 /// refuses a larger declared `Content-Length` before reading it.
-pub(crate) const ROTATION_BODY_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const ROTATION_BODY_LIMIT: usize =
+    crypto_core_lib::rotation_bounds::ROTATION_BODY_MAX_BYTES;
 
 pub fn router() -> Router<AppState> {
     Router::new()

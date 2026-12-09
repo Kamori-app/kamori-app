@@ -98,6 +98,16 @@ pub(crate) fn removal_too_large(message: &str) -> ApiError {
     )
 }
 
+/// Builds a 400 response for a key rotation past the bounds of one key change (too
+/// many snapshots, or too much snapshot ciphertext). A removal is then repeated
+/// without snapshots; an invite cannot be made in this version.
+pub(crate) fn rotation_too_large(message: &str) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        MsgPack(ErrorResponse::new("rotation_too_large", message)),
+    )
+}
+
 /// Builds a 408 response for a request body that did not arrive in time.
 pub(crate) fn request_timeout() -> ApiError {
     (
