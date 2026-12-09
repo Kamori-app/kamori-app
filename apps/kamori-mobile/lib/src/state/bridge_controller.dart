@@ -56,16 +56,28 @@ final cancelPeriodicSyncProvider = Provider<Future<void> Function()>((ref) {
 /// Injectable clock provider to make time-dependent code deterministic in tests.
 final nowProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 
+/// The form of Kamori's error codes; anything else is never shown.
+final _kamoriCode = RegExp(r'^[a-z0-9_]{1,64}$');
+
 /// The phrase key of a key-rotation refusal the core names by its code, if any. A
-/// rotation that was not confirmed is never said to have happened or not.
-String? rotationRefusalKey(String error) => switch (error) {
-      final text when text.contains('invite_quota_exceeded:') =>
-        'inviteQuotaExceeded',
-      final text when text.contains('rotation_conflict:') => 'rotationConflict',
-      final text when text.contains('rotation_unconfirmed:') =>
-        'rotationUnconfirmed',
-      _ => null,
-    };
+/// rotation that was not confirmed is never said to have happened or not. A refusal
+/// of the server's is `serverRefused:<code>`, its code only, and only in Kamori's
+/// form; the server's text is never shown.
+String? rotationRefusalKey(String error) {
+  final refused = RegExp(r'rotation_refused: ([^:]*):').firstMatch(error);
+  return switch (error) {
+    final text when text.contains('invite_quota_exceeded:') =>
+      'inviteQuotaExceeded',
+    final text when text.contains('invite_too_large:') => 'inviteTooLarge',
+    final text when text.contains('rotation_conflict:') => 'rotationConflict',
+    final text when text.contains('rotation_unconfirmed:') =>
+      'rotationUnconfirmed',
+    _ when refused != null => _kamoriCode.hasMatch(refused.group(1)!)
+        ? 'serverRefused:${refused.group(1)}'
+        : 'rotationRefused',
+    _ => null,
+  };
+}
 
 /// What became of a confirmed discard of a blocked edit.
 enum DiscardOutcome {
@@ -571,7 +583,7 @@ class BridgeController extends Notifier<BridgeState> {
       await _rustBridge.discardBlockedEdit(
         spaceId: edit.spaceId,
         operationId: edit.operationId,
-        shownDependents: edit.dependents,
+        shownChain: edit.chainDigest,
       );
     } catch (error) {
       if (!ref.mounted) return DiscardOutcome.failed;
@@ -840,6 +852,7 @@ class BridgeController extends Notifier<BridgeState> {
                     currentStateStartSeq: issued.currentStateStartSeq,
                     role: item.role,
                     unsnapshotted: item.unsnapshotted,
+                    unsnapshottedTooLarge: item.unsnapshottedTooLarge,
                   )
                 : item,
           )
@@ -889,6 +902,7 @@ class BridgeController extends Notifier<BridgeState> {
           currentStateStartSeq: redeemed.currentStateStartSeq,
           role: redeemed.role,
           unsnapshotted: current[existingIndex].unsnapshotted,
+          unsnapshottedTooLarge: current[existingIndex].unsnapshottedTooLarge,
         );
       } else {
         current.add(
@@ -1280,6 +1294,7 @@ class BridgeController extends Notifier<BridgeState> {
         currentStateStartSeq: collection.currentStateStartSeq,
         role: collection.role,
         unsnapshotted: collection.unsnapshotted,
+        unsnapshottedTooLarge: collection.unsnapshottedTooLarge,
       );
     }).toList(growable: false);
   }

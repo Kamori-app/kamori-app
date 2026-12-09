@@ -107,13 +107,13 @@ abstract class RustBridgeApi {
 
   /// Gives up a blocked edit and the edits made from it. Returns how many were lost.
   ///
-  /// [shownDependents] is the number of edits made from it that the user confirmed.
-  /// If the chain has another number now, nothing is deleted and the error starts with
-  /// [kEditChanged].
+  /// [shownChain] is the [HeldEdit.chainDigest] of the edits made from it that the
+  /// user confirmed. If the chain is another one now, even as long, nothing is deleted
+  /// and the error starts with [kEditChanged].
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
-    required int shownDependents,
+    required String shownChain,
   });
 
   /// Sends the saved edits. Runs without the session lease, so that nobody waits for it.

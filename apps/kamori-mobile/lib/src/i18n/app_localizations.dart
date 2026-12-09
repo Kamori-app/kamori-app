@@ -29,6 +29,8 @@ class AppLocalizations {
     'logoutNotConfirmed',
     'spaceLimitReached',
     'inviteQuotaExceeded',
+    'inviteTooLarge',
+    'rotationRefused',
     'rotationConflict',
     'rotationUnconfirmed',
     'projection.contactsUnavailable',
@@ -40,11 +42,18 @@ class AppLocalizations {
   };
 
   /// An error as the app keeps it: error keys and raw text, one per line. A line that
-  /// is one of [errorKeys] is put into words; every other line stays as it is.
-  String message(String error) => error
-      .split('\n')
-      .map((line) => errorKeys.contains(line) ? text(line) : line)
-      .join('\n');
+  /// is one of [errorKeys] is put into words, and so is `serverRefused:<code>` with a
+  /// code of Kamori's form; every other line stays as it is.
+  String message(String error) => error.split('\n').map((line) {
+        if (errorKeys.contains(line)) return text(line);
+        final refused = _serverRefused.firstMatch(line);
+        if (refused != null) {
+          return format('serverRefused', {'code': refused[1]!});
+        }
+        return line;
+      }).join('\n');
+
+  static final _serverRefused = RegExp(r'^serverRefused:([a-z0-9_]{1,64})$');
 
   /// Fills `{name}` marks in a text.
   String format(String key, Map<String, Object> values) {
@@ -318,6 +327,10 @@ class AppLocalizations {
           'The owner of this space is running out of room: items cannot be created or changed, only deleted. Let the owner know.',
       'inviteQuotaExceeded':
           'Nobody can be invited: this space is almost out of room. Every invite writes a copy of all items.',
+      'inviteTooLarge':
+          'Nobody can be invited: this space is too large for a new member to be added in this version. Its items and members are unchanged.',
+      'serverRefused': 'Kamori could not finish this ({code}).',
+      'rotationRefused': 'The server refused the key change.',
       'rotationConflict':
           'The space changed during the key change. Try again later.',
       'rotationUnconfirmed':
@@ -326,6 +339,8 @@ class AppLocalizations {
           'This account already owns as many spaces as the server allows, counting those in the trash.',
       'unsnapshottedNotice':
           'A member was removed without a copy of the items: the server was out of room. Devices connected later do not see the older items yet; nothing was deleted.',
+      'unsnapshottedTooLargeNotice':
+          'A member was removed without a copy of the items: the space is too large for one key change. Devices connected later do not see the older items yet, and nobody can be invited in this version; nothing was deleted.',
       'emptyTasks':
           'No open tasks. Create one with a due time, priority, or DAV reminder metadata.',
       'emptyEvents': 'No events on this date. Tap New item to schedule one.',
@@ -621,6 +636,10 @@ class AppLocalizations {
           'У владельца пространства кончается место: создавать и менять элементы нельзя, удалять можно. Сообщите владельцу.',
       'inviteQuotaExceeded':
           'Пригласить нельзя: в пространстве почти не осталось места. Каждое приглашение записывает копию всех элементов.',
+      'inviteTooLarge':
+          'Пригласить нельзя: пространство слишком велико, чтобы добавить нового участника в этой версии. Его элементы и участники не изменились.',
+      'serverRefused': 'Kamori не удалось выполнить это действие ({code}).',
+      'rotationRefused': 'Сервер отклонил смену ключей.',
       'rotationConflict':
           'Пространство изменилось во время смены ключей. Повторите позже.',
       'rotationUnconfirmed':
@@ -629,6 +648,8 @@ class AppLocalizations {
           'У этого аккаунта уже столько пространств, сколько разрешает сервер, включая пространства в корзине.',
       'unsnapshottedNotice':
           'Участник удалён без копии элементов: на сервере не хватило места. Устройства, подключённые позже, пока не увидят старые элементы; ничего не удалено.',
+      'unsnapshottedTooLargeNotice':
+          'Участник удалён без копии элементов: пространство слишком велико для одной смены ключей. Устройства, подключённые позже, пока не увидят старые элементы, а пригласить в него в этой версии нельзя; ничего не удалено.',
       'emptyTasks':
           'Открытых задач нет. Создайте задачу со сроком, приоритетом или напоминанием для DAV.',
       'emptyEvents':

@@ -88,6 +88,7 @@ HeldEdit _edit({
       state: state,
       reasonCode: reason,
       dependents: dependents,
+      chainDigest: 'chain-$dependents',
     );
 
 BridgeState _state({
@@ -95,6 +96,7 @@ BridgeState _state({
   List<HeldEdit> held = const [],
   String? error,
   bool unsnapshotted = false,
+  bool tooLarge = false,
 }) =>
     BridgeState.initial().copyWith(
       isAuthenticated: true,
@@ -104,6 +106,7 @@ BridgeState _state({
           name: 'Family',
           cmk: List.filled(32, 1),
           unsnapshotted: unsnapshotted,
+          unsnapshottedTooLarge: tooLarge,
         ),
       ],
       spaceStatuses: statuses,
@@ -184,6 +187,24 @@ void main() {
         language == 'ru'
             ? contains('ничего не удалено')
             : contains('nothing was deleted'),
+      );
+    });
+  }
+
+  for (final language in ['ru', 'en']) {
+    testWidgets(
+        'the notice names a space too large for one key change '
+        '($language)', (tester) async {
+      tester.view.physicalSize = const Size(900, 4000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await _pump(tester, _state(unsnapshotted: true, tooLarge: true),
+          const DashboardScreen(),
+          language: language);
+      final notice = find.byKey(const Key('unsnapshotted-$_space'));
+      expect(
+        tester.widget<Text>(notice).data,
+        AppLocalizations(Locale(language)).text('unsnapshottedTooLargeNotice'),
       );
     });
   }

@@ -140,6 +140,7 @@ class FrbRustBridgeApi implements RustBridgeApi {
               currentStateStartSeq: collection.currentStateStartSeq.toInt(),
               role: collection.role,
               unsnapshotted: collection.unsnapshotted,
+              unsnapshottedTooLarge: collection.unsnapshottedTooLarge,
             ),
           )
           .toList(growable: false),
@@ -301,6 +302,7 @@ class FrbRustBridgeApi implements RustBridgeApi {
             state: HeldEditState.fromWireName(edit.state),
             reasonCode: edit.reasonCode,
             dependents: edit.dependents,
+            chainDigest: edit.chainDigest,
           ),
         )
         .toList(growable: false);
@@ -317,14 +319,14 @@ class FrbRustBridgeApi implements RustBridgeApi {
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
-    required int shownDependents,
+    required String shownChain,
   }) async {
     await _ensureInitialized();
     return frb_api.mobileDiscardBlockedEdit(
       session: _session,
       spaceId: spaceId,
       operationId: operationId,
-      shownDependents: shownDependents,
+      shownChain: shownChain,
     );
   }
 

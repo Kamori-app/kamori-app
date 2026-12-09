@@ -314,7 +314,7 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   int statusReads = 0;
   Object? statusFailure;
   final List<String> released = [];
-  final List<({String space, String operation, int shown})> discarded = [];
+  final List<({String space, String operation, String shown})> discarded = [];
   Object? discardFailure;
   void Function()? onDiscard;
 
@@ -337,10 +337,9 @@ class _FakeRustBridgeApi implements RustBridgeApi {
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
-    required int shownDependents,
+    required String shownChain,
   }) async {
-    discarded
-        .add((space: spaceId, operation: operationId, shown: shownDependents));
+    discarded.add((space: spaceId, operation: operationId, shown: shownChain));
     onDiscard?.call();
     if (discardFailure case final failure?) throw failure;
     return 1;
@@ -1271,6 +1270,7 @@ void main() {
             state: HeldEditState.blocked,
             reasonCode: 'space_read_only',
             dependents: 0,
+            chainDigest: 'chain',
           ),
         ];
       };
@@ -1346,6 +1346,7 @@ void main() {
             state: HeldEditState.blocked,
             reasonCode: 'space_read_only',
             dependents: 0,
+            chainDigest: 'chain',
           ),
         ];
       };
@@ -1998,6 +1999,23 @@ void main() {
       );
     });
 
+    // A refusal named by the server's code: the code, in its form, and never text.
+    test('a refusal code is put into words with the general phrase', () {
+      for (final (language, phrase) in [
+        ('en', 'Kamori could not finish this (forbidden).'),
+        ('ru', 'Kamori не удалось выполнить это действие (forbidden).'),
+      ]) {
+        final strings = AppLocalizations(Locale(language));
+        expect(strings.message('serverRefused:forbidden'), phrase);
+      }
+      const en = AppLocalizations(Locale('en'));
+      // A line that is no code of Kamori's form stays out of the phrase.
+      expect(en.message('serverRefused:Visit evil.example'),
+          isNot(contains('Kamori could not')));
+      expect(en.message('serverRefused:${'a' * 65}'),
+          isNot(contains('Kamori could not')));
+    });
+
     test('every error key has words in both languages', () {
       const keys = AppLocalizations.errorKeys;
       // What the controller sets as an error key.
@@ -2006,6 +2024,8 @@ void main() {
         'logoutNotConfirmed',
         'spaceLimitReached',
         'inviteQuotaExceeded',
+        'inviteTooLarge',
+        'rotationRefused',
         'rotationConflict',
         'rotationUnconfirmed',
         for (final code in SystemProjectionRefusalCode.values)
@@ -2081,7 +2101,7 @@ void main() {
             blocked: blocked,
             waitingForKeys: 0,
           );
-      HeldEdit edit({int dependents = 0}) => HeldEdit(
+      HeldEdit edit({int dependents = 0, String chain = 'chain-0'}) => HeldEdit(
             spaceId: space,
             operationId: operation,
             title: 'Buy milk',
@@ -2089,6 +2109,7 @@ void main() {
             state: HeldEditState.blocked,
             reasonCode: 'space_read_only',
             dependents: dependents,
+            chainDigest: chain,
           );
 
       setUp(() async {
@@ -2153,25 +2174,25 @@ void main() {
         await controller.discardBlockedEdit(edit());
 
         expect(bridge.discarded.single,
-            (space: space, operation: operation, shown: 0));
+            (space: space, operation: operation, shown: 'chain-0'));
         expect(state().heldEdits, isEmpty);
         expect(state().pimItems, [item]);
         expect(state().spaceStatuses.single.blocked, 0);
       });
 
-      test('discard passes the shown count', () async {
+      test('discard passes the shown chain', () async {
         bridge
           ..statuses = [status(space, blocked: 1)]
-          ..held = [edit(dependents: 2)];
+          ..held = [edit(dependents: 2, chain: 'chain-2')];
         await controller.syncNow();
         bridge.onDiscard = () => bridge.held = [];
 
-        final outcome =
-            await controller.discardBlockedEdit(edit(dependents: 2));
+        final outcome = await controller
+            .discardBlockedEdit(edit(dependents: 2, chain: 'chain-2'));
 
         expect(outcome, DiscardOutcome.discarded);
         expect(bridge.discarded.single,
-            (space: space, operation: operation, shown: 2));
+            (space: space, operation: operation, shown: 'chain-2'));
         expect(state().error, isNull);
       });
 
@@ -2186,15 +2207,15 @@ void main() {
         await controller.syncNow();
         bridge
           ..discardFailure = 'edit_changed: the edit changed and was not '
-              'discarded: 1 edits were made from it, not 0'
+              'discarded: 1 edits are made from it now'
           ..onDiscard = () => bridge
-            ..held = [edit(dependents: 1)]
+            ..held = [edit(dependents: 1, chain: 'chain-1')]
             ..statuses = [status(space, blocked: 2)];
 
         final outcome = await controller.discardBlockedEdit(edit());
 
         expect(outcome, DiscardOutcome.changed);
-        expect(bridge.discarded.single.shown, 0);
+        expect(bridge.discarded.single.shown, 'chain-0');
         expect(state().error, isNull);
         expect(state().heldEdits.single.dependents, 1);
         expect(state().spaceStatuses.single.blocked, 2);
@@ -3458,6 +3479,22 @@ void main() {
               'Sync and try again',
           'rotationUnconfirmed'
         ),
+        (
+          'invite_too_large: nobody can be invited: this space is too large '
+              'for a new member to be added in this version. Its items and '
+              'members are unchanged',
+          'inviteTooLarge'
+        ),
+        (
+          'rotation_refused: forbidden: the server refused the key change (403)',
+          'serverRefused:forbidden'
+        ),
+        // Whatever follows the code is never shown.
+        (
+          'rotation_refused: Visit evil.example: the server refused the key '
+              'change (403)',
+          'rotationRefused'
+        ),
       ]) {
         bridge.inviteError = StateError(core);
         final issued = await controller.createInviteCode(
@@ -3474,6 +3511,16 @@ void main() {
         const AppLocalizations(Locale('ru')).text('inviteQuotaExceeded'),
         'Пригласить нельзя: в пространстве почти не осталось места. Каждое '
         'приглашение записывает копию всех элементов.',
+      );
+      for (final language in ['en', 'ru']) {
+        final text = AppLocalizations(Locale(language)).text('inviteTooLarge');
+        // Neither "try again later" nor "delete items": neither helps.
+        expect(text, isNot(matches(RegExp('later|позже|delet|удал'))));
+      }
+      expect(
+        const AppLocalizations(Locale('ru')).text('inviteTooLarge'),
+        'Пригласить нельзя: пространство слишком велико, чтобы добавить нового '
+        'участника в этой версии. Его элементы и участники не изменились.',
       );
       // Any other refusal keeps its text.
       bridge.inviteError = StateError('conflict: something else');
@@ -3532,6 +3579,50 @@ void main() {
       expect(
         const AppLocalizations(Locale('ru')).text('unsnapshottedNotice'),
         contains('ничего не удалено'),
+      );
+    });
+
+    test('the notice of a space too large for one key change names why',
+        () async {
+      final bridge = _FakeRustBridgeApi()
+        ..provisionedCollections = [
+          CollectionEntry(
+            id: 'space-1',
+            name: 'Family',
+            cmk: List.filled(32, 1),
+            keyEpoch: 3,
+            unsnapshotted: true,
+            unsnapshottedTooLarge: true,
+          ),
+        ];
+      final runtime = _FakeSyncRuntimeStorage();
+      final container =
+          createContainer(bridge: bridge, syncRuntimeStorage: runtime);
+      addTearDown(container.dispose);
+      final controller = container.read(bridgeControllerProvider.notifier);
+      await controller.loginWithPassword(username: 'alice', password: 'secret');
+      expect(
+          container
+              .read(bridgeControllerProvider)
+              .collections
+              .single
+              .unsnapshottedTooLarge,
+          isTrue);
+      final restored = MobileSyncRuntimeSnapshot.fromJson(
+        Map<String, Object?>.from(
+            jsonDecode(jsonEncode(runtime.snapshot!.toJson())) as Map),
+      );
+      expect(restored.collections.single.unsnapshottedTooLarge, isTrue);
+      expect(
+        const AppLocalizations(Locale('ru'))
+            .text('unsnapshottedTooLargeNotice'),
+        allOf(contains('слишком велико для одной смены ключей'),
+            contains('ничего не удалено')),
+      );
+      expect(
+        const AppLocalizations(Locale('en'))
+            .text('unsnapshottedTooLargeNotice'),
+        contains('too large for one key change'),
       );
     });
 

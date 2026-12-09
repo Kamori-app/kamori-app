@@ -94,6 +94,7 @@ class CollectionEntry {
     this.currentStateStartSeq = 0,
     this.role = 'owner',
     this.unsnapshotted = false,
+    this.unsnapshottedTooLarge = false,
   });
 
   final String id;
@@ -107,6 +108,10 @@ class CollectionEntry {
   /// A member was removed without copies of the items: devices connected later do
   /// not see the older items yet. Read from the space's metadata at each update.
   final bool unsnapshotted;
+
+  /// Why: the space was too large for one key change, not out of room. Nobody can
+  /// be invited to it in this version.
+  final bool unsnapshottedTooLarge;
 }
 
 /// Why a space could not be synced completely.
@@ -196,6 +201,7 @@ class HeldEdit {
     required this.state,
     required this.reasonCode,
     required this.dependents,
+    required this.chainDigest,
   });
 
   final String spaceId;
@@ -209,6 +215,9 @@ class HeldEdit {
 
   /// How many other edits are deleted together with this one.
   final int dependents;
+
+  /// Which ones: the SHA-256 of their ids, hex. A discard passes it back.
+  final String chainDigest;
 }
 
 enum PimItemKind {

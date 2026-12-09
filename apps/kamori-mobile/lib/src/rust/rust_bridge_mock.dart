@@ -293,7 +293,7 @@ class MockRustBridgeApi implements RustBridgeApi {
   Future<int> discardBlockedEdit({
     required String spaceId,
     required String operationId,
-    required int shownDependents,
+    required String shownChain,
   }) async {
     final index = _held.indexWhere(
       (edit) =>
@@ -302,10 +302,10 @@ class MockRustBridgeApi implements RustBridgeApi {
           edit.state == HeldEditState.blocked,
     );
     if (index < 0) return 0;
-    final found = _held[index].dependents;
-    if (found != shownDependents) {
+    final found = _held[index];
+    if (found.chainDigest != shownChain) {
       throw '$kEditChanged the edit changed and was not discarded: '
-          '$found edits were made from it, not $shownDependents';
+          '${found.dependents} edits are made from it now';
     }
     return 1 + _held.removeAt(index).dependents;
   }
