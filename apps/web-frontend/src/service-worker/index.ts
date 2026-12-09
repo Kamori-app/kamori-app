@@ -5,7 +5,7 @@ import { immutable, assets } from "$app/manifest";
 import type { PathnameWithSearchOrHash } from "$app/types";
 import { resolve } from "$app/paths";
 import { self as worker } from "$app/service-worker";
-import { isEngineAsset } from "#lib/engine/precache.ts";
+import { isEngineAsset, navigationCacheKey } from "#lib/engine/precache.ts";
 
 const cacheName = `kamori-shell-${version}`;
 // Generated immutable asset paths are strings, outside the generated route union.
@@ -59,19 +59,22 @@ worker.addEventListener("fetch", (event) => {
   }
 
   if (request.mode === "navigate") {
+    // One copy per page, whatever the address: the app shell serves every address
+    // under /app while offline, as it did for deep links before.
+    const key = navigationCacheKey(url);
     event.respondWith(
       fetch(request)
         .then(async (response) => {
-          if (response.ok) {
+          if (response.ok && key) {
             const cache = await caches.open(cacheName);
-            await cache.put(request, response.clone());
+            await cache.put(key, response.clone());
           }
           return response;
         })
         .catch(async () => {
           const cache = await caches.open(cacheName);
           return (
-            (await cache.match(request)) ??
+            (key ? await cache.match(key) : undefined) ??
             (await cache.match("/app")) ??
             Response.error()
           );
