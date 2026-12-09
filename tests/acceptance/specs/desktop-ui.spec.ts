@@ -188,6 +188,19 @@ for (const [language, words] of [
   });
 }
 
+for (const [language, words] of [
+  ["en", "Sign-in failed: The server's answer to the browser sign-in cannot be read. Nothing was opened. Check the Kamori service address."],
+  ["ru", "Не удалось войти: Ответ сервера на вход через браузер не читается. Ничего не открыто. Проверьте адрес сервиса Kamori."],
+] as const) {
+  test(`a browser sign-in the server answers oddly says so in ${language}`, async ({ page }) => {
+    if (language === "ru") await page.addInitScript(() => localStorage.setItem("kamori.desktop.locale", "ru"));
+    const ipc = await desktop(page);
+    ipc.failures.set("browser_login_start", { code: "browser_login_unreadable", message: "the server's answer to the browser sign-in cannot be read" });
+    await page.getByRole("button", { name: language === "ru" ? "Продолжить в браузере" : "Continue in browser", exact: true }).click();
+    await expect(page.getByText(words, { exact: true })).toBeVisible();
+  });
+}
+
 test("desktop space creation rejects whitespace and sends a trimmed name before refreshing the visible list", async ({ page }) => {
   const ipc = await desktop(page, true);
   await page.getByRole("button", { name: "Spaces", exact: true }).click();

@@ -1169,6 +1169,8 @@ async fn start_browser_login(
             decode_msgpack(response).await
         })
         .await?;
+    // Nothing of the answer is opened or shown before it is checked.
+    let response = checked_browser_start(response)?;
     {
         let mut pending = state.pending_browser_login.lock().await;
         // A sign-out has erased the flows of this window; nothing of it comes back.
@@ -1181,6 +1183,66 @@ async fn start_browser_login(
         });
     }
     launch_browser_login(state, &response.verification_uri, launch).await?;
+    Ok(response)
+}
+
+/// The longest a browser sign-in waits for the approval: the server's flow lasts 600 s.
+const BROWSER_LOGIN_MAX_SECONDS: u64 = 15 * 60;
+/// The pace of the polls: the server asks for 2 s.
+const BROWSER_POLL_MIN_SECONDS: u64 = 2;
+const BROWSER_POLL_MAX_SECONDS: u64 = 30;
+/// The server's codes: ten upper-case letters and digits (ten hex digits as it makes them).
+const USER_CODE_LEN: usize = 10;
+
+/// The server's answer to the start of a browser sign-in, as far as it is opened and
+/// shown: a code of its form, the web app's page of this sign-in (`/app` with the code,
+/// over `https`, or `http` on this computer), re-serialised, and a time and a pace
+/// within bounds. Anything else is `browser_login_unreadable`: the system's opener
+/// takes local programs, shares and any registered scheme, and the window shows the
+/// code.
+fn checked_browser_start(
+    mut response: BrowserLoginStartResponse,
+) -> Result<BrowserLoginStartResponse, UiError> {
+    let unreadable = || {
+        UiError::new(
+            "browser_login_unreadable",
+            "the server's answer to the browser sign-in cannot be read",
+        )
+    };
+    let code = &response.user_code;
+    if code.len() != USER_CODE_LEN
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return Err(unreadable());
+    }
+    let page = url::Url::parse(&response.verification_uri).map_err(|_| unreadable())?;
+    let loopback = matches!(
+        page.host(),
+        Some(url::Host::Domain("localhost"))
+            | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+            | Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+    );
+    let scheme_ok = page.scheme() == "https" || (page.scheme() == "http" && loopback);
+    let query: Vec<_> = page.query_pairs().collect();
+    if !scheme_ok
+        || page.host().is_none()
+        || !page.username().is_empty()
+        || page.password().is_some()
+        || page.fragment().is_some()
+        || page.path() != "/app"
+        || query.len() != 1
+        || query[0].0 != "device_code"
+        || query[0].1 != code.as_str()
+    {
+        return Err(unreadable());
+    }
+    response.verification_uri = page.as_str().to_string();
+    response.expires_in_seconds = response.expires_in_seconds.min(BROWSER_LOGIN_MAX_SECONDS);
+    response.poll_interval_seconds = response
+        .poll_interval_seconds
+        .clamp(BROWSER_POLL_MIN_SECONDS, BROWSER_POLL_MAX_SECONDS);
     Ok(response)
 }
 
@@ -3246,6 +3308,134 @@ mod tests {
     #[tokio::test]
     async fn signout_ends_a_browser_login_poll_that_hangs() {
         signout_ends_a_sign_in_whose_request_hangs(Issuing::Browser).await;
+    }
+
+    /// What the server answers to the start of a browser sign-in in the tests below.
+    fn browser_start(user_code: &str, verification_uri: &str) -> BrowserLoginStartResponse {
+        BrowserLoginStartResponse {
+            flow_id: Uuid::new_v4(),
+            device_secret: "secret".into(),
+            user_code: user_code.into(),
+            verification_uri: verification_uri.into(),
+            expires_in_seconds: 600,
+            poll_interval_seconds: 2,
+        }
+    }
+
+    /// Starts a browser sign-in against a server that answers `answer`, and returns the
+    /// outcome and what was handed to the system's opener.
+    async fn start_with(
+        answer: &BrowserLoginStartResponse,
+    ) -> (
+        Result<BrowserLoginStartResponse, UiError>,
+        Vec<String>,
+        bool,
+    ) {
+        let server = SessionServer::start();
+        server.answer(
+            "/auth/device-authorization/start",
+            encode_msgpack(answer).unwrap(),
+        );
+        let state = server.state();
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = opened.clone();
+        let started = start_browser_login(&state, move |url| {
+            record.lock().unwrap().push(url.to_string());
+            Ok(())
+        })
+        .await;
+        let pending = state.pending_browser_login.lock().await.is_some();
+        let opened = opened.lock().unwrap().clone();
+        (started, opened, pending)
+    }
+
+    /// The opener of the system takes local programs, shares and any registered scheme:
+    /// only the web app's own page of this sign-in is handed to it.
+    #[tokio::test]
+    async fn a_verification_address_other_than_the_app_page_is_never_opened() {
+        for uri in [
+            "file:///etc/passwd",
+            "smb://evil.example/share",
+            "javascript:alert(1)",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\evil.example\\share",
+            "http://kamori.example/app?device_code=ABCDEF0123",
+            "https://user:pw@kamori.example/app?device_code=ABCDEF0123",
+            "https://kamori.example/other?device_code=ABCDEF0123",
+            "https://kamori.example/app?device_code=FEDCBA3210",
+            "https://kamori.example/app?device_code=ABCDEF0123&next=file:///x",
+            "https://kamori.example/app?device_code=ABCDEF0123#elsewhere",
+            "https://kamori.example/app",
+        ] {
+            let (started, opened, pending) = start_with(&browser_start("ABCDEF0123", uri)).await;
+            assert_code(started, "browser_login_unreadable");
+            assert!(opened.is_empty(), "{uri} was opened");
+            assert!(!pending, "{uri} left a flow");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_page_of_the_sign_in_is_opened_as_parsed() {
+        for (uri, expected) in [
+            (
+                "https://kamori.example/app?device_code=ABCDEF0123",
+                "https://kamori.example/app?device_code=ABCDEF0123",
+            ),
+            (
+                "HTTPS://Kamori.Example:443/app?device_code=ABCDEF0123",
+                "https://kamori.example/app?device_code=ABCDEF0123",
+            ),
+            // A web app on this computer, for development.
+            (
+                "http://127.0.0.1:4173/app?device_code=ABCDEF0123",
+                "http://127.0.0.1:4173/app?device_code=ABCDEF0123",
+            ),
+        ] {
+            let (started, opened, pending) = start_with(&browser_start("ABCDEF0123", uri)).await;
+            assert_eq!(started.unwrap().verification_uri, expected);
+            assert_eq!(opened, [expected]);
+            assert!(pending);
+        }
+    }
+
+    /// The code is shown in the window: only in its own form, never text of the server's.
+    #[tokio::test]
+    async fn a_user_code_not_of_its_form_is_refused() {
+        for code in [
+            "ABCD",
+            "abcdef0123",
+            "ABCDEF01234",
+            "Visit evil",
+            "ABCDEF012\n",
+        ] {
+            let uri = format!("https://kamori.example/app?device_code={code}");
+            let (started, opened, _) = start_with(&browser_start(code, &uri)).await;
+            assert_code(started, "browser_login_unreadable");
+            assert!(opened.is_empty());
+        }
+    }
+
+    /// A server cannot keep the window polling for ever, or every second.
+    #[tokio::test]
+    async fn the_servers_timing_is_clamped() {
+        for ((expires, interval), clamped) in [
+            ((86_400, 0), (900, 2)),
+            ((600, 1), (600, 2)),
+            ((900, 600), (900, 30)),
+            ((300, 5), (300, 5)),
+        ] {
+            let mut answer = browser_start(
+                "ABCDEF0123",
+                "https://kamori.example/app?device_code=ABCDEF0123",
+            );
+            answer.expires_in_seconds = expires;
+            answer.poll_interval_seconds = interval;
+            let started = start_with(&answer).await.0.unwrap();
+            assert_eq!(
+                (started.expires_in_seconds, started.poll_interval_seconds),
+                clamped
+            );
+        }
     }
 
     /// A browser flow that starts after the sign-out is not one the user still wants.
